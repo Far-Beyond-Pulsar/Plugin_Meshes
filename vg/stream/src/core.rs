@@ -4,9 +4,9 @@
 //! (ranges, table writes, uploads), so this is testable without a device.
 
 use crate::feedback::Feedback;
+use crate::feedback::CLASS_NEEDED;
 use crate::pressure::{Demand, Pressure};
 use crate::ranges::{Range, RangeAlloc};
-use crate::feedback::CLASS_NEEDED;
 use crate::scheduler::{Fetch, PageScheduler, PoolShrink, SchedulerConfig, SchedulerStats, Upload};
 use crate::source::VgeoSource;
 use helio_vg_format::*;
@@ -767,7 +767,11 @@ mod tests {
         });
         c.update();
         assert_eq!(c.scheduler_stats().resident_pages, 8);
-        assert_eq!(c.wanted_pages(), 6, "the root and five; two are only loaded ahead");
+        assert_eq!(
+            c.wanted_pages(),
+            6,
+            "the root and five; two are only loaded ahead"
+        );
         let version = c.table_version();
         let (shrink, writes) = c.set_slot_limit(3);
         assert_eq!(shrink.evicted.len(), 5);

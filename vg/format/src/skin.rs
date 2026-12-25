@@ -59,7 +59,9 @@ pub fn blend(vertex: &Influences, pose: &[JointRows]) -> JointRows {
     let mut sum: JointRows = [[0.0; 4]; 3];
     let mut total = 0.0;
     for (&joint, &weight) in vertex.joints.iter().zip(&vertex.weights) {
-        let Some(rows) = pose.get(usize::from(joint)).filter(|_| weight > 0) else { continue };
+        let Some(rows) = pose.get(usize::from(joint)).filter(|_| weight > 0) else {
+            continue;
+        };
         let weight = f32::from(weight);
         for (to, row) in sum.iter_mut().flatten().zip(rows.iter().flatten()) {
             *to += row * weight;
@@ -67,7 +69,11 @@ pub fn blend(vertex: &Influences, pose: &[JointRows]) -> JointRows {
         total += weight;
     }
     if total == 0.0 {
-        return [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        return [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
     }
     sum.map(|row| row.map(|x| x * (1.0 / total)))
 }
@@ -95,7 +101,10 @@ pub struct Influences {
 impl Influences {
     /// Moved by one joint alone.
     pub const fn rigid(joint: u16) -> Self {
-        Self { joints: [joint, 0, 0, 0], weights: [WEIGHT_ONE as u8, 0, 0, 0] }
+        Self {
+            joints: [joint, 0, 0, 0],
+            weights: [WEIGHT_ONE as u8, 0, 0, 0],
+        }
     }
 
     /// The heaviest [`INFLUENCES`] of `of`, each joint once, with their weights made to
@@ -134,7 +143,10 @@ impl Influences {
         }
         parts.retain(|p| p.1 > 0);
         parts.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        let mut out = Self { joints: [0; INFLUENCES], weights: [0; INFLUENCES] };
+        let mut out = Self {
+            joints: [0; INFLUENCES],
+            weights: [0; INFLUENCES],
+        };
         for (k, (joint, weight, _)) in parts.into_iter().enumerate() {
             out.joints[k] = joint;
             out.weights[k] = weight as u8;
@@ -155,7 +167,10 @@ impl Influences {
 /// The skin block of a cluster whose vertices have these influences; `None` when more
 /// than [`CLUSTER_MAX_JOINTS`] joints move them.
 pub fn encode(vertices: &[Influences]) -> Option<Vec<u8>> {
-    let mut joints: Vec<u16> = vertices.iter().flat_map(|v| v.iter().map(|x| x.0)).collect();
+    let mut joints: Vec<u16> = vertices
+        .iter()
+        .flat_map(|v| v.iter().map(|x| x.0))
+        .collect();
     joints.sort_unstable();
     joints.dedup();
     if joints.len() > CLUSTER_MAX_JOINTS {
@@ -167,7 +182,11 @@ pub fn encode(vertices: &[Influences]) -> Option<Vec<u8>> {
     for v in vertices {
         // A joint without weight is named as the first, which exists.
         out.extend(v.joints.iter().zip(&v.weights).map(|(j, &w)| {
-            if w == 0 { 0 } else { joints.partition_point(|x| x < j) as u8 }
+            if w == 0 {
+                0
+            } else {
+                joints.partition_point(|x| x < j) as u8
+            }
         }));
         out.extend(v.weights);
     }
@@ -181,14 +200,20 @@ pub fn decode(block: &[u8], vertices: usize) -> Option<(Vec<u16>, Vec<Influences
     if count > CLUSTER_MAX_JOINTS {
         return None;
     }
-    let joints: Vec<u16> =
-        block.get(4..4 + count * 2)?.chunks_exact(2).map(|j| u16::from_le_bytes([j[0], j[1]])).collect();
+    let joints: Vec<u16> = block
+        .get(4..4 + count * 2)?
+        .chunks_exact(2)
+        .map(|j| u16::from_le_bytes([j[0], j[1]]))
+        .collect();
     let at = (4 + count * 2).next_multiple_of(4);
     let influences = block
         .get(at..at + vertices * SKIN_STRIDE)?
         .chunks_exact(SKIN_STRIDE)
         .map(|v| {
-            let mut out = Influences { joints: [0; INFLUENCES], weights: [v[4], v[5], v[6], v[7]] };
+            let mut out = Influences {
+                joints: [0; INFLUENCES],
+                weights: [v[4], v[5], v[6], v[7]],
+            };
             for k in 0..INFLUENCES {
                 if out.weights[k] > 0 {
                     out.joints[k] = *joints.get(v[k] as usize)?;
@@ -203,7 +228,8 @@ pub fn decode(block: &[u8], vertices: usize) -> Option<(Vec<u16>, Vec<Influences
 /// Bytes of the skin block at the start of `block`, for a cluster of `vertices`.
 pub fn block_bytes(block: &[u8], vertices: usize) -> Option<usize> {
     let count = u32::from_le_bytes(block.get(..4)?.try_into().ok()?) as usize;
-    (count <= CLUSTER_MAX_JOINTS).then(|| (4 + count * 2).next_multiple_of(4) + vertices * SKIN_STRIDE)
+    (count <= CLUSTER_MAX_JOINTS)
+        .then(|| (4 + count * 2).next_multiple_of(4) + vertices * SKIN_STRIDE)
 }
 
 /// Where a cluster's skin block starts, from its attribute offset; `stride` is the asset's
@@ -218,13 +244,31 @@ mod tests {
 
     #[test]
     fn a_blend_keeps_what_its_joints_agree_on() {
-        let shift = |x: f32| [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let shift = |x: f32| {
+            [
+                [1.0, 0.0, 0.0, x],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ]
+        };
         let pose = [shift(1.0), shift(3.0)];
-        let half = Influences { joints: [0, 1, 0, 0], weights: [128, 127, 0, 0] };
+        let half = Influences {
+            joints: [0, 1, 0, 0],
+            weights: [128, 127, 0, 0],
+        };
         let b = blend(&half, &pose);
         assert!((b[0][0] - 1.0).abs() < 1e-6 && (b[0][3] - (128.0 + 381.0) / 255.0).abs() < 1e-6);
         // A joint the pose lacks moves nothing; none of them is the rest pose.
-        assert_eq!(blend(&Influences { joints: [1, 7, 0, 0], ..half }, &pose), shift(3.0));
+        assert_eq!(
+            blend(
+                &Influences {
+                    joints: [1, 7, 0, 0],
+                    ..half
+                },
+                &pose
+            ),
+            shift(3.0)
+        );
         assert_eq!(blend(&Influences::rigid(9), &pose), shift(0.0));
     }
 
@@ -238,10 +282,14 @@ mod tests {
             poses_binding_wgsl(0, 2),
             crate::DECODE_WGSL,
         );
-        let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{e:?}"));
+        let module = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}"));
     }
 
     #[test]
@@ -249,14 +297,23 @@ mod tests {
         let of = |x: &[(u16, f32)]| Influences::of(x.iter().copied()).unwrap();
         assert_eq!(of(&[(7, 1.0)]), Influences::rigid(7));
         // A joint named twice counts once, with both weights.
-        assert_eq!(of(&[(3, 0.25), (9, 0.5), (3, 0.25)]), of(&[(9, 0.5), (3, 0.5)]));
+        assert_eq!(
+            of(&[(3, 0.25), (9, 0.5), (3, 0.25)]),
+            of(&[(9, 0.5), (3, 0.5)])
+        );
         let five = of(&[(1, 0.1), (2, 0.3), (3, 0.2), (4, 0.25), (5, 0.15)]);
         assert_eq!(five.joints, [2, 4, 3, 5]);
-        assert_eq!(five.weights.iter().map(|w| u32::from(*w)).sum::<u32>(), WEIGHT_ONE);
+        assert_eq!(
+            five.weights.iter().map(|w| u32::from(*w)).sum::<u32>(),
+            WEIGHT_ONE
+        );
         // Thirds do not divide 255ths evenly in f32; the sum holds all the same.
         for n in 1..=4u16 {
             let v = of(&(0..n).map(|j| (j, 1.0 / f32::from(n))).collect::<Vec<_>>());
-            assert_eq!(v.weights.iter().map(|w| u32::from(*w)).sum::<u32>(), WEIGHT_ONE);
+            assert_eq!(
+                v.weights.iter().map(|w| u32::from(*w)).sum::<u32>(),
+                WEIGHT_ONE
+            );
         }
         assert_eq!(Influences::of([(1, 0.0), (2, f32::NAN)]), None);
     }

@@ -52,7 +52,19 @@ impl Curve {
     /// on the average of the axes (a placement of a plant is a rotation and one scale).
     pub fn placed(&self, m: &[[f32; 4]; 3]) -> Self {
         let scale = mean_scale(m);
-        Self { nodes: self.nodes.iter().map(|n| Node { p: apply(m, n.p), r: n.r * scale, uv: n.uv }).collect(), area: self.area * scale * scale, material: self.material }
+        Self {
+            nodes: self
+                .nodes
+                .iter()
+                .map(|n| Node {
+                    p: apply(m, n.p),
+                    r: n.r * scale,
+                    uv: n.uv,
+                })
+                .collect(),
+            area: self.area * scale * scale,
+            material: self.material,
+        }
     }
 }
 
@@ -71,7 +83,11 @@ pub(crate) fn dot(a: V3, b: V3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 pub(crate) fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 pub(crate) fn length(a: V3) -> f32 {
     dot(a, a).sqrt()
@@ -154,7 +170,12 @@ pub fn curves(piece: &Proto) -> Option<Vec<Curve>> {
             })
         })
         .collect();
-    let tris: Vec<[u32; 3]> = piece.tris.iter().map(|t| t.map(|v| weld[v as usize])).filter(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]).collect();
+    let tris: Vec<[u32; 3]> = piece
+        .tris
+        .iter()
+        .map(|t| t.map(|v| weld[v as usize]))
+        .filter(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0])
+        .collect();
     if tris.is_empty() {
         return None;
     }
@@ -167,17 +188,31 @@ pub fn curves(piece: &Proto) -> Option<Vec<Curve>> {
             adjacent[b as usize].push((a, l));
         }
     }
-    let farthest = |d: &[f32]| (0..d.len() as u32).filter(|&v| d[v as usize].is_finite()).max_by(|&a, &b| d[a as usize].total_cmp(&d[b as usize]).then(b.cmp(&a)));
+    let farthest = |d: &[f32]| {
+        (0..d.len() as u32)
+            .filter(|&v| d[v as usize].is_finite())
+            .max_by(|&a, &b| d[a as usize].total_cmp(&d[b as usize]).then(b.cmp(&a)))
+    };
     let start = farthest(&distances(&adjacent, tris[0][0]))?;
     let height = distances(&adjacent, start);
     let top = height[farthest(&height)? as usize];
-    let areas: Vec<f32> = tris.iter().map(|t| 0.5 * length(cross(sub(points[t[1] as usize], points[t[0] as usize]), sub(points[t[2] as usize], points[t[0] as usize])))).collect();
+    let areas: Vec<f32> = tris
+        .iter()
+        .map(|t| {
+            0.5 * length(cross(
+                sub(points[t[1] as usize], points[t[0] as usize]),
+                sub(points[t[2] as usize], points[t[0] as usize]),
+            ))
+        })
+        .collect();
     let total: f32 = areas.iter().sum();
     if top <= 0.0 || total <= 0.0 {
         return None;
     }
     let mean_radius = total / (std::f32::consts::TAU * top);
-    let bands = (top / (RING_SPACING * mean_radius)).clamp(1.0, MAX_RINGS).floor() as u32;
+    let bands = (top / (RING_SPACING * mean_radius))
+        .clamp(1.0, MAX_RINGS)
+        .floor() as u32;
     let step = top / bands as f32;
     let band_of = |h: f32| ((h / step) as u32).min(bands - 1);
 
@@ -188,7 +223,10 @@ pub fn curves(piece: &Proto) -> Option<Vec<Curve>> {
     let mut parts = 0u32;
     for t in &tris {
         let h = t.map(|v| height[v as usize]);
-        let (lo, hi) = (band_of(h[0].min(h[1]).min(h[2])), band_of(h[0].max(h[1]).max(h[2])));
+        let (lo, hi) = (
+            band_of(h[0].min(h[1]).min(h[2])),
+            band_of(h[0].max(h[1]).max(h[2])),
+        );
         offset.push(parts);
         reach.push((lo, hi));
         parts += hi - lo + 1;
@@ -198,7 +236,10 @@ pub fn curves(piece: &Proto) -> Option<Vec<Curve>> {
     for (ti, t) in tris.iter().enumerate() {
         for k in 0..3 {
             let (a, b) = (t[k], t[(k + 1) % 3]);
-            edges.entry((a.min(b), a.max(b))).or_default().push(ti as u32);
+            edges
+                .entry((a.min(b), a.max(b)))
+                .or_default()
+                .push(ti as u32);
         }
     }
     for (ti, t) in tris.iter().enumerate() {
@@ -210,7 +251,11 @@ pub fn curves(piece: &Proto) -> Option<Vec<Curve>> {
                     continue;
                 }
                 for band in band_of(ha.min(hb))..=band_of(ha.max(hb)) {
-                    union(&mut parent, offset[ti] + band - reach[ti].0, offset[other as usize] + band - reach[other as usize].0);
+                    union(
+                        &mut parent,
+                        offset[ti] + band - reach[ti].0,
+                        offset[other as usize] + band - reach[other as usize].0,
+                    );
                 }
             }
         }
@@ -247,10 +292,18 @@ pub fn curves(piece: &Proto) -> Option<Vec<Curve>> {
         for band in lo..=hi {
             let root = find(&mut parent, offset[ti] + band - lo);
             let id = *ids.entry(root).or_insert_with(|| {
-                nodes.push(Band { low: (f32::INFINITY, [0.0; 3]), high: (f32::NEG_INFINITY, [0.0; 3]), ..Band::default() });
+                nodes.push(Band {
+                    low: (f32::INFINITY, [0.0; 3]),
+                    high: (f32::NEG_INFINITY, [0.0; 3]),
+                    ..Band::default()
+                });
                 nodes.len() as u32 - 1
             });
-            let upto = if band == hi { areas[ti] } else { area_below(h, areas[ti], (band + 1) as f32 * step) };
+            let upto = if band == hi {
+                areas[ti]
+            } else {
+                area_below(h, areas[ti], (band + 1) as f32 * step)
+            };
             let node = &mut nodes[id as usize];
             node.area += (upto - before).max(0.0);
             before = upto;
@@ -268,12 +321,20 @@ pub fn curves(piece: &Proto) -> Option<Vec<Curve>> {
                 // The ring between the band below and this one crosses the triangle at `at`.
                 let at = band as f32 * step;
                 let ring = *ring_ids.entry((below, id)).or_insert_with(|| {
-                    rings.push(Ring { uv_from: f32::INFINITY, bands: [below, id], ..Ring::default() });
+                    rings.push(Ring {
+                        uv_from: f32::INFINITY,
+                        bands: [below, id],
+                        ..Ring::default()
+                    });
                     rings.len() as u32 - 1
                 });
                 let cut = |a: usize, b: usize| {
                     let span = h[b] - h[a];
-                    let s = if span > 0.0 { ((at - h[a]) / span).clamp(0.0, 1.0) } else { 0.0 };
+                    let s = if span > 0.0 {
+                        ((at - h[a]) / span).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
                     lerp(c[a].1, c[b].1, s)
                 };
                 let (p, q) = (cut(0, 2), if at < h[1] { cut(0, 1) } else { cut(1, 2) });
@@ -323,11 +384,16 @@ pub fn curves(piece: &Proto) -> Option<Vec<Curve>> {
                 let over = ring.bands[1] == i as u32;
                 let corner = if over { node.high.1 } else { node.low.1 };
                 let before = &nodes[ring.bands[usize::from(!over)] as usize].rings;
-                let on = before.iter().find(|&&r| r != node.rings[0]).and_then(|&r| unit(sub(ring.middle, rings[r as usize].middle)));
+                let on = before
+                    .iter()
+                    .find(|&&r| r != node.rings[0])
+                    .and_then(|&r| unit(sub(ring.middle, rings[r as usize].middle)));
                 let to = sub(corner, ring.middle);
                 ends.push(at.len() as u32);
                 at.push(match on.map(|d| (d, dot(d, to))) {
-                    Some((d, reach)) if reach > 0.0 => std::array::from_fn(|k| ring.middle[k] + d[k] * reach),
+                    Some((d, reach)) if reach > 0.0 => {
+                        std::array::from_fn(|k| ring.middle[k] + d[k] * reach)
+                    }
                     _ => corner,
                 });
                 uv.push(ring.uv);
@@ -337,16 +403,37 @@ pub fn curves(piece: &Proto) -> Option<Vec<Curve>> {
         if ends.len() < 2 {
             continue;
         }
-        let span: f32 = ends[1..].iter().map(|&e| dist(at[ends[0] as usize], at[e as usize])).sum();
+        let span: f32 = ends[1..]
+            .iter()
+            .map(|&e| dist(at[ends[0] as usize], at[e as usize]))
+            .sum();
         if span <= 0.0 {
             continue;
         }
         // A short end cap holds more area than its length says: its ring's own girth bounds it.
-        let girth = node.rings.iter().map(|&r| rings[r as usize].length).fold(0.0, f32::max);
-        let r = (node.area / span).min(if girth > 0.0 { 1.5 * girth } else { f32::INFINITY }) / std::f32::consts::TAU;
-        stretches.extend(ends[1..].iter().map(|&e| (ends[0], e, r, node.area * dist(at[ends[0] as usize], at[e as usize]) / span)));
+        let girth = node
+            .rings
+            .iter()
+            .map(|&r| rings[r as usize].length)
+            .fold(0.0, f32::max);
+        let r = (node.area / span).min(if girth > 0.0 {
+            1.5 * girth
+        } else {
+            f32::INFINITY
+        }) / std::f32::consts::TAU;
+        stretches.extend(ends[1..].iter().map(|&e| {
+            (
+                ends[0],
+                e,
+                r,
+                node.area * dist(at[ends[0] as usize], at[e as usize]) / span,
+            )
+        }));
     }
-    let long: f32 = stretches.iter().map(|s| dist(at[s.0 as usize], at[s.1 as usize])).sum();
+    let long: f32 = stretches
+        .iter()
+        .map(|s| dist(at[s.0 as usize], at[s.1 as usize]))
+        .sum();
     if long <= 0.0 || long < MIN_SLENDER * total / (std::f32::consts::TAU * long) {
         return None;
     }
@@ -360,9 +447,16 @@ pub fn curves(piece: &Proto) -> Option<Vec<Curve>> {
     let mut used = vec![false; stretches.len()];
     let material = piece.tri_material.first().copied().unwrap_or(0);
     let mut out = Vec::new();
-    let ends: Vec<u32> = (0..at.len() as u32).filter(|&v| around[v as usize].len() == 1).collect();
+    let ends: Vec<u32> = (0..at.len() as u32)
+        .filter(|&v| around[v as usize].len() == 1)
+        .collect();
     let mut starts: Vec<u32> = ends;
-    starts.sort_by(|&a, &b| stretches[around[b as usize][0] as usize].2.total_cmp(&stretches[around[a as usize][0] as usize].2).then(a.cmp(&b)));
+    starts.sort_by(|&a, &b| {
+        stretches[around[b as usize][0] as usize]
+            .2
+            .total_cmp(&stretches[around[a as usize][0] as usize].2)
+            .then(a.cmp(&b))
+    });
     starts.extend(0..at.len() as u32);
     for from in starts {
         while let Some(&next) = around[from as usize].iter().find(|&&e| !used[e as usize]) {
@@ -382,22 +476,39 @@ pub fn curves(piece: &Proto) -> Option<Vec<Curve>> {
                 let score = |e: u32| {
                     let n = stretches[e as usize];
                     let onto = if n.0 == v { n.1 } else { n.0 };
-                    let turn = dot(unit(along).unwrap_or([0.0; 3]), unit(sub(at[onto as usize], at[v as usize])).unwrap_or([0.0; 3]));
+                    let turn = dot(
+                        unit(along).unwrap_or([0.0; 3]),
+                        unit(sub(at[onto as usize], at[v as usize])).unwrap_or([0.0; 3]),
+                    );
                     n.2 * (1.5 + turn)
                 };
-                let Some(&on) = around[v as usize].iter().filter(|&&e| !used[e as usize]).max_by(|&&a, &&b| score(a).total_cmp(&score(b)).then(b.cmp(&a))) else { break };
+                let Some(&on) = around[v as usize]
+                    .iter()
+                    .filter(|&&e| !used[e as usize])
+                    .max_by(|&&a, &&b| score(a).total_cmp(&score(b)).then(b.cmp(&a)))
+                else {
+                    break;
+                };
                 edge = on;
             }
             let last = radii.len() - 1;
             let mut nodes: Vec<Node> = path
                 .iter()
                 .enumerate()
-                .map(|(i, &v)| Node { p: at[v as usize], r: 0.5 * (radii[i.min(last)] + radii[i.saturating_sub(1)]), uv: uv[v as usize] })
+                .map(|(i, &v)| Node {
+                    p: at[v as usize],
+                    r: 0.5 * (radii[i.min(last)] + radii[i.saturating_sub(1)]),
+                    uv: uv[v as usize],
+                })
                 .collect();
             if nodes[0].r < nodes[nodes.len() - 1].r {
                 nodes.reverse();
             }
-            out.push(Curve { nodes, area, material });
+            out.push(Curve {
+                nodes,
+                area,
+                material,
+            });
         }
     }
     // A bump on the bark is a branch no longer than it is wide: its area goes to the real ones.
@@ -430,7 +541,11 @@ pub fn straightened(nodes: &[Node], tolerance: f32) -> Vec<Node> {
         let l2 = dot(along, along);
         let mut worst = (tolerance, 0usize);
         for (i, n) in nodes.iter().enumerate().take(b).skip(a + 1) {
-            let t = if l2 > 0.0 { (dot(sub(n.p, na.p), along) / l2).clamp(0.0, 1.0) } else { 0.0 };
+            let t = if l2 > 0.0 {
+                (dot(sub(n.p, na.p), along) / l2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let off = dist(n.p, lerp(na.p, nb.p, t)).max((n.r - (na.r + (nb.r - na.r) * t)).abs());
             if off > worst.0 {
                 worst = (off, i);
@@ -442,7 +557,12 @@ pub fn straightened(nodes: &[Node], tolerance: f32) -> Vec<Node> {
             stack.push((worst.1, b));
         }
     }
-    nodes.iter().zip(&keep).filter(|(_, &k)| k).map(|(n, _)| *n).collect()
+    nodes
+        .iter()
+        .zip(&keep)
+        .filter(|(_, &k)| k)
+        .map(|(n, _)| *n)
+        .collect()
 }
 
 /// Sides a tube of radius `r` needs so its outline is within `tolerance` of a circle's.
@@ -482,12 +602,20 @@ pub fn tube(out: &mut Proto, curve: &Curve, shape: &TubeShape) {
     let mut run: Option<(u32, u32)> = None; // the last ring's first vertex, and its sides
     let last = nodes.len() - 2;
     for (i, w) in nodes.windows(2).enumerate() {
-        let Some(along) = unit(sub(w[1].p, w[0].p)) else { continue };
+        let Some(along) = unit(sub(w[1].p, w[0].p)) else {
+            continue;
+        };
         let kept = sub(side, along.map(|x| x * dot(side, along)));
-        side = unit(kept).filter(|_| length(kept) > 1e-3).unwrap_or_else(|| {
-            let axis = if along[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
-            unit(cross(along, axis)).unwrap_or([1.0, 0.0, 0.0])
-        });
+        side = unit(kept)
+            .filter(|_| length(kept) > 1e-3)
+            .unwrap_or_else(|| {
+                let axis = if along[1].abs() < 0.9 {
+                    [0.0, 1.0, 0.0]
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                unit(cross(along, axis)).unwrap_or([1.0, 0.0, 0.0])
+            });
         let up = cross(along, side);
         let (r0, r1) = (w[0].r * widen, w[1].r * widen);
         let n = sides(r0.max(r1), shape.tolerance, 24);
@@ -498,14 +626,22 @@ pub fn tube(out: &mut Proto, curve: &Curve, shape: &TubeShape) {
             for k in 0..n {
                 let (s, c) = (k as f32 / n as f32 * std::f32::consts::TAU).sin_cos();
                 let d: V3 = std::array::from_fn(|x| side[x] * c + up[x] * s);
-                out.verts.push(Vertex { p: std::array::from_fn(|x| node.p[x] + d[x] * r * corner), n: d, uv: node.uv });
+                out.verts.push(Vertex {
+                    p: std::array::from_fn(|x| node.p[x] + d[x] * r * corner),
+                    n: d,
+                    uv: node.uv,
+                });
             }
             base
         };
         if shape.pointed && i == last && n == 3 {
             let from = ring(&w[0], r0 + r1);
             let tip = out.verts.len() as u32;
-            out.verts.push(Vertex { p: w[1].p, n: along, uv: w[1].uv });
+            out.verts.push(Vertex {
+                p: w[1].p,
+                n: along,
+                uv: w[1].uv,
+            });
             for k in 0..n {
                 out.tris.push([from + k, from + (k + 1) % n, tip]);
                 out.tri_material.push(curve.material);
@@ -519,7 +655,8 @@ pub fn tube(out: &mut Proto, curve: &Curve, shape: &TubeShape) {
         let to = ring(&w[1], r1);
         for k in 0..n {
             let (a, b) = (k, (k + 1) % n);
-            out.tris.extend([[from + a, from + b, to + b], [from + a, to + b, to + a]]);
+            out.tris
+                .extend([[from + a, from + b, to + b], [from + a, to + b, to + a]]);
             out.tri_material.extend([curve.material; 2]);
         }
         run = Some((to, n));
@@ -534,20 +671,29 @@ mod tests {
     fn pipe(path: &[V3], sides: u32, r: impl Fn(f32) -> f32) -> Proto {
         let mut p = Proto::default();
         for (i, &c) in path.iter().enumerate() {
-            let along = unit(sub(path[(i + 1).min(path.len() - 1)], path[i.saturating_sub(1)])).unwrap();
+            let along = unit(sub(
+                path[(i + 1).min(path.len() - 1)],
+                path[i.saturating_sub(1)],
+            ))
+            .unwrap();
             let side = unit(cross(along, [0.0, 0.0, 1.0])).unwrap();
             let up = cross(along, side);
             for k in 0..sides {
                 let (s, co) = (k as f32 / sides as f32 * std::f32::consts::TAU).sin_cos();
                 let n: V3 = std::array::from_fn(|x| side[x] * co + up[x] * s);
                 let radius = r(i as f32 / (path.len() - 1) as f32);
-                p.verts.push(Vertex { p: std::array::from_fn(|x| c[x] + n[x] * radius), n, uv: [0.0; 2] });
+                p.verts.push(Vertex {
+                    p: std::array::from_fn(|x| c[x] + n[x] * radius),
+                    n,
+                    uv: [0.0; 2],
+                });
             }
         }
         for i in 0..path.len() as u32 - 1 {
             for k in 0..sides {
                 let (a, b) = (i * sides + k, i * sides + (k + 1) % sides);
-                p.tris.extend([[a, b, b + sides], [a, b + sides, a + sides]]);
+                p.tris
+                    .extend([[a, b, b + sides], [a, b + sides, a + sides]]);
             }
         }
         p.tri_material = vec![0; p.tris.len()];
@@ -555,7 +701,12 @@ mod tests {
     }
 
     fn arc(n: usize) -> Vec<V3> {
-        (0..n).map(|i| { let t = i as f32 / (n - 1) as f32 * 1.5; [t.sin(), 1.0 - t.cos(), 0.0] }).collect()
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / (n - 1) as f32 * 1.5;
+                [t.sin(), 1.0 - t.cos(), 0.0]
+            })
+            .collect()
     }
 
     fn area(p: &Proto) -> f32 {
@@ -572,7 +723,11 @@ mod tests {
         let c = &c[0];
         assert!((c.length() / 1.5 - 1.0).abs() < 0.03, "{}", c.length());
         assert!((c.area / area(&p) - 1.0).abs() < 1e-3);
-        assert!(c.nodes[0].r > 0.025 && c.nodes[c.nodes.len() - 1].r < 0.015, "{:?}", c.nodes);
+        assert!(
+            c.nodes[0].r > 0.025 && c.nodes[c.nodes.len() - 1].r < 0.015,
+            "{:?}",
+            c.nodes
+        );
         for n in &c.nodes[1..c.nodes.len() - 1] {
             let off = (length(sub(n.p, [0.0, 1.0, 0.0])) - 1.0).abs();
             assert!(off < 0.006 && n.p[2].abs() < 0.006, "{n:?}");
@@ -593,11 +748,17 @@ mod tests {
             let base = p.verts.len() as u32;
             for &c in &corners {
                 let v = p.verts[c as usize];
-                p.verts.push(Vertex { p: [v.p[0] + dx, v.p[1] + 1.0, v.p[2]], ..v });
+                p.verts.push(Vertex {
+                    p: [v.p[0] + dx, v.p[1] + 1.0, v.p[2]],
+                    ..v
+                });
             }
             for k in 0..5u32 {
                 let j = (k + 1) % 5;
-                p.tris.extend([[corners[k as usize], corners[j as usize], base + j], [corners[k as usize], base + j, base + k]]);
+                p.tris.extend([
+                    [corners[k as usize], corners[j as usize], base + j],
+                    [corners[k as usize], base + j, base + k],
+                ]);
             }
         }
         p.tri_material = vec![0; p.tris.len()];
@@ -605,7 +766,13 @@ mod tests {
         assert!(c.len() >= 2, "{}", c.len());
         assert!((c.iter().map(|c| c.area).sum::<f32>() / area(&p) - 1.0).abs() < 1e-3);
         // A ball: rings of a sphere from pole to pole.
-        let lump = pipe(&(0..=12).map(|i| [-(i as f32 / 12.0 * std::f32::consts::PI).cos(), 0.0, 0.0]).collect::<Vec<_>>(), 12, |t| (t * std::f32::consts::PI).sin().max(1e-3));
+        let lump = pipe(
+            &(0..=12)
+                .map(|i| [-(i as f32 / 12.0 * std::f32::consts::PI).cos(), 0.0, 0.0])
+                .collect::<Vec<_>>(),
+            12,
+            |t| (t * std::f32::consts::PI).sin().max(1e-3),
+        );
         assert!(curves(&lump).is_none());
         assert!(curves(&Proto::default()).is_none());
     }
@@ -620,14 +787,30 @@ mod tests {
         for tolerance in [0.001, 0.005, 0.02, 0.1, 1.0] {
             for pointed in [false, true] {
                 let mut out = Proto::default();
-                tube(&mut out, &c, &TubeShape { tolerance, widen: 1.0, pointed });
+                tube(
+                    &mut out,
+                    &c,
+                    &TubeShape {
+                        tolerance,
+                        widen: 1.0,
+                        pointed,
+                    },
+                );
                 assert!(out.tris.len() <= last, "{} after {last}", out.tris.len());
-                assert!((area(&out) / area(&p) - 1.0).abs() < 0.08, "{tolerance}: {}", area(&out) / area(&p));
-                let outward = out.tris.iter().filter(|t| {
-                    let [a, b, d] = t.map(|i| out.verts[i as usize]);
-                    let n: V3 = std::array::from_fn(|k| a.n[k] + b.n[k] + d.n[k]);
-                    dot(cross(sub(b.p, a.p), sub(d.p, a.p)), n) > 0.0
-                }).count();
+                assert!(
+                    (area(&out) / area(&p) - 1.0).abs() < 0.08,
+                    "{tolerance}: {}",
+                    area(&out) / area(&p)
+                );
+                let outward = out
+                    .tris
+                    .iter()
+                    .filter(|t| {
+                        let [a, b, d] = t.map(|i| out.verts[i as usize]);
+                        let n: V3 = std::array::from_fn(|k| a.n[k] + b.n[k] + d.n[k]);
+                        dot(cross(sub(b.p, a.p), sub(d.p, a.p)), n) > 0.0
+                    })
+                    .count();
                 assert_eq!(outward, out.tris.len());
                 last = out.tris.len();
             }
@@ -637,7 +820,13 @@ mod tests {
 
     #[test]
     fn a_straight_run_keeps_its_ends_alone() {
-        let nodes: Vec<Node> = (0..9).map(|i| Node { p: [i as f32, 0.0, if i == 4 { 0.5 } else { 0.0 }], r: 0.1, uv: [0.0; 2] }).collect();
+        let nodes: Vec<Node> = (0..9)
+            .map(|i| Node {
+                p: [i as f32, 0.0, if i == 4 { 0.5 } else { 0.0 }],
+                r: 0.1,
+                uv: [0.0; 2],
+            })
+            .collect();
         assert_eq!(straightened(&nodes, 1.0).len(), 2);
         assert_eq!(straightened(&nodes, 0.45).len(), 3);
         assert_eq!((sides(1.0, 0.9, 24), sides(1.0, 1e-6, 24)), (3, 24));

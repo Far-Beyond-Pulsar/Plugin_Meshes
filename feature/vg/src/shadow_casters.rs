@@ -20,7 +20,8 @@ use helio_core::shader::DeferredCompute;
 use helio_core::CommandRecorder;
 use helio_mesh_api::{ClusterCasterDrawer, ClusterCasterFace, ClusterCasterFrame};
 use helio_pass_vg_cull::{
-    state, stats, stats_ext, VgCullConfig, VgCullCore, VgCullDemand, VgCullFrame, VgCullInputs, VgCullShare,
+    state, stats, stats_ext, VgCullConfig, VgCullCore, VgCullDemand, VgCullFrame, VgCullInputs,
+    VgCullShare,
 };
 use helio_pass_vg_raster::depth::{VgDepthInputs, VgDepthRaster};
 use helio_vg_format::{GpuVgInstance, VgMode, INSTANCE_COUNT_WORDS};
@@ -142,7 +143,12 @@ impl Waiting {
         let at = self.0.iter().position(|w| w.layer == of.layer);
         match (lacking, at) {
             (true, None) => {
-                self.0.push(WaitingLayer { layer: of.layer, since: frame, wait: RETRY_FRAMES, uploads });
+                self.0.push(WaitingLayer {
+                    layer: of.layer,
+                    since: frame,
+                    wait: RETRY_FRAMES,
+                    uploads,
+                });
             }
             (false, Some(at)) if held || of.rebuilt => {
                 self.0.swap_remove(at);
@@ -168,14 +174,17 @@ impl Waiting {
 impl VgShadowCasters {
     /// Shares the cull's pipelines with the runs of `share`.
     pub fn new(device: &wgpu::Device, runtime: VgRuntime, share: &VgCullShare) -> Self {
-        let module = helio_core::shader::module(device, "VG Shadow Faces", shader_source().as_str());
+        let module =
+            helio_core::shader::module(device, "VG Shadow Faces", shader_source().as_str());
         let entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Buffer {
                 ty: match binding {
                     0 => wgpu::BufferBindingType::Uniform,
-                    _ => wgpu::BufferBindingType::Storage { read_only: binding < 4 },
+                    _ => wgpu::BufferBindingType::Storage {
+                        read_only: binding < 4,
+                    },
                 },
                 has_dynamic_offset: binding == 0,
                 min_binding_size: None,
@@ -205,7 +214,12 @@ impl VgShadowCasters {
             )
         });
         let buffer = |label, size, usage| {
-            device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
         };
         let config = VgCullConfig {
             mode: VgMode::ForceHwRaster,
@@ -264,26 +278,44 @@ impl VgShadowCasters {
     }
 
     fn uploads(&self) -> u64 {
-        self.runtime.with_store(|store| store.stats().uploads).unwrap_or(0)
+        self.runtime
+            .with_store(|store| store.stats().uploads)
+            .unwrap_or(0)
     }
 }
 
 impl Held {
     /// Takes the verdicts of earlier frames that arrived. Never waits.
     fn collect(&mut self) {
-        for verdicts in self.verdicts.iter_mut().filter(|verdicts| !verdicts.mapping) {
+        for verdicts in self
+            .verdicts
+            .iter_mut()
+            .filter(|verdicts| !verdicts.mapping)
+        {
             verdicts.buffer.map_read(Arc::clone(&verdicts.ready));
             verdicts.mapping = true;
         }
-        while self.verdicts.front().is_some_and(|verdicts| verdicts.ready.load(Ordering::Acquire)) {
+        while self
+            .verdicts
+            .front()
+            .is_some_and(|verdicts| verdicts.ready.load(Ordering::Acquire))
+        {
             let verdicts = self.verdicts.pop_front().expect("one arrived");
             let bytes = verdicts.faces.len() as u64 * JUDGED_BYTES;
             if let Ok(view) = verdicts.buffer.slice(..bytes).get_mapped_range() {
                 let words: Vec<u32> = bytemuck::pod_collect_to_vec(&view[..]);
-                for (&of, &[coarser, bins, jobs, walked]) in
-                    verdicts.faces.iter().zip(words.as_chunks::<{ JUDGED.len() }>().0)
+                for (&of, &[coarser, bins, jobs, walked]) in verdicts
+                    .faces
+                    .iter()
+                    .zip(words.as_chunks::<{ JUDGED.len() }>().0)
                 {
-                    self.waiting.judge(of, coarser + bins + jobs > 0, walked > 0, verdicts.frame, verdicts.uploads);
+                    self.waiting.judge(
+                        of,
+                        coarser + bins + jobs > 0,
+                        walked > 0,
+                        verdicts.frame,
+                        verdicts.uploads,
+                    );
                 }
             }
             verdicts.buffer.unmap();
@@ -302,7 +334,9 @@ impl ClusterCasterDrawer for VgShadowCasters {
 
     fn revision(&self) -> u64 {
         let tau = self.runtime.settings().tau_px.to_bits();
-        self.runtime.asset_ready_version().rotate_left(32) ^ u64::from(tau) ^ u64::from(self.ready())
+        self.runtime.asset_ready_version().rotate_left(32)
+            ^ u64::from(tau)
+            ^ u64::from(self.ready())
     }
 
     fn stale_faces(&self, stale: &mut dyn FnMut(usize)) {
@@ -314,14 +348,22 @@ impl ClusterCasterDrawer for VgShadowCasters {
         held.waiting.due(frame, uploads, stale);
     }
 
-    fn draw(&self, frame: &ClusterCasterFrame<'_>, cmds: &mut CommandRecorder<'_>, faces: &[ClusterCasterFace<'_>]) {
+    fn draw(
+        &self,
+        frame: &ClusterCasterFrame<'_>,
+        cmds: &mut CommandRecorder<'_>,
+        faces: &[ClusterCasterFace<'_>],
+    ) {
         let faces = &faces[..faces.len().min(MAX_FACES)];
         let rows = (frame.instances.size() / INSTANCE_BYTES) as u32;
         if faces.is_empty() || rows == 0 {
             return;
         }
         let Some((stream, largest)) = self.runtime.with_store(|store| {
-            (store.stream_buffers().as_array().map(wgpu::Buffer::clone), store.largest_asset())
+            (
+                store.stream_buffers().as_array().map(wgpu::Buffer::clone),
+                store.largest_asset(),
+            )
         }) else {
             return;
         };
@@ -338,7 +380,11 @@ impl ClusterCasterDrawer for VgShadowCasters {
 
         let uploads = self.uploads();
         let held = &mut *self.held();
-        if held.seeds.as_ref().is_none_or(|seeds| seeds.size() < u64::from(rows) * INSTANCE_BYTES) {
+        if held
+            .seeds
+            .as_ref()
+            .is_none_or(|seeds| seeds.size() < u64::from(rows) * INSTANCE_BYTES)
+        {
             held.seeds = Some(frame.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("VG Shadow Seeds"),
                 size: u64::from(rows.next_power_of_two()) * INSTANCE_BYTES,
@@ -347,7 +393,8 @@ impl ClusterCasterDrawer for VgShadowCasters {
             }));
         }
         let seeds = held.seeds.clone().expect("made above");
-        let [page_pool, residency, nodes, group_refs, asset_headers, asset_bases, asset_quant, feedback] = &stream;
+        let [page_pool, residency, nodes, group_refs, asset_headers, asset_bases, asset_quant, feedback] =
+            &stream;
         let inputs = VgCullInputs {
             instances: &seeds,
             objects: frame.objects,
@@ -376,7 +423,15 @@ impl ClusterCasterDrawer for VgShadowCasters {
         let settings = self.runtime.settings();
         held.cull.config.tau_px = self.runtime.drawn_tau_px();
         held.cull.config.crowded_error = settings.crowded_error;
-        held.cull.begin_frame(frame.device, frame.queue, &VgCullFrame { width: VIEW_PX, height: VIEW_PX }, &inputs);
+        held.cull.begin_frame(
+            frame.device,
+            frame.queue,
+            &VgCullFrame {
+                width: VIEW_PX,
+                height: VIEW_PX,
+            },
+            &inputs,
+        );
         let bins = Arc::clone(held.cull.buffers());
         let groups = self.raster.groups(
             frame.device,
@@ -396,14 +451,19 @@ impl ClusterCasterDrawer for VgShadowCasters {
 
         let mut judged = Vec::new();
         for (index, face) in faces.iter().enumerate() {
-            let slot = match held.groups.iter().position(|(list, _)| list == face.casters) {
+            let slot = match held
+                .groups
+                .iter()
+                .position(|(list, _)| list == face.casters)
+            {
                 Some(slot) => slot,
                 None => {
                     // A list that was replaced (the scene grew) is let go.
                     if held.groups.len() == MAX_LISTS {
                         held.groups.remove(0);
                     }
-                    held.groups.push((face.casters.clone(), BindGroupSlot::default()));
+                    held.groups
+                        .push((face.casters.clone(), BindGroupSlot::default()));
                     held.groups.len() - 1
                 }
             };
@@ -424,10 +484,14 @@ impl ClusterCasterDrawer for VgShadowCasters {
                     size: wgpu::BufferSize::new(std::mem::size_of::<FaceJob>() as u64),
                 }),
             }];
-            entries.extend(buffers.iter().map(|(binding, buffer)| wgpu::BindGroupEntry {
-                binding: *binding,
-                resource: buffer.as_entire_binding(),
-            }));
+            entries.extend(
+                buffers
+                    .iter()
+                    .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                        binding: *binding,
+                        resource: buffer.as_entire_binding(),
+                    }),
+            );
             let group = held.groups[slot].1.get(
                 frame.device,
                 &wgpu::BindGroupDescriptor {
@@ -447,14 +511,25 @@ impl ClusterCasterDrawer for VgShadowCasters {
                 pass.set_pipeline(&self.seed);
                 pass.dispatch_workgroups(rows.div_ceil(64), 1, 1);
             }
-            held.cull.record_phase(cmds, frame.device, frame.queue, &self.camera, &inputs, None, 0);
+            held.cull.record_phase(
+                cmds,
+                frame.device,
+                frame.queue,
+                &self.camera,
+                &inputs,
+                None,
+                0,
+            );
             {
                 let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("VG Shadow: clusters"),
                     color_attachments: &[],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: face.view,
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
                         stencil_ops: None,
                     }),
                     timestamp_writes: None,
@@ -465,11 +540,20 @@ impl ClusterCasterDrawer for VgShadowCasters {
                 pass.set_viewport(x, y, size, size, 0.0, 1.0);
                 self.raster.draw(&mut pass, &groups, &bins.state);
             }
-            let of = Judged { layer: (face.face, face.moving), rebuilt: face.rebuilt };
+            let of = Judged {
+                layer: (face.face, face.moving),
+                rebuilt: face.rebuilt,
+            };
             if held.verdicts.len() < VERDICTS_IN_FLIGHT {
                 for (at, word) in JUDGED.iter().enumerate() {
                     let to = judged.len() as u64 * JUDGED_BYTES + at as u64 * 4;
-                    cmds.copy_buffer_to_buffer(&bins.state, u64::from(*word) * 4, &self.judged, to, 4);
+                    cmds.copy_buffer_to_buffer(
+                        &bins.state,
+                        u64::from(*word) * 4,
+                        &self.judged,
+                        to,
+                        4,
+                    );
                 }
                 judged.push(of);
             } else {
@@ -505,19 +589,42 @@ mod tests {
             waiting.due(frame, uploads, &mut |face| faces.push(face));
             faces
         };
-        let of = |face, rebuilt| Judged { layer: (face, false), rebuilt };
+        let of = |face, rebuilt| Judged {
+            layer: (face, false),
+            rebuilt,
+        };
         waiting.judge(of(3, true), true, true, 10, 100);
         waiting.judge(of(4, true), false, true, 10, 100);
-        assert_eq!(due(&mut waiting, 10 + RETRY_FRAMES - 1, 101), [0usize; 0], "not yet");
-        assert_eq!(due(&mut waiting, 10 + RETRY_FRAMES, 100), [0usize; 0], "no page landed");
+        assert_eq!(
+            due(&mut waiting, 10 + RETRY_FRAMES - 1, 101),
+            [0usize; 0],
+            "not yet"
+        );
+        assert_eq!(
+            due(&mut waiting, 10 + RETRY_FRAMES, 100),
+            [0usize; 0],
+            "no page landed"
+        );
         assert_eq!(due(&mut waiting, 10 + RETRY_FRAMES, 101), [3]);
         // Still lacking: twice as long.
         waiting.judge(of(3, true), true, true, 20, 101);
-        assert_eq!(due(&mut waiting, 18 + 2 * RETRY_FRAMES - 1, 102), [0usize; 0]);
+        assert_eq!(
+            due(&mut waiting, 18 + 2 * RETRY_FRAMES - 1, 102),
+            [0usize; 0]
+        );
         assert_eq!(due(&mut waiting, 18 + 2 * RETRY_FRAMES, 102), [3]);
         // A clean layer that drew nothing says nothing, nor does the face's other one; a complete one is done.
         waiting.judge(of(3, false), false, false, 40, 102);
-        waiting.judge(Judged { layer: (3, true), rebuilt: true }, false, true, 40, 102);
+        waiting.judge(
+            Judged {
+                layer: (3, true),
+                rebuilt: true,
+            },
+            false,
+            true,
+            40,
+            102,
+        );
         assert_eq!(waiting.0.len(), 1);
         waiting.judge(of(3, false), false, true, 41, 102);
         assert!(waiting.0.is_empty());
@@ -530,9 +637,13 @@ mod tests {
     #[test]
     fn the_face_shader_validates() {
         let source = helio_core::shader::resolve(&shader_source()).into_owned();
-        let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{e:?}"));
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}"));
     }
 }

@@ -24,8 +24,23 @@ pub fn render(path: &Path) -> Option<image::RgbaImage> {
     let paint = drawn::materials(&doc);
     let materials: Vec<&Material> = paint.iter().collect();
     let plant = drawn.plant(crate::model::DISTANCES[0]);
-    let view = raster::fit(&plant, drawn::side_yaw(0), drawn::PLANT_PITCH, PIXELS, PIXELS, 0.94)?;
-    let still = raster::draw(&plant, &materials, &view, PIXELS, PIXELS, 4, &Look::default());
+    let view = raster::fit(
+        &plant,
+        drawn::side_yaw(0),
+        drawn::PLANT_PITCH,
+        PIXELS,
+        PIXELS,
+        0.94,
+    )?;
+    let still = raster::draw(
+        &plant,
+        &materials,
+        &view,
+        PIXELS,
+        PIXELS,
+        4,
+        &Look::default(),
+    );
     image::RgbaImage::from_raw(PIXELS, PIXELS, still.rgba)
 }
 
@@ -40,13 +55,17 @@ mod tests {
         let bytes = source.encode().unwrap();
         std::fs::write(d.join("tree.plantsrc"), &bytes).unwrap();
         assert!(render(&d.join("tree.plantsrc")).is_none(), "not cooked");
-        let cooked = helio_clade_build::cook::cook_asset(&source, helio_clade_format::fnv1a64(&bytes));
+        let cooked =
+            helio_clade_build::cook::cook_asset(&source, helio_clade_format::fnv1a64(&bytes));
         std::fs::write(d.join("tree.clade"), cooked.encode().unwrap()).unwrap();
 
         let image = render(&d.join("tree.clade")).unwrap();
         assert_eq!(image.dimensions(), (PIXELS, PIXELS));
         let covered = image.pixels().filter(|p| p[3] > 0).count();
-        assert!(covered > 50 && image.get_pixel(0, 0)[3] == 0, "{covered} pixels");
+        assert!(
+            covered > 50 && image.get_pixel(0, 0)[3] == 0,
+            "{covered} pixels"
+        );
         assert_eq!(render(&d.join("tree.plantsrc")).as_ref(), Some(&image));
 
         std::fs::write(d.join("broken.clade"), b"no plant").unwrap();

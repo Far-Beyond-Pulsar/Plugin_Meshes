@@ -77,14 +77,17 @@ pub fn encode_page(page: &[u8]) -> Vec<u8> {
 /// The page [`encode_page`] coded, `page_bytes` long.
 pub fn decode_page(stored: &[u8], page_bytes: usize) -> Result<Vec<u8>, String> {
     let (kind, len, coded) = match stored {
-        [kind, a, b, c, d, coded @ ..] => (*kind, u32::from_le_bytes([*a, *b, *c, *d]) as usize, coded),
+        [kind, a, b, c, d, coded @ ..] => {
+            (*kind, u32::from_le_bytes([*a, *b, *c, *d]) as usize, coded)
+        }
         _ => return Err("vgeo: stored page truncated".into()),
     };
     // No stream is longer than what it says; a page's streams never are.
     if len > page_bytes * 2 {
         return Err("vgeo: stored page too long".into());
     }
-    let bytes = zstd::bulk::decompress(coded, len).map_err(|e| format!("vgeo: stored page: {e}"))?;
+    let bytes =
+        zstd::bulk::decompress(coded, len).map_err(|e| format!("vgeo: stored page: {e}"))?;
     if bytes.len() != len {
         return Err("vgeo: stored page truncated".into());
     }

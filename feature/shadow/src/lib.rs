@@ -325,9 +325,8 @@ impl MeshShadowDrawer {
             .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
         let culls = supports_multi_draw_count
             && device.limits().max_storage_buffers_per_shader_stage >= caster_cull::STORAGE_BUFFERS;
-        let cull = |faces, measures| {
-            culls.then(|| caster_cull::CasterCull::new(device, faces, measures))
-        };
+        let cull =
+            |faces, measures| culls.then(|| caster_cull::CasterCull::new(device, faces, measures));
         let caster_cull = cull(MAX_SHADOW_FACES, true);
         // The budget schedules static layers: what moves is drawn every frame.
         let movable_cull = cull(MAX_SHADOW_FACES, false);
@@ -501,7 +500,10 @@ impl RenderPass for MeshShadowDrawer {
         let representation = ctx.rows(self.ports.representation);
         // Casters drawn from their clusters: with the rows of the virtualised
         // instances, their owner, and a cull to choose them.
-        let clusters = self.proxies.clusters().filter(|_| self.caster_cull.is_some());
+        let clusters = self
+            .proxies
+            .clusters()
+            .filter(|_| self.caster_cull.is_some());
         let cluster_rows = ctx
             .rows(self.ports.vg_instances)
             .zip(ctx.rows(self.ports.objects))
@@ -1113,7 +1115,8 @@ impl RenderPass for MeshShadowDrawer {
             ) {
                 let tile = [job.tile.x, job.tile.y, job.tile.size];
                 layers.extend(
-                    face(&self.spread_cull, job.face, true).map(|f| (f, spread_mat_buf, view, tile, false)),
+                    face(&self.spread_cull, job.face, true)
+                        .map(|f| (f, spread_mat_buf, view, tile, false)),
                 );
             }
             for svc in selected {
@@ -1123,24 +1126,33 @@ impl RenderPass for MeshShadowDrawer {
                         .map(|f| (f, desired, &atlas.static_face_view, tile, false)),
                 );
                 layers.extend(
-                    face(&self.movable_cull, svc.face, svc.static_dirty)
-                        .map(|f| (f, &self.drawn_matrices, &atlas.dynamic_face_view, tile, true)),
+                    face(&self.movable_cull, svc.face, svc.static_dirty).map(|f| {
+                        (
+                            f,
+                            &self.drawn_matrices,
+                            &atlas.dynamic_face_view,
+                            tile,
+                            true,
+                        )
+                    }),
                 );
             }
             let faces: Vec<_> = layers
                 .iter()
-                .map(|((casters, bit, face, rebuilt), matrices, view, tile, moving)| {
-                    helio_mesh_api::ClusterCasterFace {
-                        face: *face as u32,
-                        matrices,
-                        casters,
-                        bit: *bit,
-                        view,
-                        tile: *tile,
-                        moving: *moving,
-                        rebuilt: *rebuilt,
-                    }
-                })
+                .map(
+                    |((casters, bit, face, rebuilt), matrices, view, tile, moving)| {
+                        helio_mesh_api::ClusterCasterFace {
+                            face: *face as u32,
+                            matrices,
+                            casters,
+                            bit: *bit,
+                            view,
+                            tile: *tile,
+                            moving: *moving,
+                            rebuilt: *rebuilt,
+                        }
+                    },
+                )
                 .collect();
             if !faces.is_empty() {
                 helio_core::cpu_scope!("MeshShadow: clusters");

@@ -56,7 +56,13 @@ impl VgDepthRaster {
         let vertex = wgpu::ShaderStages::VERTEX;
         let fragment = wgpu::ShaderStages::FRAGMENT;
         let entries: Vec<_> = (0..11)
-            .map(|b| if b == 6 { uniform_entry(b, vertex) } else { storage_entry(b, vertex, true) })
+            .map(|b| {
+                if b == 6 {
+                    uniform_entry(b, vertex)
+                } else {
+                    storage_entry(b, vertex, true)
+                }
+            })
             .collect();
         let scene_layout = bgl(device, "VG Depth G0", &entries);
         let binding = helio_mats::MaterialBindingConfig::for_device(device);
@@ -66,8 +72,16 @@ impl VgDepthRaster {
             &helio_mats::vg_alpha::layout_entries(binding, 0, fragment),
         );
         let solid = module(device, "VG Depth", shaders::hw_raster_source(false));
-        let masked = module(device, "VG Depth Masked", shaders::depth_masked_source(binding));
-        let pipeline = |label, module: &wgpu::ShaderModule, layouts: &[&wgpu::BindGroupLayout], vs, fs: Option<&str>| {
+        let masked = module(
+            device,
+            "VG Depth Masked",
+            shaders::depth_masked_source(binding),
+        );
+        let pipeline = |label,
+                        module: &wgpu::ShaderModule,
+                        layouts: &[&wgpu::BindGroupLayout],
+                        vs,
+                        fs: Option<&str>| {
             let layout = pipeline_layout_with_clip(device, label, layouts, None);
             helio_core::shader::create_render_pipeline_deferred(
                 device,
@@ -105,7 +119,12 @@ impl VgDepthRaster {
             )
         };
         let buffer = |label, size, usage| {
-            device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
         };
         let storage = wgpu::BufferUsages::STORAGE;
         Self {
@@ -123,10 +142,22 @@ impl VgDepthRaster {
             alpha: Default::default(),
             scene: Default::default(),
             // Zero: view 0, no switch, nothing dissolved. The vertex programs read no more of it.
-            params: buffer("VG Depth Params", std::mem::size_of::<VgRasterParams>() as u64, wgpu::BufferUsages::UNIFORM),
+            params: buffer(
+                "VG Depth Params",
+                std::mem::size_of::<VgRasterParams>() as u64,
+                wgpu::BufferUsages::UNIFORM,
+            ),
             no_objects: buffer("VG Depth No Objects", abi::OBJECT_STRIDE, storage),
-            no_parts: buffer("VG Depth No Parts", helio_vg_format::composed::stand_in().len() as u64, storage),
-            no_poses: buffer("VG Depth No Poses", helio_vg_format::instance_context_stand_in().len() as u64, storage),
+            no_parts: buffer(
+                "VG Depth No Parts",
+                helio_vg_format::composed::stand_in().len() as u64,
+                storage,
+            ),
+            no_poses: buffer(
+                "VG Depth No Poses",
+                helio_vg_format::instance_context_stand_in().len() as u64,
+                storage,
+            ),
         }
     }
 
@@ -162,7 +193,12 @@ impl VgDepthRaster {
             &wgpu::BindGroupDescriptor {
                 label: Some("VG Depth G1 (alpha)"),
                 layout: &self.alpha_layout,
-                entries: &helio_mats::vg_alpha::bind_entries(self.binding, 0, i.materials, i.textures),
+                entries: &helio_mats::vg_alpha::bind_entries(
+                    self.binding,
+                    0,
+                    i.materials,
+                    i.textures,
+                ),
             },
         );
         VgDepthGroups { scene, alpha }
@@ -170,10 +206,18 @@ impl VgDepthRaster {
 
     /// Draws the hardware bins of phase 0 of `state` (the cull's) into the open depth pass, in the
     /// viewport the caller set.
-    pub fn draw(&self, pass: &mut helio_core::RenderCmds<'_>, groups: &VgDepthGroups, state: &wgpu::Buffer) {
+    pub fn draw(
+        &self,
+        pass: &mut helio_core::RenderCmds<'_>,
+        groups: &VgDepthGroups,
+        state: &wgpu::Buffer,
+    ) {
         let classes = abi::HW_BIN_CAPS.len() as u32;
         // One-sided, two-sided, cut-out: only the last reads its material.
-        for (family, pipeline) in [&self.solid, &self.solid, &self.masked].into_iter().enumerate() {
+        for (family, pipeline) in [&self.solid, &self.solid, &self.masked]
+            .into_iter()
+            .enumerate()
+        {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &groups.scene, &[]);
             if family == 2 {

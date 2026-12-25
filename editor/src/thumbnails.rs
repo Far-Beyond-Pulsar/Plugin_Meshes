@@ -57,7 +57,11 @@ pub fn render_mesh_thumbnail(path: &Path) -> Option<image::RgbaImage> {
             .geometry
             .vertices
             .iter()
-            .map(|v| Vertex { p: v.position, uv: v.tex_coords0, ..Vertex::default() })
+            .map(|v| Vertex {
+                p: v.position,
+                uv: v.tex_coords0,
+                ..Vertex::default()
+            })
             .collect(),
         ..Proto::default()
     };
@@ -74,7 +78,10 @@ pub fn render_mesh_thumbnail(path: &Path) -> Option<image::RgbaImage> {
             .get(section.material_slot as usize)
             .map_or(TextureTransform::IDENTITY, |(_, transform)| *transform);
         for triangle in triangles {
-            if triangle.iter().any(|&i| (i as usize) >= asset.geometry.vertices.len()) {
+            if triangle
+                .iter()
+                .any(|&i| (i as usize) >= asset.geometry.vertices.len())
+            {
                 continue;
             }
             let mut triangle = *triangle;
@@ -106,7 +113,8 @@ pub fn render_mesh_thumbnail(path: &Path) -> Option<image::RgbaImage> {
     for pixel in image.pixels_mut() {
         let alpha = u32::from(pixel[3]);
         for channel in 0..3 {
-            let over = u32::from(pixel[channel]) * alpha + u32::from(BACKGROUND[channel]) * (255 - alpha);
+            let over =
+                u32::from(pixel[channel]) * alpha + u32::from(BACKGROUND[channel]) * (255 - alpha);
             pixel[channel] = ((over + 127) / 255) as u8;
         }
         pixel[3] = 255;
@@ -129,7 +137,10 @@ fn slot_material(meta: &MeshMaterialSlot) -> (Material, TextureTransform) {
         Some(still) => still_material(&still),
         None => {
             let color = resolved.row.base_color;
-            let material = Material { tint: [color[0], color[1], color[2]], ..Material::default() };
+            let material = Material {
+                tint: [color[0], color[1], color[2]],
+                ..Material::default()
+            };
             (material, TextureTransform::IDENTITY)
         }
     }
@@ -167,7 +178,14 @@ fn linear_texture(image: &image::DynamicImage) -> Texture {
         h: rgba.height(),
         texels: rgba
             .pixels()
-            .map(|p| [linear(p[0]), linear(p[1]), linear(p[2]), f32::from(p[3]) / 255.0])
+            .map(|p| {
+                [
+                    linear(p[0]),
+                    linear(p[1]),
+                    linear(p[2]),
+                    f32::from(p[3]) / 255.0,
+                ]
+            })
             .collect(),
     }
 }

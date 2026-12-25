@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Texture, Value};
 use helio_core::{
-    DisplayPixels, PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+    DisplayPixels, PassContext, PassIo, PortReads, PrepareContext, RenderPass,
+    Result as HelioResult,
 };
 use helio_vg_format::VgRun;
 
@@ -369,7 +370,11 @@ impl RenderPass for VgCullEarlyPass {
         if let Some(source) = &self.settings {
             let s = source();
             let tau_px = s.tau.at(core.config.render_scale);
-            core.config.tau_px = if tau_px.is_finite() { tau_px.clamp(0.01, 1.0e6) } else { 1.0 };
+            core.config.tau_px = if tau_px.is_finite() {
+                tau_px.clamp(0.01, 1.0e6)
+            } else {
+                1.0
+            };
             core.config.prefetch_factor = if s.prefetch_factor.is_finite() {
                 s.prefetch_factor.clamp(1.0, 16.0)
             } else {
@@ -385,13 +390,32 @@ impl RenderPass for VgCullEarlyPass {
             core.config.report = s.report;
             core.config.two_phase_occlusion = s.two_phase_occlusion;
             core.config.fit_surface_bins = s.fit_surface_bins;
-            core.config.crowded_error = if s.crowded_error.is_finite() { s.crowded_error.clamp(0.01, 1.0) } else { 1.0 };
-            core.config.ask_in_view = s.ask_in_view.map(|margin| if margin.is_finite() { margin.clamp(0.0, 1.0) } else { 0.0 });
-            let edge = |px: f32| if px.is_finite() { px.clamp(0.0, crate::SW_MAX_EDGE_PX) } else { 4.0 };
+            core.config.crowded_error = if s.crowded_error.is_finite() {
+                s.crowded_error.clamp(0.01, 1.0)
+            } else {
+                1.0
+            };
+            core.config.ask_in_view = s.ask_in_view.map(|margin| {
+                if margin.is_finite() {
+                    margin.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            });
+            let edge = |px: f32| {
+                if px.is_finite() {
+                    px.clamp(0.0, crate::SW_MAX_EDGE_PX)
+                } else {
+                    4.0
+                }
+            };
             core.config.sw_edge_px = edge(s.sw_edge_px);
             core.config.sw_edge_masked_px = edge(s.sw_edge_masked_px);
-            core.config.level_hysteresis =
-                if s.level_hysteresis.is_finite() { s.level_hysteresis.clamp(0.0, 1.0) } else { crate::TAU_HYST };
+            core.config.level_hysteresis = if s.level_hysteresis.is_finite() {
+                s.level_hysteresis.clamp(0.0, 1.0)
+            } else {
+                crate::TAU_HYST
+            };
             // One bin may hold a quarter of the visible-cluster budget (distant crowds put
             // nearly everything in the smallest hardware class; an even 1/8 split
             // dropped 475k clusters of a 100k-instance view). Clamped to MAX_BIN_CAPACITY
@@ -417,7 +441,8 @@ impl RenderPass for VgCullEarlyPass {
                 }
             }
         }
-        self.tests_depth.store(core.config.two_phase_occlusion, Ordering::Relaxed);
+        self.tests_depth
+            .store(core.config.two_phase_occlusion, Ordering::Relaxed);
         if let Some(sink) = &self.fallback_sink {
             sink(core.fell_back());
         }

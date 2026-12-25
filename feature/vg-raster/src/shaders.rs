@@ -38,7 +38,11 @@ pub const CHAIN_CLIP_NONE: &str = "fn vg_chain_clipped(instance: u32, world: vec
 /// `embedded`, or its file's text on disk while shaders start from disk
 /// (`helio_core::shader::hot::source_text`).
 fn file(name: &str, embedded: &'static str) -> std::borrow::Cow<'static, str> {
-    helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), &format!("shaders/{name}"), embedded)
+    helio_core::shader::hot::source_text(
+        env!("CARGO_MANIFEST_DIR"),
+        &format!("shaders/{name}"),
+        embedded,
+    )
 }
 
 fn chain_clip(enabled: bool) -> &'static str {
@@ -58,7 +62,12 @@ fn chain_clip(enabled: bool) -> &'static str {
 pub fn scene_bindings() -> String {
     format!(
         "{BINDINGS}\n{}\n{}\n{}",
-        helio_vg_format::object_row_wgsl("vg_object", "VgObject", "vg_objects", "vg_published_objects"),
+        helio_vg_format::object_row_wgsl(
+            "vg_object",
+            "VgObject",
+            "vg_objects",
+            "vg_published_objects"
+        ),
         helio_vg_format::instance_context_wgsl(
             "vg_context",
             "vg_instances",
@@ -77,7 +86,8 @@ pub fn scene_bindings() -> String {
 /// Group 0 bindings 1 (page pool) and 2 (asset quant) read by [`DECODE`], and 10 (the
 /// poses) read by [`SKIN`].
 pub fn decode_bindings() -> String {
-    helio_vg_format::decode_bindings_wgsl(0, 1, 2) + &helio_vg_format::skin::poses_binding_wgsl(0, 10)
+    helio_vg_format::decode_bindings_wgsl(0, 1, 2)
+        + &helio_vg_format::skin::poses_binding_wgsl(0, 10)
 }
 
 fn join(parts: &[&str]) -> String {

@@ -290,10 +290,18 @@ fn scene(flip: bool) -> Scene {
 }
 
 /// `mesh` with every triangle's vertices its own.
-fn apart((pos, uv, tris): (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>)) -> (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>) {
+fn apart(
+    (pos, uv, tris): (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>),
+) -> (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>) {
     let corners = || tris.iter().flatten().map(|&v| v as usize);
-    let own = (0..tris.len() as u8).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect();
-    (corners().map(|v| pos[v]).collect(), corners().map(|v| uv[v]).collect(), own)
+    let own = (0..tris.len() as u8)
+        .map(|t| [3 * t, 3 * t + 1, 3 * t + 2])
+        .collect();
+    (
+        corners().map(|v| pos[v]).collect(),
+        corners().map(|v| uv[v]).collect(),
+        own,
+    )
 }
 
 fn scene_of((p, uv, t): (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>)) -> Scene {
@@ -383,7 +391,12 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
     let objects = buffer_init(g, "objects", &object, st);
     let hw_indirect = buffer_init(g, "hw indirect", &hw, wgpu::BufferUsages::INDIRECT);
     // Every hardware bin's base is row 0.
-    let hw_ranges = buffer_init(g, "hw ranges", &[0u32; 2 * HW_DRAWS], wgpu::BufferUsages::VERTEX);
+    let hw_ranges = buffer_init(
+        g,
+        "hw ranges",
+        &[0u32; 2 * HW_DRAWS],
+        wgpu::BufferUsages::VERTEX,
+    );
     let sw_meta_buf = buffer_init(g, "sw meta", &sw_meta, st);
     let sw_dispatch_buf = buffer_init(g, "sw dispatch", &sw_dispatch, wgpu::BufferUsages::INDIRECT);
     let view_refs: Vec<&wgpu::TextureView> = alpha.views.iter().collect();
@@ -486,7 +499,13 @@ fn rasters_alike_share_the_masked_pipelines() {
     let Some(g) = gpu() else { return };
     let share = VgMaskedShare::default();
     let raster = |row_dissolve| {
-        let mut raster = VgRaster::new(&g.device, VgRasterConfig { row_dissolve, ..Default::default() });
+        let mut raster = VgRaster::new(
+            &g.device,
+            VgRasterConfig {
+                row_dissolve,
+                ..Default::default()
+            },
+        );
         raster.share_masked(&share);
         raster
     };
@@ -561,7 +580,11 @@ fn a_depth_map_holds_the_cut_out_from_both_sides() {
     let raster = VgDepthRaster::new(&g.device);
     let depth = g.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("depth map"),
-        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -576,7 +599,12 @@ fn a_depth_map_holds_the_cut_out_from_both_sides() {
         let st = wgpu::BufferUsages::STORAGE;
         let mut pages = s.built.bytes.clone();
         pages.resize(pages.len().next_multiple_of(16) + 16, 0);
-        let inst = GpuVgInstance { asset_slot: 0, flags: INST_ENABLED, lod_error_scale: 1.0, object_row: 0 };
+        let inst = GpuVgInstance {
+            asset_slot: 0,
+            flags: INST_ENABLED,
+            lod_error_scale: 1.0,
+            object_row: 0,
+        };
         let mut object = [0f32; 60];
         object[4..20].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
         // The cull's state with every hardware draw empty but the last class of the cut-outs.
@@ -590,8 +618,18 @@ fn a_depth_map_holds_the_cut_out_from_both_sides() {
         let visible = buffer_init(&g, "visible", &s.built.visible, st);
         let instances = buffer_init(&g, "instances", &[inst], st);
         let objects = buffer_init(&g, "objects", &object, st);
-        let contexts = buffer_init(&g, "contexts", &helio_vg_format::instance_context_stand_in(), st);
-        let state = buffer_init(&g, "state", &state, wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::VERTEX);
+        let contexts = buffer_init(
+            &g,
+            "contexts",
+            &helio_vg_format::instance_context_stand_in(),
+            st,
+        );
+        let state = buffer_init(
+            &g,
+            "state",
+            &state,
+            wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::VERTEX,
+        );
         let view_refs: Vec<&wgpu::TextureView> = alpha.views.iter().collect();
         let groups = raster.groups(
             &g.device,
@@ -626,7 +664,10 @@ fn a_depth_map_holds_the_cut_out_from_both_sides() {
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,

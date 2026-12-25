@@ -16,7 +16,7 @@
 //! ```
 
 use helio_impostor_format::{
-    decode_header, encode_header, has_magic, FrameBounds, Identity, MAGIC_BLOCKS, MAPS,
+    FrameBounds, Identity, MAGIC_BLOCKS, MAPS, decode_header, encode_header, has_magic,
 };
 use helio_pass_impostor::{AtlasMap, AtlasTexels, TexelFormat};
 
@@ -88,11 +88,15 @@ impl<'a> Reader<'a> {
     }
 
     fn u32(&mut self) -> Result<u32, String> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().expect("4 bytes"),
+        ))
     }
 
     fn u64(&mut self) -> Result<u64, String> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
+        Ok(u64::from_le_bytes(
+            self.take(8)?.try_into().expect("8 bytes"),
+        ))
     }
 }
 
@@ -193,7 +197,12 @@ mod tests {
         assert_eq!(identity, IDENTITY);
         assert_eq!(back, texels, "what is uploaded is what was stored");
         let raw = helio_impostor_format::encode(&impostor, IDENTITY);
-        assert!(bytes.len() < raw.len() / 2, "{} against {}", bytes.len(), raw.len());
+        assert!(
+            bytes.len() < raw.len() / 2,
+            "{} against {}",
+            bytes.len(),
+            raw.len()
+        );
         assert!(!is_blocks(&raw), "the two forms tell apart");
     }
 
@@ -202,27 +211,42 @@ mod tests {
     #[test]
     fn an_emission_layer_round_trips_compressed() {
         let dark = gpu_texels(&atlas(), true);
-        let glowing = filled(ImpostorDesc { emissive: 3.0, ..atlas().desc });
+        let glowing = filled(ImpostorDesc {
+            emissive: 3.0,
+            ..atlas().desc
+        });
         let texels = gpu_texels(&glowing, true);
         texels.validate().unwrap();
-        assert_eq!(texels.maps[0].levels[0].len(), 2 * dark.maps[0].levels[0].len());
+        assert_eq!(
+            texels.maps[0].levels[0].len(),
+            2 * dark.maps[0].levels[0].len()
+        );
         assert_eq!(texels.maps[1].levels[0].len(), dark.maps[1].levels[0].len());
         let (back, _) = decode_blocks(&encode_blocks(&texels, IDENTITY)).unwrap();
         assert_eq!(back, texels);
         let decoded = crate::impostor_host::decoded_texels(texels);
         decoded.validate().unwrap();
-        assert_eq!(decoded.maps[0].levels[0].len(), glowing.levels[0][0].len() * 4);
+        assert_eq!(
+            decoded.maps[0].levels[0].len(),
+            glowing.levels[0][0].len() * 4
+        );
     }
 
     #[test]
     fn a_damaged_block_atlas_is_refused_not_uploaded() {
         let bytes = encode_blocks(&gpu_texels(&atlas(), true), IDENTITY);
-        assert!(decode_blocks(&bytes[..bytes.len() - 1]).is_err(), "cut short");
+        assert!(
+            decode_blocks(&bytes[..bytes.len() - 1]).is_err(),
+            "cut short"
+        );
         assert!(decode_blocks(&bytes[..helio_impostor_format::HEAD_BYTES + 6]).is_err());
         let mut wrong = bytes.clone();
         // The first level's length is the word after the version and the map's three words.
         let at = helio_impostor_format::HEAD_BYTES + 4 + 12;
         wrong[at] ^= 1;
-        assert!(decode_blocks(&wrong).is_err(), "a size the shape does not say");
+        assert!(
+            decode_blocks(&wrong).is_err(),
+            "a size the shape does not say"
+        );
     }
 }

@@ -105,7 +105,11 @@ impl VertexAttr {
         ])
         .unwrap_or_else(|| {
             // Cross with the axis least aligned with the normal.
-            let a = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let a = if n[0].abs() < 0.9 {
+                [1.0, 0.0, 0.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
             norm([
                 a[1] * n[2] - a[2] * n[1],
                 a[2] * n[0] - a[0] * n[2],
@@ -117,7 +121,11 @@ impl VertexAttr {
         let mut out = [0u8; ATTR_STRIDE as usize];
         out[0..3].copy_from_slice(&n.map(snorm));
         out[4..7].copy_from_slice(&t.map(snorm));
-        out[7] = if self.bitangent_sign < 0.0 { 0x81 } else { 0x7f };
+        out[7] = if self.bitangent_sign < 0.0 {
+            0x81
+        } else {
+            0x7f
+        };
         for (i, x) in [self.uv0[0], self.uv0[1], self.uv1[0], self.uv1[1]]
             .into_iter()
             .enumerate()
@@ -344,7 +352,10 @@ pub mod parts;
 pub mod report;
 pub mod run;
 pub mod skin;
-pub use run::{VgInstanceSource, VgPublished, VgRun, VgRunGate, VgRunNames, VgRunTree, INSTANCE_COUNT_WORD, INSTANCE_COUNT_WORDS, NO_REMAP};
+pub use run::{
+    VgInstanceSource, VgPublished, VgRun, VgRunGate, VgRunNames, VgRunTree, INSTANCE_COUNT_WORD,
+    INSTANCE_COUNT_WORDS, NO_REMAP,
+};
 pub mod testing;
 
 /// `.vgeo` / page identification.
@@ -468,7 +479,10 @@ impl GpuClusterBounds {
         let mut b = Self::default();
         for a in 0..3 {
             let lo = positions.iter().map(|p| p[a]).fold(f32::INFINITY, f32::min);
-            let hi = positions.iter().map(|p| p[a]).fold(f32::NEG_INFINITY, f32::max);
+            let hi = positions
+                .iter()
+                .map(|p| p[a])
+                .fold(f32::NEG_INFINITY, f32::max);
             if lo > hi {
                 return Self::default();
             }
@@ -562,7 +576,10 @@ impl GpuNodeBox {
 
 impl From<GpuClusterBounds> for GpuNodeBox {
     fn from(b: GpuClusterBounds) -> Self {
-        Self { center: b.center, half: b.half }
+        Self {
+            center: b.center,
+            half: b.half,
+        }
     }
 }
 
@@ -644,12 +661,18 @@ const CROWDING_SPAN_PX: f32 = 256.0;
 /// far more than the pixels can show. Read off the hierarchy: the clusters whose
 /// parents are still too coarse, less the half as many they were simplified into,
 /// each counted as full.
-pub fn crowding(header: &GpuAssetHeader, nodes: &[GpuHierarchyNode], groups: &[GpuGroupRef]) -> f32 {
+pub fn crowding(
+    header: &GpuAssetHeader,
+    nodes: &[GpuHierarchyNode],
+    groups: &[GpuGroupRef],
+) -> f32 {
     let error = 2.0 * header.bounds[3] / CROWDING_SPAN_PX;
     let clusters: u32 = nodes
         .iter()
         .flat_map(|n| n.children.iter().zip(&n.max_parent_error))
-        .filter(|(child, parent_error)| **child != NODE_INVALID && **child & NODE_LEAF_BIT != 0 && **parent_error > error)
+        .filter(|(child, parent_error)| {
+            **child != NODE_INVALID && **child & NODE_LEAF_BIT != 0 && **parent_error > error
+        })
         .filter_map(|(child, _)| groups.get((child & !NODE_LEAF_BIT) as usize))
         .map(GpuGroupRef::cluster_count)
         .sum();
@@ -705,7 +728,11 @@ impl GpuGroupRef {
 
     /// This group, whose clusters are all simplified ones with at least
     /// `min_self_error`, from clusters on `pages` (its own page is left out).
-    pub fn simplified_from(mut self, min_self_error: f32, pages: impl IntoIterator<Item = u32>) -> Self {
+    pub fn simplified_from(
+        mut self,
+        min_self_error: f32,
+        pages: impl IntoIterator<Item = u32>,
+    ) -> Self {
         let mut slots = self.finer_pages.iter_mut();
         for page in pages.into_iter().filter(|&page| page != self.page_id) {
             match (slots.next(), u16::try_from(page)) {
@@ -791,7 +818,16 @@ impl TierLock {
 /// is of (its first word: a skinned instance's row of the pose table); read for every instance,
 /// used for one of its kind. The pass declares `{instances}`, `{contexts}` and the object accessor
 /// before this text, and binds [`instance_context_stand_in`] while no cull publishes contexts.
-pub fn instance_context_wgsl(name: &str, instances: &str, contexts: &str, object: &str, model: &str, parts: &str, rank: &str, pose: &str) -> String {
+pub fn instance_context_wgsl(
+    name: &str,
+    instances: &str,
+    contexts: &str,
+    object: &str,
+    model: &str,
+    parts: &str,
+    rank: &str,
+    pose: &str,
+) -> String {
     format!(
         "fn {name}(id: u32) -> VgInstanceContext {{\n    if id < arrayLength(&{contexts}) {{\n        let c = {contexts}[id];\n        if vg_context_written(c) {{ return c; }}\n    }}\n    let inst = {instances}[id];\n    let row = {object}(inst, 0u);\n    return vg_context_of(inst, {model}, {parts}, {rank}, {pose});\n}}\n"
     )
@@ -1018,7 +1054,8 @@ impl PageHeader {
     /// Page-relative byte offset of the bounds of cluster `i`
     /// ([`GpuClusterBounds`]): a stream of its own right after the records.
     pub fn bounds_offset(&self, i: u32) -> usize {
-        self.cluster_offset(self.cluster_count) + i as usize * std::mem::size_of::<GpuClusterBounds>()
+        self.cluster_offset(self.cluster_count)
+            + i as usize * std::mem::size_of::<GpuClusterBounds>()
     }
 }
 
@@ -1067,8 +1104,15 @@ mod tests {
             }
             node.children[2] = 7; // an inner node: its leaves are counted, not it
             node.max_parent_error[2] = f32::INFINITY;
-            let header = GpuAssetHeader { bounds: [0.0, 0.0, 0.0, size], ..Default::default() };
-            crowding(&header, &[node], &[GpuGroupRef::new(0, 0, 32), GpuGroupRef::new(0, 32, 8)])
+            let header = GpuAssetHeader {
+                bounds: [0.0, 0.0, 0.0, size],
+                ..Default::default()
+            };
+            crowding(
+                &header,
+                &[node],
+                &[GpuGroupRef::new(0, 0, 32), GpuGroupRef::new(0, 32, 8)],
+            )
         };
         let pixel = 2.0 / CROWDING_SPAN_PX;
         let pixels = std::f32::consts::PI * CROWDING_SPAN_PX * CROWDING_SPAN_PX / 4.0;
@@ -1210,11 +1254,18 @@ mod tests {
     /// wider than they are; the edge is the longest of any triangle's.
     #[test]
     fn cluster_bounds_hold_the_cluster_and_no_more() {
-        let p = [[1.0e6, -3.1, 0.3], [1.0e6 + 0.0625, 7.7, 0.1], [1.0e6, 7.7, 0.2]];
+        let p = [
+            [1.0e6, -3.1, 0.3],
+            [1.0e6 + 0.0625, 7.7, 0.1],
+            [1.0e6, 7.7, 0.2],
+        ];
         let b = GpuClusterBounds::of(&p, [[0, 1, 2]]);
         for v in p {
             for a in 0..3 {
-                assert!((f64::from(v[a]) - f64::from(b.center[a])).abs() <= f64::from(b.half[a]), "{v:?} outside {b:?}");
+                assert!(
+                    (f64::from(v[a]) - f64::from(b.center[a])).abs() <= f64::from(b.half[a]),
+                    "{v:?} outside {b:?}"
+                );
             }
         }
         for (a, size) in [0.0625f32, 10.8, 0.2].into_iter().enumerate() {
@@ -1223,8 +1274,15 @@ mod tests {
         assert!(b.max_edge >= 10.8 && b.max_edge < 10.81, "{b:?}");
         assert_eq!(GpuClusterBounds::of(&[], []), GpuClusterBounds::default());
         // The stream sits right behind the records.
-        let h = PageHeader { cluster_count: 3, clusters_offset: 32, ..Default::default() };
-        assert_eq!((h.cluster_offset(2), h.bounds_offset(0), h.bounds_offset(2)), (160, 224, 280));
+        let h = PageHeader {
+            cluster_count: 3,
+            clusters_offset: 32,
+            ..Default::default()
+        };
+        assert_eq!(
+            (h.cluster_offset(2), h.bounds_offset(0), h.bounds_offset(2)),
+            (160, 224, 280)
+        );
     }
 
     #[test]
@@ -1278,9 +1336,18 @@ mod tests {
         assert_eq!(size_of_struct("VgAssetHeader"), size_of::<GpuAssetHeader>());
         assert_eq!(size_of_struct("VgInstance"), size_of::<GpuVgInstance>());
         assert_eq!(size_of::<GpuVgInstanceContext>(), 80);
-        assert_eq!(size_of_struct("VgInstanceContext"), size_of::<GpuVgInstanceContext>());
-        let (_, count_word) = module.constants.iter().find(|(_, c)| c.name.as_deref() == Some("VG_INSTANCE_COUNT_WORD")).expect("VG_INSTANCE_COUNT_WORD");
-        assert!(matches!(module.global_expressions[count_word.init], naga::Expression::Literal(naga::Literal::U32(v)) if v == run::INSTANCE_COUNT_WORD));
+        assert_eq!(
+            size_of_struct("VgInstanceContext"),
+            size_of::<GpuVgInstanceContext>()
+        );
+        let (_, count_word) = module
+            .constants
+            .iter()
+            .find(|(_, c)| c.name.as_deref() == Some("VG_INSTANCE_COUNT_WORD"))
+            .expect("VG_INSTANCE_COUNT_WORD");
+        assert!(
+            matches!(module.global_expressions[count_word.init], naga::Expression::Literal(naga::Literal::U32(v)) if v == run::INSTANCE_COUNT_WORD)
+        );
     }
 
     /// The context accessor validates in a pass with typed object rows, reads the fields at the
@@ -1304,33 +1371,88 @@ mod tests {
                      + f32(c.flags + c.asset_slot + c.object_row + c.parts_base + c.rank_base);\n\
              }}\n",
             object_row_wgsl("obj", "Row", "objects", "vg_published_objects"),
-            instance_context_wgsl("ctx", "vg_instances", "vg_contexts", "obj", "row.transform", "row.words[33]", "row.words[32]", "row.words[0]"),
+            instance_context_wgsl(
+                "ctx",
+                "vg_instances",
+                "vg_contexts",
+                "obj",
+                "row.transform",
+                "row.words[33]",
+                "row.words[32]",
+                "row.words[0]"
+            ),
         );
-        let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{e:?}"));
+        let module = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}"));
         let members = module
             .types
             .iter()
             .find_map(|(_, t)| match &t.inner {
-                naga::TypeInner::Struct { members, .. } if t.name.as_deref() == Some("VgInstanceContext") => Some(members.clone()),
+                naga::TypeInner::Struct { members, .. }
+                    if t.name.as_deref() == Some("VgInstanceContext") =>
+                {
+                    Some(members.clone())
+                }
                 _ => None,
             })
             .expect("VgInstanceContext");
-        let offset = |name: &str| members.iter().find(|m| m.name.as_deref() == Some(name)).unwrap_or_else(|| panic!("{name}")).offset as usize;
-        assert_eq!(offset("model"), std::mem::offset_of!(GpuVgInstanceContext, model));
-        assert_eq!(offset("scale"), std::mem::offset_of!(GpuVgInstanceContext, scale));
-        assert_eq!(offset("err_scale"), std::mem::offset_of!(GpuVgInstanceContext, err_scale));
-        assert_eq!(offset("tau"), std::mem::offset_of!(GpuVgInstanceContext, tau));
-        assert_eq!(offset("flags"), std::mem::offset_of!(GpuVgInstanceContext, flags));
-        assert_eq!(offset("asset_slot"), std::mem::offset_of!(GpuVgInstanceContext, asset_slot));
-        assert_eq!(offset("object_row"), std::mem::offset_of!(GpuVgInstanceContext, object_row));
-        assert_eq!(offset("parts_base"), std::mem::offset_of!(GpuVgInstanceContext, parts_base));
-        assert_eq!(offset("rank_base"), std::mem::offset_of!(GpuVgInstanceContext, rank_base));
-        let stand_in: GpuVgInstanceContext = bytemuck::pod_read_unaligned(&instance_context_stand_in());
+        let offset = |name: &str| {
+            members
+                .iter()
+                .find(|m| m.name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("{name}"))
+                .offset as usize
+        };
+        assert_eq!(
+            offset("model"),
+            std::mem::offset_of!(GpuVgInstanceContext, model)
+        );
+        assert_eq!(
+            offset("scale"),
+            std::mem::offset_of!(GpuVgInstanceContext, scale)
+        );
+        assert_eq!(
+            offset("err_scale"),
+            std::mem::offset_of!(GpuVgInstanceContext, err_scale)
+        );
+        assert_eq!(
+            offset("tau"),
+            std::mem::offset_of!(GpuVgInstanceContext, tau)
+        );
+        assert_eq!(
+            offset("flags"),
+            std::mem::offset_of!(GpuVgInstanceContext, flags)
+        );
+        assert_eq!(
+            offset("asset_slot"),
+            std::mem::offset_of!(GpuVgInstanceContext, asset_slot)
+        );
+        assert_eq!(
+            offset("object_row"),
+            std::mem::offset_of!(GpuVgInstanceContext, object_row)
+        );
+        assert_eq!(
+            offset("parts_base"),
+            std::mem::offset_of!(GpuVgInstanceContext, parts_base)
+        );
+        assert_eq!(
+            offset("rank_base"),
+            std::mem::offset_of!(GpuVgInstanceContext, rank_base)
+        );
+        let stand_in: GpuVgInstanceContext =
+            bytemuck::pod_read_unaligned(&instance_context_stand_in());
         assert!(!stand_in.written());
-        assert!(GpuVgInstanceContext { flags: INST_ENABLED | INST_COMPOSED, ..Default::default() }.written());
+        assert!(GpuVgInstanceContext {
+            flags: INST_ENABLED | INST_COMPOSED,
+            ..Default::default()
+        }
+        .written());
     }
 
     /// The bits past the tier are each their own: the WGSL's are the Rust's and no other flag, tier or
@@ -1338,9 +1460,14 @@ mod tests {
     #[test]
     fn the_late_bits_are_their_own() {
         assert!(WGSL.contains(&format!("const VG_INST_SWAYS: u32 = {INST_SWAYS}u;")));
-        assert!(WGSL.contains(&format!("const VG_INST_REVERSED_FACES: u32 = {INST_REVERSED_FACES}u;")));
+        assert!(WGSL.contains(&format!(
+            "const VG_INST_REVERSED_FACES: u32 = {INST_REVERSED_FACES}u;"
+        )));
         assert!(WGSL.contains(&format!("const VG_INST_SKINNED: u32 = {INST_SKINNED}u;")));
-        assert!(WGSL.contains(&format!("const VG_CLUSTER_FLAG_SKINNED: u32 = {}u;", GpuCluster::FLAG_SKINNED)));
+        assert!(WGSL.contains(&format!(
+            "const VG_CLUSTER_FLAG_SKINNED: u32 = {}u;",
+            GpuCluster::FLAG_SKINNED
+        )));
         let used = INST_ENABLED
             | INST_SHADOW_CASTER
             | INST_FORCE_ROOT_ONLY

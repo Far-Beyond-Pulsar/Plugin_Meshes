@@ -54,7 +54,10 @@ pub(crate) struct Candidate {
 pub(crate) fn regain(piece: &Candidate, before: &[[V3; 3]], bounds: [V3; 2]) -> Option<Grown> {
     let step = piece.shape.size() / FINE;
     let mut hit = Vec::new();
-    let (had, has) = (covered(before, step, &mut hit), covered(&piece.tris, step, &mut hit));
+    let (had, has) = (
+        covered(before, step, &mut hit),
+        covered(&piece.tris, step, &mut hit),
+    );
     let lost = had / has.max(1e-30);
     if !(lost > 1.01 && lost.is_finite()) {
         return None;
@@ -80,7 +83,11 @@ pub(crate) fn thin(
     for (i, p) in pieces.iter().enumerate().filter(|(_, p)| may(p)) {
         by_mat.entry(p.mat).or_default().push(i);
     }
-    let small: usize = by_mat.values().flatten().map(|&i| pieces[i].tris.len()).sum();
+    let small: usize = by_mat
+        .values()
+        .flatten()
+        .map(|&i| pieces[i].tris.len())
+        .sum();
     if small == 0 || total <= want {
         return None;
     }
@@ -122,7 +129,10 @@ pub(crate) fn thin(
     // Pieces hide each other, so growing each by the area it stands for covers
     // more than the group did: only as far as needed.
     let grown = |share: f32| -> Vec<(usize, Grown)> {
-        stays.iter().map(|&(i, area)| (i, pieces[i].grow(area.powf(share), bounds))).collect()
+        stays
+            .iter()
+            .map(|&(i, area)| (i, pieces[i].grow(area.powf(share), bounds)))
+            .collect()
     };
     let step = (0.25 * limit).max(1e-30);
     let mut hit = Vec::new();
@@ -154,7 +164,10 @@ pub(crate) fn thin(
         size = size.max(Piece::of(ids, &pos, &|_| false).size());
         result[i] = Some(Some(g));
     }
-    Some(Thinned { pieces: result, error: SMALL * size })
+    Some(Thinned {
+        pieces: result,
+        error: SMALL * size,
+    })
 }
 
 /// Splits `ids` into `k` cells of about as many pieces each, halving along the
@@ -171,9 +184,13 @@ fn split(pieces: &[Candidate], mut ids: Vec<usize>, k: usize, out: &mut Vec<Vec<
             hi[a] = hi[a].max(pieces[i].shape.middle[a]);
         }
     }
-    let axis = (0..3).max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b]))).unwrap_or(0);
+    let axis = (0..3)
+        .max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b])))
+        .unwrap_or(0);
     ids.sort_unstable_by(|&a, &b| {
-        pieces[a].shape.middle[axis].total_cmp(&pieces[b].shape.middle[axis]).then(a.cmp(&b))
+        pieces[a].shape.middle[axis]
+            .total_cmp(&pieces[b].shape.middle[axis])
+            .then(a.cmp(&b))
     });
     let left = k / 2;
     let cut = (ids.len() * left / k).clamp(1, ids.len() - 1);
@@ -185,7 +202,10 @@ fn split(pieces: &[Candidate], mut ids: Vec<usize>, k: usize, out: &mut Vec<Vec<
 /// A number from 0 to 1 that is always the same for a place.
 fn chance(p: V3) -> f32 {
     let mix = |h: u32, x: f32| (h ^ x.to_bits()).wrapping_mul(0x9e37_79b1).rotate_left(15);
-    let h = p.iter().fold(0x85eb_ca6b, |h, &x| mix(h, x)).wrapping_mul(0xc2b2_ae35);
+    let h = p
+        .iter()
+        .fold(0x85eb_ca6b, |h, &x| mix(h, x))
+        .wrapping_mul(0xc2b2_ae35);
     (h >> 8) as f32 / (1 << 24) as f32
 }
 
@@ -202,9 +222,18 @@ impl Candidate {
     fn grow(&self, area: f32, bounds: [V3; 2]) -> Grown {
         // A long piece grows away from its middle line until it is about as wide
         // as it is long, wherever it bends; a leaf as it is.
-        let long = 2.0 * self.pos.values().map(|&p| dist(p, self.shape.middle)).fold(0.0, f32::max);
+        let long = 2.0
+            * self
+                .pos
+                .values()
+                .map(|&p| dist(p, self.shape.middle))
+                .fold(0.0, f32::max);
         let slim = long / self.shape.size().max(1e-30);
-        let across = if slim > SLIM { area.min(slim / SLIM * 2.0) } else { 1.0 };
+        let across = if slim > SLIM {
+            area.min(slim / SLIM * 2.0)
+        } else {
+            1.0
+        };
         let mut pos = self.pos.clone();
         if across > 1.0 {
             pos.extend(self.shape.offset(&self.pos, &|_| false, across, long));
@@ -212,13 +241,24 @@ impl Candidate {
         let even = (area / across).max(1.0).sqrt();
         let mut grown: Grown = pos
             .into_iter()
-            .map(|(id, p)| (id, add(self.shape.middle, scale(sub(p, self.shape.middle), even))))
+            .map(|(id, p)| {
+                (
+                    id,
+                    add(self.shape.middle, scale(sub(p, self.shape.middle), even)),
+                )
+            })
             .collect();
         for k in 0..3 {
-            let (lo, hi) = grown.iter().fold((f32::MAX, f32::MIN), |(l, h), g| (l.min(g.1[k]), h.max(g.1[k])));
+            let (lo, hi) = grown.iter().fold((f32::MAX, f32::MIN), |(l, h), g| {
+                (l.min(g.1[k]), h.max(g.1[k]))
+            });
             let (up, down) = ((bounds[0][k] - lo).max(0.0), (hi - bounds[1][k]).max(0.0));
             // One larger than the mesh is centred; the caller cuts it off there.
-            let shift = if up > 0.0 && down > 0.0 { 0.5 * (up - down) } else { up - down };
+            let shift = if up > 0.0 && down > 0.0 {
+                0.5 * (up - down)
+            } else {
+                up - down
+            };
             for g in &mut grown {
                 g.1[k] += shift;
             }
@@ -234,7 +274,8 @@ mod tests {
 
     /// A flat strip at `at`, `long` by `wide`.
     fn strip(at: V3, long: f32, wide: f32) -> Candidate {
-        let p = [[0.0, 0.0], [long, 0.0], [long, wide], [0.0, wide]].map(|q| add(at, [q[0], q[1], 0.0]));
+        let p = [[0.0, 0.0], [long, 0.0], [long, wide], [0.0, wide]]
+            .map(|q| add(at, [q[0], q[1], 0.0]));
         let ids = [[0, 1, 2], [0, 2, 3]];
         let pos: HashMap<u32, V3> = (0u32..4).zip(p).collect();
         Candidate {
@@ -248,7 +289,9 @@ mod tests {
     /// How far `grown` reaches along each axis.
     fn reach(grown: &Grown) -> V3 {
         std::array::from_fn(|k| {
-            let (lo, hi) = grown.iter().fold((f32::MAX, f32::MIN), |(l, h), g| (l.min(g.1[k]), h.max(g.1[k])));
+            let (lo, hi) = grown.iter().fold((f32::MAX, f32::MIN), |(l, h), g| {
+                (l.min(g.1[k]), h.max(g.1[k]))
+            });
             hi - lo
         })
     }
@@ -261,7 +304,9 @@ mod tests {
 
     #[test]
     fn a_stem_grows_wide_and_not_long() {
-        let pieces: Vec<_> = (0..16).map(|i| strip([0.0, i as f32 * 20.0, 0.0], 100.0, 1.0)).collect();
+        let pieces: Vec<_> = (0..16)
+            .map(|i| strip([0.0, i as f32 * 20.0, 0.0], 100.0, 1.0))
+            .collect();
         let thinned = thin(&pieces, &all(&pieces), 8, 10.0, FAR).unwrap();
         let kept: Vec<_> = thinned.pieces.iter().flatten().collect();
         assert_eq!(kept.len(), 4);
@@ -273,7 +318,9 @@ mod tests {
 
     #[test]
     fn a_leaf_the_level_can_show_stays() {
-        let pieces: Vec<_> = (0..16).map(|i| strip([0.0, i as f32 * 20.0, 0.0], 9.0, 9.0)).collect();
+        let pieces: Vec<_> = (0..16)
+            .map(|i| strip([0.0, i as f32 * 20.0, 0.0], 9.0, 9.0))
+            .collect();
         assert!(thin(&pieces, &all(&pieces), 8, 5.0, FAR).is_none());
         assert!(thin(&pieces, &all(&pieces), 8, 40.0, FAR).is_some());
     }
@@ -290,7 +337,9 @@ mod tests {
 
     #[test]
     fn nothing_grows_out_of_the_mesh() {
-        let pieces: Vec<_> = (0..16).map(|i| strip([i as f32, 0.0, 0.0], 1.0, 1.0)).collect();
+        let pieces: Vec<_> = (0..16)
+            .map(|i| strip([i as f32, 0.0, 0.0], 1.0, 1.0))
+            .collect();
         let bounds = [[0.0, 0.0, 0.0], [16.0, 1.0, 0.0]];
         let thinned = thin(&pieces, &all(&pieces), 4, 100.0, bounds).unwrap();
         for g in thinned.pieces.iter().flatten().flatten() {

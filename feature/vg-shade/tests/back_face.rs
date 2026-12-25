@@ -37,12 +37,48 @@ struct Case {
 }
 
 const CASES: [Case; 6] = [
-    Case { name: "front, single-sided", centre: Vec3::new(-1.1, -0.8, -3.0), reversed: false, mirrored: false, double_sided: false },
-    Case { name: "front, two-sided", centre: Vec3::new(0.0, -0.8, -3.0), reversed: false, mirrored: false, double_sided: true },
-    Case { name: "back, two-sided", centre: Vec3::new(1.1, -0.8, -3.0), reversed: true, mirrored: false, double_sided: true },
-    Case { name: "back, single-sided", centre: Vec3::new(-1.1, 0.8, -3.0), reversed: true, mirrored: false, double_sided: false },
-    Case { name: "mirrored transform, winding kept (a back face)", centre: Vec3::new(0.0, 0.8, -3.0), reversed: false, mirrored: true, double_sided: true },
-    Case { name: "mirrored transform, winding reversed (a front face)", centre: Vec3::new(1.1, 0.8, -3.0), reversed: true, mirrored: true, double_sided: true },
+    Case {
+        name: "front, single-sided",
+        centre: Vec3::new(-1.1, -0.8, -3.0),
+        reversed: false,
+        mirrored: false,
+        double_sided: false,
+    },
+    Case {
+        name: "front, two-sided",
+        centre: Vec3::new(0.0, -0.8, -3.0),
+        reversed: false,
+        mirrored: false,
+        double_sided: true,
+    },
+    Case {
+        name: "back, two-sided",
+        centre: Vec3::new(1.1, -0.8, -3.0),
+        reversed: true,
+        mirrored: false,
+        double_sided: true,
+    },
+    Case {
+        name: "back, single-sided",
+        centre: Vec3::new(-1.1, 0.8, -3.0),
+        reversed: true,
+        mirrored: false,
+        double_sided: false,
+    },
+    Case {
+        name: "mirrored transform, winding kept (a back face)",
+        centre: Vec3::new(0.0, 0.8, -3.0),
+        reversed: false,
+        mirrored: true,
+        double_sided: true,
+    },
+    Case {
+        name: "mirrored transform, winding reversed (a front face)",
+        centre: Vec3::new(1.1, 0.8, -3.0),
+        reversed: true,
+        mirrored: true,
+        double_sided: true,
+    },
 ];
 
 impl Case {
@@ -66,7 +102,8 @@ impl Case {
 
     /// Object positions: the transform maps them to `world`.
     fn object(&self) -> [Vec3; 3] {
-        self.world().map(|w| self.scale().inverse().transform_point3(w))
+        self.world()
+            .map(|w| self.scale().inverse().transform_point3(w))
     }
 
     /// The sign of the normal the G-buffer must hold (+1: the vertex normal).
@@ -100,13 +137,17 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
     let view = Mat4::IDENTITY;
     let proj = helio_core::depth::perspective(60f32.to_radians(), 1.0, 0.1);
     let vp = proj * view;
-    let cam = helio_core::GpuCameraUniforms::new(view, proj, Vec3::ZERO, 0.1, 100.0, 0, [0.0; 2], vp);
+    let cam =
+        helio_core::GpuCameraUniforms::new(view, proj, Vec3::ZERO, 0.1, 100.0, 0, [0.0; 2], vp);
     let camera = init("camera", bytemuck::cast_slice(&[cam, cam]), storage);
 
     // One cluster per case; its material section selects the object row.
     let uvs = [[0, 0], [0x3c00, 0], [0, 0x3c00]];
     let attrs = attr_rows(uvs);
-    let objects: Vec<[[f32; 3]; 3]> = CASES.iter().map(|c| c.object().map(|v| v.to_array())).collect();
+    let objects: Vec<[[f32; 3]; 3]> = CASES
+        .iter()
+        .map(|c| c.object().map(|v| v.to_array()))
+        .collect();
     let clusters: Vec<_> = objects
         .iter()
         .enumerate()
@@ -122,11 +163,19 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
     let asset_quant = init("asset_quant", bytemuck::bytes_of(&page.quant), storage);
     let instances = init(
         "instances",
-        bytemuck::bytes_of(&GpuVgInstance { asset_slot: 0, flags: 1, lod_error_scale: 1.0, object_row: 0 }),
+        bytemuck::bytes_of(&GpuVgInstance {
+            asset_slot: 0,
+            flags: 1,
+            lod_error_scale: 1.0,
+            object_row: 0,
+        }),
         storage,
     );
     let visible: Vec<VgVisibleCluster> = (0..CASES.len())
-        .map(|i| VgVisibleCluster { instance: 0, cluster_slot: page.slots[i] })
+        .map(|i| VgVisibleCluster {
+            instance: 0,
+            cluster_slot: page.slots[i],
+        })
         .collect();
     let visible = init("visible", bytemuck::cast_slice(&visible), storage);
     let rows: Vec<u32> = CASES
@@ -151,7 +200,11 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
     let binding = helio_mats::MaterialBindingConfig::for_device(device);
     let mut fallback = [0u32; 88];
     fallback[87] = (-1.0f32).to_bits();
-    let material_textures = init("material textures", bytemuck::cast_slice(&fallback), storage);
+    let material_textures = init(
+        "material textures",
+        bytemuck::cast_slice(&fallback),
+        storage,
+    );
     let white = texture(
         device,
         "white",
@@ -177,12 +230,15 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
     for y in 0..N {
         for x in 0..N {
             let i = (y * N + x) as usize;
-            let ndc = cpu_ref::pixel_ndc(Vec2::new(x as f32 + 0.5, y as f32 + 0.5), Vec2::new(w, h));
+            let ndc =
+                cpu_ref::pixel_ndc(Vec2::new(x as f32 + 0.5, y as f32 + 0.5), Vec2::new(w, h));
             let p = inv * glam::Vec4::new(ndc.x, ndc.y, 0.5, 1.0);
             let dir = (p.truncate() / p.w).normalize();
             for (k, case) in CASES.iter().enumerate() {
                 let tri = case.world();
-                let Some(r) = cpu_ref::bary_from_ray(tri, Vec3::ZERO, dir) else { continue };
+                let Some(r) = cpu_ref::bary_from_ray(tri, Vec3::ZERO, dir) else {
+                    continue;
+                };
                 if r.iter().any(|v| *v < 1e-3) {
                     continue;
                 }
@@ -205,7 +261,12 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
 
     use wgpu::TextureFormat as F;
     let target = |label: &str, format| {
-        texture(device, label, format, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC)
+        texture(
+            device,
+            label,
+            format,
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        )
     };
     let albedo = target("albedo", F::Rgba8Unorm);
     let normal = target("normal", F::Rgba16Float);
@@ -221,11 +282,22 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
     let extra = target("extra", F::Rgba16Float);
     let velocity = target("velocity", F::Rgba16Float);
     let v = |t: &wgpu::Texture| t.create_view(&Default::default());
-    let (albedo_v, normal_v, orm_v, emissive_v, surface_v, sss_v, extra_v, velocity_v) =
-        (v(&albedo), v(&normal), v(&orm), v(&emissive), v(&surface_tag), v(&sss), v(&extra), v(&velocity));
+    let (albedo_v, normal_v, orm_v, emissive_v, surface_v, sss_v, extra_v, velocity_v) = (
+        v(&albedo),
+        v(&normal),
+        v(&orm),
+        v(&emissive),
+        v(&surface_tag),
+        v(&sss),
+        v(&extra),
+        v(&velocity),
+    );
     let hw_vis_v = v(&hw_vis_tex);
     let depth_view = |t: &wgpu::Texture| {
-        t.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() })
+        t.create_view(&wgpu::TextureViewDescriptor {
+            aspect: wgpu::TextureAspect::DepthOnly,
+            ..Default::default()
+        })
     };
     let (hw_depth_v, scene_depth_v) = (depth_view(&hw_depth_tex), depth_view(&scene_depth_tex));
 
@@ -279,7 +351,11 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
             velocity: &velocity_v,
             depth: &scene_depth_v,
         },
-        &VgShadeGlobals { screen_width: w, screen_height: h, ..Default::default() },
+        &VgShadeGlobals {
+            screen_width: w,
+            screen_height: h,
+            ..Default::default()
+        },
     );
     gpu.queue.submit([encoder.finish()]);
 
@@ -289,11 +365,23 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
         let mut worst = 0.0f32;
         for i in (0..(N * N) as usize).filter(|&i| owner[i] == k) {
             let n = f16s(&normal_px, i);
-            worst = worst.max((n[0]).abs()).max((n[1]).abs()).max((n[2] - case.expected_z()).abs());
+            worst = worst
+                .max((n[0]).abs())
+                .max((n[1]).abs())
+                .max((n[2] - case.expected_z()).abs());
             count += 1;
         }
-        eprintln!("{}: {count} pixels, expected normal z {:+}, worst error {worst:.4}", case.name, case.expected_z());
+        eprintln!(
+            "{}: {count} pixels, expected normal z {:+}, worst error {worst:.4}",
+            case.name,
+            case.expected_z()
+        );
         assert!(count > 40, "{}: only {count} pixels", case.name);
-        assert!(worst < 0.01, "{}: the G-buffer normal is off by {worst} (expected z {:+})", case.name, case.expected_z());
+        assert!(
+            worst < 0.01,
+            "{}: the G-buffer normal is off by {worst} (expected z {:+})",
+            case.name,
+            case.expected_z()
+        );
     }
 }

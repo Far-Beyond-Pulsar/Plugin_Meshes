@@ -19,7 +19,9 @@ fn dir(var: &str) -> PathBuf {
 }
 
 fn frame(root: &Path, tag: &str, cam: &str, kind: &str) -> Option<RgbImage> {
-    image::open(root.join(format!("{tag}__{cam}__{kind}.png"))).ok().map(|i| i.to_rgb8())
+    image::open(root.join(format!("{tag}__{cam}__{kind}.png")))
+        .ok()
+        .map(|i| i.to_rgb8())
 }
 
 /// Pixels of `with` that differ from the empty frame by more than a few levels.
@@ -35,7 +37,11 @@ fn luma(p: &image::Rgb<u8>) -> f32 {
 }
 
 fn decode_normal(p: &image::Rgb<u8>) -> [f32; 3] {
-    let v = [p[0] as f32 / 127.5 - 1.0, p[1] as f32 / 127.5 - 1.0, p[2] as f32 / 127.5 - 1.0];
+    let v = [
+        p[0] as f32 / 127.5 - 1.0,
+        p[1] as f32 / 127.5 - 1.0,
+        p[2] as f32 / 127.5 - 1.0,
+    ];
     let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
     [v[0] / l, v[1] / l, v[2] / l]
 }
@@ -69,14 +75,20 @@ fn metrics(vg: &[RgbImage; 3], cl: &[RgbImage; 3], bg: &RgbImage) -> Metrics {
             continue;
         }
         let (x, y) = (i as u32 % w, i as u32 / w);
-        let da = (0..3).map(|k| vg[1].get_pixel(x, y)[k].abs_diff(cl[1].get_pixel(x, y)[k])).max().unwrap() as f64;
+        let da = (0..3)
+            .map(|k| vg[1].get_pixel(x, y)[k].abs_diff(cl[1].get_pixel(x, y)[k]))
+            .max()
+            .unwrap() as f64;
         asum += da;
         aover += (da > 32.0) as usize;
         let dl = (luma(vg[0].get_pixel(x, y)) - luma(cl[0].get_pixel(x, y))).abs() as f64;
         lsum += dl;
         diff_map[i] = dl as f32;
         if a && b {
-            let (n0, n1) = (decode_normal(vg[2].get_pixel(x, y)), decode_normal(cl[2].get_pixel(x, y)));
+            let (n0, n1) = (
+                decode_normal(vg[2].get_pixel(x, y)),
+                decode_normal(cl[2].get_pixel(x, y)),
+            );
             let d = (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]).clamp(-1.0, 1.0);
             angles.push(d.acos().to_degrees());
         }
@@ -120,7 +132,11 @@ fn diff_image(a: &RgbImage, b: &RgbImage) -> RgbImage {
         let (p, q) = (a.get_pixel(x, y), b.get_pixel(x, y));
         let s = (luma(p) - luma(q)) * 4.0;
         let base = (luma(q) * 0.25) as u8;
-        image::Rgb([base.saturating_add(s.max(0.0).min(255.0) as u8), base, base.saturating_add((-s).max(0.0).min(255.0) as u8)])
+        image::Rgb([
+            base.saturating_add(s.max(0.0).min(255.0) as u8),
+            base,
+            base.saturating_add((-s).max(0.0).min(255.0) as u8),
+        ])
     })
 }
 
@@ -155,7 +171,12 @@ fn focus_rect(full: &Shot) -> (u32, u32, u32, u32) {
 fn focus(img: &RgbImage, r: (u32, u32, u32, u32)) -> RgbImage {
     let c = imageops::crop_imm(img, r.0, r.1, r.2, r.3).to_image();
     let k = (360 / r.3.max(1)).clamp(1, 12);
-    imageops::resize(&c, c.width() * k, c.height() * k, imageops::FilterType::Nearest)
+    imageops::resize(
+        &c,
+        c.width() * k,
+        c.height() * k,
+        imageops::FilterType::Nearest,
+    )
 }
 
 fn hstack(tiles: &[RgbImage]) -> RgbImage {
@@ -193,7 +214,9 @@ fn ab_images() {
     let root = dir("VGFIX_DIR");
     let sheets = dir("VGFIX_SHEETS");
     std::fs::create_dir_all(&sheets).unwrap();
-    let only: Option<Vec<String>> = std::env::var("VGFIX_CASES").ok().map(|v| v.split(',').map(str::to_owned).collect());
+    let only: Option<Vec<String>> = std::env::var("VGFIX_CASES")
+        .ok()
+        .map(|v| v.split(',').map(str::to_owned).collect());
     let mut cases: Vec<String> = std::fs::read_dir(&root)
         .unwrap()
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
@@ -209,23 +232,51 @@ fn ab_images() {
         let mut rows = Vec::new();
         for cam in cams {
             let load = |tag: &str| -> Option<[RgbImage; 3]> {
-                Some([frame(&root, &format!("{case}_{tag}"), cam, "lit")?, frame(&root, &format!("{case}_{tag}"), cam, "albedo")?, frame(&root, &format!("{case}_{tag}"), cam, "normal")?])
+                Some([
+                    frame(&root, &format!("{case}_{tag}"), cam, "lit")?,
+                    frame(&root, &format!("{case}_{tag}"), cam, "albedo")?,
+                    frame(&root, &format!("{case}_{tag}"), cam, "normal")?,
+                ])
             };
-            let (Some(vg), Some(cl), Some(bg)) = (load("vg"), load("cl"), frame(&root, &format!("{case}_bg"), cam, "albedo")) else { continue };
+            let (Some(vg), Some(cl), Some(bg)) = (
+                load("vg"),
+                load("cl"),
+                frame(&root, &format!("{case}_bg"), cam, "albedo"),
+            ) else {
+                continue;
+            };
             let m = metrics(&vg, &cl, &bg);
             println!(
                 "VGFIXM {case} {cam}: iou {:.4} area_vg/cl {:.4} albedo_mean {:.2} albedo>32 {:.2}% lit_mean {:.2} normal_mean {:.2}deg p95 {:.1}deg worst@({},{})",
                 m.iou, m.area_ratio, m.albedo_mean, m.albedo_over32 * 100.0, m.lit_mean, m.normal_mean_deg, m.normal_p95_deg, m.worst.0, m.worst.1
             );
             let (wx, wy, _) = m.worst;
-            let crop = hstack(&[crop4(&vg[0], wx, wy), crop4(&cl[0], wx, wy), crop4(&diff_image(&vg[0], &cl[0]), wx, wy)]);
-            crop.save(sheets.join(format!("{case}_{cam}_worst_VG-left_classic-mid_diff-right.png"))).unwrap();
+            let crop = hstack(&[
+                crop4(&vg[0], wx, wy),
+                crop4(&cl[0], wx, wy),
+                crop4(&diff_image(&vg[0], &cl[0]), wx, wy),
+            ]);
+            crop.save(sheets.join(format!(
+                "{case}_{cam}_worst_VG-left_classic-mid_diff-right.png"
+            )))
+            .unwrap();
             let cell = 300;
-            rows.push(hstack(&[small(&vg[0], cell), small(&cl[0], cell), small(&diff_image(&vg[0], &cl[0]), cell), small(&vg[2], cell), small(&cl[2], cell), small(&crop, cell)]));
+            rows.push(hstack(&[
+                small(&vg[0], cell),
+                small(&cl[0], cell),
+                small(&diff_image(&vg[0], &cl[0]), cell),
+                small(&vg[2], cell),
+                small(&cl[2], cell),
+                small(&crop, cell),
+            ]));
         }
         if !rows.is_empty() {
             let sheet = vstack(&rows);
-            sheet.save(sheets.join(format!("{case}_sheet_cols_VGlit_classiclit_diff_VGnormal_classicnormal_worstcrop.png"))).unwrap();
+            sheet
+                .save(sheets.join(format!(
+                    "{case}_sheet_cols_VGlit_classiclit_diff_VGnormal_classicnormal_worstcrop.png"
+                )))
+                .unwrap();
         }
     }
     let _ = GrayImage::new(1, 1);
@@ -255,9 +306,18 @@ pub fn read_mesh(path: &Path) -> RawMesh {
     let (hs, mlen) = match ver {
         1 => (24, 0),
         2 => (40, 0),
-        3 => (48, u64::from_le_bytes(b[40..48].try_into().unwrap()) as usize),
-        4 => (56, u64::from_le_bytes(b[40..48].try_into().unwrap()) as usize),
-        5 => (81, u64::from_le_bytes(b[40..48].try_into().unwrap()) as usize),
+        3 => (
+            48,
+            u64::from_le_bytes(b[40..48].try_into().unwrap()) as usize,
+        ),
+        4 => (
+            56,
+            u64::from_le_bytes(b[40..48].try_into().unwrap()) as usize,
+        ),
+        5 => (
+            81,
+            u64::from_le_bytes(b[40..48].try_into().unwrap()) as usize,
+        ),
         _ => panic!("version {ver}"),
     };
     let f = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
@@ -267,13 +327,20 @@ pub fn read_mesh(path: &Path) -> RawMesh {
     for k in 0..vc {
         let o = hs + k * 40;
         positions.push([f(o), f(o + 4), f(o + 8)]);
-        attributes.extend_from_slice(&attr_record(u(o + 32), u(o + 36), f(o + 12), [f(o + 16), f(o + 20)], [f(o + 24), f(o + 28)]));
+        attributes.extend_from_slice(&attr_record(
+            u(o + 32),
+            u(o + 36),
+            f(o + 12),
+            [f(o + 16), f(o + 20)],
+            [f(o + 24), f(o + 28)],
+        ));
     }
     let istart = hs + vc * 40;
     let indices: Vec<u32> = (0..ic).map(|k| u(istart + k * 4)).collect();
     let mut tri_material = Vec::new();
     if mlen > 0 {
-        let meta: serde_json::Value = serde_json::from_slice(&b[istart + ic * 4..istart + ic * 4 + mlen]).unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_slice(&b[istart + ic * 4..istart + ic * 4 + mlen]).unwrap();
         if let Some(sections) = meta[0].as_array() {
             tri_material = vec![0u32; ic / 3];
             for (s, sec) in sections.iter().enumerate() {
@@ -285,7 +352,12 @@ pub fn read_mesh(path: &Path) -> RawMesh {
             }
         }
     }
-    RawMesh { positions, attributes, indices, tri_material }
+    RawMesh {
+        positions,
+        attributes,
+        indices,
+        tri_material,
+    }
 }
 
 impl RawMesh {
@@ -306,8 +378,14 @@ impl RawMesh {
                 mx[a] = mx[a].max(p[a]);
             }
         }
-        let c = [(mn[0] + mx[0]) / 2.0, (mn[1] + mx[1]) / 2.0, (mn[2] + mx[2]) / 2.0];
-        let r = ((mx[0] - mn[0]).powi(2) + (mx[1] - mn[1]).powi(2) + (mx[2] - mn[2]).powi(2)).sqrt() / 2.0;
+        let c = [
+            (mn[0] + mx[0]) / 2.0,
+            (mn[1] + mx[1]) / 2.0,
+            (mn[2] + mx[2]) / 2.0,
+        ];
+        let r = ((mx[0] - mn[0]).powi(2) + (mx[1] - mn[1]).powi(2) + (mx[2] - mn[2]).powi(2))
+            .sqrt()
+            / 2.0;
         (c, r)
     }
 }
@@ -319,10 +397,23 @@ pub struct Vert {
     pub n: V3,
 }
 
-fn sub3(a: V3, b: V3) -> V3 { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
-fn dot3(a: V3, b: V3) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
-fn cross3(a: V3, b: V3) -> V3 { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
-fn norm3(a: V3) -> V3 { let l = dot3(a, a).sqrt().max(1e-12); [a[0] / l, a[1] / l, a[2] / l] }
+fn sub3(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn dot3(a: V3, b: V3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross3(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn norm3(a: V3) -> V3 {
+    let l = dot3(a, a).sqrt().max(1e-12);
+    [a[0] / l, a[1] / l, a[2] / l]
+}
 
 pub const FOV_Y: f32 = std::f32::consts::FRAC_PI_3;
 
@@ -339,7 +430,9 @@ impl Cam {
         let (sp, cp) = self.pitch.sin_cos();
         [sy * cp, sp, -cy * cp]
     }
-    pub fn scale(&self, h: u32) -> f32 { h as f32 / (2.0 * (FOV_Y * 0.5).tan()) }
+    pub fn scale(&self, h: u32) -> f32 {
+        h as f32 / (2.0 * (FOV_Y * 0.5).tan())
+    }
 }
 
 pub struct Shot {
@@ -366,16 +459,48 @@ pub fn raster(tris: &[[Vert; 3]], cam: &Cam, w: u32, h: u32, ss: u32) -> Shot {
         for k in 0..3 {
             let d = sub3(t[k].p, cam.p);
             let z = dot3(d, f);
-            if z < 0.05 { ok = false; break; }
-            s[k] = [sw as f32 * 0.5 + dot3(d, right) / z * scale, sh as f32 * 0.5 - dot3(d, up) / z * scale, z];
+            if z < 0.05 {
+                ok = false;
+                break;
+            }
+            s[k] = [
+                sw as f32 * 0.5 + dot3(d, right) / z * scale,
+                sh as f32 * 0.5 - dot3(d, up) / z * scale,
+                z,
+            ];
         }
-        if !ok { continue; }
-        let area = (s[1][0] - s[0][0]) * (s[2][1] - s[0][1]) - (s[1][1] - s[0][1]) * (s[2][0] - s[0][0]);
-        if area.abs() < 1e-9 { continue; }
-        let x0 = s.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min).floor().max(0.0) as i32;
-        let x1 = s.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max).ceil().min(sw as f32) as i32;
-        let y0 = s.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min).floor().max(0.0) as i32;
-        let y1 = s.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max).ceil().min(sh as f32) as i32;
+        if !ok {
+            continue;
+        }
+        let area =
+            (s[1][0] - s[0][0]) * (s[2][1] - s[0][1]) - (s[1][1] - s[0][1]) * (s[2][0] - s[0][0]);
+        if area.abs() < 1e-9 {
+            continue;
+        }
+        let x0 = s
+            .iter()
+            .map(|p| p[0])
+            .fold(f32::INFINITY, f32::min)
+            .floor()
+            .max(0.0) as i32;
+        let x1 = s
+            .iter()
+            .map(|p| p[0])
+            .fold(f32::NEG_INFINITY, f32::max)
+            .ceil()
+            .min(sw as f32) as i32;
+        let y0 = s
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::INFINITY, f32::min)
+            .floor()
+            .max(0.0) as i32;
+        let y1 = s
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max)
+            .ceil()
+            .min(sh as f32) as i32;
         let fnorm = cross3(sub3(t[1].p, t[0].p), sub3(t[2].p, t[0].p));
         for y in y0..y1 {
             for x in x0..x1 {
@@ -383,7 +508,9 @@ pub fn raster(tris: &[[Vert; 3]], cam: &Cam, w: u32, h: u32, ss: u32) -> Shot {
                 let w0 = ((s[1][0] - px) * (s[2][1] - py) - (s[1][1] - py) * (s[2][0] - px)) / area;
                 let w1 = ((s[2][0] - px) * (s[0][1] - py) - (s[2][1] - py) * (s[0][0] - px)) / area;
                 let w2 = 1.0 - w0 - w1;
-                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 { continue; }
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                    continue;
+                }
                 let iz = w0 / s[0][2] + w1 / s[1][2] + w2 / s[2][2];
                 let z = 1.0 / iz;
                 let i = (y as u32 * sw + x as u32) as usize;
@@ -394,10 +521,14 @@ pub fn raster(tris: &[[Vert; 3]], cam: &Cam, w: u32, h: u32, ss: u32) -> Shot {
                         t[0].n[1] * w0 + t[1].n[1] * w1 + t[2].n[1] * w2,
                         t[0].n[2] * w0 + t[1].n[2] * w1 + t[2].n[2] * w2,
                     ];
-                    if dot3(n, n) < 1e-8 { n = fnorm; }
+                    if dot3(n, n) < 1e-8 {
+                        n = fnorm;
+                    }
                     n = norm3(n);
                     // Two-sided shading: the normal faces the viewer.
-                    if dot3(n, f) > 0.0 { n = [-n[0], -n[1], -n[2]]; }
+                    if dot3(n, f) > 0.0 {
+                        n = [-n[0], -n[1], -n[2]];
+                    }
                     nrm[i] = n;
                 }
             }
@@ -415,7 +546,9 @@ pub fn raster(tris: &[[Vert; 3]], cam: &Cam, w: u32, h: u32, ss: u32) -> Shot {
                     if depth[i].is_finite() {
                         hit += 1;
                         dsum += depth[i];
-                        for a in 0..3 { nsum[a] += nrm[i][a]; }
+                        for a in 0..3 {
+                            nsum[a] += nrm[i][a];
+                        }
                     }
                 }
             }
@@ -427,15 +560,29 @@ pub fn raster(tris: &[[Vert; 3]], cam: &Cam, w: u32, h: u32, ss: u32) -> Shot {
             }
         }
     }
-    Shot { w, h, cov, depth: dd, nrm: nn }
+    Shot {
+        w,
+        h,
+        cov,
+        depth: dd,
+        nrm: nn,
+    }
 }
 
 pub fn full_tris(m: &RawMesh) -> Vec<[Vert; 3]> {
     let vert = |i: u32| {
-        let a = VertexAttr::decode(&m.attributes[i as usize * helio_vg_format::ATTR_STRIDE as usize..]).unwrap();
-        Vert { p: m.positions[i as usize], n: a.normal }
+        let a =
+            VertexAttr::decode(&m.attributes[i as usize * helio_vg_format::ATTR_STRIDE as usize..])
+                .unwrap();
+        Vert {
+            p: m.positions[i as usize],
+            n: a.normal,
+        }
     };
-    m.indices.chunks_exact(3).map(|t| [vert(t[0]), vert(t[1]), vert(t[2])]).collect()
+    m.indices
+        .chunks_exact(3)
+        .map(|t| [vert(t[0]), vert(t[1]), vert(t[2])])
+        .collect()
 }
 
 pub fn cut_tris(r: &VgeoReader, sel: &[SelectedCluster]) -> Vec<[Vert; 3]> {
@@ -445,7 +592,10 @@ pub fn cut_tris(r: &VgeoReader, sel: &[SelectedCluster]) -> Vec<[Vert; 3]> {
         let stride = helio_vg_format::ATTR_STRIDE as usize;
         let vert = |i: u8| {
             let a = VertexAttr::decode(&d.attributes[i as usize * stride..]).unwrap();
-            Vert { p: d.positions[i as usize], n: a.normal }
+            Vert {
+                p: d.positions[i as usize],
+                n: a.normal,
+            }
         };
         for t in &d.tris {
             out.push([vert(t[0]), vert(t[1]), vert(t[2])]);
@@ -458,12 +608,22 @@ pub fn cut_tris(r: &VgeoReader, sel: &[SelectedCluster]) -> Vec<[Vert; 3]> {
 fn ramp(t: f32) -> V3 {
     let t = t.clamp(0.0, 1.0) * 4.0;
     let (i, f) = (t.floor().min(3.0) as usize, t - t.floor().min(3.0));
-    let stops: [V3; 5] = [[0.05, 0.05, 0.5], [0.0, 0.8, 0.9], [0.1, 0.8, 0.2], [0.95, 0.9, 0.1], [0.9, 0.1, 0.1]];
+    let stops: [V3; 5] = [
+        [0.05, 0.05, 0.5],
+        [0.0, 0.8, 0.9],
+        [0.1, 0.8, 0.2],
+        [0.95, 0.9, 0.1],
+        [0.9, 0.1, 0.1],
+    ];
     [0, 1, 2].map(|k| stops[i][k] + (stops[i + 1][k] - stops[i][k]) * f)
 }
 
 /// The cut with every triangle given a debug colour (carried in the normal slot, 0..1 mapped to -1..1).
-fn cut_tris_colored(r: &VgeoReader, sel: &[SelectedCluster], colour: &dyn Fn(&SelectedCluster, [V3; 3]) -> V3) -> Vec<[Vert; 3]> {
+fn cut_tris_colored(
+    r: &VgeoReader,
+    sel: &[SelectedCluster],
+    colour: &dyn Fn(&SelectedCluster, [V3; 3]) -> V3,
+) -> Vec<[Vert; 3]> {
     let mut out = Vec::new();
     for s in sel {
         let d = r.decode(s).unwrap();
@@ -481,16 +641,37 @@ fn cut_tris_colored(r: &VgeoReader, sel: &[SelectedCluster], colour: &dyn Fn(&Se
 /// (pixels, log; green is about one pixel), and the difference to the full mesh (coverage in red,
 /// normal angle in yellow).
 #[allow(clippy::too_many_arguments)]
-fn debug_sheets(name: &str, cam_name: &str, r: &VgeoReader, sel: &[SelectedCluster], cam: &Cam, (w, h): (u32, u32), a: &Shot, b: &Shot, out: &Path) {
+fn debug_sheets(
+    name: &str,
+    cam_name: &str,
+    r: &VgeoReader,
+    sel: &[SelectedCluster],
+    cam: &Cam,
+    (w, h): (u32, u32),
+    a: &Shot,
+    b: &Shot,
+    out: &Path,
+) {
     let scale = cam.scale(h);
     let dist = |p: V3| dot3(sub3(p, cam.p), sub3(p, cam.p)).sqrt().max(1e-6);
     let hash = |i: u32| {
         let x = i.wrapping_mul(2654435761);
-        [((x >> 8) & 255) as f32 / 255.0 * 0.8 + 0.1, ((x >> 16) & 255) as f32 / 255.0 * 0.8 + 0.1, ((x >> 24) & 255) as f32 / 255.0 * 0.8 + 0.1]
+        [
+            ((x >> 8) & 255) as f32 / 255.0 * 0.8 + 0.1,
+            ((x >> 16) & 255) as f32 / 255.0 * 0.8 + 0.1,
+            ((x >> 24) & 255) as f32 / 255.0 * 0.8 + 0.1,
+        ]
     };
-    let clusters = cut_tris_colored(r, sel, &|s, _| hash(s.page_id.wrapping_mul(7919) ^ s.cluster_index));
+    let clusters = cut_tris_colored(r, sel, &|s, _| {
+        hash(s.page_id.wrapping_mul(7919) ^ s.cluster_index)
+    });
     let error = cut_tris_colored(r, sel, &|s, _| {
-        let px = s.cluster.self_error * scale / dist([s.cluster.sphere[0], s.cluster.sphere[1], s.cluster.sphere[2]]);
+        let px = s.cluster.self_error * scale
+            / dist([
+                s.cluster.sphere[0],
+                s.cluster.sphere[1],
+                s.cluster.sphere[2],
+            ]);
         ramp((px.max(1e-4).log2() + 6.0) / 8.0)
     });
     let size = cut_tris_colored(r, sel, &|_, p| {
@@ -498,7 +679,11 @@ fn debug_sheets(name: &str, cam_name: &str, r: &VgeoReader, sel: &[SelectedClust
         let e2 = sub3(p[2], p[0]);
         let c = cross3(e1, e2);
         let area = 0.5 * dot3(c, c).sqrt();
-        let d = dist([(p[0][0] + p[1][0] + p[2][0]) / 3.0, (p[0][1] + p[1][1] + p[2][1]) / 3.0, (p[0][2] + p[1][2] + p[2][2]) / 3.0]);
+        let d = dist([
+            (p[0][0] + p[1][0] + p[2][0]) / 3.0,
+            (p[0][1] + p[1][1] + p[2][1]) / 3.0,
+            (p[0][2] + p[1][2] + p[2][2]) / 3.0,
+        ]);
         let px = area * scale * scale / (d * d);
         ramp((px.max(1e-4).log2() + 6.0) / 10.0)
     });
@@ -507,13 +692,29 @@ fn debug_sheets(name: &str, cam_name: &str, r: &VgeoReader, sel: &[SelectedClust
         let i = (y * w + x) as usize;
         let dc = (a.cov[i] - b.cov[i]).abs();
         let both = a.cov[i] > 0.5 && b.cov[i] > 0.5;
-        let ang = if both { dot3(a.nrm[i], b.nrm[i]).clamp(-1.0, 1.0).acos().to_degrees() } else { 0.0 };
+        let ang = if both {
+            dot3(a.nrm[i], b.nrm[i])
+                .clamp(-1.0, 1.0)
+                .acos()
+                .to_degrees()
+        } else {
+            0.0
+        };
         let (rr, gg) = ((dc * 255.0) as u8, ((ang / 30.0).min(1.0) * 255.0) as u8);
         image::Rgb([rr.max(gg), gg, if both { 40 } else { 0 }])
     });
     let fr = focus_rect(b);
-    let sheet = hstack(&[focus(&shade(&clusters), fr), focus(&shade(&error), fr), focus(&shade(&size), fr), focus(&diff, fr)]);
-    sheet.save(out.join(format!("{name}_{cam_name}_debug_clusters-error-trisize-diff.png"))).unwrap();
+    let sheet = hstack(&[
+        focus(&shade(&clusters), fr),
+        focus(&shade(&error), fr),
+        focus(&shade(&size), fr),
+        focus(&diff, fr),
+    ]);
+    sheet
+        .save(out.join(format!(
+            "{name}_{cam_name}_debug_clusters-error-trisize-diff.png"
+        )))
+        .unwrap();
 }
 
 pub struct ShotDiff {
@@ -577,31 +778,65 @@ pub const CAMS: [(&str, f32, f32, f32); 6] = [
 
 pub fn cam_for(center: V3, radius: f32, frac: f32, yaw: f32, pitch: f32) -> Cam {
     let d = radius / (frac * (FOV_Y * 0.5).tan());
-    let c = Cam { p: [0.0; 3], yaw, pitch };
+    let c = Cam {
+        p: [0.0; 3],
+        yaw,
+        pitch,
+    };
     let f = c.forward();
-    Cam { p: [center[0] - f[0] * d, center[1] - f[1] * d, center[2] - f[2] * d], yaw, pitch }
+    Cam {
+        p: [
+            center[0] - f[0] * d,
+            center[1] - f[1] * d,
+            center[2] - f[2] * d,
+        ],
+        yaw,
+        pitch,
+    }
 }
 
 /// Builds `mesh`, then for every camera compares the cut (tau 1 px at `height`) with the full mesh.
-pub fn cpu_ab(name: &str, mesh: &RawMesh, height: u32, out: Option<&Path>) -> Vec<(String, usize, ShotDiff)> {
+pub fn cpu_ab(
+    name: &str,
+    mesh: &RawMesh,
+    height: u32,
+    out: Option<&Path>,
+) -> Vec<(String, usize, ShotDiff)> {
     let started = std::time::Instant::now();
     // VGFIX_KEEP_COVER: as with the project setting Keep Thin Shapes.
     let keep = std::env::var_os("VGFIX_KEEP_COVER").is_some();
-    let options = BuildOptions { content_id: [1, 2], resident_levels: 2 };
+    let options = BuildOptions {
+        content_id: [1, 2],
+        resident_levels: 2,
+    };
     let bytes = build_vgeo_observed(&mesh.input(), None, &options, keep, &mut |_| {}).unwrap();
     let r = VgeoReader::parse(&bytes).unwrap();
     let (c, rad) = mesh.bounds();
     let full = full_tris(mesh);
-    println!("CPUAB {name}: {} tris, built {} KiB in {:.1} s", full.len(), bytes.len() / 1024, started.elapsed().as_secs_f32());
+    println!(
+        "CPUAB {name}: {} tris, built {} KiB in {:.1} s",
+        full.len(),
+        bytes.len() / 1024,
+        started.elapsed().as_secs_f32()
+    );
     let w = height * 4 / 3;
     let mut rows = Vec::new();
     for (cam_name, frac, yaw, pitch) in CAMS {
         let cam = cam_for(c, rad, frac, yaw, pitch);
         let sel = r
-            .select_clusters(1.0, &Projection { eye: cam.p, scale: cam.scale(height) })
+            .select_clusters(
+                1.0,
+                &Projection {
+                    eye: cam.p,
+                    scale: cam.scale(height),
+                },
+            )
             .unwrap();
         let tris = cut_tris(&r, &sel);
-        let (a, b) = rayon::join(|| raster(&tris, &cam, w, height, 2), || raster(&full, &cam, w, height, 2));
+        let (a, b) = rayon::join(
+            || raster(&tris, &cam, w, height, 2),
+            || raster(&full, &cam, w, height, 2),
+        );
         let d = compare_shots(&a, &b, rad);
         println!(
             "CPUAB {name} {cam_name}: cut {} of {} tris | iou {:.4} area {:.4} depth_rms {:.5}r normal mean {:.2} p95 {:.1} deg",
@@ -610,7 +845,8 @@ pub fn cpu_ab(name: &str, mesh: &RawMesh, height: u32, out: Option<&Path>) -> Ve
         if let Some(out) = out {
             let fr = focus_rect(&b);
             let img = hstack(&[focus(&shot_image(&a), fr), focus(&shot_image(&b), fr)]);
-            img.save(out.join(format!("{name}_{cam_name}_cut-left_full-right.png"))).unwrap();
+            img.save(out.join(format!("{name}_{cam_name}_cut-left_full-right.png")))
+                .unwrap();
             debug_sheets(name, cam_name, &r, &sel, &cam, (w, height), &a, &b, out);
         }
         rows.push((cam_name.to_string(), tris.len(), d));
@@ -644,15 +880,26 @@ fn dag_levels() {
         let mesh = read_mesh(Path::new(path));
         let (_, rad) = mesh.bounds();
         let dag = build_dag(&mesh.input()).unwrap();
-        let mut levels: std::collections::BTreeMap<u32, Vec<(f32, usize, f32)>> = Default::default();
+        let mut levels: std::collections::BTreeMap<u32, Vec<(f32, usize, f32)>> =
+            Default::default();
         for g in &dag.groups {
             if g.is_root {
                 continue;
             }
-            let tris: usize = g.produced.iter().map(|&c| dag.clusters[c as usize].tris.len()).sum();
-            levels.entry(g.level).or_default().push((g.error, tris, g.sphere[3]));
+            let tris: usize = g
+                .produced
+                .iter()
+                .map(|&c| dag.clusters[c as usize].tris.len())
+                .sum();
+            levels
+                .entry(g.level)
+                .or_default()
+                .push((g.error, tris, g.sphere[3]));
         }
-        println!("DAGLV {name}: radius {rad:.3} source tris {}", dag.source_tris);
+        println!(
+            "DAGLV {name}: radius {rad:.3} source tris {}",
+            dag.source_tris
+        );
         for (level, mut v) in levels {
             v.sort_by(|a, b| a.0.total_cmp(&b.0));
             let tris: usize = v.iter().map(|x| x.1).sum();
@@ -697,7 +944,11 @@ impl Shape {
         for j in 0..=m {
             for i in 0..=n {
                 let (s, t) = (i as f32 / n as f32, j as f32 / m as f32);
-                self.positions.push([o[0] + a[0] * s + b[0] * t, o[1] + a[1] * s + b[1] * t, o[2] + a[2] * s + b[2] * t]);
+                self.positions.push([
+                    o[0] + a[0] * s + b[0] * t,
+                    o[1] + a[1] * s + b[1] * t,
+                    o[2] + a[2] * s + b[2] * t,
+                ]);
                 self.normals.push(nr);
                 self.uvs.push([s * la, t * lb]);
             }
@@ -717,20 +968,73 @@ impl Shape {
     pub fn box_(&mut self, min: V3, max: V3, res: u32) {
         let d = sub3(max, min);
         let (x0, y0, z0, x1, y1, z1) = (min[0], min[1], min[2], max[0], max[1], max[2]);
-        self.face([x0, y0, z1], [d[0], 0.0, 0.0], [0.0, d[1], 0.0], res, res, false);
-        self.face([x1, y0, z0], [-d[0], 0.0, 0.0], [0.0, d[1], 0.0], res, res, false);
-        self.face([x1, y0, z1], [0.0, 0.0, -d[2]], [0.0, d[1], 0.0], res, res, false);
-        self.face([x0, y0, z0], [0.0, 0.0, d[2]], [0.0, d[1], 0.0], res, res, false);
-        self.face([x0, y1, z1], [d[0], 0.0, 0.0], [0.0, 0.0, -d[2]], res, res, false);
-        self.face([x0, y0, z0], [d[0], 0.0, 0.0], [0.0, 0.0, d[2]], res, res, false);
+        self.face(
+            [x0, y0, z1],
+            [d[0], 0.0, 0.0],
+            [0.0, d[1], 0.0],
+            res,
+            res,
+            false,
+        );
+        self.face(
+            [x1, y0, z0],
+            [-d[0], 0.0, 0.0],
+            [0.0, d[1], 0.0],
+            res,
+            res,
+            false,
+        );
+        self.face(
+            [x1, y0, z1],
+            [0.0, 0.0, -d[2]],
+            [0.0, d[1], 0.0],
+            res,
+            res,
+            false,
+        );
+        self.face(
+            [x0, y0, z0],
+            [0.0, 0.0, d[2]],
+            [0.0, d[1], 0.0],
+            res,
+            res,
+            false,
+        );
+        self.face(
+            [x0, y1, z1],
+            [d[0], 0.0, 0.0],
+            [0.0, 0.0, -d[2]],
+            res,
+            res,
+            false,
+        );
+        self.face(
+            [x0, y0, z0],
+            [d[0], 0.0, 0.0],
+            [0.0, 0.0, d[2]],
+            res,
+            res,
+            false,
+        );
     }
     pub fn finish(self) -> RawMesh {
         let mut attributes = Vec::new();
         for i in 0..self.positions.len() {
             let n = self.normals[i];
-            attributes.extend_from_slice(&attr_record(snorm_pack(n), snorm_pack([1.0, 0.0, 0.0]), 1.0, self.uvs[i], [0.0, 0.0]));
+            attributes.extend_from_slice(&attr_record(
+                snorm_pack(n),
+                snorm_pack([1.0, 0.0, 0.0]),
+                1.0,
+                self.uvs[i],
+                [0.0, 0.0],
+            ));
         }
-        RawMesh { positions: self.positions, attributes, indices: self.indices, tri_material: Vec::new() }
+        RawMesh {
+            positions: self.positions,
+            attributes,
+            indices: self.indices,
+            tri_material: Vec::new(),
+        }
     }
 }
 
@@ -751,18 +1055,60 @@ pub fn thin_plate(res: u32, thickness: f32) -> RawMesh {
     let mut s = Shape::default();
     let z = thickness / 2.0;
     let (hx, hy) = (0.3, 0.3);
-    let rects = [(-1.0f32, -1.0f32, 1.0f32, -hy), (-1.0, hy, 1.0, 1.0), (-1.0, -hy, -hx, hy), (hx, -hy, 1.0, hy)];
+    let rects = [
+        (-1.0f32, -1.0f32, 1.0f32, -hy),
+        (-1.0, hy, 1.0, 1.0),
+        (-1.0, -hy, -hx, hy),
+        (hx, -hy, 1.0, hy),
+    ];
     for (x0, y0, x1, y1) in rects {
-        let (n, m) = (((x1 - x0) * res as f32 / 2.0).ceil().max(1.0) as u32, ((y1 - y0) * res as f32 / 2.0).ceil().max(1.0) as u32);
-        s.face([x0, y0, z], [x1 - x0, 0.0, 0.0], [0.0, y1 - y0, 0.0], n, m, false);
-        s.face([x0, y0, -z], [x1 - x0, 0.0, 0.0], [0.0, y1 - y0, 0.0], n, m, true);
+        let (n, m) = (
+            ((x1 - x0) * res as f32 / 2.0).ceil().max(1.0) as u32,
+            ((y1 - y0) * res as f32 / 2.0).ceil().max(1.0) as u32,
+        );
+        s.face(
+            [x0, y0, z],
+            [x1 - x0, 0.0, 0.0],
+            [0.0, y1 - y0, 0.0],
+            n,
+            m,
+            false,
+        );
+        s.face(
+            [x0, y0, -z],
+            [x1 - x0, 0.0, 0.0],
+            [0.0, y1 - y0, 0.0],
+            n,
+            m,
+            true,
+        );
     }
     // The hole's reveals and the outer rim.
     for (o, a, b, flip) in [
-        ([-hx, -hy, -z], [2.0 * hx, 0.0, 0.0], [0.0, 0.0, thickness], false),
-        ([-hx, hy, -z], [2.0 * hx, 0.0, 0.0], [0.0, 0.0, thickness], true),
-        ([-hx, -hy, -z], [0.0, 2.0 * hy, 0.0], [0.0, 0.0, thickness], true),
-        ([hx, -hy, -z], [0.0, 2.0 * hy, 0.0], [0.0, 0.0, thickness], false),
+        (
+            [-hx, -hy, -z],
+            [2.0 * hx, 0.0, 0.0],
+            [0.0, 0.0, thickness],
+            false,
+        ),
+        (
+            [-hx, hy, -z],
+            [2.0 * hx, 0.0, 0.0],
+            [0.0, 0.0, thickness],
+            true,
+        ),
+        (
+            [-hx, -hy, -z],
+            [0.0, 2.0 * hy, 0.0],
+            [0.0, 0.0, thickness],
+            true,
+        ),
+        (
+            [hx, -hy, -z],
+            [0.0, 2.0 * hy, 0.0],
+            [0.0, 0.0, thickness],
+            false,
+        ),
     ] {
         s.face(o, a, b, 4, 1, flip);
     }
@@ -779,11 +1125,17 @@ pub fn leaf_fan(n: usize, radius: f32, leaf: f32, seed: u64) -> RawMesh {
 pub fn leaf_fan_with(n: usize, radius: f32, leaf: f32, seed: u64, trunk: bool) -> RawMesh {
     let mut s = Shape::default();
     if trunk {
-        s.box_([-0.06 * radius, -radius, -0.06 * radius], [0.06 * radius, 0.0, 0.06 * radius], 6);
+        s.box_(
+            [-0.06 * radius, -radius, -0.06 * radius],
+            [0.06 * radius, 0.0, 0.06 * radius],
+            6,
+        );
     }
     let mut state = seed;
     let mut rnd = || {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((state >> 40) as f32) / (1u64 << 24) as f32
     };
     for _ in 0..n {
@@ -794,10 +1146,28 @@ pub fn leaf_fan_with(n: usize, radius: f32, leaf: f32, seed: u64, trunk: bool) -
             }
         };
         let nrm = norm3([rnd() - 0.5, rnd() - 0.5, rnd() - 0.5]);
-        let t = norm3(cross3(nrm, if nrm[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }));
+        let t = norm3(cross3(
+            nrm,
+            if nrm[1].abs() < 0.9 {
+                [0.0, 1.0, 0.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            },
+        ));
         let b = cross3(nrm, t);
-        let o = [c[0] - 0.5 * leaf * (t[0] + b[0]), c[1] - 0.5 * leaf * (t[1] + b[1]), c[2] - 0.5 * leaf * (t[2] + b[2])];
-        s.face(o, [t[0] * leaf, t[1] * leaf, t[2] * leaf], [b[0] * leaf, b[1] * leaf, b[2] * leaf], 1, 1, false);
+        let o = [
+            c[0] - 0.5 * leaf * (t[0] + b[0]),
+            c[1] - 0.5 * leaf * (t[1] + b[1]),
+            c[2] - 0.5 * leaf * (t[2] + b[2]),
+        ];
+        s.face(
+            o,
+            [t[0] * leaf, t[1] * leaf, t[2] * leaf],
+            [b[0] * leaf, b[1] * leaf, b[2] * leaf],
+            1,
+            1,
+            false,
+        );
     }
     s.finish()
 }
@@ -819,7 +1189,9 @@ fn cpu_ab_synthetic() {
 }
 
 fn row<'a>(rows: &'a [(String, usize, ShotDiff)], cam: &str) -> &'a (String, usize, ShotDiff) {
-    rows.iter().find(|r| r.0 == cam).unwrap_or_else(|| panic!("camera {cam}"))
+    rows.iter()
+        .find(|r| r.0 == cam)
+        .unwrap_or_else(|| panic!("camera {cam}"))
 }
 
 /// Regression gate (thresholds from the measured numbers after the shading-term fix, with margin):
@@ -828,13 +1200,20 @@ fn row<'a>(rows: &'a [(String, usize, ShotDiff)], cam: &str) -> &'a (String, usi
 /// its coverage where it is resolved.
 #[test]
 fn synthetic_shapes_keep_silhouette_and_simplify() {
-    let cases: [(&str, RawMesh, f32); 2] = [("holed_box", holed_box(32), 0.25), ("thin_plate", thin_plate(96, 0.04), 0.10)];
+    let cases: [(&str, RawMesh, f32); 2] = [
+        ("holed_box", holed_box(32), 0.25),
+        ("thin_plate", thin_plate(96, 0.04), 0.10),
+    ];
     for (name, mesh, mid_ratio) in cases {
         let total = mesh.indices.len() / 3;
         let rows = cpu_ab(name, &mesh, 384, None);
         for (cam, _, d) in &rows {
             assert!(d.iou >= 0.999, "{name} {cam}: silhouette IoU {}", d.iou);
-            assert!(d.normal_p95_deg <= 1.0, "{name} {cam}: normal p95 {} deg", d.normal_p95_deg);
+            assert!(
+                d.normal_p95_deg <= 1.0,
+                "{name} {cam}: normal p95 {} deg",
+                d.normal_p95_deg
+            );
         }
         let mid = row(&rows, "mid_a");
         assert!(
@@ -853,7 +1232,11 @@ fn synthetic_shapes_keep_silhouette_and_simplify() {
         for cam in ["near_a", "near_b", "mid_a", "mid_b"] {
             let r = row(&rows, cam);
             assert!(r.2.iou >= 0.999, "leaf_fan {seed} {cam}: IoU {}", r.2.iou);
-            assert!(r.2.area_ratio > 0.99 && r.2.area_ratio < 1.01, "leaf_fan {seed} {cam}: area {}", r.2.area_ratio);
+            assert!(
+                r.2.area_ratio > 0.99 && r.2.area_ratio < 1.01,
+                "leaf_fan {seed} {cam}: area {}",
+                r.2.area_ratio
+            );
         }
         for (sum, cam) in far.iter_mut().zip(["far_a", "vfar_a"]) {
             *sum += row(&rows, cam).2.iou / seeds.len() as f64;
@@ -926,10 +1309,18 @@ impl Texture {
         let picture = image::open(path).unwrap();
         let alpha = picture.color().has_alpha().then(|| {
             let p = picture.to_rgba8();
-            image::GrayImage::from_fn(p.width(), p.height(), |x, y| image::Luma([p.get_pixel(x, y).0[3]]))
+            image::GrayImage::from_fn(p.width(), p.height(), |x, y| {
+                image::Luma([p.get_pixel(x, y).0[3]])
+            })
         });
         let mut mips = vec![picture.to_rgb32f()];
-        while mips.last().unwrap().width().min(mips.last().unwrap().height()) > 1 {
+        while mips
+            .last()
+            .unwrap()
+            .width()
+            .min(mips.last().unwrap().height())
+            > 1
+        {
             let m = mips.last().unwrap();
             let half = image::Rgb32FImage::from_fn(m.width() / 2, m.height() / 2, |x, y| {
                 let p = |dx, dy| m.get_pixel(2 * x + dx, 2 * y + dy).0;
@@ -973,9 +1364,15 @@ fn textured(tris: &[UvTri], tex: &Texture, cam: &Cam, w: u32, h: u32) -> Vec<(f3
         let s = t.map(|(p, _)| {
             let d = sub3(p, cam.p);
             let z = dot3(d, f);
-            [sw as f32 * 0.5 + dot3(d, right) / z * scale, sh as f32 * 0.5 - dot3(d, up) / z * scale, z]
+            [
+                sw as f32 * 0.5 + dot3(d, right) / z * scale,
+                sh as f32 * 0.5 - dot3(d, up) / z * scale,
+                z,
+            ]
         });
-        let cross = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        let cross = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
+            (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        };
         let q = s.map(|s| [s[0], s[1]]);
         let area = cross(q[0], q[1], q[2]);
         if area.abs() < 1e-9 || s.iter().any(|s| s[2] < 0.05) {
@@ -984,21 +1381,32 @@ fn textured(tris: &[UvTri], tex: &Texture, cam: &Cam, w: u32, h: u32) -> Vec<(f3
         let texels = cross(t[0].1, t[1].1, t[2].1).abs() * size.0 * size.1;
         let mip = 0.5 * (texels * (SS * SS) as f32 / area.abs()).max(1e-9).log2();
         let range = |k: usize, n: u32| {
-            let (a, b) = (q[0][k].min(q[1][k]).min(q[2][k]), q[0][k].max(q[1][k]).max(q[2][k]));
-            (a.floor().max(0.0) as u32, b.ceil().clamp(0.0, n as f32) as u32)
+            let (a, b) = (
+                q[0][k].min(q[1][k]).min(q[2][k]),
+                q[0][k].max(q[1][k]).max(q[2][k]),
+            );
+            (
+                a.floor().max(0.0) as u32,
+                b.ceil().clamp(0.0, n as f32) as u32,
+            )
         };
         let ((x0, x1), (y0, y1)) = (range(0, sw), range(1, sh));
         for y in y0..y1 {
             for x in x0..x1 {
                 let p = [x as f32 + 0.5, y as f32 + 0.5];
-                let b = [cross(q[1], q[2], p) / area, cross(q[2], q[0], p) / area, cross(q[0], q[1], p) / area];
+                let b = [
+                    cross(q[1], q[2], p) / area,
+                    cross(q[2], q[0], p) / area,
+                    cross(q[0], q[1], p) / area,
+                ];
                 if b.iter().any(|&b| b < 0.0) {
                     continue;
                 }
                 let z = 1.0 / (b[0] / s[0][2] + b[1] / s[1][2] + b[2] / s[2][2]);
                 let hit = &mut hits[(y * sw + x) as usize];
                 if z < hit.0 {
-                    let uv = [0, 1].map(|c| (0..3).map(|k| t[k].1[c] * b[k] / s[k][2]).sum::<f32>() * z);
+                    let uv =
+                        [0, 1].map(|c| (0..3).map(|k| t[k].1[c] * b[k] / s[k][2]).sum::<f32>() * z);
                     if tex.solid(uv) {
                         *hit = (z, tex.texel(uv, mip));
                     }
@@ -1028,11 +1436,23 @@ fn colour_off(a: &[(f32, V3)], b: &[(f32, V3)]) -> [f32; 3] {
         .iter()
         .zip(b)
         .filter(|(a, b)| a.0 > 0.99 && b.0 > 0.99)
-        .map(|(a, b)| (0..3).map(|k| (a.1[k] - b.1[k]).abs() * 255.0).fold(0.0, f32::max))
+        .map(|(a, b)| {
+            (0..3)
+                .map(|k| (a.1[k] - b.1[k]).abs() * 255.0)
+                .fold(0.0, f32::max)
+        })
         .collect();
     off.sort_unstable_by(f32::total_cmp);
-    let at = |s: f32| off.get(((off.len().max(1) - 1) as f32 * s) as usize).copied().unwrap_or(0.0);
-    [off.iter().sum::<f32>() / off.len().max(1) as f32, at(0.95), at(0.99)]
+    let at = |s: f32| {
+        off.get(((off.len().max(1) - 1) as f32 * s) as usize)
+            .copied()
+            .unwrap_or(0.0)
+    };
+    [
+        off.iter().sum::<f32>() / off.len().max(1) as f32,
+        at(0.95),
+        at(0.99),
+    ]
 }
 
 /// Whether the cuts show other texels than the full mesh: `VGFIX_MESHES` as for
@@ -1043,14 +1463,24 @@ fn colour_off(a: &[(f32, V3)], b: &[(f32, V3)]) -> [f32; 3] {
 fn cpu_textures_real_meshes() {
     let list = |v: &str| -> Vec<(String, String)> {
         let v = std::env::var(v).unwrap();
-        v.split(';').filter_map(|s| s.split_once('=')).map(|(a, b)| (a.into(), b.into())).collect()
+        v.split(';')
+            .filter_map(|s| s.split_once('='))
+            .map(|(a, b)| (a.into(), b.into()))
+            .collect()
     };
     let out = std::env::var_os("VGFIX_CPU_OUT").map(PathBuf::from);
     let textures = list("VGFIX_TEXTURES");
     for (name, path) in list("VGFIX_MESHES") {
         let tex = Texture::open(Path::new(&textures.iter().find(|t| t.0 == name).unwrap().1));
         let mesh = read_mesh(Path::new(&path));
-        let bytes = build_vgeo(&mesh.input(), &BuildOptions { content_id: [1, 2], resident_levels: 2 }).unwrap();
+        let bytes = build_vgeo(
+            &mesh.input(),
+            &BuildOptions {
+                content_id: [1, 2],
+                resident_levels: 2,
+            },
+        )
+        .unwrap();
         let r = VgeoReader::parse(&bytes).unwrap();
         let (c, rad) = mesh.bounds();
         let stride = helio_vg_format::ATTR_STRIDE as usize;
@@ -1058,20 +1488,44 @@ fn cpu_textures_real_meshes() {
         let full: Vec<UvTri> = mesh
             .indices
             .chunks_exact(3)
-            .map(|t| [t[0], t[1], t[2]].map(|i| (mesh.positions[i as usize], uv(&mesh.attributes, i as usize))))
+            .map(|t| {
+                [t[0], t[1], t[2]]
+                    .map(|i| (mesh.positions[i as usize], uv(&mesh.attributes, i as usize)))
+            })
             .collect();
         let (w, h) = (1440, 1080);
         for (cam_name, frac, yaw, pitch) in CAMS {
             let cam = cam_for(c, rad, frac, yaw, pitch);
-            let sel = r.select_clusters(1.33, &Projection { eye: cam.p, scale: cam.scale(h) }).unwrap();
+            let sel = r
+                .select_clusters(
+                    1.33,
+                    &Projection {
+                        eye: cam.p,
+                        scale: cam.scale(h),
+                    },
+                )
+                .unwrap();
             let mut cut: Vec<UvTri> = Vec::new();
             for s in &sel {
                 let d = r.decode(s).unwrap();
-                cut.extend(d.tris.iter().map(|t| t.map(|i| (d.positions[i as usize], uv(&d.attributes, i as usize)))));
+                cut.extend(
+                    d.tris.iter().map(|t| {
+                        t.map(|i| (d.positions[i as usize], uv(&d.attributes, i as usize)))
+                    }),
+                );
             }
-            let moved = Cam { p: cam.p, yaw: cam.yaw + 0.5 / cam.scale(h), pitch };
+            let moved = Cam {
+                p: cam.p,
+                yaw: cam.yaw + 0.5 / cam.scale(h),
+                pitch,
+            };
             let ((a, b), shifted) = rayon::join(
-                || rayon::join(|| textured(&cut, &tex, &cam, w, h), || textured(&full, &tex, &cam, w, h)),
+                || {
+                    rayon::join(
+                        || textured(&cut, &tex, &cam, w, h),
+                        || textured(&full, &tex, &cam, w, h),
+                    )
+                },
                 || textured(&full, &tex, &moved, w, h),
             );
             let (off, floor) = (colour_off(&a, &b), colour_off(&shifted, &b));
@@ -1090,8 +1544,17 @@ fn cpu_textures_real_meshes() {
                 };
                 let sheet = hstack(&[picture(&a), picture(&b)]);
                 let grow = (512 / (2 * half)).max(1);
-                let sheet = image::imageops::resize(&sheet, sheet.width() * grow, sheet.height() * grow, image::imageops::FilterType::Nearest);
-                sheet.save(out.join(format!("{name}_{cam_name}_textured_cut-left_full-right.png"))).unwrap();
+                let sheet = image::imageops::resize(
+                    &sheet,
+                    sheet.width() * grow,
+                    sheet.height() * grow,
+                    image::imageops::FilterType::Nearest,
+                );
+                sheet
+                    .save(out.join(format!(
+                        "{name}_{cam_name}_textured_cut-left_full-right.png"
+                    )))
+                    .unwrap();
             }
         }
     }
@@ -1105,16 +1568,28 @@ fn cpu_textures_real_meshes() {
 fn cpu_ladder_real_meshes() {
     let list = |v: &str| -> Vec<(String, String)> {
         let v = std::env::var(v).unwrap();
-        v.split(';').filter_map(|s| s.split_once('=')).map(|(a, b)| (a.into(), b.into())).collect()
+        v.split(';')
+            .filter_map(|s| s.split_once('='))
+            .map(|(a, b)| (a.into(), b.into()))
+            .collect()
     };
     let out = std::env::var_os("VGFIX_CPU_OUT").map(PathBuf::from);
     let textures = list("VGFIX_TEXTURES");
     let keep = std::env::var_os("VGFIX_KEEP_COVER").is_some();
     for (name, path) in list("VGFIX_MESHES") {
-        let tex = textures.iter().find(|t| t.0 == name).map(|t| Texture::open(Path::new(&t.1)));
-        let tex = tex.unwrap_or_else(|| Texture { mips: vec![image::Rgb32FImage::from_pixel(1, 1, image::Rgb([0.5; 3]))], alpha: None });
+        let tex = textures
+            .iter()
+            .find(|t| t.0 == name)
+            .map(|t| Texture::open(Path::new(&t.1)));
+        let tex = tex.unwrap_or_else(|| Texture {
+            mips: vec![image::Rgb32FImage::from_pixel(1, 1, image::Rgb([0.5; 3]))],
+            alpha: None,
+        });
         let mesh = read_mesh(Path::new(&path));
-        let options = BuildOptions { content_id: [1, 2], resident_levels: 2 };
+        let options = BuildOptions {
+            content_id: [1, 2],
+            resident_levels: 2,
+        };
         let started = std::time::Instant::now();
         let bytes = build_vgeo_observed(&mesh.input(), None, &options, keep, &mut |_| {}).unwrap();
         let took = started.elapsed().as_secs_f32();
@@ -1125,24 +1600,50 @@ fn cpu_ladder_real_meshes() {
         let full: Vec<UvTri> = mesh
             .indices
             .chunks_exact(3)
-            .map(|t| [t[0], t[1], t[2]].map(|i| (mesh.positions[i as usize], uv(&mesh.attributes, i as usize))))
+            .map(|t| {
+                [t[0], t[1], t[2]]
+                    .map(|i| (mesh.positions[i as usize], uv(&mesh.attributes, i as usize)))
+            })
             .collect();
-        println!("LADDER {name}: {} tris, radius {rad:.2} m, {} pages, {took:.1} s", full.len(), r.header.asset.page_count);
+        println!(
+            "LADDER {name}: {} tris, radius {rad:.2} m, {} pages, {took:.1} s",
+            full.len(),
+            r.header.asset.page_count
+        );
         for size in [2048u32, 1024, 512, 256, 128, 64] {
             let h = (size as f32 / 0.9) as u32;
             let cam = cam_for(c, rad, 0.9, 0.6, -0.35);
-            let sel = r.select_clusters(1.33, &Projection { eye: cam.p, scale: cam.scale(h) }).unwrap();
+            let sel = r
+                .select_clusters(
+                    1.33,
+                    &Projection {
+                        eye: cam.p,
+                        scale: cam.scale(h),
+                    },
+                )
+                .unwrap();
             let mut cut: Vec<UvTri> = Vec::new();
             let mut error = 0.0f32;
             for s in &sel {
                 error = error.max(s.cluster.self_error);
                 let d = r.decode(s).unwrap();
-                cut.extend(d.tris.iter().map(|t| t.map(|i| (d.positions[i as usize], uv(&d.attributes, i as usize)))));
+                cut.extend(
+                    d.tris.iter().map(|t| {
+                        t.map(|i| (d.positions[i as usize], uv(&d.attributes, i as usize)))
+                    }),
+                );
             }
-            let (a, b) = rayon::join(|| textured(&cut, &tex, &cam, h, h), || textured(&full, &tex, &cam, h, h));
+            let (a, b) = rayon::join(
+                || textured(&cut, &tex, &cam, h, h),
+                || textured(&full, &tex, &cam, h, h),
+            );
             let total = |s: &[(f32, V3)]| {
                 let n: f32 = s.iter().map(|s| s.0).sum();
-                (n, [0, 1, 2].map(|k| s.iter().map(|s| s.0 * s.1[k]).sum::<f32>() / n.max(1e-9) * 255.0))
+                (
+                    n,
+                    [0, 1, 2]
+                        .map(|k| s.iter().map(|s| s.0 * s.1[k]).sum::<f32>() / n.max(1e-9) * 255.0),
+                )
             };
             let ((ca, ma), (cb, mb)) = (total(&a), total(&b));
             let both: f32 = a.iter().zip(&b).map(|(a, b)| a.0.min(b.0)).sum();
@@ -1161,8 +1662,15 @@ fn cpu_ladder_real_meshes() {
                 };
                 let sheet = hstack(&[picture(&a), picture(&b)]);
                 let grow = (1100 / h).max(1);
-                let sheet = image::imageops::resize(&sheet, sheet.width() * grow, sheet.height() * grow, image::imageops::FilterType::Nearest);
-                sheet.save(out.join(format!("{name}_{size:04}_cut-left_full-right.png"))).unwrap();
+                let sheet = image::imageops::resize(
+                    &sheet,
+                    sheet.width() * grow,
+                    sheet.height() * grow,
+                    image::imageops::FilterType::Nearest,
+                );
+                sheet
+                    .save(out.join(format!("{name}_{size:04}_cut-left_full-right.png")))
+                    .unwrap();
             }
         }
     }

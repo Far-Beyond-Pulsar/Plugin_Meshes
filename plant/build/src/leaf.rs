@@ -73,7 +73,18 @@ fn off(piece: &Proto, level: &Proto, area: f32, axes: &[V3; 3]) -> f32 {
     }
     let grow = (area / own).sqrt();
     let to = area_and_middle(piece).1;
-    let grown = Proto { verts: level.verts.iter().map(|v| Vertex { p: std::array::from_fn(|k| to[k] + (v.p[k] - middle[k]) * grow), ..*v }).collect(), tris: level.tris.clone(), tri_material: level.tri_material.clone() };
+    let grown = Proto {
+        verts: level
+            .verts
+            .iter()
+            .map(|v| Vertex {
+                p: std::array::from_fn(|k| to[k] + (v.p[k] - middle[k]) * grow),
+                ..*v
+            })
+            .collect(),
+        tris: level.tris.clone(),
+        tri_material: level.tri_material.clone(),
+    };
     let (mut differ, mut rim) = (0.0f64, 0.0f64);
     for (u, v) in [(axes[0], axes[1]), (axes[0], axes[2]), (axes[1], axes[2])] {
         let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
@@ -87,14 +98,24 @@ fn off(piece: &Proto, level: &Proto, area: f32, axes: &[V3; 3]) -> f32 {
         if cell.is_nan() || cell <= 0.0 {
             continue;
         }
-        let (columns, rows) = (((hi[0] - lo[0]) / cell).ceil() as usize + 2, ((hi[1] - lo[1]) / cell).ceil() as usize + 2);
+        let (columns, rows) = (
+            ((hi[0] - lo[0]) / cell).ceil() as usize + 2,
+            ((hi[1] - lo[1]) / cell).ceil() as usize + 2,
+        );
         let at = (u, v, [lo[0] - cell, lo[1] - cell]);
-        let (a, b) = (fill(piece, at, cell, columns, rows), fill(&grown, at, cell, columns, rows));
+        let (a, b) = (
+            fill(piece, at, cell, columns, rows),
+            fill(&grown, at, cell, columns, rows),
+        );
         let (d, r) = a.differ(&b);
         differ += d as f64 * f64::from(cell * cell);
         rim += r as f64 * f64::from(cell);
     }
-    if rim > 0.0 { (differ / rim) as f32 } else { f32::INFINITY }
+    if rim > 0.0 {
+        (differ / rim) as f32
+    } else {
+        f32::INFINITY
+    }
 }
 
 /// Outline levels of a flat piece: `n` places across, then both tips (module doc).
@@ -102,7 +123,11 @@ pub(crate) fn outlines(piece: &Proto, axes: &[V3; 3]) -> Vec<Proto> {
     let [along, across, through] = *axes;
     let on = |p: V3| [dot(p, along), dot(p, across), dot(p, through)];
     let points: Vec<[f32; 3]> = piece.verts.iter().map(|v| on(v.p)).collect();
-    let range = |k: usize| points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p[k]), hi.max(p[k])));
+    let range = |k: usize| {
+        points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| {
+            (lo.min(p[k]), hi.max(p[k]))
+        })
+    };
     let ((from, to), (left, right), (down, up)) = (range(0), range(1), range(2));
     if to <= from || up - down > FLAT * (right - left) {
         return Vec::new();
@@ -136,12 +161,19 @@ pub(crate) fn outlines(piece: &Proto, axes: &[V3; 3]) -> Vec<Proto> {
     // How far straight edges through the places are off the width, summed over the places.
     let cost = |stops: &[usize]| -> f32 {
         let mut sum = 0.0;
-        let ends = |i: usize| if i == 0 || i == PLACES - 1 { (mid(i), mid(i)) } else { wide[i] };
+        let ends = |i: usize| {
+            if i == 0 || i == PLACES - 1 {
+                (mid(i), mid(i))
+            } else {
+                wide[i]
+            }
+        };
         for w in stops.windows(2) {
             let (a, b) = (ends(w[0]), ends(w[1]));
             for i in w[0]..w[1] {
                 let s = (i - w[0]) as f32 / (w[1] - w[0]) as f32;
-                sum += (a.0 + (b.0 - a.0) * s - wide[i].0).abs() + (a.1 + (b.1 - a.1) * s - wide[i].1).abs();
+                sum += (a.0 + (b.0 - a.0) * s - wide[i].0).abs()
+                    + (a.1 + (b.1 - a.1) * s - wide[i].1).abs();
             }
         }
         sum
@@ -157,7 +189,9 @@ pub(crate) fn outlines(piece: &Proto, axes: &[V3; 3]) -> Vec<Proto> {
             if c < best.0 {
                 best = (c, stops.clone());
             }
-            let Some(k) = (1..=n).rev().find(|&k| stops[k] < PLACES - 1 - (n + 1 - k)) else { break };
+            let Some(k) = (1..=n).rev().find(|&k| stops[k] < PLACES - 1 - (n + 1 - k)) else {
+                break;
+            };
             stops[k] += 1;
             for j in k + 1..=n {
                 stops[j] = stops[j - 1] + 1;
@@ -167,8 +201,14 @@ pub(crate) fn outlines(piece: &Proto, axes: &[V3; 3]) -> Vec<Proto> {
         let mut put = |i: usize, y: f32| {
             let (x, z) = (place(i), high[i].0 / high[i].1);
             let p: V3 = std::array::from_fn(|k| along[k] * x + across[k] * y + through[k] * z);
-            let near = piece.verts.iter().min_by(|a, b| dist(a.p, p).total_cmp(&dist(b.p, p)));
-            proto.verts.push(Vertex { p, ..near.copied().unwrap_or_default() });
+            let near = piece
+                .verts
+                .iter()
+                .min_by(|a, b| dist(a.p, p).total_cmp(&dist(b.p, p)));
+            proto.verts.push(Vertex {
+                p,
+                ..near.copied().unwrap_or_default()
+            });
         };
         let stops = best.1;
         put(0, mid(0));
@@ -181,18 +221,28 @@ pub(crate) fn outlines(piece: &Proto, axes: &[V3; 3]) -> Vec<Proto> {
         proto.tris.push([0, 1, 2]);
         for k in 0..n as u32 - 1 {
             let a = 1 + 2 * k;
-            proto.tris.extend([[a, a + 2, a + 1], [a + 1, a + 2, a + 3]]);
+            proto
+                .tris
+                .extend([[a, a + 2, a + 1], [a + 1, a + 2, a + 3]]);
         }
         proto.tris.push([last - 2, last, last - 1]);
         // Seen from the side the piece's own triangles are.
-        let facing: f32 = piece.tris.iter().map(|t| { let [a, b, c] = t.map(|i| piece.verts[i as usize].p); dot(cross(sub(b, a), sub(c, a)), through) }).sum();
+        let facing: f32 = piece
+            .tris
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| piece.verts[i as usize].p);
+                dot(cross(sub(b, a), sub(c, a)), through)
+            })
+            .sum();
         let [a, b, c] = proto.tris[0].map(|i| proto.verts[i as usize].p);
         if dot(cross(sub(b, a), sub(c, a)), through) * facing < 0.0 {
             for t in &mut proto.tris {
                 t.swap(1, 2);
             }
         }
-        proto.tri_material = vec![piece.tri_material.first().copied().unwrap_or(0); proto.tris.len()];
+        proto.tri_material =
+            vec![piece.tri_material.first().copied().unwrap_or(0); proto.tris.len()];
         out.push(proto);
     }
     out
@@ -207,21 +257,39 @@ pub fn levels(piece: &Proto, sheet: bool) -> Vec<Level> {
         .into_iter()
         .enumerate()
         .map(|(i, l)| {
-            let whole = Proto { verts: piece.verts.clone(), tris: l.tris, tri_material: l.tri_material };
+            let whole = Proto {
+                verts: piece.verts.clone(),
+                tris: l.tris,
+                tri_material: l.tri_material,
+            };
             let proto = sub_proto(&whole, &(0..whole.tris.len()).collect::<Vec<_>>());
             let error = match &axes {
                 _ if i == 0 => 0.0,
                 Some(axes) => off(piece, &proto, area, axes),
                 None => l.error,
             };
-            Level { area: area_and_middle(&proto).0, proto, error }
+            Level {
+                area: area_and_middle(&proto).0,
+                proto,
+                error,
+            }
         })
         .collect();
     if let Some(axes) = axes.filter(|_| sheet) {
-        all.extend(outlines(piece, &axes).into_iter().map(|proto| Level { area: area_and_middle(&proto).0, error: off(piece, &proto, area, &axes), proto }));
+        all.extend(outlines(piece, &axes).into_iter().map(|proto| Level {
+            area: area_and_middle(&proto).0,
+            error: off(piece, &proto, area, &axes),
+            proto,
+        }));
     }
     all.retain(|l| l.area > 1e-3 * area && l.error.is_finite());
-    all.sort_by(|a, b| a.proto.tris.len().cmp(&b.proto.tris.len()).then(a.error.total_cmp(&b.error)));
+    all.sort_by(|a, b| {
+        a.proto
+            .tris
+            .len()
+            .cmp(&b.proto.tris.len())
+            .then(a.error.total_cmp(&b.error))
+    });
     // From the coarsest: a level of more triangles is worth its place only when it is less off.
     let mut out: Vec<Level> = Vec::new();
     for l in all {
@@ -244,7 +312,11 @@ mod tests {
         for i in 0..=n {
             let t = i as f32 / n as f32;
             for s in [-1.0f32, 0.0, 1.0] {
-                p.verts.push(Vertex { p: [t, s * half * (std::f32::consts::PI * t).sin(), curl * t * t], n: [0.0, 0.0, 1.0], uv: [t, s] });
+                p.verts.push(Vertex {
+                    p: [t, s * half * (std::f32::consts::PI * t).sin(), curl * t * t],
+                    n: [0.0, 0.0, 1.0],
+                    uv: [t, s],
+                });
             }
         }
         for i in 0..n {
@@ -275,7 +347,10 @@ mod tests {
                 for (t, &m) in k.proto.tris.iter().zip(&k.proto.tri_material) {
                     let [a, b, c] = t.map(|i| k.proto.verts[i as usize].p);
                     let up = cross(sub(b, a), sub(c, a))[2];
-                    let was = cross(sub(p.verts[3].p, p.verts[0].p), sub(p.verts[4].p, p.verts[0].p))[2];
+                    let was = cross(
+                        sub(p.verts[3].p, p.verts[0].p),
+                        sub(p.verts[4].p, p.verts[0].p),
+                    )[2];
                     assert!(m == 1 && (up * was >= 0.0 || up.abs() < 1e-7), "{up} {was}");
                 }
             }
@@ -289,8 +364,17 @@ mod tests {
         let sheet = p.clone();
         for (k, z) in [0.1f32, -0.1].into_iter().enumerate() {
             let base = p.verts.len() as u32;
-            p.verts.extend(sheet.verts.iter().map(|v| Vertex { p: [v.p[0], v.p[1], z], ..*v }));
-            p.tris.extend(sheet.tris.iter().map(|t| if k == 0 { t.map(|i| i + base) } else { [t[0] + base, t[2] + base, t[1] + base] }));
+            p.verts.extend(sheet.verts.iter().map(|v| Vertex {
+                p: [v.p[0], v.p[1], z],
+                ..*v
+            }));
+            p.tris.extend(sheet.tris.iter().map(|t| {
+                if k == 0 {
+                    t.map(|i| i + base)
+                } else {
+                    [t[0] + base, t[2] + base, t[1] + base]
+                }
+            }));
         }
         p.tri_material = vec![1; p.tris.len()];
         assert!(outlines(&p, &axes(&p).unwrap()).is_empty());

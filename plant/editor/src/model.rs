@@ -4,12 +4,12 @@
 
 use std::path::PathBuf;
 
-use helio_clade_build::cook::{largest_scale, Rep, DEFAULT_PIXEL_ERROR};
+use helio_clade_build::cook::{DEFAULT_PIXEL_ERROR, Rep, largest_scale};
 use helio_clade_build::fidelity::{Material, Plant};
 use helio_clade_build::raster::{self, Look};
 
 use crate::composed::{self, Cut};
-use crate::document::{group, Document, Freshness};
+use crate::document::{Document, Freshness, group};
 use crate::drawn::{self, Drawn};
 use crate::original;
 
@@ -157,30 +157,67 @@ pub fn build(doc: &Document) -> Option<Model> {
             *sum += scale * scales[p];
         }
     }
-    let boxes: Vec<f32> = (0..uses.len()).map(|m| drawn.piece(m as u32, 0).map_or(0.0, |piece| longest_side(&piece))).collect();
+    let boxes: Vec<f32> = (0..uses.len())
+        .map(|m| {
+            drawn
+                .piece(m as u32, 0)
+                .map_or(0.0, |piece| longest_side(&piece))
+        })
+        .collect();
 
     let at = DISTANCES.map(|d| at_distance(&drawn, blocks_of.len(), d));
     let mut blocks: Vec<Block> = (0..blocks_of.len())
         .filter(|&p| placed[p] > 0 && !blocks_of[p].is_empty())
         .map(|p| {
             let count = drawn.block_levels(p as u32);
-            let own = || (0..count)
-                .map(|n| Level {
-                    triangles: blocks_of[p].iter().map(|pl| at_level(drawn.levels(pl.proto as usize), n).map_or(0, |l| l.proto.tris.len() as u64)).sum(),
-                    used_from: blocks_of[p].iter().map(|pl| used_from(at_level(drawn.levels(pl.proto as usize), n), n, largest_scale(&pl.m) * drawn.placed_scale[p])).fold(0.0, f32::max),
-                })
-                .collect();
+            let own = || {
+                (0..count)
+                    .map(|n| Level {
+                        triangles: blocks_of[p]
+                            .iter()
+                            .map(|pl| {
+                                at_level(drawn.levels(pl.proto as usize), n)
+                                    .map_or(0, |l| l.proto.tris.len() as u64)
+                            })
+                            .sum(),
+                        used_from: blocks_of[p]
+                            .iter()
+                            .map(|pl| {
+                                used_from(
+                                    at_level(drawn.levels(pl.proto as usize), n),
+                                    n,
+                                    largest_scale(&pl.m) * drawn.placed_scale[p],
+                                )
+                            })
+                            .fold(0.0, f32::max),
+                    })
+                    .collect()
+            };
             let levels = match drawn.merged_levels(p as u32) {
-                Some(levels) => levels.into_iter().map(|(triangles, error)| Level { triangles, used_from: composed::used_from(error, drawn.placed_scale[p], drawn::px_per_metre_at_one()) }).collect(),
+                Some(levels) => levels
+                    .into_iter()
+                    .map(|(triangles, error)| Level {
+                        triangles,
+                        used_from: composed::used_from(
+                            error,
+                            drawn.placed_scale[p],
+                            drawn::px_per_metre_at_one(),
+                        ),
+                    })
+                    .collect(),
                 None => own(),
             };
             Block {
                 prototype: p as u32,
                 name: String::new(),
                 copies: placed[p],
-                size: drawn.block(p as u32, 0).map_or(0.0, |b| longest_side(&b)) * scales[p] / placed[p] as f32,
+                size: drawn.block(p as u32, 0).map_or(0.0, |b| longest_side(&b)) * scales[p]
+                    / placed[p] as f32,
                 placed: blocks_of[p].len() as u32,
-                leaves: blocks_of[p].iter().filter(|pl| drawn.is_leaf(pl.proto as usize)).count() as u32,
+                leaves: blocks_of[p]
+                    .iter()
+                    .filter(|pl| drawn.is_leaf(pl.proto as usize))
+                    .count() as u32,
                 pieces: Vec::new(),
                 levels,
             }
@@ -193,11 +230,22 @@ pub fn build(doc: &Document) -> Option<Model> {
     let mut piece_of: Vec<Option<usize>> = vec![None; uses.len()];
     let (mut leaves, mut twigs) = (0, 0);
     for b in 0..blocks.len() {
-        let mut meshes: Vec<u32> = blocks_of[blocks[b].prototype as usize].iter().map(|pl| pl.proto).collect();
+        let mut meshes: Vec<u32> = blocks_of[blocks[b].prototype as usize]
+            .iter()
+            .map(|pl| pl.proto)
+            .collect();
         meshes.sort_unstable();
         meshes.dedup();
-        let size = |m: u32| boxes[m as usize] * uses[m as usize].map_or(1.0, |(copies, _, sum)| sum / copies.max(1) as f32);
-        meshes.sort_by(|&x, &y| drawn.is_leaf(y as usize).cmp(&drawn.is_leaf(x as usize)).then(size(y).total_cmp(&size(x))));
+        let size = |m: u32| {
+            boxes[m as usize]
+                * uses[m as usize].map_or(1.0, |(copies, _, sum)| sum / copies.max(1) as f32)
+        };
+        meshes.sort_by(|&x, &y| {
+            drawn
+                .is_leaf(y as usize)
+                .cmp(&drawn.is_leaf(x as usize))
+                .then(size(y).total_cmp(&size(x)))
+        });
         for mesh in meshes {
             let index = *piece_of[mesh as usize].get_or_insert_with(|| {
                 let leaf = drawn.is_leaf(mesh as usize);
@@ -209,10 +257,21 @@ pub fn build(doc: &Document) -> Option<Model> {
                     mesh,
                     block: b,
                     leaf,
-                    name: if leaf { rust_i18n::t!("Clade.Name.Leaf", number = number).to_string() } else { rust_i18n::t!("Clade.Name.Twig", number = number).to_string() },
+                    name: if leaf {
+                        rust_i18n::t!("Clade.Name.Leaf", number = number).to_string()
+                    } else {
+                        rust_i18n::t!("Clade.Name.Twig", number = number).to_string()
+                    },
                     copies,
                     size: size(mesh),
-                    levels: chain.iter().enumerate().map(|(n, l)| Level { triangles: l.proto.tris.len() as u64, used_from: used_from(Some(l), n, scale) }).collect(),
+                    levels: chain
+                        .iter()
+                        .enumerate()
+                        .map(|(n, l)| Level {
+                            triangles: l.proto.tris.len() as u64,
+                            used_from: used_from(Some(l), n, scale),
+                        })
+                        .collect(),
                 });
                 pieces.len() - 1
             });
@@ -221,10 +280,27 @@ pub fn build(doc: &Document) -> Option<Model> {
     }
     let at = at.map(|by_prototype| {
         let of = |v: &[u64]| blocks.iter().map(|b| v[b.prototype as usize]).collect();
-        AtDistance { triangles: of(&by_prototype.triangles), leaves_drawn: of(&by_prototype.leaves_drawn), leaves: of(&by_prototype.leaves), level: blocks.iter().map(|b| by_prototype.level[b.prototype as usize]).collect(), merged: blocks.iter().map(|b| by_prototype.merged[b.prototype as usize]).collect(), whole: by_prototype.whole }
+        AtDistance {
+            triangles: of(&by_prototype.triangles),
+            leaves_drawn: of(&by_prototype.leaves_drawn),
+            leaves: of(&by_prototype.leaves),
+            level: blocks
+                .iter()
+                .map(|b| by_prototype.level[b.prototype as usize])
+                .collect(),
+            merged: blocks
+                .iter()
+                .map(|b| by_prototype.merged[b.prototype as usize])
+                .collect(),
+            whole: by_prototype.whole,
+        }
     });
     let mut model = Model {
-        name: doc.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        name: doc
+            .path
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
         blocks,
         pieces,
         at,
@@ -243,7 +319,13 @@ fn at_level(chain: &[Rep], n: usize) -> Option<&Rep> {
 
 /// The distance from which level `n`, its error over a piece enlarged `scale` times, is small enough to be drawn.
 fn used_from(level: Option<&Rep>, n: usize, scale: f32) -> f32 {
-    if n == 0 { 0.0 } else { level.map_or(0.0, |l| l.error * scale * drawn::px_per_metre_at_one() / DEFAULT_PIXEL_ERROR) }
+    if n == 0 {
+        0.0
+    } else {
+        level.map_or(0.0, |l| {
+            l.error * scale * drawn::px_per_metre_at_one() / DEFAULT_PIXEL_ERROR
+        })
+    }
 }
 
 /// The longest side of the box around a part, metres.
@@ -252,9 +334,15 @@ fn longest_side(part: &Plant) -> f32 {
     for pl in &part.placements {
         // The corners in use: the levels of a piece share their vertices.
         let proto = &part.protos[pl.proto as usize];
-        for v in proto.tris.iter().flatten().map(|&i| &proto.verts[i as usize]) {
+        for v in proto
+            .tris
+            .iter()
+            .flatten()
+            .map(|&i| &proto.verts[i as usize])
+        {
             for r in 0..3 {
-                let x = pl.m[r][0] * v.p[0] + pl.m[r][1] * v.p[1] + pl.m[r][2] * v.p[2] + pl.m[r][3];
+                let x =
+                    pl.m[r][0] * v.p[0] + pl.m[r][1] * v.p[1] + pl.m[r][2] * v.p[2] + pl.m[r][3];
                 lo[r] = lo[r].min(x);
                 hi[r] = hi[r].max(x);
             }
@@ -265,7 +353,14 @@ fn longest_side(part: &Plant) -> f32 {
 
 /// What each prototype draws at `distance`, by prototype.
 fn at_distance(drawn: &Drawn, prototypes: usize, distance: f32) -> AtDistance {
-    let mut out = AtDistance { triangles: vec![0; prototypes], leaves_drawn: vec![0; prototypes], leaves: vec![0; prototypes], level: vec![0; prototypes], merged: vec![0; prototypes], whole: None };
+    let mut out = AtDistance {
+        triangles: vec![0; prototypes],
+        leaves_drawn: vec![0; prototypes],
+        leaves: vec![0; prototypes],
+        level: vec![0; prototypes],
+        merged: vec![0; prototypes],
+        whole: None,
+    };
     let chosen = drawn.at(distance);
     for &(prototype, mesh, _) in &chosen {
         out.leaves[prototype as usize] += u64::from(drawn.is_leaf(mesh as usize));
@@ -289,13 +384,17 @@ fn at_distance(drawn: &Drawn, prototypes: usize, distance: f32) -> AtDistance {
                 let each = (out.triangles[p] / count[p].max(1)).max(1) as f32;
                 let levels = drawn.merged_levels(p as u32).unwrap_or_default();
                 let off = |n: usize| (levels[n].0.max(1) as f32 / each).ln().abs();
-                out.level[p] = (0..levels.len()).min_by(|&a, &b| off(a).total_cmp(&off(b))).unwrap_or(0);
+                out.level[p] = (0..levels.len())
+                    .min_by(|&a, &b| off(a).total_cmp(&off(b)))
+                    .unwrap_or(0);
             }
             return out;
         }
         None => {}
     }
-    let mut by_level: Vec<Vec<u64>> = (0..prototypes).map(|p| vec![0; drawn.block_levels(p as u32)]).collect();
+    let mut by_level: Vec<Vec<u64>> = (0..prototypes)
+        .map(|p| vec![0; drawn.block_levels(p as u32)])
+        .collect();
     for (prototype, mesh, choice) in chosen {
         let (p, leaf) = (prototype as usize, drawn.is_leaf(mesh as usize));
         if choice.scale > 0.0 {
@@ -327,10 +426,25 @@ fn letter(mut n: usize) -> String {
 /// Orders and names the blocks: branches with leaves by triangles, then bare ones, then the trunk: the block placed
 /// once that spans the plant (at least half its height).
 fn name_blocks(blocks: &mut [Block], height: f32) {
-    let trunk = blocks.iter().filter(|b| b.copies == 1 && b.size >= 0.5 * height).max_by(|a, b| a.size.total_cmp(&b.size)).map(|b| b.prototype);
-    let kind = |b: &Block| if Some(b.prototype) == trunk { 2 } else { u32::from(b.leaves == 0) };
+    let trunk = blocks
+        .iter()
+        .filter(|b| b.copies == 1 && b.size >= 0.5 * height)
+        .max_by(|a, b| a.size.total_cmp(&b.size))
+        .map(|b| b.prototype);
+    let kind = |b: &Block| {
+        if Some(b.prototype) == trunk {
+            2
+        } else {
+            u32::from(b.leaves == 0)
+        }
+    };
     let triangles = |b: &Block| b.levels.first().map_or(0, |l| l.triangles);
-    blocks.sort_by(|a, b| kind(a).cmp(&kind(b)).then(triangles(b).cmp(&triangles(a))).then(a.prototype.cmp(&b.prototype)));
+    blocks.sort_by(|a, b| {
+        kind(a)
+            .cmp(&kind(b))
+            .then(triangles(b).cmp(&triangles(a)))
+            .then(a.prototype.cmp(&b.prototype))
+    });
     let mut seen = [0; 2];
     for b in blocks {
         b.name = match kind(b) {
@@ -338,7 +452,11 @@ fn name_blocks(blocks: &mut [Block], height: f32) {
             k => {
                 seen[k as usize] += 1;
                 let letter = letter(seen[k as usize] - 1);
-                if k == 0 { rust_i18n::t!("Clade.Name.LeafyBranch", letter = letter).to_string() } else { rust_i18n::t!("Clade.Name.BareBranch", letter = letter).to_string() }
+                if k == 0 {
+                    rust_i18n::t!("Clade.Name.LeafyBranch", letter = letter).to_string()
+                } else {
+                    rust_i18n::t!("Clade.Name.BareBranch", letter = letter).to_string()
+                }
             }
         };
     }
@@ -351,22 +469,43 @@ const MEASURED_PX: u32 = 760;
 /// Measures [`Model::matches`] and the concerns that follow from them. Slow (seconds): in an editor task.
 pub fn measure(model: &Model, doc: &Document) -> Model {
     let mut out = model.clone();
-    let Some(drawn) = Drawn::of(doc) else { return out };
+    let Some(drawn) = Drawn::of(doc) else {
+        return out;
+    };
     let paint = drawn::materials(doc);
     if let Some(original) = original::load(doc) {
         let plain = original.materials(doc, &paint);
         let (view, w, h) = drawn.frame(0, MEASURED_PX);
-        let from = |plant: &Plant, materials: &[&Material], side: u32| raster::draw(plant, materials, &drawn.frame(side, MEASURED_PX).0, w, h, 2, &Look::default());
-        let sides: Vec<_> = (0..SIDES).map(|side| from(&original.plant, &plain, side)).collect();
+        let from = |plant: &Plant, materials: &[&Material], side: u32| {
+            raster::draw(
+                plant,
+                materials,
+                &drawn.frame(side, MEASURED_PX).0,
+                w,
+                h,
+                2,
+                &Look::default(),
+            )
+        };
+        let sides: Vec<_> = (0..SIDES)
+            .map(|side| from(&original.plant, &plain, side))
+            .collect();
         let materials: Vec<&Material> = paint.iter().collect();
         out.matches = DISTANCES.map(|d| {
             let plant = drawn.plant(d);
             let smaller = (view.scale * d / drawn::px_per_metre_at_one()) as u32;
-            let sum = (0..SIDES).zip(&sides).fold((0.0, 0.0), |sum, (side, original)| {
-                let o = from(&plant, &materials, side).smaller(smaller).outline(&original.smaller(smaller));
-                (sum.0 + o.same, sum.1 + o.area)
-            });
-            Some(Match { outline: sum.0 / SIDES as f32, area: sum.1 / SIDES as f32 })
+            let sum = (0..SIDES)
+                .zip(&sides)
+                .fold((0.0, 0.0), |sum, (side, original)| {
+                    let o = from(&plant, &materials, side)
+                        .smaller(smaller)
+                        .outline(&original.smaller(smaller));
+                    (sum.0 + o.same, sum.1 + o.area)
+                });
+            Some(Match {
+                outline: sum.0 / SIDES as f32,
+                area: sum.1 / SIDES as f32,
+            })
         });
     }
     // The area each block's simplest form covers, in pixels of the farthest distance.
@@ -379,7 +518,9 @@ pub fn measure(model: &Model, doc: &Document) -> Model {
             drawn
                 .block(b.prototype, b.levels.len().saturating_sub(1) as u32)
                 .and_then(|part| drawn::covered_area(&part, &materials))
-                .map_or(0.0, |area| area * (drawn.placed_scale[b.prototype as usize] * far).powi(2))
+                .map_or(0.0, |area| {
+                    area * (drawn.placed_scale[b.prototype as usize] * far).powi(2)
+                })
         })
         .collect();
     out.concerns = concerns(&out, doc, &covered);
@@ -391,19 +532,47 @@ pub fn measure(model: &Model, doc: &Document) -> Model {
 fn concerns(model: &Model, doc: &Document, covered: &[f32]) -> Vec<Concern> {
     let last = DISTANCES.len() - 1;
     let mut out: Vec<(f32, Concern)> = Vec::new();
-    let mut add = |weight: f32, serious: bool, title: String, detail: String, show: Show| out.push((weight, Concern { serious, title, detail, show }));
+    let mut add = |weight: f32, serious: bool, title: String, detail: String, show: Show| {
+        out.push((
+            weight,
+            Concern {
+                serious,
+                title,
+                detail,
+                show,
+            },
+        ))
+    };
 
     let Some(cooked) = &doc.cooked else {
-        add(1.0, true, rust_i18n::t!("Clade.Build.Missing").to_string(), rust_i18n::t!("Clade.Concern.NotBuilt").to_string(), Show::Distance(0));
+        add(
+            1.0,
+            true,
+            rust_i18n::t!("Clade.Build.Missing").to_string(),
+            rust_i18n::t!("Clade.Concern.NotBuilt").to_string(),
+            Show::Distance(0),
+        );
         return out.into_iter().map(|(_, c)| c).collect();
     };
-    let stale = cooked.freshness == Freshness::Stale || doc.composed.as_ref().is_some_and(|c| c.freshness == Freshness::Stale);
+    let stale = cooked.freshness == Freshness::Stale
+        || doc
+            .composed
+            .as_ref()
+            .is_some_and(|c| c.freshness == Freshness::Stale);
     if stale {
-        add(f32::MAX, true, rust_i18n::t!("Clade.Build.OutOfDate").to_string(), rust_i18n::t!("Clade.Concern.Changed").to_string(), Show::Distance(0));
+        add(
+            f32::MAX,
+            true,
+            rust_i18n::t!("Clade.Build.OutOfDate").to_string(),
+            rust_i18n::t!("Clade.Concern.Changed").to_string(),
+            Show::Distance(0),
+        );
     }
     if let Some(original) = &model.original {
         let times = |d: usize| model.at[d].total() as f32 / original.triangles.max(1) as f32;
-        let worst = (0..=last).max_by(|&a, &b| times(a).total_cmp(&times(b))).unwrap_or(0);
+        let worst = (0..=last)
+            .max_by(|&a, &b| times(a).total_cmp(&times(b)))
+            .unwrap_or(0);
         if times(worst) > 1.05 {
             let far = times(last);
             let up_to = format!("{:.1}", times(worst));
@@ -411,51 +580,130 @@ fn concerns(model: &Model, doc: &Document, covered: &[f32]) -> Vec<Concern> {
             let detail = if far > 0.95 {
                 rust_i18n::t!("Clade.Concern.HeavierNoLighter", times = up_to, at = at).to_string()
             } else {
-                rust_i18n::t!("Clade.Concern.HeavierFar", times = up_to, far = format!("{far:.1}"), at = at).to_string()
+                rust_i18n::t!(
+                    "Clade.Concern.HeavierFar",
+                    times = up_to,
+                    far = format!("{far:.1}"),
+                    at = at
+                )
+                .to_string()
             };
-            add(times(worst), times(worst) >= 1.5 || far > 0.95, rust_i18n::t!("Clade.Concern.Heavier").to_string(), detail, Show::Distance(worst));
+            add(
+                times(worst),
+                times(worst) >= 1.5 || far > 0.95,
+                rust_i18n::t!("Clade.Concern.Heavier").to_string(),
+                detail,
+                Show::Distance(worst),
+            );
         }
-        if let Some((d, m)) = model.matches.iter().enumerate().filter_map(|(d, m)| Some((d, (*m)?))).min_by(|a, b| a.1.outline.total_cmp(&b.1.outline))
+        if let Some((d, m)) = model
+            .matches
+            .iter()
+            .enumerate()
+            .filter_map(|(d, m)| Some((d, (*m)?)))
+            .min_by(|a, b| a.1.outline.total_cmp(&b.1.outline))
             && m.outline < LOW_OUTLINE
         {
-            add(1.0 - m.outline, m.outline < 0.65, rust_i18n::t!("Clade.Concern.Shape").to_string(), rust_i18n::t!("Clade.Concern.ShapeDetail", share = format!("{:.0}", m.outline * 100.0), at = format!("{:.0}", DISTANCES[d])).to_string(), Show::Distance(d));
+            add(
+                1.0 - m.outline,
+                m.outline < 0.65,
+                rust_i18n::t!("Clade.Concern.Shape").to_string(),
+                rust_i18n::t!(
+                    "Clade.Concern.ShapeDetail",
+                    share = format!("{:.0}", m.outline * 100.0),
+                    at = format!("{:.0}", DISTANCES[d])
+                )
+                .to_string(),
+                Show::Distance(d),
+            );
         }
-        if let Some((d, m)) = model.matches.iter().enumerate().filter_map(|(d, m)| Some((d, (*m)?))).max_by(|a, b| (a.1.area - 1.0).abs().total_cmp(&(b.1.area - 1.0).abs()))
+        if let Some((d, m)) = model
+            .matches
+            .iter()
+            .enumerate()
+            .filter_map(|(d, m)| Some((d, (*m)?)))
+            .max_by(|a, b| (a.1.area - 1.0).abs().total_cmp(&(b.1.area - 1.0).abs()))
             && (m.area - 1.0).abs() > 0.1
         {
             let share = format!("{:.0}", (m.area - 1.0).abs() * 100.0);
             let at = format!("{:.0}", DISTANCES[d]);
             let (title, detail) = if m.area > 1.0 {
-                (rust_i18n::t!("Clade.Concern.Fuller").to_string(), rust_i18n::t!("Clade.Concern.MoreArea", share = share, at = at).to_string())
+                (
+                    rust_i18n::t!("Clade.Concern.Fuller").to_string(),
+                    rust_i18n::t!("Clade.Concern.MoreArea", share = share, at = at).to_string(),
+                )
             } else {
-                (rust_i18n::t!("Clade.Concern.Thinner").to_string(), rust_i18n::t!("Clade.Concern.LessArea", share = share, at = at).to_string())
+                (
+                    rust_i18n::t!("Clade.Concern.Thinner").to_string(),
+                    rust_i18n::t!("Clade.Concern.LessArea", share = share, at = at).to_string(),
+                )
             };
-            add((m.area - 1.0).abs(), (m.area - 1.0).abs() > 0.25, title, detail, Show::Distance(d));
+            add(
+                (m.area - 1.0).abs(),
+                (m.area - 1.0).abs() > 0.25,
+                title,
+                detail,
+                Show::Distance(d),
+            );
         }
     }
     if let Some(composed) = &doc.composed
         && composed.plant.proxy.is_none()
     {
-        add(0.5, false, rust_i18n::t!("Clade.Concern.NoFar").to_string(), rust_i18n::t!("Clade.Concern.NoFarDetail").to_string(), Show::Distance(last));
+        add(
+            0.5,
+            false,
+            rust_i18n::t!("Clade.Concern.NoFar").to_string(),
+            rust_i18n::t!("Clade.Concern.NoFarDetail").to_string(),
+            Show::Distance(last),
+        );
     }
     let far = model.at[last].total().max(1) as f32;
     for (b, (block, &pixels)) in model.blocks.iter().zip(covered).enumerate() {
-        let Some(simplest) = block.levels.last() else { continue };
+        let Some(simplest) = block.levels.last() else {
+            continue;
+        };
         // More than two triangles for each pixel a copy covers from the farthest distance (nothing they draw can be
         // seen), in a block that is much of what the plant draws there.
         let share = model.at[last].triangles[b] as f32 / far;
         if simplest.triangles as f32 > 2.0 * pixels.max(1.0) && share >= HEAVY_SHARE {
-            let detail = rust_i18n::t!("Clade.Concern.SimplestDetail", triangles = group(simplest.triangles), share = format!("{:.0}", share * 100.0), at = format!("{:.0}", DISTANCES[last])).to_string();
-            add(0.4 * share, false, rust_i18n::t!("Clade.Concern.StopsEarly", name = block.name).to_string(), detail, Show::Block(b));
+            let detail = rust_i18n::t!(
+                "Clade.Concern.SimplestDetail",
+                triangles = group(simplest.triangles),
+                share = format!("{:.0}", share * 100.0),
+                at = format!("{:.0}", DISTANCES[last])
+            )
+            .to_string();
+            add(
+                0.4 * share,
+                false,
+                rust_i18n::t!("Clade.Concern.StopsEarly", name = block.name).to_string(),
+                detail,
+                Show::Block(b),
+            );
         }
     }
     for problem in &doc.problems {
         // "file: reason". Whatever is built from the source is written again by a rebuild, which "Out of date" asks for.
-        let file = problem.split_once(": ").map_or(problem.as_str(), |(file, _)| file);
+        let file = problem
+            .split_once(": ")
+            .map_or(problem.as_str(), |(file, _)| file);
         if file.ends_with(helio_clade_format::source::EXTENSION) {
-            add(3.0, true, rust_i18n::t!("Clade.Concern.SourceUnread").to_string(), problem.clone(), Show::Distance(0));
+            add(
+                3.0,
+                true,
+                rust_i18n::t!("Clade.Concern.SourceUnread").to_string(),
+                problem.clone(),
+                Show::Distance(0),
+            );
         } else if !stale {
-            add(1.9, true, rust_i18n::t!("Clade.Concern.BuiltUnread").to_string(), rust_i18n::t!("Clade.Concern.BuiltUnreadDetail", file = file).to_string(), Show::Distance(0));
+            add(
+                1.9,
+                true,
+                rust_i18n::t!("Clade.Concern.BuiltUnread").to_string(),
+                rust_i18n::t!("Clade.Concern.BuiltUnreadDetail", file = file).to_string(),
+                Show::Distance(0),
+            );
         }
     }
     out.sort_by(|a, b| b.1.serious.cmp(&a.1.serious).then(b.0.total_cmp(&a.0)));

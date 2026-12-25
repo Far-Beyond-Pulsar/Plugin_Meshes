@@ -583,8 +583,12 @@ fn stored_error_bounds_dense_deviation_on_spikes_and_noise() {
     let attrs = pos_attrs(&p);
     let dag = build_dag(&input(&p, &attrs, &idx)).unwrap();
     let tri = |t: &[u32; 3]| [0, 1, 2].map(|k| dag.vs.pos[t[k] as usize]);
-    let source: Vec<(&ClusterNode, [V3; 3])> =
-        dag.clusters.iter().filter(|c| c.level == 0).flat_map(|c| c.tris.iter().map(move |t| (c, tri(t)))).collect();
+    let source: Vec<(&ClusterNode, [V3; 3])> = dag
+        .clusters
+        .iter()
+        .filter(|c| c.level == 0)
+        .flat_map(|c| c.tris.iter().map(move |t| (c, tri(t))))
+        .collect();
     let original = Soup::new(source.iter().map(|&(_, t)| t).collect());
     // How far `q`, on `of`'s part of the source, is from what stands for that part in the cut
     // after `level` rounds, against the error stored there.

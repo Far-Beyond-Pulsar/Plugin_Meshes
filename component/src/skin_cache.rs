@@ -689,7 +689,10 @@ impl SkinCache {
             out_of_view += u32::from(!seen && !known.idle);
             if seen && look.clusters && self.clusters {
                 let shared = look.shown;
-                clustered.push(Wanted { entity: *entity, shared });
+                clustered.push(Wanted {
+                    entity: *entity,
+                    shared,
+                });
             }
             if let Some(shown) = look.shown {
                 if seen || casts {
@@ -797,7 +800,11 @@ impl SkinCache {
             }
         }
         if self.clusters {
-            let changed = if clustered.is_empty() { &[] } else { &dirty[..] };
+            let changed = if clustered.is_empty() {
+                &[]
+            } else {
+                &dirty[..]
+            };
             let changed: HashSet<Entity> = changed.iter().copied().collect();
             self.poses.show(world, &clustered, &changed);
             self.poses.upload(&self.device, queue);
@@ -1455,7 +1462,9 @@ impl SkinCache {
             row_bytes,
             content_generation: self.generation,
         };
-        let poses = self.poses().map(|handle| (helio_mesh_api::SKIN_POSES.key(), handle));
+        let poses = self
+            .poses()
+            .map(|handle| (helio_mesh_api::SKIN_POSES.key(), handle));
         let mut published = self.published.lock().expect("skin cache buffers");
         *published = vec![
             (
@@ -1484,7 +1493,13 @@ impl SkinCache {
         let joints = self.pass.joints.size();
         let numbers = self.pool_vertices.size();
         let poses = self.poses.bytes();
-        self.cache.size() + self.rows.size() + self.reach.size() + staging + joints + numbers + poses
+        self.cache.size()
+            + self.rows.size()
+            + self.reach.size()
+            + staging
+            + joints
+            + numbers
+            + poses
     }
 
     /// Add this frame's cache stats (`helio_mesh_api::stats`) to `stats`.

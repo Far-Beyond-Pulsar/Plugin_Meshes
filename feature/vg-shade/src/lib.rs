@@ -241,7 +241,9 @@ pub mod shader_source {
         );
         let velocity = between(&gbuffer, "fn compute_velocity", "@fragment");
         // The last of the file.
-        let tint = &gbuffer[gbuffer.find("fn mesh_tinted").expect("gbuffer.wgsl has `mesh_tinted`")..];
+        let tint = &gbuffer[gbuffer
+            .find("fn mesh_tinted")
+            .expect("gbuffer.wgsl has `mesh_tinted`")..];
         format!(
             "enable wgpu_binding_array;
 //!use helio_prelude

@@ -573,7 +573,10 @@ impl SceneDbRayTracing {
             );
             renderer.set_scene_payload(&helio_mesh_api::RAY_PROGRAMS, self.programs());
             if let Some(vg) = &self.vg {
-                renderer.set_scene_payload(&helio_mesh_api::RAY_DRAWN_ERROR, std::sync::Arc::new(vg.drawn_error()));
+                renderer.set_scene_payload(
+                    &helio_mesh_api::RAY_DRAWN_ERROR,
+                    std::sync::Arc::new(vg.drawn_error()),
+                );
             }
             match self.emitters() {
                 Some(emitters) => {
@@ -885,9 +888,10 @@ impl SceneDbRayTracing {
             };
             // How far what is traced may be off the mesh, and whether what is drawn is a cut too.
             let (copy_error, cut) = match lookup {
-                Lookup::Proxy(key, _) => {
-                    (self.vg.as_ref().map_or(0.0, |vg| vg.surface_error(key)), helio_mesh_api::RAY_INSTANCE_CUT)
-                }
+                Lookup::Proxy(key, _) => (
+                    self.vg.as_ref().map_or(0.0, |vg| vg.surface_error(key)),
+                    helio_mesh_api::RAY_INSTANCE_CUT,
+                ),
                 _ => (0.0, 0),
             };
             let (id, first_index, base_vertex, flags) = match lookup {

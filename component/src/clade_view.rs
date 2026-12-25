@@ -21,19 +21,29 @@ pub struct CladeView {
 
 impl Default for CladeView {
     fn default() -> Self {
-        Self { only: None, highlight: None, coarser: 1.0 }
+        Self {
+            only: None,
+            highlight: None,
+            coarser: 1.0,
+        }
     }
 }
 
 impl CladeView {
     /// The view `world` holds, or the default.
     pub fn of(world: &World) -> Self {
-        world.query::<&Self>().next().map_or_else(Self::default, |(_, view)| *view)
+        world
+            .query::<&Self>()
+            .next()
+            .map_or_else(Self::default, |(_, view)| *view)
     }
 
     /// Makes this the view of `world`. Writes nothing when it is already.
     pub fn show(self, world: &mut World) {
-        let held = world.query::<&Self>().next().map(|(entity, view)| (entity, *view));
+        let held = world
+            .query::<&Self>()
+            .next()
+            .map(|(entity, view)| (entity, *view));
         match held {
             Some((_, view)) if view == self => {}
             Some((entity, _)) => {
@@ -48,7 +58,11 @@ impl CladeView {
 
     /// `tuning` with its pixel sizes multiplied. The enlargement caps are ratios, so they stay.
     pub fn tuning(&self, tuning: Tuning) -> Tuning {
-        let by = if self.coarser.is_finite() { self.coarser.max(0.0) } else { 1.0 };
+        let by = if self.coarser.is_finite() {
+            self.coarser.max(0.0)
+        } else {
+            1.0
+        };
         Tuning {
             pixel_error: tuning.pixel_error * by,
             min_part_px: tuning.min_part_px * by,
@@ -62,14 +76,17 @@ impl CladeView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helio_clade_format::thinning::{decide, PieceKind, PieceLevel, PlantTuning};
+    use helio_clade_format::thinning::{PieceKind, PieceLevel, PlantTuning, decide};
 
     #[test]
     fn a_scene_holds_one_view_and_an_unchanged_one_writes_nothing() {
         // As every scene has: without a tracker the revision is always 0.
         let mut world = World::new_with_change_tracker(pulsar_scenedb::SharedChangeTracker::new());
         assert_eq!(CladeView::of(&world), CladeView::default());
-        let view = CladeView { only: Some(2), ..Default::default() };
+        let view = CladeView {
+            only: Some(2),
+            ..Default::default()
+        };
         view.show(&mut world);
         let revision = world.revision();
         assert_ne!(revision, 0, "the first view wakes the renderer");
@@ -83,10 +100,31 @@ mod tests {
     /// The one claim of `coarser`: near the camera, scaled, every decision is the far one's.
     #[test]
     fn a_near_plant_is_decided_as_it_is_from_far() {
-        let levels = [(9000, 0.0), (2000, 0.002), (400, 0.01), (90, 0.06)].map(|(triangles, error)| PieceLevel { triangles, error, widen: 1.0 });
+        let levels =
+            [(9000, 0.0), (2000, 0.002), (400, 0.01), (90, 0.06)].map(|(triangles, error)| {
+                PieceLevel {
+                    triangles,
+                    error,
+                    widen: 1.0,
+                }
+            });
         let kinds = [
-            PieceKind { radius: 0.04, tube_radius: 0.0, foliage: true, solid: false, needle: false, plant: PlantTuning::NONE },
-            PieceKind { radius: 0.3, tube_radius: 0.004, foliage: false, solid: true, needle: false, plant: PlantTuning::NONE },
+            PieceKind {
+                radius: 0.04,
+                tube_radius: 0.0,
+                foliage: true,
+                solid: false,
+                needle: false,
+                plant: PlantTuning::NONE,
+            },
+            PieceKind {
+                radius: 0.3,
+                tube_radius: 0.004,
+                foliage: false,
+                solid: true,
+                needle: false,
+                plant: PlantTuning::NONE,
+            },
         ];
         let px_at = |metres: f32| 1200.0 / metres;
         let mut differs = false;
@@ -94,12 +132,24 @@ mod tests {
             for rank in (0..64u32).map(|i| i.wrapping_mul(0x9e37_79b9)) {
                 for far in [10.0f32, 25.0, 60.0, 150.0] {
                     let near = 16.0;
-                    let tuning = CladeView { coarser: far / near, ..Default::default() }.tuning(Tuning::DEFAULT);
+                    let tuning = CladeView {
+                        coarser: far / near,
+                        ..Default::default()
+                    }
+                    .tuning(Tuning::DEFAULT);
                     let want = decide(&levels, kind, px_at(far), rank, None, &Tuning::DEFAULT);
                     let shown = decide(&levels, kind, px_at(near), rank, None, &tuning);
-                    assert_eq!((shown.level, shown.scale > 0.0), (want.level, want.scale > 0.0), "{far} m, rank {rank}");
-                    assert!((shown.scale - want.scale).abs() < 1e-3 && (shown.widen - want.widen).abs() < 1e-3);
-                    differs |= want.level != decide(&levels, kind, px_at(near), rank, None, &Tuning::DEFAULT).level;
+                    assert_eq!(
+                        (shown.level, shown.scale > 0.0),
+                        (want.level, want.scale > 0.0),
+                        "{far} m, rank {rank}"
+                    );
+                    assert!(
+                        (shown.scale - want.scale).abs() < 1e-3
+                            && (shown.widen - want.widen).abs() < 1e-3
+                    );
+                    differs |= want.level
+                        != decide(&levels, kind, px_at(near), rank, None, &Tuning::DEFAULT).level;
                 }
             }
         }

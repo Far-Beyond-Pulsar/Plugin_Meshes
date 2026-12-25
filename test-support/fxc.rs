@@ -40,7 +40,11 @@ pub fn fxc_failures_all_stages(fxc: &std::path::Path, name: &str, src: &str) -> 
         fxc,
         name,
         src,
-        &[naga::ShaderStage::Vertex, naga::ShaderStage::Fragment, naga::ShaderStage::Compute],
+        &[
+            naga::ShaderStage::Vertex,
+            naga::ShaderStage::Fragment,
+            naga::ShaderStage::Compute,
+        ],
     )
 }
 
@@ -80,11 +84,7 @@ fn failures_for(
     let path = dir.join(format!("{name}.hlsl"));
     std::fs::write(&path, &hlsl).unwrap();
     let mut failures = Vec::new();
-    for ep in m
-        .entry_points
-        .iter()
-        .filter(|e| stages.contains(&e.stage))
-    {
+    for ep in m.entry_points.iter().filter(|e| stages.contains(&e.stage)) {
         let profile = match ep.stage {
             naga::ShaderStage::Vertex => "vs_5_1",
             naga::ShaderStage::Fragment => "ps_5_1",
@@ -108,4 +108,3 @@ fn failures_for(
     }
     failures
 }
-

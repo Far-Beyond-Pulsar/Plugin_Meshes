@@ -33,7 +33,10 @@
 //! is bounded by [`MAX_ASSET_BYTES`] (the cook refuses a larger one, and so does decoding).
 
 use crate::fnv1a64;
-use crate::source::{read_material, write_material, Affine, Piece, Placement, Prototype, Reader, SourceError, SourceMaterial, SourceVertex, Writer};
+use crate::source::{
+    read_material, write_material, Affine, Piece, Placement, Prototype, Reader, SourceError,
+    SourceMaterial, SourceVertex, Writer,
+};
 
 pub const MAGIC: [u8; 4] = *b"MPLT";
 /// 3: the header's fourth word holds what the cook chose for the plant ([`Clade::tuning`]: exponents,
@@ -91,7 +94,16 @@ pub struct Clade {
 
 impl Default for Clade {
     fn default() -> Self {
-        Self { cook_revision: 0, source_hash: 0, options_hash: 0, tuning: crate::thinning::PlantTuning::NONE, materials: Vec::new(), meshes: Vec::new(), prototypes: Vec::new(), placements: Vec::new() }
+        Self {
+            cook_revision: 0,
+            source_hash: 0,
+            options_hash: 0,
+            tuning: crate::thinning::PlantTuning::NONE,
+            materials: Vec::new(),
+            meshes: Vec::new(),
+            prototypes: Vec::new(),
+            placements: Vec::new(),
+        }
     }
 }
 
@@ -103,7 +115,11 @@ impl Clade {
 
     /// Triangles stored over every level.
     pub fn stored_triangles(&self) -> u64 {
-        self.meshes.iter().flat_map(|m| m.levels.iter()).map(|l| l.triangles.len() as u64).sum()
+        self.meshes
+            .iter()
+            .flat_map(|m| m.levels.iter())
+            .map(|l| l.triangles.len() as u64)
+            .sum()
     }
 
     /// Triangles drawn at level 0 with every placement and piece expanded (the source's).
@@ -111,42 +127,86 @@ impl Clade {
         let per_proto: Vec<u64> = self
             .prototypes
             .iter()
-            .map(|p| p.pieces.iter().map(|pc| self.meshes.get(pc.mesh as usize).and_then(|m| m.levels.first()).map_or(0, |l| l.triangles.len() as u64)).sum())
+            .map(|p| {
+                p.pieces
+                    .iter()
+                    .map(|pc| {
+                        self.meshes
+                            .get(pc.mesh as usize)
+                            .and_then(|m| m.levels.first())
+                            .map_or(0, |l| l.triangles.len() as u64)
+                    })
+                    .sum()
+            })
             .collect();
-        self.placements.iter().map(|p| per_proto.get(p.prototype as usize).copied().unwrap_or(0)).sum()
+        self.placements
+            .iter()
+            .map(|p| per_proto.get(p.prototype as usize).copied().unwrap_or(0))
+            .sum()
     }
 
     /// Every index in range, every number finite, every mesh with a level, one material a triangle.
     pub fn validate(&self) -> Result<(), SourceError> {
         let bad = |why: String| Err(SourceError::Invalid(why));
         if !self.tuning.is_valid() {
-            return bad(format!("plant tuning {:?} is not a value a cook writes", self.tuning));
+            return bad(format!(
+                "plant tuning {:?} is not a value a cook writes",
+                self.tuning
+            ));
         }
         let finite = |m: &Affine| m.iter().flatten().all(|v| v.is_finite());
         for (i, m) in self.meshes.iter().enumerate() {
             if m.levels.is_empty() {
                 return bad(format!("mesh {i}: no level"));
             }
-            if !m.centre.iter().chain([&m.radius, &m.tube_radius]).all(|v| v.is_finite()) {
+            if !m
+                .centre
+                .iter()
+                .chain([&m.radius, &m.tube_radius])
+                .all(|v| v.is_finite())
+            {
                 return bad(format!("mesh {i}: bounds not finite"));
             }
-            if m.vertices.iter().any(|v| v.position.iter().chain(&v.normal).chain(&v.uv).any(|x| !x.is_finite())) {
+            if m.vertices.iter().any(|v| {
+                v.position
+                    .iter()
+                    .chain(&v.normal)
+                    .chain(&v.uv)
+                    .any(|x| !x.is_finite())
+            }) {
                 return bad(format!("mesh {i}: a vertex is not finite"));
             }
             for (k, l) in m.levels.iter().enumerate() {
-                if l.triangle_material.len() != l.triangles.len() || ![l.error, l.grow, l.widen].iter().all(|v| v.is_finite()) {
+                if l.triangle_material.len() != l.triangles.len()
+                    || ![l.error, l.grow, l.widen].iter().all(|v| v.is_finite())
+                {
                     return bad(format!("mesh {i} level {k}: materials or numbers"));
                 }
-                if l.triangles.iter().any(|t| t.iter().any(|&v| v as usize >= m.vertices.len())) {
-                    return bad(format!("mesh {i} level {k}: a triangle past {} vertices", m.vertices.len()));
+                if l.triangles
+                    .iter()
+                    .any(|t| t.iter().any(|&v| v as usize >= m.vertices.len()))
+                {
+                    return bad(format!(
+                        "mesh {i} level {k}: a triangle past {} vertices",
+                        m.vertices.len()
+                    ));
                 }
-                if l.triangle_material.iter().any(|&mat| mat as usize >= self.materials.len()) {
-                    return bad(format!("mesh {i} level {k}: a material past {}", self.materials.len()));
+                if l.triangle_material
+                    .iter()
+                    .any(|&mat| mat as usize >= self.materials.len())
+                {
+                    return bad(format!(
+                        "mesh {i} level {k}: a material past {}",
+                        self.materials.len()
+                    ));
                 }
             }
         }
         for (i, p) in self.prototypes.iter().enumerate() {
-            if p.pieces.iter().any(|pc| pc.mesh as usize >= self.meshes.len() || !finite(&pc.transform)) {
+            if p.pieces
+                .iter()
+                .any(|pc| pc.mesh as usize >= self.meshes.len() || !finite(&pc.transform))
+            {
                 return bad(format!("prototype {i}: a piece out of range or not finite"));
             }
         }
@@ -168,7 +228,12 @@ impl Clade {
         w.u32(self.kind_word());
         w.0.extend_from_slice(&self.source_hash.to_le_bytes());
         w.0.extend_from_slice(&self.options_hash.to_le_bytes());
-        for n in [self.materials.len(), self.meshes.len(), self.prototypes.len(), self.placements.len()] {
+        for n in [
+            self.materials.len(),
+            self.meshes.len(),
+            self.prototypes.len(),
+            self.placements.len(),
+        ] {
             w.u32(n as u32);
         }
         debug_assert_eq!(w.0.len(), HEADER);
@@ -222,11 +287,18 @@ impl Clade {
     /// The header's cook revision, source hash and options hash, read without decoding the rest
     /// (whether a stored file is current). `None` when the bytes are not a Clade of this [`VERSION`].
     pub fn peek(bytes: &[u8]) -> Option<(u32, u64, u64)> {
-        if bytes.len() < HEADER + FOOTER || bytes[0..4] != MAGIC || bytes[4..8] != VERSION.to_le_bytes() {
+        if bytes.len() < HEADER + FOOTER
+            || bytes[0..4] != MAGIC
+            || bytes[4..8] != VERSION.to_le_bytes()
+        {
             return None;
         }
         let u64_at = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
-        Some((u32::from_le_bytes(bytes[8..12].try_into().unwrap()), u64_at(16), u64_at(24)))
+        Some((
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            u64_at(16),
+            u64_at(24),
+        ))
     }
 
     /// Reads a file's bytes: checks the magic, version, size limit and checksum, then every index.
@@ -235,7 +307,11 @@ impl Clade {
             return Err(SourceError::TooLarge(bytes.len() as u64));
         }
         if bytes.len() < HEADER + FOOTER {
-            return Err(if bytes.starts_with(&MAGIC) || bytes.len() < 4 { SourceError::Truncated } else { SourceError::NotASource });
+            return Err(if bytes.starts_with(&MAGIC) || bytes.len() < 4 {
+                SourceError::Truncated
+            } else {
+                SourceError::NotASource
+            });
         }
         if bytes[0..4] != MAGIC {
             return Err(SourceError::NotASource);
@@ -249,9 +325,13 @@ impl Clade {
         if fnv1a64(body) != u64::from_le_bytes(foot.try_into().unwrap()) {
             return Err(SourceError::Checksum);
         }
-        let mut plant = Clade { cook_revision: r.u32()?, ..Default::default() };
+        let mut plant = Clade {
+            cook_revision: r.u32()?,
+            ..Default::default()
+        };
         let word = r.u32()?;
-        plant.tuning = crate::thinning::PlantTuning::from_word(word).ok_or_else(|| SourceError::Invalid(format!("plant word {word:#x}")))?;
+        plant.tuning = crate::thinning::PlantTuning::from_word(word)
+            .ok_or_else(|| SourceError::Invalid(format!("plant word {word:#x}")))?;
         let lo = r.u32()? as u64;
         plant.source_hash = lo | (r.u32()? as u64) << 32;
         let lo = r.u32()? as u64;
@@ -268,7 +348,11 @@ impl Clade {
             let vertices = (0..nv)
                 .map(|_| {
                     let f: [f32; 8] = std::array::from_fn(|_| r.f32_unchecked());
-                    SourceVertex { position: [f[0], f[1], f[2]], normal: [f[3], f[4], f[5]], uv: [f[6], f[7]] }
+                    SourceVertex {
+                        position: [f[0], f[1], f[2]],
+                        normal: [f[3], f[4], f[5]],
+                        uv: [f[6], f[7]],
+                    }
                 })
                 .collect();
             let mut levels = Vec::with_capacity(nl.min(64));
@@ -276,27 +360,51 @@ impl Clade {
                 let (error, grow, widen) = (r.f32()?, r.f32()?, r.f32()?);
                 let nt = r.u32()? as usize;
                 r.need(nt * 16)?;
-                let mut l = CookedLevel { triangles: Vec::with_capacity(nt), triangle_material: Vec::with_capacity(nt), error, grow, widen };
+                let mut l = CookedLevel {
+                    triangles: Vec::with_capacity(nt),
+                    triangle_material: Vec::with_capacity(nt),
+                    error,
+                    grow,
+                    widen,
+                };
                 for _ in 0..nt {
-                    l.triangles.push([r.u32_unchecked(), r.u32_unchecked(), r.u32_unchecked()]);
+                    l.triangles
+                        .push([r.u32_unchecked(), r.u32_unchecked(), r.u32_unchecked()]);
                     l.triangle_material.push(r.u32_unchecked());
                 }
                 levels.push(l);
             }
-            plant.meshes.push(CookedMesh { vertices, centre, radius, tube_radius, levels });
+            plant.meshes.push(CookedMesh {
+                vertices,
+                centre,
+                radius,
+                tube_radius,
+                levels,
+            });
         }
         for _ in 0..counts[2] {
             let n = r.u32()? as usize;
             r.need(n * 52)?;
-            let pieces = (0..n).map(|_| Piece { mesh: r.u32_unchecked(), transform: r.affine_unchecked() }).collect();
+            let pieces = (0..n)
+                .map(|_| Piece {
+                    mesh: r.u32_unchecked(),
+                    transform: r.affine_unchecked(),
+                })
+                .collect();
             plant.prototypes.push(Prototype { pieces });
         }
         r.need(counts[3] as usize * 52)?;
         for _ in 0..counts[3] {
-            plant.placements.push(Placement { prototype: r.u32_unchecked(), transform: r.affine_unchecked() });
+            plant.placements.push(Placement {
+                prototype: r.u32_unchecked(),
+                transform: r.affine_unchecked(),
+            });
         }
         if r.o != body.len() {
-            return Err(SourceError::Invalid(format!("{} bytes after the placements", body.len() - r.o)));
+            return Err(SourceError::Invalid(format!(
+                "{} bytes after the placements",
+                body.len() - r.o
+            )));
         }
         plant.validate()?;
         Ok(plant)
@@ -309,30 +417,97 @@ mod tests {
     use crate::source::{MaterialRole, IDENTITY};
 
     fn sample() -> Clade {
-        let v = |x: f32, y: f32| SourceVertex { position: [x, y, 0.0], normal: [0.0, 0.0, 1.0], uv: [x, y] };
+        let v = |x: f32, y: f32| SourceVertex {
+            position: [x, y, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [x, y],
+        };
         let leaf = CookedMesh {
             vertices: vec![v(0.0, 0.0), v(1.0, 0.0), v(0.0, 1.0), v(1.0, 1.0)],
             centre: [0.5, 0.5, 0.0],
             radius: 0.71,
             tube_radius: 0.0,
             levels: vec![
-                CookedLevel { triangles: vec![[0, 1, 3], [0, 3, 2]], triangle_material: vec![1, 1], error: 0.0, grow: 1.0, widen: 1.0 },
-                CookedLevel { triangles: vec![[0, 1, 2]], triangle_material: vec![1], error: 0.4, grow: 1.41, widen: 1.0 },
+                CookedLevel {
+                    triangles: vec![[0, 1, 3], [0, 3, 2]],
+                    triangle_material: vec![1, 1],
+                    error: 0.0,
+                    grow: 1.0,
+                    widen: 1.0,
+                },
+                CookedLevel {
+                    triangles: vec![[0, 1, 2]],
+                    triangle_material: vec![1],
+                    error: 0.4,
+                    grow: 1.41,
+                    widen: 1.0,
+                },
             ],
         };
-        let twig = CookedMesh { vertices: leaf.vertices.clone(), centre: [0.5; 3], radius: 0.7, tube_radius: 0.01, levels: vec![CookedLevel { triangles: vec![[0, 1, 2]], triangle_material: vec![0], error: 0.0, grow: 1.0, widen: 1.0 }] };
+        let twig = CookedMesh {
+            vertices: leaf.vertices.clone(),
+            centre: [0.5; 3],
+            radius: 0.7,
+            tube_radius: 0.01,
+            levels: vec![CookedLevel {
+                triangles: vec![[0, 1, 2]],
+                triangle_material: vec![0],
+                error: 0.0,
+                grow: 1.0,
+                widen: 1.0,
+            }],
+        };
         Clade {
             cook_revision: 3,
             source_hash: 0x0123_4567_89ab_cdef,
             options_hash: 0xfeed_beef_0000_0001,
-            tuning: crate::thinning::PlantTuning { exponents: [0.90234375, 1.0], twig_cap: 8.0, part_px: 1.5, twig_px: 0.75, max_boost: 6.0 },
+            tuning: crate::thinning::PlantTuning {
+                exponents: [0.90234375, 1.0],
+                twig_cap: 8.0,
+                part_px: 1.5,
+                twig_px: 0.75,
+                max_boost: 6.0,
+            },
             materials: vec![
-                SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: "bark.png".into(), base_color: [1.0; 3], alpha_cutoff: None, two_sided: false, opacity: None },
-                SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.4, 0.1], alpha_cutoff: Some(0.5), two_sided: true, opacity: None },
+                SourceMaterial {
+                    name: "bark".into(),
+                    role: MaterialRole::Solid,
+                    albedo: "bark.png".into(),
+                    base_color: [1.0; 3],
+                    alpha_cutoff: None,
+                    two_sided: false,
+                    opacity: None,
+                },
+                SourceMaterial {
+                    name: "leaf".into(),
+                    role: MaterialRole::Foliage,
+                    albedo: String::new(),
+                    base_color: [0.2, 0.4, 0.1],
+                    alpha_cutoff: Some(0.5),
+                    two_sided: true,
+                    opacity: None,
+                },
             ],
             meshes: vec![twig, leaf],
-            prototypes: vec![Prototype { pieces: vec![Piece { mesh: 0, transform: IDENTITY }, Piece { mesh: 1, transform: IDENTITY }] }],
-            placements: vec![Placement { prototype: 0, transform: IDENTITY }; 2],
+            prototypes: vec![Prototype {
+                pieces: vec![
+                    Piece {
+                        mesh: 0,
+                        transform: IDENTITY,
+                    },
+                    Piece {
+                        mesh: 1,
+                        transform: IDENTITY,
+                    },
+                ],
+            }],
+            placements: vec![
+                Placement {
+                    prototype: 0,
+                    transform: IDENTITY
+                };
+                2
+            ],
         }
     }
 
@@ -365,7 +540,10 @@ mod tests {
         }
         let mut p = sample();
         p.tuning.exponents[1] = 0.9;
-        assert!(matches!(p.encode(), Err(SourceError::Invalid(_))), "off-grid exponents");
+        assert!(
+            matches!(p.encode(), Err(SourceError::Invalid(_))),
+            "off-grid exponents"
+        );
         let mut p = sample();
         p.meshes[1].levels[1].triangles[0][1] = 9;
         assert!(matches!(p.encode(), Err(SourceError::Invalid(_))));

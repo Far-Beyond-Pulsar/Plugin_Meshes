@@ -23,12 +23,18 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use helio_clade_format::cooked::Clade;
-use helio_clade_format::source::{Affine, MaterialRole, Opacity, Piece, Placement, PlantSource, Prototype, SourceError, SourceMaterial, SourceMesh, SourceVertex, IDENTITY};
+use helio_clade_format::source::{
+    Affine, MaterialRole, Opacity, Piece, Placement, PlantSource, Prototype, SourceError,
+    SourceMaterial, SourceMesh, SourceVertex, IDENTITY,
+};
 use rayon::prelude::*;
 
 use super::{plant, Shape};
 use crate::cook::{apply, choose, from_asset, roles, Thinning, DEFAULT_PIXEL_ERROR};
-use crate::fidelity::{camera_for, compare, quarter_pixel_moved, within_floor, Fidelity, Light, Material, Plant, Proto, Resolve, Texture, Vertex, View, V3};
+use crate::fidelity::{
+    camera_for, compare, quarter_pixel_moved, within_floor, Fidelity, Light, Material, Plant,
+    Proto, Resolve, Texture, Vertex, View, V3,
+};
 
 /// What a derived source must be made again for: a change of [`source_from_mesh`], of the gate's
 /// defaults ([`Gate::plan`]) or of the grouping it is given (`helio_vg_build::group_parts` and its
@@ -67,7 +73,11 @@ pub struct Grouping {
 impl Grouping {
     /// Nothing repeats: the whole mesh is the remainder.
     pub fn whole(mesh: &FlatMesh<'_>) -> Self {
-        Self { prototypes: Vec::new(), instances: Vec::new(), remainder: (0..mesh.triangles.len() as u32).collect() }
+        Self {
+            prototypes: Vec::new(),
+            instances: Vec::new(),
+            remainder: (0..mesh.triangles.len() as u32).collect(),
+        }
     }
 }
 
@@ -112,7 +122,11 @@ impl std::error::Error for DeriveError {}
 /// The triangles `tris` of `mesh` as a mesh of their own (vertices in first-use order).
 fn compact(mesh: &FlatMesh<'_>, tris: &[u32]) -> SourceMesh {
     let mut slot = std::collections::HashMap::new();
-    let mut out = SourceMesh { vertices: Vec::new(), triangles: Vec::with_capacity(tris.len()), triangle_material: Vec::with_capacity(tris.len()) };
+    let mut out = SourceMesh {
+        vertices: Vec::new(),
+        triangles: Vec::with_capacity(tris.len()),
+        triangle_material: Vec::with_capacity(tris.len()),
+    };
     for &t in tris {
         let tri = mesh.triangles[t as usize].map(|v| {
             *slot.entry(v).or_insert_with(|| {
@@ -121,7 +135,8 @@ fn compact(mesh: &FlatMesh<'_>, tris: &[u32]) -> SourceMesh {
             })
         });
         out.triangles.push(tri);
-        out.triangle_material.push(mesh.triangle_material[t as usize]);
+        out.triangle_material
+            .push(mesh.triangle_material[t as usize]);
     }
     out
 }
@@ -133,26 +148,52 @@ fn compact(mesh: &FlatMesh<'_>, tris: &[u32]) -> SourceMesh {
 /// The source draws the mesh's triangle count exactly, or the grouping is refused: every triangle
 /// is in the remainder or stands behind one member, none twice. A remainder of leaves only becomes one
 /// piece per connected piece. Deterministic.
-pub fn source_from_mesh(mesh: &FlatMesh<'_>, materials: Vec<SourceMaterial>, grouping: &Grouping) -> Result<(PlantSource, DeriveStats), DeriveError> {
+pub fn source_from_mesh(
+    mesh: &FlatMesh<'_>,
+    materials: Vec<SourceMaterial>,
+    grouping: &Grouping,
+) -> Result<(PlantSource, DeriveStats), DeriveError> {
     let n = mesh.triangles.len();
     if n == 0 {
         return Err(DeriveError::Empty);
     }
     if mesh.triangle_material.len() != n {
-        return Err(DeriveError::Mesh(format!("{} materials for {n} triangles", mesh.triangle_material.len())));
+        return Err(DeriveError::Mesh(format!(
+            "{} materials for {n} triangles",
+            mesh.triangle_material.len()
+        )));
     }
-    if let Some(t) = mesh.triangles.iter().position(|t| t.iter().any(|&v| v as usize >= mesh.vertices.len())) {
-        return Err(DeriveError::Mesh(format!("triangle {t} names a vertex past {}", mesh.vertices.len())));
+    if let Some(t) = mesh
+        .triangles
+        .iter()
+        .position(|t| t.iter().any(|&v| v as usize >= mesh.vertices.len()))
+    {
+        return Err(DeriveError::Mesh(format!(
+            "triangle {t} names a vertex past {}",
+            mesh.vertices.len()
+        )));
     }
-    if let Some(t) = mesh.triangle_material.iter().position(|&m| m as usize >= materials.len()) {
-        return Err(DeriveError::Mesh(format!("triangle {t} names material {} of {}", mesh.triangle_material[t], materials.len())));
+    if let Some(t) = mesh
+        .triangle_material
+        .iter()
+        .position(|&m| m as usize >= materials.len())
+    {
+        return Err(DeriveError::Mesh(format!(
+            "triangle {t} names material {} of {}",
+            mesh.triangle_material[t],
+            materials.len()
+        )));
     }
     // Every listed triangle exists and is listed once.
     let mut seen = vec![false; n];
     let mut mark = |t: u32, what: &str| -> Result<(), DeriveError> {
         match seen.get_mut(t as usize) {
-            None => Err(DeriveError::Grouping(format!("{what} names triangle {t} of {n}"))),
-            Some(s) if *s => Err(DeriveError::Grouping(format!("triangle {t} is listed twice ({what})"))),
+            None => Err(DeriveError::Grouping(format!(
+                "{what} names triangle {t} of {n}"
+            ))),
+            Some(s) if *s => Err(DeriveError::Grouping(format!(
+                "triangle {t} is listed twice ({what})"
+            ))),
             Some(s) => {
                 *s = true;
                 Ok(())
@@ -164,7 +205,9 @@ pub fn source_from_mesh(mesh: &FlatMesh<'_>, materials: Vec<SourceMaterial>, gro
     }
     for (p, tris) in grouping.prototypes.iter().enumerate() {
         if tris.is_empty() {
-            return Err(DeriveError::Grouping(format!("prototype {p} has no triangles")));
+            return Err(DeriveError::Grouping(format!(
+                "prototype {p} has no triangles"
+            )));
         }
         for &t in tris {
             mark(t, &format!("prototype {p}"))?;
@@ -173,23 +216,45 @@ pub fn source_from_mesh(mesh: &FlatMesh<'_>, materials: Vec<SourceMaterial>, gro
     let mut members = vec![0u64; grouping.prototypes.len()];
     for (i, (p, m)) in grouping.instances.iter().enumerate() {
         let Some(count) = members.get_mut(*p as usize) else {
-            return Err(DeriveError::Grouping(format!("instance {i} names prototype {p} of {}", grouping.prototypes.len())));
+            return Err(DeriveError::Grouping(format!(
+                "instance {i} names prototype {p} of {}",
+                grouping.prototypes.len()
+            )));
         };
         if m.iter().flatten().any(|v| !v.is_finite()) {
-            return Err(DeriveError::Grouping(format!("instance {i} has a transform that is not finite")));
+            return Err(DeriveError::Grouping(format!(
+                "instance {i} has a transform that is not finite"
+            )));
         }
         *count += 1;
     }
     if let Some(p) = members.iter().position(|&c| c == 0) {
-        return Err(DeriveError::Grouping(format!("prototype {p} is placed nowhere")));
+        return Err(DeriveError::Grouping(format!(
+            "prototype {p} is placed nowhere"
+        )));
     }
-    let instanced: u64 = grouping.prototypes.iter().zip(&members).map(|(tris, &c)| tris.len() as u64 * c).sum();
+    let instanced: u64 = grouping
+        .prototypes
+        .iter()
+        .zip(&members)
+        .map(|(tris, &c)| tris.len() as u64 * c)
+        .sum();
     if instanced + grouping.remainder.len() as u64 != n as u64 {
-        return Err(DeriveError::Grouping(format!("{instanced} instanced and {} left over triangles for a mesh of {n}", grouping.remainder.len())));
+        return Err(DeriveError::Grouping(format!(
+            "{instanced} instanced and {} left over triangles for a mesh of {n}",
+            grouping.remainder.len()
+        )));
     }
 
-    let mut source = PlantSource { materials, ..PlantSource::default() };
-    let foliage: Vec<bool> = source.materials.iter().map(|m| m.role == MaterialRole::Foliage).collect();
+    let mut source = PlantSource {
+        materials,
+        ..PlantSource::default()
+    };
+    let foliage: Vec<bool> = source
+        .materials
+        .iter()
+        .map(|m| m.role == MaterialRole::Foliage)
+        .collect();
     let leaf = |t: &u32| foliage[mesh.triangle_material[*t as usize] as usize];
     let mesh_of = |source: &mut PlantSource, tris: &[u32]| -> u32 {
         source.meshes.push(compact(mesh, tris));
@@ -204,34 +269,88 @@ pub fn source_from_mesh(mesh: &FlatMesh<'_>, materials: Vec<SourceMaterial>, gro
             // levels and its own place in the thinning. (Beside bark the cook does this itself.)
             let whole = compact(mesh, &grouping.remainder);
             let proto = Proto {
-                verts: whole.vertices.iter().map(|v| Vertex { p: v.position, n: v.normal, uv: v.uv }).collect(),
+                verts: whole
+                    .vertices
+                    .iter()
+                    .map(|v| Vertex {
+                        p: v.position,
+                        n: v.normal,
+                        uv: v.uv,
+                    })
+                    .collect(),
                 tris: whole.triangles,
                 tri_material: whole.triangle_material,
             };
             for part in crate::cook::components(&proto) {
                 let tris: Vec<u32> = part.iter().map(|&t| grouping.remainder[t]).collect();
-                own.push(Piece { mesh: mesh_of(&mut source, &tris), transform: IDENTITY });
+                own.push(Piece {
+                    mesh: mesh_of(&mut source, &tris),
+                    transform: IDENTITY,
+                });
             }
         } else {
-            own.push(Piece { mesh: mesh_of(&mut source, &grouping.remainder), transform: IDENTITY });
+            own.push(Piece {
+                mesh: mesh_of(&mut source, &grouping.remainder),
+                transform: IDENTITY,
+            });
         }
     }
-    let small: Vec<bool> = grouping.prototypes.iter().map(|tris| tris.len() < MIN_PLACED_TRIANGLES).collect();
+    let small: Vec<bool> = grouping
+        .prototypes
+        .iter()
+        .map(|tris| tris.len() < MIN_PLACED_TRIANGLES)
+        .collect();
     let mut shared = vec![0u32; grouping.prototypes.len()];
-    for (p, tris) in grouping.prototypes.iter().enumerate().filter(|(p, _)| small[*p]) {
+    for (p, tris) in grouping
+        .prototypes
+        .iter()
+        .enumerate()
+        .filter(|(p, _)| small[*p])
+    {
         shared[p] = mesh_of(&mut source, tris);
     }
-    own.extend(grouping.instances.iter().filter(|(p, _)| small[*p as usize]).map(|(p, m)| Piece { mesh: shared[*p as usize], transform: *m }));
+    own.extend(
+        grouping
+            .instances
+            .iter()
+            .filter(|(p, _)| small[*p as usize])
+            .map(|(p, m)| Piece {
+                mesh: shared[*p as usize],
+                transform: *m,
+            }),
+    );
     if !own.is_empty() {
         source.prototypes.push(Prototype { pieces: own });
-        source.placements.push(Placement { prototype: 0, transform: IDENTITY });
+        source.placements.push(Placement {
+            prototype: 0,
+            transform: IDENTITY,
+        });
     }
-    for (p, tris) in grouping.prototypes.iter().enumerate().filter(|(p, _)| !small[*p]) {
+    for (p, tris) in grouping
+        .prototypes
+        .iter()
+        .enumerate()
+        .filter(|(p, _)| !small[*p])
+    {
         let id = mesh_of(&mut source, tris);
-        source.prototypes.push(Prototype { pieces: vec![Piece { mesh: id, transform: IDENTITY }] });
+        source.prototypes.push(Prototype {
+            pieces: vec![Piece {
+                mesh: id,
+                transform: IDENTITY,
+            }],
+        });
         shared[p] = source.prototypes.len() as u32 - 1;
     }
-    source.placements.extend(grouping.instances.iter().filter(|(p, _)| !small[*p as usize]).map(|(p, m)| Placement { prototype: shared[*p as usize], transform: *m }));
+    source.placements.extend(
+        grouping
+            .instances
+            .iter()
+            .filter(|(p, _)| !small[*p as usize])
+            .map(|(p, m)| Placement {
+                prototype: shared[*p as usize],
+                transform: *m,
+            }),
+    );
     source.validate().map_err(DeriveError::Source)?;
     let stats = DeriveStats {
         triangles: n as u64,
@@ -253,7 +372,15 @@ pub fn gate_materials(materials: &[SourceMaterial]) -> Vec<Material> {
             let cut = m.alpha_cutoff.and(m.opacity.as_ref());
             Material {
                 tint: m.base_color,
-                albedo: cut.map(|o| Texture { w: o.width, h: o.height, texels: o.alpha.iter().map(|&a| [1.0, 1.0, 1.0, f32::from(a) / 255.0]).collect() }),
+                albedo: cut.map(|o| Texture {
+                    w: o.width,
+                    h: o.height,
+                    texels: o
+                        .alpha
+                        .iter()
+                        .map(|&a| [1.0, 1.0, 1.0, f32::from(a) / 255.0])
+                        .collect(),
+                }),
                 alpha_cutoff: cut.and(m.alpha_cutoff),
                 ..Material::default()
             }
@@ -265,8 +392,14 @@ pub fn gate_materials(materials: &[SourceMaterial]) -> Vec<Material> {
 /// without (a root, a bare vine) has nothing to repeat or to thin and is not made a Clade: it stays ordinary
 /// geometry. A material no triangle has does not count; bark seen from both sides does.
 pub fn has_leaves(triangle_material: &[u32], materials: &[SourceMaterial]) -> bool {
-    let leaf: Vec<bool> = materials.iter().map(|m| m.role == MaterialRole::Foliage).collect();
-    leaf.contains(&true) && triangle_material.iter().any(|&m| leaf.get(m as usize) == Some(&true))
+    let leaf: Vec<bool> = materials
+        .iter()
+        .map(|m| m.role == MaterialRole::Foliage)
+        .collect();
+    leaf.contains(&true)
+        && triangle_material
+            .iter()
+            .any(|&m| leaf.get(m as usize) == Some(&true))
 }
 
 /// What a source material holds of its base colour `texture`, at most [`MAX_OPACITY_SIDE`] a side: its mean colour
@@ -274,8 +407,24 @@ pub fn has_leaves(triangle_material: &[u32], materials: &[SourceMaterial]) -> bo
 pub fn surface_of(texture: &Texture, cutoff: Option<f32>) -> (V3, Option<Opacity>) {
     let kept = |x: &&[f32; 4]| cutoff.is_none_or(|c| x[3] >= c);
     let n = texture.texels.iter().filter(kept).count();
-    let mean = std::array::from_fn(|k| (texture.texels.iter().filter(kept).map(|x| f64::from(x[k])).sum::<f64>() / n.max(1) as f64) as f32);
-    let opacity = (n < texture.texels.len()).then(|| Opacity { width: texture.w, height: texture.h, alpha: texture.texels.iter().map(|x| (x[3] * 255.0).round() as u8).collect() });
+    let mean = std::array::from_fn(|k| {
+        (texture
+            .texels
+            .iter()
+            .filter(kept)
+            .map(|x| f64::from(x[k]))
+            .sum::<f64>()
+            / n.max(1) as f64) as f32
+    });
+    let opacity = (n < texture.texels.len()).then(|| Opacity {
+        width: texture.w,
+        height: texture.h,
+        alpha: texture
+            .texels
+            .iter()
+            .map(|x| (x[3] * 255.0).round() as u8)
+            .collect(),
+    });
     (mean, opacity)
 }
 
@@ -283,7 +432,15 @@ pub fn surface_of(texture: &Texture, cutoff: Option<f32>) -> (V3, Option<Opacity
 pub fn flat_plant(mesh: &FlatMesh<'_>, materials: Vec<Material>) -> Plant {
     Plant::single(
         Proto {
-            verts: mesh.vertices.iter().map(|v| Vertex { p: v.position, n: v.normal, uv: v.uv }).collect(),
+            verts: mesh
+                .vertices
+                .iter()
+                .map(|v| Vertex {
+                    p: v.position,
+                    n: v.normal,
+                    uv: v.uv,
+                })
+                .collect(),
             tris: mesh.triangles.to_vec(),
             tri_material: mesh.triangle_material.to_vec(),
         },
@@ -308,7 +465,13 @@ impl Gate {
     /// distance), its 768-pixel picture resolved over 16 jittered frames, and the draw-time
     /// defaults (`helio_clade_format::thinning::Tuning::DEFAULT`).
     pub fn plan() -> Self {
-        Self { views: crate::fidelity::plan_views(crate::plant_tuning::SHARE), resolve: Resolve::PLAN, pixel_error: DEFAULT_PIXEL_ERROR, thinning: Thinning::DEFAULT, temporal: true }
+        Self {
+            views: crate::fidelity::plan_views(crate::plant_tuning::SHARE),
+            resolve: Resolve::PLAN,
+            pixel_error: DEFAULT_PIXEL_ERROR,
+            thinning: Thinning::DEFAULT,
+            temporal: true,
+        }
     }
 }
 
@@ -352,13 +515,19 @@ impl GateReport {
 
     /// The failed camera furthest under its floor's coverage.
     pub fn worst(&self) -> Option<&GateView> {
-        self.views.iter().filter(|v| !v.passed()).min_by(|a, b| (a.measured.iou - a.floor.iou).total_cmp(&(b.measured.iou - b.floor.iou)))
+        self.views.iter().filter(|v| !v.passed()).min_by(|a, b| {
+            (a.measured.iou - a.floor.iou).total_cmp(&(b.measured.iou - b.floor.iou))
+        })
     }
 
     /// One line for a log or a finding: the count, and the worst camera's numbers beside its floor.
     pub fn summary(&self) -> String {
         let Some(w) = self.worst() else {
-            return if self.views.is_empty() { "no camera was measured".into() } else { format!("within the floor at all {} cameras", self.views.len()) };
+            return if self.views.is_empty() {
+                "no camera was measured".into()
+            } else {
+                format!("within the floor at all {} cameras", self.views.len())
+            };
         };
         let stage = match &self.instancing {
             Some(i) if !within_floor(i, &w.floor) => format!("; the grouping alone is already outside the floor there (coverage {:.4}, area {:.4})", i.iou, i.area_ratio),
@@ -394,7 +563,11 @@ pub fn check(mesh: &FlatMesh<'_>, source: &PlantSource, clade: &Clade, gate: &Ga
     let materials = gate_materials(&source.materials);
     let full = flat_plant(mesh, materials.clone());
     let (pieces, cooked) = from_asset(clade, materials.clone());
-    let foliage: Vec<bool> = clade.materials.iter().map(|m| m.role == MaterialRole::Foliage).collect();
+    let foliage: Vec<bool> = clade
+        .materials
+        .iter()
+        .map(|m| m.role == MaterialRole::Foliage)
+        .collect();
     let only = roles(&pieces, &foliage);
     let light = Light::default();
     let res = gate.resolve;
@@ -405,11 +578,27 @@ pub fn check(mesh: &FlatMesh<'_>, source: &PlantSource, clade: &Clade, gate: &Ga
         .map(|v| {
             let cam = camera_for(centre, radius, v.diameter_share, v.yaw, v.pitch, res.fov_y);
             let truth = res.render(&full, &cam, &light);
-            let floor = compare(&res.render(&full, &quarter_pixel_moved(&cam, centre, res.height), &light), &truth);
+            let floor = compare(
+                &res.render(
+                    &full,
+                    &quarter_pixel_moved(&cam, centre, res.height),
+                    &light,
+                ),
+                &truth,
+            );
             let drawn = AtomicU64::new(0);
             let rep = res.render_temporal(
                 &|frame: u32| {
-                    let chosen = choose(&pieces, &cooked, &only, &cam, res.height, gate.pixel_error, &gate.thinning, gate.temporal.then_some(frame));
+                    let chosen = choose(
+                        &pieces,
+                        &cooked,
+                        &only,
+                        &cam,
+                        res.height,
+                        gate.pixel_error,
+                        &gate.thinning,
+                        gate.temporal.then_some(frame),
+                    );
                     let plant = apply(&pieces, &cooked, &chosen);
                     drawn.fetch_add(plant.triangles(), Ordering::Relaxed);
                     plant
@@ -417,14 +606,32 @@ pub fn check(mesh: &FlatMesh<'_>, source: &PlantSource, clade: &Clade, gate: &Ga
                 &cam,
                 &light,
             );
-            GateView { view: *v, measured: compare(&rep.resolved, &truth), floor, triangles: drawn.into_inner() as f64 / res.frames.max(1) as f64 }
+            GateView {
+                view: *v,
+                measured: compare(&rep.resolved, &truth),
+                floor,
+                triangles: drawn.into_inner() as f64 / res.frames.max(1) as f64,
+            }
         })
         .collect();
-    let mut report = GateReport { views, instancing: None };
+    let mut report = GateReport {
+        views,
+        instancing: None,
+    };
     if let Some(worst) = report.worst().map(|w| w.view) {
         let whole = plant(source, Shape::Pieces, materials);
-        let cam = camera_for(centre, radius, worst.diameter_share, worst.yaw, worst.pitch, res.fov_y);
-        report.instancing = Some(compare(&res.render(&whole, &cam, &light), &res.render(&full, &cam, &light)));
+        let cam = camera_for(
+            centre,
+            radius,
+            worst.diameter_share,
+            worst.yaw,
+            worst.pitch,
+            res.fov_y,
+        );
+        report.instancing = Some(compare(
+            &res.render(&whole, &cam, &light),
+            &res.render(&full, &cam, &light),
+        ));
     }
     report
 }
@@ -436,8 +643,24 @@ mod tests {
 
     fn materials() -> Vec<SourceMaterial> {
         vec![
-            SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: String::new(), base_color: [0.3, 0.2, 0.1], alpha_cutoff: None, two_sided: false, opacity: None },
-            SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: Some(0.5), two_sided: true, opacity: None },
+            SourceMaterial {
+                name: "bark".into(),
+                role: MaterialRole::Solid,
+                albedo: String::new(),
+                base_color: [0.3, 0.2, 0.1],
+                alpha_cutoff: None,
+                two_sided: false,
+                opacity: None,
+            },
+            SourceMaterial {
+                name: "leaf".into(),
+                role: MaterialRole::Foliage,
+                albedo: String::new(),
+                base_color: [0.2, 0.5, 0.1],
+                alpha_cutoff: Some(0.5),
+                two_sided: true,
+                opacity: None,
+            },
         ]
     }
 
@@ -450,32 +673,74 @@ mod tests {
     }
 
     fn shift(k: usize) -> [f32; 3] {
-        [0.3 * (k % 2) as f32 * 2.0 - 0.3, 0.2 + 0.25 * (k / 2) as f32, 0.15 * (k % 3) as f32]
+        [
+            0.3 * (k % 2) as f32 * 2.0 - 0.3,
+            0.2 + 0.25 * (k / 2) as f32,
+            0.15 * (k % 3) as f32,
+        ]
     }
 
     fn tree(leaves: usize) -> Tree {
-        let mut t = Tree { vertices: Vec::new(), triangles: Vec::new(), triangle_material: Vec::new() };
+        let mut t = Tree {
+            vertices: Vec::new(),
+            triangles: Vec::new(),
+            triangle_material: Vec::new(),
+        };
         let quad = |t: &mut Tree, corners: [[f32; 3]; 4], normal: [f32; 3], material: u32| {
             let base = t.vertices.len() as u32;
             for (i, p) in corners.into_iter().enumerate() {
-                t.vertices.push(SourceVertex { position: p, normal, uv: [(i & 1) as f32, (i >> 1) as f32] });
+                t.vertices.push(SourceVertex {
+                    position: p,
+                    normal,
+                    uv: [(i & 1) as f32, (i >> 1) as f32],
+                });
             }
-            t.triangles.extend([[base, base + 1, base + 3], [base, base + 3, base + 2]]);
+            t.triangles
+                .extend([[base, base + 1, base + 3], [base, base + 3, base + 2]]);
             t.triangle_material.extend([material, material]);
         };
-        quad(&mut t, [[-0.05, 0.0, 0.0], [0.05, 0.0, 0.0], [-0.05, 1.0, 0.0], [0.05, 1.0, 0.0]], [0.0, 0.0, 1.0], 0);
-        quad(&mut t, [[0.0, 0.0, -0.05], [0.0, 0.0, 0.05], [0.0, 1.0, -0.05], [0.0, 1.0, 0.05]], [1.0, 0.0, 0.0], 0);
+        quad(
+            &mut t,
+            [
+                [-0.05, 0.0, 0.0],
+                [0.05, 0.0, 0.0],
+                [-0.05, 1.0, 0.0],
+                [0.05, 1.0, 0.0],
+            ],
+            [0.0, 0.0, 1.0],
+            0,
+        );
+        quad(
+            &mut t,
+            [
+                [0.0, 0.0, -0.05],
+                [0.0, 0.0, 0.05],
+                [0.0, 1.0, -0.05],
+                [0.0, 1.0, 0.05],
+            ],
+            [1.0, 0.0, 0.0],
+            0,
+        );
         for k in 0..leaves {
             let s = shift(k);
             let at = |x: f32, y: f32| [x + s[0], y + s[1], 0.02 + s[2]];
-            quad(&mut t, [at(0.0, 0.0), at(0.12, 0.0), at(0.0, 0.12), at(0.12, 0.12)], [0.0, 0.0, 1.0], 1);
+            quad(
+                &mut t,
+                [at(0.0, 0.0), at(0.12, 0.0), at(0.0, 0.12), at(0.12, 0.12)],
+                [0.0, 0.0, 1.0],
+                1,
+            );
         }
         t
     }
 
     impl Tree {
         fn flat(&self) -> FlatMesh<'_> {
-            FlatMesh { vertices: &self.vertices, triangles: &self.triangles, triangle_material: &self.triangle_material }
+            FlatMesh {
+                vertices: &self.vertices,
+                triangles: &self.triangles,
+                triangle_material: &self.triangle_material,
+            }
         }
     }
 
@@ -489,17 +754,46 @@ mod tests {
             }
             m
         };
-        Grouping { prototypes: vec![vec![4, 5]], instances: (0..leaves).map(|k| (0, move_by(k))).collect(), remainder: vec![0, 1, 2, 3] }
+        Grouping {
+            prototypes: vec![vec![4, 5]],
+            instances: (0..leaves).map(|k| (0, move_by(k))).collect(),
+            remainder: vec![0, 1, 2, 3],
+        }
     }
 
     /// A small gate: the plant large in a small picture, so no leaf is under the thinning size.
     fn small_gate() -> Gate {
-        let views = [0.0f32, 135.0].into_iter().map(|yaw| View { yaw: yaw.to_radians(), pitch: (-20f32).to_radians(), diameter_share: 0.9 }).collect();
-        Gate { views, resolve: Resolve { height: 128, ss: 2, frames: 4, fov_y: std::f32::consts::FRAC_PI_4 }, pixel_error: DEFAULT_PIXEL_ERROR, thinning: Thinning::OFF, temporal: false }
+        let views = [0.0f32, 135.0]
+            .into_iter()
+            .map(|yaw| View {
+                yaw: yaw.to_radians(),
+                pitch: (-20f32).to_radians(),
+                diameter_share: 0.9,
+            })
+            .collect();
+        Gate {
+            views,
+            resolve: Resolve {
+                height: 128,
+                ss: 2,
+                frames: 4,
+                fov_y: std::f32::consts::FRAC_PI_4,
+            },
+            pixel_error: DEFAULT_PIXEL_ERROR,
+            thinning: Thinning::OFF,
+            temporal: false,
+        }
     }
 
     fn cook(source: &PlantSource) -> Clade {
-        cook_asset_with(source, 1, &CookOptions { tune_plant: false, ..CookOptions::DEFAULT })
+        cook_asset_with(
+            source,
+            1,
+            &CookOptions {
+                tune_plant: false,
+                ..CookOptions::DEFAULT
+            },
+        )
     }
 
     /// Leaves are what a triangle draws, not what the mesh lists.
@@ -507,7 +801,10 @@ mod tests {
     fn a_mesh_has_leaves_when_a_triangle_draws_one() {
         let materials = materials();
         assert!(has_leaves(&[0, 0, 1], &materials));
-        assert!(!has_leaves(&[0, 0, 0], &materials), "the leaf material is on no triangle");
+        assert!(
+            !has_leaves(&[0, 0, 0], &materials),
+            "the leaf material is on no triangle"
+        );
         assert!(!has_leaves(&[0, 1], &materials[..1]) && !has_leaves(&[], &materials));
     }
 
@@ -515,25 +812,69 @@ mod tests {
     fn a_grouped_mesh_becomes_a_source_that_draws_the_same_triangles() {
         let t = tree(6);
         let (source, stats) = source_from_mesh(&t.flat(), materials(), &grouping(6)).unwrap();
-        assert_eq!(stats, DeriveStats { triangles: 16, instanced_triangles: 12, stored_triangles: 6, prototypes: 1, placements: 1 });
+        assert_eq!(
+            stats,
+            DeriveStats {
+                triangles: 16,
+                instanced_triangles: 12,
+                stored_triangles: 6,
+                prototypes: 1,
+                placements: 1
+            }
+        );
         assert_eq!(source.drawn_triangles(), 16);
         // The trunk, then six pieces that share one leaf: too small to be placed one by one.
-        assert_eq!(source.placements, [Placement { prototype: 0, transform: IDENTITY }]);
-        assert_eq!(source.prototypes[0].pieces.iter().map(|p| p.mesh).collect::<Vec<_>>(), [0, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(
+            source.placements,
+            [Placement {
+                prototype: 0,
+                transform: IDENTITY
+            }]
+        );
+        assert_eq!(
+            source.prototypes[0]
+                .pieces
+                .iter()
+                .map(|p| p.mesh)
+                .collect::<Vec<_>>(),
+            [0, 1, 1, 1, 1, 1, 1]
+        );
         assert_eq!(source.meshes[0].triangle_material, vec![0; 4]);
         assert_eq!(source.meshes[1].triangle_material, vec![1; 2]);
-        assert_eq!(source.meshes[1].vertices.len(), 4, "a prototype keeps only its own vertices");
+        assert_eq!(
+            source.meshes[1].vertices.len(),
+            4,
+            "a prototype keeps only its own vertices"
+        );
         // Deterministic, and it survives its own file format.
         let bytes = source.encode().unwrap();
-        assert_eq!(bytes, source_from_mesh(&t.flat(), materials(), &grouping(6)).unwrap().0.encode().unwrap());
+        assert_eq!(
+            bytes,
+            source_from_mesh(&t.flat(), materials(), &grouping(6))
+                .unwrap()
+                .0
+                .encode()
+                .unwrap()
+        );
         assert_eq!(PlantSource::decode(&bytes).unwrap(), source);
         // The same picture as the mesh.
         let mats = gate_materials(&source.materials);
-        let (full, inst) = (flat_plant(&t.flat(), mats.clone()), plant(&source, Shape::Pieces, mats));
+        let (full, inst) = (
+            flat_plant(&t.flat(), mats.clone()),
+            plant(&source, Shape::Pieces, mats),
+        );
         let (c, r) = full.sphere();
         let cam = camera_for(c, r, 0.9, 0.4, -0.3, std::f32::consts::FRAC_PI_4);
-        let res = Resolve { height: 128, ss: 2, frames: 1, fov_y: std::f32::consts::FRAC_PI_4 };
-        let f = compare(&res.render(&inst, &cam, &Light::default()), &res.render(&full, &cam, &Light::default()));
+        let res = Resolve {
+            height: 128,
+            ss: 2,
+            frames: 1,
+            fov_y: std::f32::consts::FRAC_PI_4,
+        };
+        let f = compare(
+            &res.render(&inst, &cam, &Light::default()),
+            &res.render(&full, &cam, &Light::default()),
+        );
         assert!(f.iou > 0.9999 && f.mean_abs < 1e-2, "{f:?}");
     }
 
@@ -547,31 +888,64 @@ mod tests {
             for i in 0..fan + 2 {
                 let (s, c) = (i as f32 * 0.01).sin_cos();
                 let p = if i == 0 { [0.0; 3] } else { [c, s, 0.0] };
-                vertices.push(SourceVertex { position: [p[0] + 3.0 * k as f32, p[1], 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0; 2] });
+                vertices.push(SourceVertex {
+                    position: [p[0] + 3.0 * k as f32, p[1], 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.0; 2],
+                });
             }
             triangles.extend((1..=fan).map(|i| [base, base + i, base + i + 1]));
         }
         for x in [40.0, 50.0] {
             let base = vertices.len() as u32;
-            vertices.extend([[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x, 1.0, 0.0]].map(|position| SourceVertex { position, normal: [0.0, 0.0, 1.0], uv: [0.0; 2] }));
+            vertices.extend(
+                [[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x, 1.0, 0.0]].map(|position| SourceVertex {
+                    position,
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.0; 2],
+                }),
+            );
             triangles.push([base, base + 1, base + 2]);
         }
         let triangle_material = vec![1; triangles.len()];
-        let flat = FlatMesh { vertices: &vertices, triangles: &triangles, triangle_material: &triangle_material };
+        let flat = FlatMesh {
+            vertices: &vertices,
+            triangles: &triangles,
+            triangle_material: &triangle_material,
+        };
         let mut to = [IDENTITY; 6];
-        to.iter_mut().enumerate().for_each(|(k, m)| m[0][3] = 3.0 * k as f32);
-        let grouping = Grouping { prototypes: vec![(0..fan).collect()], instances: to.map(|m| (0, m)).to_vec(), remainder: vec![6 * fan, 6 * fan + 1] };
+        to.iter_mut()
+            .enumerate()
+            .for_each(|(k, m)| m[0][3] = 3.0 * k as f32);
+        let grouping = Grouping {
+            prototypes: vec![(0..fan).collect()],
+            instances: to.map(|m| (0, m)).to_vec(),
+            remainder: vec![6 * fan, 6 * fan + 1],
+        };
         let (source, stats) = source_from_mesh(&flat, materials(), &grouping).unwrap();
         assert_eq!((stats.prototypes, stats.placements), (2, 7));
-        assert_eq!(source.prototypes[0].pieces.len(), 2, "each connected piece of what is left is its own");
+        assert_eq!(
+            source.prototypes[0].pieces.len(),
+            2,
+            "each connected piece of what is left is its own"
+        );
         assert!(source.placements[1..].iter().all(|p| p.prototype == 1));
     }
 
     #[test]
     fn a_mesh_where_nothing_repeats_is_one_prototype_placed_once() {
         let t = tree(3);
-        let (source, stats) = source_from_mesh(&t.flat(), materials(), &Grouping::whole(&t.flat())).unwrap();
-        assert_eq!((stats.prototypes, stats.placements, stats.instanced_triangles, stats.stored_triangles), (1, 1, 0, 10));
+        let (source, stats) =
+            source_from_mesh(&t.flat(), materials(), &Grouping::whole(&t.flat())).unwrap();
+        assert_eq!(
+            (
+                stats.prototypes,
+                stats.placements,
+                stats.instanced_triangles,
+                stats.stored_triangles
+            ),
+            (1, 1, 0, 10)
+        );
         assert_eq!(source.meshes[0].triangles.len(), 10);
         assert_eq!(source.meshes[0].vertices.len(), t.vertices.len());
     }
@@ -579,7 +953,12 @@ mod tests {
     #[test]
     fn a_grouping_that_does_not_divide_the_mesh_is_refused() {
         let t = tree(4);
-        let refused = |g: Grouping| matches!(source_from_mesh(&t.flat(), materials(), &g), Err(DeriveError::Grouping(_)));
+        let refused = |g: Grouping| {
+            matches!(
+                source_from_mesh(&t.flat(), materials(), &g),
+                Err(DeriveError::Grouping(_))
+            )
+        };
         // A leaf nobody stands for.
         let mut g = grouping(4);
         g.instances.pop();
@@ -602,8 +981,22 @@ mod tests {
         g.instances[1].1[0][3] = f32::NAN;
         assert!(refused(g));
         // The mesh's own faults are named as the mesh's.
-        assert_eq!(source_from_mesh(&FlatMesh { vertices: &[], triangles: &[], triangle_material: &[] }, materials(), &Grouping::default()), Err(DeriveError::Empty));
-        assert!(matches!(source_from_mesh(&t.flat(), materials()[..1].to_vec(), &grouping(4)), Err(DeriveError::Mesh(_))));
+        assert_eq!(
+            source_from_mesh(
+                &FlatMesh {
+                    vertices: &[],
+                    triangles: &[],
+                    triangle_material: &[]
+                },
+                materials(),
+                &Grouping::default()
+            ),
+            Err(DeriveError::Empty)
+        );
+        assert!(matches!(
+            source_from_mesh(&t.flat(), materials()[..1].to_vec(), &grouping(4)),
+            Err(DeriveError::Mesh(_))
+        ));
     }
 
     #[test]
@@ -614,7 +1007,10 @@ mod tests {
         assert_eq!(report.views.len(), 2);
         assert!(report.passed(), "{}", report.summary());
         assert!(report.instancing.is_none() && report.worst().is_none());
-        assert!(report.views.iter().all(|v| v.triangles > 0.0 && v.floor.iou < 1.0));
+        assert!(report
+            .views
+            .iter()
+            .all(|v| v.triangles > 0.0 && v.floor.iou < 1.0));
         assert!(report.summary().starts_with("within the floor at all 2"));
     }
 
@@ -632,9 +1028,16 @@ mod tests {
         assert!(!report.passed());
         assert!(report.failed() >= 1);
         let (worst, alone) = (report.worst().unwrap(), report.instancing.unwrap());
-        assert!(!worst.passed() && !within_floor(&alone, &worst.floor), "{worst:?} {alone:?}");
+        assert!(
+            !worst.passed() && !within_floor(&alone, &worst.floor),
+            "{worst:?} {alone:?}"
+        );
         let line = report.summary();
-        assert!(line.starts_with("outside the floor at") && line.contains("the grouping alone is already outside the floor"), "{line}");
+        assert!(
+            line.starts_with("outside the floor at")
+                && line.contains("the grouping alone is already outside the floor"),
+            "{line}"
+        );
     }
 
     #[test]

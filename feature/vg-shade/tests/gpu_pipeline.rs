@@ -7,8 +7,7 @@ mod common;
 use common::*;
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use helio_pass_vg_shade::{
-    cpu_ref, VgShade, VgShadeGlobals, VgShadeInputs, VgShadeTargets,
-    VgVisibleCluster,
+    cpu_ref, VgShade, VgShadeGlobals, VgShadeInputs, VgShadeTargets, VgVisibleCluster,
 };
 use helio_vg_format::{vis_pack, GpuVgInstance};
 use wgpu::util::DeviceExt;
@@ -297,7 +296,10 @@ fn resolve_bin_shade_and_final_depth() {
     let mut pass = VgShade::new(device, &gpu.queue);
     // The frame's programs, as the graph pass lists them from the rows' keys.
     let mut programs = helio_mats::MaterialPrograms::default();
-    let clear_coat = programs.index(helio_mats::MaterialProgram { template: 1, graph_hash: 0 });
+    let clear_coat = programs.index(helio_mats::MaterialProgram {
+        template: 1,
+        graph_hash: 0,
+    });
     pass.set_programs(&programs);
     pass.compile_programs(device);
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -393,7 +395,11 @@ fn resolve_bin_shade_and_final_depth() {
 
     // ── each pixel's program, and a bin a program ──
     let word = |b: &[u8], i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
-    let pixel_programs = read_buffer(&gpu, pass.pixel_program_buffer().unwrap(), u64::from(N * N * 4));
+    let pixel_programs = read_buffer(
+        &gpu,
+        pass.pixel_program_buffer().unwrap(),
+        u64::from(N * N * 4),
+    );
     for i in 0..(N * N) as usize {
         let want = match &expect[i] {
             Some(e) if e.tri == 0 => 0,
@@ -403,7 +409,11 @@ fn resolve_bin_shade_and_final_depth() {
         let point = cpu_ref::point_of([i as u32 % N, i as u32 / N], [N, N]) as usize;
         assert_eq!(word(&pixel_programs, point), want, "pixel {i}: program");
     }
-    assert_eq!(pass.bin_count(), 2, "the table-driven program and the clear coat's");
+    assert_eq!(
+        pass.bin_count(),
+        2,
+        "the table-driven program and the clear coat's"
+    );
 
     // ── shaded G-buffer ──
     let albedo_px = read_texture(&gpu, &albedo, 4, wgpu::TextureAspect::All);
@@ -555,10 +565,7 @@ fn resolve_bin_shade_and_final_depth() {
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "{view:?}: GPU validation error: {error:?}");
         let px = read_texture(&gpu, &albedo, 4, wgpu::TextureAspect::All);
-        let whole_frame = matches!(
-            view,
-            D::SwOverdraw | D::SwTileTriangles | D::VgMask
-        );
+        let whole_frame = matches!(view, D::SwOverdraw | D::SwTileTriangles | D::VgMask);
         let colours: std::collections::HashSet<[u8; 4]> = (0..(N * N) as usize)
             .filter(|&i| whole_frame || expect[i].is_some())
             .map(|i| px[i * 4..i * 4 + 4].try_into().unwrap())
@@ -571,10 +578,18 @@ fn resolve_bin_shade_and_final_depth() {
         );
         eprintln!("{view:?}: {} distinct colours", colours.len());
         if view == D::Barycentrics {
-            for (i, e) in expect.iter().enumerate().filter_map(|(i, e)| Some((i, e.as_ref()?))) {
+            for (i, e) in expect
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| Some((i, e.as_ref()?)))
+            {
                 for k in 0..3 {
                     let got = f32::from(px[i * 4 + k]) / 255.0;
-                    assert!((got - e.bary[k]).abs() < 0.6 / 255.0 + 1e-3, "pixel {i} barycentric {k}: {got} vs {}", e.bary[k]);
+                    assert!(
+                        (got - e.bary[k]).abs() < 0.6 / 255.0 + 1e-3,
+                        "pixel {i} barycentric {k}: {got} vs {}",
+                        e.bary[k]
+                    );
                 }
             }
         }

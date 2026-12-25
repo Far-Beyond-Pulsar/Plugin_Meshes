@@ -292,11 +292,11 @@ mod columns;
 mod core;
 mod pass;
 
+pub use crate::columns::{pyramid, run_columns, VgRunColumns};
 pub use crate::core::{
     VgCullBuffers, VgCullConfig, VgCullCore, VgCullDemand, VgCullFrame, VgCullInputs,
     VgCullInputsData, VgCullShare, VgCullTree, QUEUE_DEMAND_CEILING,
 };
-pub use crate::columns::{pyramid, run_columns, VgRunColumns};
 pub use crate::pass::{
     VgCullDynamic, VgCullEarlyPass, VgCullEarlyPorts, VgCullFallbackSink, VgCullFrameData,
     VgCullHandle, VgCullLatePass, VgCullLatePorts, VgCullReportSink, VgCullSettingsSource,
@@ -545,7 +545,8 @@ pub mod state {
 }
 const _: () = assert!(state::WORDS <= state::HISTORY);
 const _: () = assert!(state::Q_AVAIL + 2 <= state::PHASE0_COUNTS);
-const _: () = assert!(BIN_COUNT <= state::STATS && state::PHASE0_COUNTS + BIN_COUNT <= state::RANGES);
+const _: () =
+    assert!(BIN_COUNT <= state::STATS && state::PHASE0_COUNTS + BIN_COUNT <= state::RANGES);
 // The emission staging packs the bin into 4 bits (`emit_cluster`).
 const _: () = assert!(BIN_COUNT <= 16);
 
@@ -667,7 +668,9 @@ pub struct VgCullStats {
 
 impl VgCullStats {
     /// The Clade frame report in a state read-back ([`FLAG_REPORT`] must have been set for it to hold counts).
-    pub fn report_from_state_words(words: &[u32]) -> Option<helio_vg_format::report::CladeFrameReport> {
+    pub fn report_from_state_words(
+        words: &[u32],
+    ) -> Option<helio_vg_format::report::CladeFrameReport> {
         helio_vg_format::report::CladeFrameReport::from_words(words.get(state::REPORT as usize..)?)
     }
 
@@ -677,7 +680,12 @@ impl VgCullStats {
         }
         let st = |i: u32| words[(state::STATS + i) as usize];
         // A read-back from before the second block existed has none: zero.
-        let sx = |i: u32| words.get((state::STATS_EXT + i) as usize).copied().unwrap_or(0);
+        let sx = |i: u32| {
+            words
+                .get((state::STATS_EXT + i) as usize)
+                .copied()
+                .unwrap_or(0)
+        };
         let mut tier_clusters = [0; BIN_COUNT as usize];
         for (b, slot) in tier_clusters.iter_mut().enumerate() {
             *slot = words[state::BINS as usize + b];
@@ -938,7 +946,12 @@ pub fn shader_source() -> String {
         helio_mesh_api::REPRESENTATION_SNIPPET.source,
         helio_vg_format::WGSL,
         // Object rows of the scene's and the published instances (`INST_PUBLISHED`).
-        helio_vg_format::object_row_wgsl("vgc_object", "StaticObjectRow", "objects", "vg_published_objects"),
+        helio_vg_format::object_row_wgsl(
+            "vgc_object",
+            "StaticObjectRow",
+            "objects",
+            "vg_published_objects"
+        ),
         // Composed instances' parts and their thinning.
         helio_vg_format::composed::wgsl(),
         helio_vg_stream::bindings_wgsl(0, 4, true),
@@ -1053,28 +1066,45 @@ mod tests {
     /// compare-exchanges left are on workgroup memory, which no other workgroup contends for.
     #[test]
     fn no_workgroup_waits_for_another_s_compare_exchange() {
-        let exchanges: Vec<&str> = VG_CULL_WGSL.lines().filter(|l| l.contains("atomicCompareExchange")).collect();
+        let exchanges: Vec<&str> = VG_CULL_WGSL
+            .lines()
+            .filter(|l| l.contains("atomicCompareExchange"))
+            .collect();
         assert!(!exchanges.is_empty());
         for line in exchanges {
-            assert!(line.contains("(&wg_"), "a compare-exchange on shared memory: {line}");
+            assert!(
+                line.contains("(&wg_"),
+                "a compare-exchange on shared memory: {line}"
+            );
         }
-        assert!(wgsl_constants().contains(&format!("const VGC_ST_Q_AVAIL: u32 = {}u;", state::Q_AVAIL)));
+        assert!(
+            wgsl_constants().contains(&format!("const VGC_ST_Q_AVAIL: u32 = {}u;", state::Q_AVAIL))
+        );
     }
 
     /// The second counter block sits after the report and inside the words the read-back copies,
     /// below the marks.
     #[test]
     fn the_second_counter_block_is_inside_the_read_back() {
-        assert_eq!(state::STATS_EXT, state::REPORT + helio_vg_format::report::word::COUNT);
-        assert!(state::STATS_EXT + stats_ext::COUNT <= state::WORDS && state::WORDS <= state::HISTORY);
+        assert_eq!(
+            state::STATS_EXT,
+            state::REPORT + helio_vg_format::report::word::COUNT
+        );
+        assert!(
+            state::STATS_EXT + stats_ext::COUNT <= state::WORDS && state::WORDS <= state::HISTORY
+        );
         assert!(stats_ext::SPIN_CUT < stats_ext::COUNT);
         let mut words = vec![0u32; state::WORDS as usize];
         words[(state::STATS_EXT + stats_ext::INSTANCES_SMALL) as usize] = 7;
         words[(state::STATS_EXT + stats_ext::CLUSTERS_THINNED) as usize] = 9;
         let s = VgCullStats::from_state_words(&words).expect("a full read-back");
-        assert_eq!((s.instances_small, s.clusters_thinned, s.spin_cut), (7, 9, 0));
+        assert_eq!(
+            (s.instances_small, s.clusters_thinned, s.spin_cut),
+            (7, 9, 0)
+        );
         // A shorter (older) read-back decodes with the block at zero.
-        let old = VgCullStats::from_state_words(&words[..state::STATS_EXT as usize]).expect("the first block");
+        let old = VgCullStats::from_state_words(&words[..state::STATS_EXT as usize])
+            .expect("the first block");
         assert_eq!(old.instances_small, 0);
     }
 }

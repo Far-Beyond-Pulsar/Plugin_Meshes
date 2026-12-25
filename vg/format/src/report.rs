@@ -78,7 +78,10 @@ impl CladeFrameReport {
 
     /// Clusters and triangles over every level.
     pub fn totals(&self) -> (u32, u32) {
-        (self.level_clusters.iter().sum(), self.level_triangles.iter().sum())
+        (
+            self.level_clusters.iter().sum(),
+            self.level_triangles.iter().sum(),
+        )
     }
 }
 
@@ -102,6 +105,9 @@ mod tests {
         assert_eq!(r.clusters_enlarged, 121);
         assert_eq!(r.clusters_enlarged_more, 122);
         assert!(CladeFrameReport::from_words(&words[..23]).is_none());
-        assert_eq!(CladeFrameReport::from_words(&[0; 24]).unwrap(), CladeFrameReport::default());
+        assert_eq!(
+            CladeFrameReport::from_words(&[0; 24]).unwrap(),
+            CladeFrameReport::default()
+        );
     }
 }
