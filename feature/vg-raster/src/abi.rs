@@ -21,6 +21,9 @@ pub fn hw_bin_for_tris(tris: u32) -> usize {
 /// Value the vis target is cleared to: "no Tier 1 geometry here".
 /// It decodes to visible-cluster index `MAX_VISIBLE_CLUSTERS - 1`, tri 127,
 /// which is therefore reserved and never a valid hit.
+///
+/// DX12 takes a clear value as floats and leaves 0 in the target instead, so a
+/// reader decides "nothing here" by the depth (`vg_resolve.wgsl`), not by the id alone.
 pub const VIS_EMPTY: u32 = 0xffff_ffff;
 
 /// Stride of one row of the scene join's `static_objects` buffer
