@@ -4995,7 +4995,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
             fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
                 let mut cmds = ctx.graphics_cmds();
-                self.probed.lights.clear(&mut cmds);
                 self.probed.rays.clear(&mut cmds);
                 self.probed.pdfs.clear(&mut cmds);
                 Ok(())
