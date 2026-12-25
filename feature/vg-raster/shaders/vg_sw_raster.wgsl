@@ -123,6 +123,7 @@ fn sw_raster_main(
 
             // The share of pixels the triangle's thinned part keeps.
             let keep = vg_part_keep(ctx, cs, cl, m, ix.x);
+            let fade = vg_level_fade(vis_index);
             // An integer triangle's edge values step by constants
             // (`vg_int_walk_begin`); a float one evaluates each pixel.
             let walk = vg_int_walk_begin(s);
@@ -141,7 +142,7 @@ fn sw_raster_main(
                     }
                     if (d < 0.0) { continue; }
                     if (d < textureLoad(hw_depth, vec2<i32>(x, y), 0)) { continue; }
-                    if (vg_dithered_out(keep, vec2<i32>(x, y)) || vg_dissolved(vis.instance, vec2<i32>(x, y)) || vg_chain_clipped(vis.instance, vg_pixel_world(x, y, d), vec2<i32>(x, y))) { continue; }
+                    if (vg_level_faded_out(fade, vis.instance, vec2<i32>(x, y)) || vg_dithered_out(keep, vec2<i32>(x, y)) || vg_dissolved(vis.instance, vec2<i32>(x, y)) || vg_chain_clipped(vis.instance, vg_pixel_world(x, y, d), vec2<i32>(x, y))) { continue; }
                     let key = (u64(bitcast<u32>(d)) << 32u) | u64(id);
                     atomicMax(&sw_keys[u32(y) * vg_params.width + u32(x)], key);
                     if (count_tiles) {
