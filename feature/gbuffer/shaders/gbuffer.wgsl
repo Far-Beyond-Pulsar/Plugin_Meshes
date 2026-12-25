@@ -297,7 +297,9 @@ fn mesh_vertex(
     out.clip_position      = cameras[0].proj * (cameras[0].view * world_pos);
     out.world_position     = world_pos.xyz;
     out.world_normal       = normalize(normal_mat  * local_normal);
-    out.world_tangent      = normalize(model_mat3  * local_tangent);
+    // As long as it comes: the material's frame takes its direction, and a mesh
+    // without one has none (`material_normal_frame`).
+    out.world_tangent      = model_mat3 * local_tangent;
     out.bitangent_sign     = unpack4x8snorm(v.tangent).w;
     out.tex_coords         = v.tex_coords;
     out.tex_coords1        = v.lightmap_uv;

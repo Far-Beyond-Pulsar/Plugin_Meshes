@@ -57,6 +57,7 @@ pub mod components;
 mod cut_out_micromaps;
 #[cfg(feature = "gpu")]
 mod detail_memory;
+mod entity_map;
 #[cfg(feature = "gpu")]
 mod expected_geometry;
 #[cfg(feature = "gpu")]

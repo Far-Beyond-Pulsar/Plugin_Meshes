@@ -77,6 +77,8 @@ use rayon::prelude::*;
 // As the ray-traced scene's: entities by the ten thousand a frame.
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+use crate::entity_map::EntityMap;
+
 use crate::components::{ShownShared, SkeletalMeshComponent, shared_palette};
 
 /// Lanes of a workgroup of the skin pass (`LANES` in `skin_cache.wgsl`).
@@ -326,17 +328,17 @@ pub struct SkinCache {
     cache_usage: wgpu::BufferUsages,
     /// [`helio_mesh_api::MESH_POOL_VERTICES`].
     pool_vertices: wgpu::Buffer,
-    entries: HashMap<Entity, Entry>,
+    entries: EntityMap<Entry>,
     cursor: Option<ChangeCursor>,
     changes: Vec<ComponentChange>,
     /// Instances posed last frame.
     posed_last: Vec<Entity>,
     /// Every skinned instance the journal has shown, resident or not.
-    known: HashMap<Entity, Known>,
+    known: EntityMap<Known>,
     /// The shared poses it holds, and who shows them.
     shared: HashMap<SharedKey, Shared>,
     serials: HashMap<u64, SharedKey>,
-    follows: HashMap<Entity, Follow>,
+    follows: EntityMap<Follow>,
     serial: u64,
     /// What this frame skins, and the palettes it does it from: uploaded
     /// together, so an instance's pose costs its matrices and no write of its
@@ -461,14 +463,14 @@ impl SkinCache {
             rows_stale: None,
             cache_usage,
             pool_vertices,
-            entries: HashMap::default(),
+            entries: EntityMap::default(),
             cursor: None,
             changes: Vec::new(),
             posed_last: Vec::new(),
-            known: HashMap::default(),
+            known: EntityMap::default(),
             shared: HashMap::default(),
             serials: HashMap::default(),
-            follows: HashMap::default(),
+            follows: EntityMap::default(),
             serial: 0,
             jobs: Vec::new(),
             joints: Vec::new(),
@@ -621,6 +623,7 @@ impl SkinCache {
             let gone: Vec<Entity> = self
                 .entries
                 .keys()
+                .iter()
                 .chain(self.follows.keys())
                 .copied()
                 .filter(|e| !alive.contains(e))
@@ -634,7 +637,7 @@ impl SkinCache {
             dirty.extend(alive);
         }
         for entity in &dirty {
-            let known = self.known.entry(*entity).or_default();
+            let known = self.known.or_default(*entity);
             known.pending = true;
             known.idle = false;
         }
@@ -650,8 +653,7 @@ impl SkinCache {
         let mut sharing = Vec::new();
         let mut ended = Vec::new();
         // Where each is and how large, on every core: a crowd is thousands.
-        let instances: Vec<Entity> = self.known.keys().copied().collect();
-        let looks: Vec<Look<'_>> = instances
+        let looks: Vec<Look<'_>> = (self.known.keys())
             .par_iter()
             .map(|entity| look(world, view, *entity))
             .collect();
@@ -966,6 +968,7 @@ impl SkinCache {
         e.posed = frame;
         e.settled = false;
         let (cache, count, mesh_vertex) = (e.cache, e.count, e.mesh_vertex);
+        let pose = e.revision as u32;
         self.jobs.push(SkinJob {
             mesh_vertex,
             skin_vertex: skin.offset,
@@ -984,7 +987,6 @@ impl SkinCache {
         self.vertices += u64::from(count);
         // The row on every pose: its `pose` is what caches of rendered
         // results (shadow pages) key a skinned caster on.
-        let pose = self.entries[&entity].revision as u32;
         self.write_row(
             row,
             SkinCacheRow {
@@ -1040,7 +1042,7 @@ impl SkinCache {
             job.count &= !MOVED;
         }
         let mut rows = Vec::new();
-        for (entity, e) in &mut self.entries {
+        for (entity, e) in self.entries.iter_mut() {
             e.revision += 1;
             rows.push((
                 entity.index(),
@@ -1053,7 +1055,7 @@ impl SkinCache {
             ));
             out.moved.push(*entity);
         }
-        for (entity, follow) in &self.follows {
+        for (entity, follow) in self.follows.iter() {
             if let Some(shared) = self.shared.get(&follow.key) {
                 rows.push((entity.index(), shared.row()));
             }
