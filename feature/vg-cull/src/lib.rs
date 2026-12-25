@@ -266,6 +266,9 @@
 //!   children); `vg_group_refs[group_ref_base + group_id]` names the child page
 //!   to request. Leaf clusters (`FLAG_LEAF`, `group_id == NODE_INVALID`) are
 //!   never refined.
+//! * A group ref also names the pages all of its clusters were made from and
+//!   their least error: where even that is too coarse and those pages are
+//!   resident, no cluster of the group is drawn and none becomes a job.
 //! * A hierarchy leaf (`NODE_LEAF_BIT | i`) is a group ref whose clusters all
 //!   share one `parent_error`/`parent_sphere`; a node's sphere contains the
 //!   `parent_sphere` of every cluster below it and `max_parent_error[i]` is

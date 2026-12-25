@@ -673,6 +673,56 @@ fn single_phase_matches_the_reference_over_taus_and_residencies() {
     }
 }
 
+/// A group whose clusters are all refined is left out as a whole: what is drawn and which pages are
+/// asked for stay the same as when each cluster is tested, with the overdraw limit acting or not.
+#[test]
+fn a_group_of_refined_clusters_is_left_out_whole() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    for (finest_out, limit) in [(false, 0.0f32), (true, 0.0), (false, 0.5)] {
+        let mut s = scene(false);
+        if finest_out {
+            for page in s.dag.consumer_group[..s.dag.leaf_count].iter().flatten() {
+                s.resident[*page as usize] = false;
+            }
+        }
+        let whole = upload(&g, &s);
+        for r in &mut s.dag.group_refs {
+            *r = GpuGroupRef::new(r.page_id, r.first_cluster(), r.cluster_count());
+        }
+        let each = upload(&g, &s);
+        let taus = [0.05f32, 0.5, 2.0, 8.0];
+        let run = |r: &Resources| {
+            let config = VgCullConfig { tile_density_limit: limit, ..stability_config() };
+            let mut core = VgCullCore::new(&g.device, config);
+            let mut frames = Vec::new();
+            for tau in taus {
+                core.config.tau_px = tau;
+                flush_history(&g, &mut core, r);
+                for d in [300.0, 340.0, 380.0] {
+                    let (out, _) = frame_at(&g, &mut core, r, [31.0, 0.0, d]);
+                    let words = read_words(&g, &r.feedback, u64::from(r.layout.words));
+                    let asked: BTreeSet<u32> = feedback::decode(&words, r.page_count).wanted.iter().map(|w| w.0).collect();
+                    let tested = out.state[stats_index(stats::CLUSTERS_TESTED)];
+                    frames.push((format!("finest_out={finest_out} limit={limit} tau={tau} distance={d}"), out.items, asked, tested));
+                }
+            }
+            frames
+        };
+        let mut saved = 0;
+        for ((what, drawn, asked, tested), (_, drawn_each, asked_each, tested_each)) in run(&whole).into_iter().zip(run(&each)) {
+            assert!(!drawn.is_empty(), "{what}");
+            assert_eq!(drawn, drawn_each, "{what}: drawn");
+            assert_eq!(asked, asked_each, "{what}: asked for");
+            assert!(tested <= tested_each, "{what}: tested {tested} of {tested_each}");
+            saved += tested_each - tested;
+        }
+        assert!(saved > 0, "finest_out={finest_out} limit={limit}: no group was left out");
+        eprintln!("finest_out={finest_out} limit={limit}: {saved} cluster tests saved");
+    }
+}
+
 /// Close to one end of a mesh, `ask_in_view` leaves out the finest pages of what lies outside the
 /// view and says how many; a margin brings back those beside it; the default asks for all.
 #[test]

@@ -262,7 +262,19 @@ pub fn build(leaves: usize, interleave: bool) -> SynthDag {
     let mut produced_by = vec![Vec::new(); groups.len()];
     let mut group_refs = Vec::new();
     for (gi, g) in groups.iter().enumerate() {
-        group_refs.push(GpuGroupRef::new(gi as u32, 0, g.inputs.len() as u32));
+        let mut group_ref = GpuGroupRef::new(gi as u32, 0, g.inputs.len() as u32);
+        let sources: Option<Vec<u32>> = g
+            .inputs
+            .iter()
+            .map(|c| groups.iter().position(|p| p.outputs.contains(c)).map(|p| p as u32))
+            .collect();
+        if let Some(mut sources) = sources {
+            sources.sort_unstable();
+            sources.dedup();
+            let least = g.inputs.iter().map(|&c| clusters[c as usize].self_error).fold(f32::INFINITY, f32::min);
+            group_ref = group_ref.simplified_from(least, sources);
+        }
+        group_refs.push(group_ref);
         for &c in &g.inputs {
             if g.error.is_finite() {
                 consumer_group[remap[c as usize] as usize] = Some(gi as u32);

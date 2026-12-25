@@ -385,6 +385,18 @@ pub fn write_vgeo(
             first += dag.groups[g].clusters.len();
         }
     }
+    // What a group's clusters were simplified from, once every group has its page.
+    for (g, grp) in dag.groups.iter().enumerate() {
+        let clusters = grp.clusters.iter().map(|&c| &dag.clusters[c as usize]);
+        if clusters.clone().any(|c| c.producer == NONE) {
+            continue;
+        }
+        let finer: std::collections::BTreeSet<u32> =
+            clusters.clone().map(|c| group_page[c.producer as usize]).collect();
+        let least = clusters.map(|c| c.self_error).fold(f32::INFINITY, f32::min);
+        let r = &mut refs[group_id[g] as usize];
+        *r = r.simplified_from(least, finer);
+    }
     // Page dependencies: a page may only be resident if the pages holding the
     // PARENTS of its clusters are (parents = clusters produced by the groups
     // whose members live here; they are members of their consumer groups).
