@@ -283,13 +283,22 @@ fn depth_of(m: &Columns, vp: &Columns, p: [f32; 3]) -> f32 {
     vp[0][3] * c[0] + vp[1][3] * c[1] + vp[2][3] * c[2] + vp[3][3]
 }
 
+/// Whether `vp` projects without depth: the CPU twin of `vg_composed_orthographic`.
+fn orthographic(vp: &Columns) -> bool {
+    row3(vp, 3) == [0.0; 3]
+}
+
 /// Pixels one asset unit covers at the nearest point of `part`: the CPU twin of
 /// `vg_composed_px_per_unit`.
 pub fn px_per_unit(m: &Columns, part: &ComposedPart, vp: &Columns, screen_height: f32) -> f32 {
     let scale = (0..3)
         .map(|c| length3([m[c][0], m[c][1], m[c][2]]))
         .fold(0.0, f32::max);
-    let d = (depth_of(m, vp, part.centre) - part.radius * scale).max(MIN_DEPTH);
+    let d = if orthographic(vp) {
+        1.0
+    } else {
+        (depth_of(m, vp, part.centre) - part.radius * scale).max(MIN_DEPTH)
+    };
     scale * length3(row3(vp, 1)) * 0.5 * screen_height / d
 }
 
@@ -317,7 +326,11 @@ pub fn cluster_px_per_unit(
     let terms = length3(row3(vp, 3))
         * (length3([m[3][0], m[3][1], m[3][2]]) + length3(row.centre) * stretch + reach)
         + vp[3][3].abs();
-    let d = (depth_of(m, vp, row.centre) - reach - terms * DEPTH_ROUNDING).max(MIN_DEPTH);
+    let d = if orthographic(vp) {
+        1.0
+    } else {
+        (depth_of(m, vp, row.centre) - reach - terms * DEPTH_ROUNDING).max(MIN_DEPTH)
+    };
     scale * length3(row3(vp, 1)) * 0.5 * screen_height / d
 }
 
@@ -877,6 +890,20 @@ mod tests {
             ),
             (0, 0, 1.0)
         );
+    }
+
+    /// Through an orthographic view (a shadow face) depth changes nothing: a part covers the view's
+    /// pixels per unit wherever it stands, and the cluster bound is that too.
+    #[test]
+    fn an_orthographic_view_takes_sizes_without_depth() {
+        let part = ComposedPart { centre: [0.0; 3], radius: 0.5, piece: 0, ..bytemuck::Zeroable::zeroed() };
+        // 4 world units across the view's height, depth 0..100 along -z.
+        let vp = [[0.5, 0.0, 0.0, 0.0], [0.0, 0.5, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        for z in [-5.0, -90.0] {
+            let m = [[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, z, 1.0]];
+            assert_eq!(px_per_unit(&m, &part, &vp, 1024.0), 2.0 * 0.5 * 0.5 * 1024.0);
+            assert_eq!(cluster_px_per_unit(&m, &part, &vp, 1024.0), 2.0 * 0.5 * 0.5 * 1024.0);
+        }
     }
 
     /// A cluster row: the span holds every part's rank, the sphere every part's sphere, the sizes

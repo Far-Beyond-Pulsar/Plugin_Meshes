@@ -113,14 +113,20 @@ fn vg_composed_part(r: VgComposedRef, part: u32) -> VgComposedPart {
 // Pixels one asset unit of `part` covers at the part's nearest point to the
 // eye (the decision's `px_per_unit`), placed by `m` and seen through the
 // view-projection `vp` (any pass has it; its row y has length proj[1][1] and
-// clip w is the view depth). The depth stops at `VG_COMPOSED_MIN_DEPTH`.
+// clip w is the view depth). The depth stops at `VG_COMPOSED_MIN_DEPTH`. An
+// orthographic `vp` (a shadow view) covers as many pixels at every depth.
 fn vg_composed_px_per_unit(m: mat4x4<f32>, part: VgComposedPart, vp: mat4x4<f32>, screen_height: f32) -> f32 {
     let scale = max(length(m[0].xyz), max(length(m[1].xyz), length(m[2].xyz)));
     let c = (m * vec4<f32>(part.centre, 1.0)).xyz;
     let depth = (vp * vec4<f32>(c, 1.0)).w;
     let ly = length(vec3<f32>(vp[0][1], vp[1][1], vp[2][1]));
-    let d = max(depth - part.radius * scale, VG_COMPOSED_MIN_DEPTH);
+    let d = select(max(depth - part.radius * scale, VG_COMPOSED_MIN_DEPTH), 1.0, vg_composed_orthographic(vp));
     return scale * ly * 0.5 * screen_height / d;
+}
+
+// Whether `vp` projects without depth (its clip w row has no direction).
+fn vg_composed_orthographic(vp: mat4x4<f32>) -> bool {
+    return all(vec3<f32>(vp[0][3], vp[1][3], vp[2][3]) == vec3<f32>(0.0));
 }
 
 fn vg_composed_kind(part: VgComposedPart) -> MpPieceKind {
@@ -194,7 +200,7 @@ fn vg_composed_cluster_px_per_unit(m: mat4x4<f32>, row: VgComposedPart, vp: mat4
     let depth = (vp * vec4<f32>(c, 1.0)).w;
     let terms = length(vec3<f32>(vp[0][3], vp[1][3], vp[2][3])) * (length(m[3].xyz) + length(row.centre) * stretch + reach) + abs(vp[3][3]);
     let ly = length(vec3<f32>(vp[0][1], vp[1][1], vp[2][1]));
-    let d = max(depth - reach - terms * VG_COMPOSED_DEPTH_ROUNDING, VG_COMPOSED_MIN_DEPTH);
+    let d = select(max(depth - reach - terms * VG_COMPOSED_DEPTH_ROUNDING, VG_COMPOSED_MIN_DEPTH), 1.0, vg_composed_orthographic(vp));
     return scale * ly * 0.5 * screen_height / d;
 }
 
