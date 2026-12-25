@@ -112,6 +112,8 @@ mod old_mesh_files;
 pub mod owned_composed_host;
 #[cfg(feature = "gpu")]
 pub mod owned_geometry_host;
+/// Mesh objects drawn as composed plants.
+pub mod plant_objects_host;
 #[cfg(feature = "gpu")]
 mod pose_table;
 #[cfg(feature = "gpu")]

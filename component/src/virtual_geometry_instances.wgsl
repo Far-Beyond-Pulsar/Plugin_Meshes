@@ -268,6 +268,73 @@ fn cs_impostors(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
+// A static-mesh instance whose mesh is drawn as a composed plant (its
+// `helio_mesh_api::owned_geometry_key`, and the content it was named for), by
+// the instance's row; zeros for every other. Written by the meshes' host.
+struct PlantAuthored {
+    key: vec4<u32>,
+    content: vec4<u32>,
+}
+
+// `helio_mesh_api::MeshPlantRow`.
+struct MeshPlant {
+    object_row: u32,
+    section_count: u32,
+    _pad0: u32,
+    _pad1: u32,
+    key: vec4<u32>,
+}
+
+@group(0) @binding(17) var<storage, read> plant_table: array<PlantAuthored>;
+@group(0) @binding(18) var<storage, read_write> plant_list: array<MeshPlant>;
+@group(0) @binding(19) var<storage, read_write> plant_count: array<atomic<u32>>;
+
+// Takes the objects drawn as plants out of every other main-view draw (classic,
+// whole-mesh virtual geometry, impostor) and lists them for the plants' run,
+// which draws them. Shadows keep the classic geometry. Runs after cs_classify
+// and cs_impostors, before cs_compact.
+@compute @workgroup_size(64)
+fn cs_plants(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    if row >= u.instance_rows || row >= arrayLength(&plant_table)
+        || row >= arrayLength(&section_handles) || row >= arrayLength(&vg_assets)
+        || row >= arrayLength(&candidates) {
+        return;
+    }
+    let authored = plant_table[row];
+    // A row reused for another mesh is not the plant that was named.
+    if all(authored.key == vec4<u32>(0u)) || any(vg_assets[row] != authored.content) {
+        return;
+    }
+    let draws = section_handles[row];
+    if draws.count == 0u || draws.offset >= arrayLength(&objects) {
+        return;
+    }
+    let object = objects[draws.offset];
+    if object.mesh_slot != row || object.mesh_generation == 0u {
+        return;
+    }
+    // The list first: an object there is no room for stays as it was drawn.
+    let at = atomicAdd(&plant_count[0], 1u);
+    if at >= arrayLength(&plant_list) {
+        return;
+    }
+    plant_list[at] = MeshPlant(draws.offset, draws.count, 0u, 0u, authored.key);
+    candidates[row] = VgInstance(0u, 0u, 0.0, 0u);
+    if row < arrayLength(&owners) {
+        let owner = owners[row].owner_index;
+        if owner < arrayLength(&suppressed) {
+            atomicStore(&suppressed[owner], 1u);
+        }
+    }
+    for (var section = 0u; section < draws.count; section = section + 1u) {
+        let object_row = draws.offset + section;
+        if object_row < arrayLength(&classic_suppressed) {
+            atomicStore(&classic_suppressed[object_row], REPRESENTATION_SUPPRESSED);
+        }
+    }
+}
+
 var<workgroup> scan: array<u32, 256>;
 
 @compute @workgroup_size(256)

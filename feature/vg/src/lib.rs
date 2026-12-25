@@ -48,6 +48,9 @@
 //! full-screen work is done once. A frame without such an owner's rows binds the
 //! scene's buffer itself.
 //!
+//! The plants' run ([`helio_mesh_api::VG_PLANTS`], [`add_plant_virtual_geometry_passes`]) draws the
+//! mesh objects shown as composed plants.
+//!
 //! The third run ([`VgRun::SETS`], [`add_mesh_set_virtual_geometry_passes`])
 //! draws the mesh instance sets right after the frame's own. Its producer culls
 //! them itself and adds what the last frame's depth hid between the run's two
@@ -170,6 +173,9 @@ enum RowPorts {
         objects: Opt<Buffer>,
         remaps: Option<Opt<Buffer>>,
         count: Option<Opt<Buffer>>,
+        /// The part table of a run whose pass publishes composed instances: its
+        /// instances are read as an owner's (`INST_PUBLISHED`).
+        composed_parts: Option<Opt<Buffer>>,
     },
 }
 
@@ -253,6 +259,8 @@ impl VgInputsPorts {
                 objects: io.maybe("run_objects", columns.objects),
                 remaps: columns.remaps.map(|c| io.maybe("run_remaps", c)),
                 count: columns.count.map(|c| io.maybe("run_instance_count", c)),
+                composed_parts: helio_mesh_api::vg_run_composed_parts(run)
+                    .map(|c| io.maybe("run_composed_parts", c)),
             },
         };
         Self {
@@ -408,6 +416,7 @@ impl RenderPass for VgInputsPass {
                 objects,
                 remaps,
                 count,
+                composed_parts,
             } => {
                 let (Some(instances), Some(objects)) = (buffer(instances), buffer(objects)) else {
                     return Ok(());
@@ -421,13 +430,24 @@ impl RenderPass for VgInputsPass {
                     None => None,
                 };
                 // A producer that does not count its rows yet publishes none: every row is seeded.
-                (
-                    Some(instances),
-                    objects,
-                    remaps,
-                    None,
-                    count.and_then(buffer),
-                )
+                let count = count.and_then(buffer);
+                match composed_parts {
+                    // Composed instances read their object rows and parts as an owner's do.
+                    Some(port) => {
+                        let (Some(composed_parts), Some(words)) = (buffer(port), count.clone())
+                        else {
+                            return Ok(());
+                        };
+                        let rows = PublishedRows {
+                            instances,
+                            objects: objects.clone(),
+                            composed_parts,
+                            count: words,
+                        };
+                        (None, objects, remaps, Some(rows), count)
+                    }
+                    None => (Some(instances), objects, remaps, None, count),
+                }
             }
         };
         let Some((stream, largest)) = self.runtime.with_store(|store| {
@@ -822,6 +842,43 @@ pub fn add_mesh_set_virtual_geometry_passes(
     true
 }
 
+/// Adds the run of the mesh objects drawn as composed plants
+/// ([`helio_mesh_api::VG_PLANTS`]), with the pass that expands them. Returns whether it was added (as
+/// [`add_virtual_geometry_passes`]).
+pub fn add_plant_virtual_geometry_passes(
+    graph: &mut RenderGraph,
+    device: &Arc<wgpu::Device>,
+    settings: &helio_vg_stream::VgSettings,
+    view: helio_core::ViewDescription,
+    plants: &helio_mesh_api::MeshPlantRun,
+    shade: &VgShadeSources,
+) -> bool {
+    let Some(runtime) = settings.runtime.and_then(VgRuntime::from_handle_id) else {
+        return false;
+    };
+    if !virtual_geometry_supported(device) {
+        return false;
+    }
+    let gate = plants.gate();
+    graph.add_pass(Box::new(VgPlantInstancesPass::new(device, plants.clone())));
+    // The objects draw classic until the run's pipelines land: the host reads the gate.
+    let owners = [gate.clone()];
+    add_run(
+        graph,
+        device,
+        runtime,
+        view,
+        &helio_mesh_api::VG_PLANTS,
+        Some(gate),
+        &owners,
+        Default::default(),
+        shade,
+        None,
+    );
+    plants.set_built();
+    true
+}
+
 /// What the producer of [`VgRun::SETS`] has the run built with.
 struct Between<'a> {
     sets: &'a helio_mesh_api::MeshSetRun,
@@ -885,15 +942,17 @@ fn add_run(
     let (cull_early, cull_late) =
         VgCullEarlyPass::pair_sharing(device, cull_config, run, &shade_sources.cull);
     let plants = run.published().is_some() && view.is_primary();
+    // `clade.cull` is every composed instance's.
+    let composed = plants || helio_mesh_api::vg_run_composed_parts(run).is_some();
     // The report counts composed plants and `clade.cull` is theirs: the run that draws the
     // owners' instances has both.
     let mut cull_early = cull_early.with_settings_source(Arc::new(move || {
         let common = cull_settings(&source_runtime);
-        if !plants {
+        if !composed {
             return common;
         }
         VgCullDynamic {
-            report: source_runtime.report_requested(),
+            report: plants && source_runtime.report_requested(),
             scope: source_runtime.settings().foliage_cull,
             ..common
         }
@@ -984,9 +1043,11 @@ fn add_run(
 }
 
 mod feature;
+mod plant_instances;
 mod portal_instances;
 mod shadow_casters;
 pub use feature::VgFeature;
+pub use plant_instances::VgPlantInstancesPass;
 pub use portal_instances::VgPortalInstancesPass;
 pub use shadow_casters::VgShadowCasters;
 
