@@ -236,3 +236,124 @@ pub fn multiset<T: Ord>(v: Vec<T>) -> BTreeMap<T, u32> {
     }
     m
 }
+
+/// A crown of loose leaves: `leaves` squares `size` large, turned every way, a hundred to a twig a
+/// tenth as large as the crown, a ball of radius 1. One twig in four is of material 1. The uvs go
+/// once over a leaf.
+pub fn crown(leaves: usize, size: f32) -> TestMesh {
+    let mut state = 5u64;
+    let mut random = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+    };
+    let mut in_ball = || loop {
+        let p = [random(), random(), random()];
+        let far = p.iter().map(|x| x * x).sum::<f32>();
+        if (0.01..=1.0).contains(&far) {
+            break p;
+        }
+    };
+    let unit = |v: [f32; 3]| {
+        let l = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.map(|x| x / l)
+    };
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let mut mesh = TestMesh {
+        positions: Vec::new(),
+        attributes: Vec::new(),
+        stride: helio_vg_format::ATTR_STRIDE as usize,
+        indices: Vec::new(),
+        mats: Vec::new(),
+    };
+    let mut twig = [0.0; 3];
+    for leaf in 0..leaves {
+        if leaf % 100 == 0 {
+            twig = in_ball();
+        }
+        let (off, n) = (in_ball(), unit(in_ball()));
+        let at = [0, 1, 2].map(|k| 0.9 * twig[k] + 0.1 * off[k]);
+        let t = unit(cross(
+            n,
+            if n[0].abs() < 0.9 {
+                [1.0, 0.0, 0.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            },
+        ));
+        let b = cross(n, t);
+        let first = mesh.positions.len() as u32;
+        for (u, v) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            let (x, y) = ((u - 0.5) * size, (v - 0.5) * size);
+            mesh.positions
+                .push([0, 1, 2].map(|k| at[k] + x * t[k] + y * b[k]));
+            mesh.attributes.extend(
+                helio_vg_format::VertexAttr {
+                    normal: n,
+                    tangent: t,
+                    bitangent_sign: 1.0,
+                    uv0: [u, v],
+                    uv1: [0.0; 2],
+                }
+                .encode(),
+            );
+        }
+        mesh.indices
+            .extend([0, 1, 2, 0, 2, 3].map(|corner| first + corner));
+        mesh.mats.extend([(leaf / 100 % 4 == 0) as u32; 2]);
+    }
+    mesh
+}
+
+/// The share of a view along each axis that is hidden, over the square from -1.2 to 1.2:
+/// `triangles` hide all they cover, a square around each of `cells` (its size, its share) that
+/// share of it.
+pub fn hidden(triangles: &[[[f32; 3]; 3]], cells: &[([f32; 3], f32, f32)]) -> f32 {
+    const SIDE: usize = 384;
+    let place = |x: f32| (x + 1.2) / 2.4 * SIDE as f32 - 0.5;
+    let pixels = |lo: f32, hi: f32| {
+        let end = (hi.floor() + 1.0).clamp(0.0, SIDE as f32) as usize;
+        (lo.ceil().max(0.0) as usize).min(end)..end
+    };
+    let mut sum = 0.0;
+    for axis in 0..3 {
+        let mut through = vec![1.0f32; SIDE * SIDE];
+        let flat = |p: [f32; 3]| [place(p[(axis + 1) % 3]), place(p[(axis + 2) % 3])];
+        for t in triangles {
+            let [a, b, c] = t.map(flat);
+            let side = |p: [f32; 2], q: [f32; 2], r: [f32; 2]| {
+                (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+            };
+            let turned = side(a, b, c).signum();
+            let span = |k: usize| pixels(a[k].min(b[k]).min(c[k]), a[k].max(b[k]).max(c[k]));
+            for y in span(1) {
+                for x in span(0) {
+                    let at = [x as f32, y as f32];
+                    if [side(a, b, at), side(b, c, at), side(c, a, at)]
+                        .iter()
+                        .all(|s| s * turned >= 0.0)
+                    {
+                        through[y * SIDE + x] = 0.0;
+                    }
+                }
+            }
+        }
+        for &(at, size, cover) in cells {
+            let (at, half) = (flat(at), 0.5 * size / 2.4 * SIDE as f32);
+            for y in pixels(at[1] - half, at[1] + half) {
+                for x in pixels(at[0] - half, at[0] + half) {
+                    through[y * SIDE + x] *= 1.0 - cover;
+                }
+            }
+        }
+        sum += through.iter().map(|t| 1.0 - t).sum::<f32>();
+    }
+    sum / (3 * SIDE * SIDE) as f32
+}

@@ -585,23 +585,45 @@ pub fn full_tris(m: &RawMesh) -> Vec<[Vert; 3]> {
         .collect()
 }
 
-pub fn cut_tris(r: &VgeoReader, sel: &[SelectedCluster]) -> Vec<[Vert; 3]> {
-    let mut out = Vec::new();
-    for s in sel {
-        let d = r.decode(s).unwrap();
-        let stride = helio_vg_format::ATTR_STRIDE as usize;
-        let vert = |i: u8| {
-            let a = VertexAttr::decode(&d.attributes[i as usize * stride..]).unwrap();
-            Vert {
-                p: d.positions[i as usize],
-                n: a.normal,
-            }
-        };
-        for t in &d.tris {
-            out.push([vert(t[0]), vert(t[1]), vert(t[2])]);
-        }
+/// What a cluster draws seen from `cam`: its triangles, or its cells as squares that face the
+/// view, as large as the share they cover.
+fn cluster_tris(r: &VgeoReader, s: &SelectedCluster, cam: &Cam) -> Vec<[Vert; 3]> {
+    let d = r.decode(s).unwrap();
+    let record = |i: u8| &d.attributes[i as usize * helio_vg_format::ATTR_STRIDE as usize..];
+    let vert = |i: u8| Vert {
+        p: d.positions[i as usize],
+        n: VertexAttr::decode(record(i)).unwrap().normal,
+    };
+    let size = s.cluster.cell_size();
+    if size == 0.0 {
+        return d.tris.iter().map(|t| t.map(vert)).collect();
     }
-    out
+    let right = norm3(cross3(cam.forward(), [0.0, 1.0, 0.0]));
+    let up = cross3(right, cam.forward());
+    d.tris
+        .iter()
+        .flat_map(|t| {
+            let (cell, half) = (
+                vert(t[0]),
+                0.5 * size * helio_vg_format::cell_cover(record(t[0])).sqrt(),
+            );
+            let corner = |x: f32, y: f32| Vert {
+                p: [0, 1, 2].map(|k| cell.p[k] + half * (x * right[k] + y * up[k])),
+                n: cell.n,
+            };
+            let [a, b, c, d] = [
+                corner(-1.0, -1.0),
+                corner(1.0, -1.0),
+                corner(1.0, 1.0),
+                corner(-1.0, 1.0),
+            ];
+            [[a, b, c], [a, c, d]]
+        })
+        .collect()
+}
+
+pub fn cut_tris(r: &VgeoReader, sel: &[SelectedCluster], cam: &Cam) -> Vec<[Vert; 3]> {
+    sel.iter().flat_map(|s| cluster_tris(r, s, cam)).collect()
 }
 
 /// Heat ramp (dark blue, cyan, green, yellow, red) of `t` in 0..1.
@@ -622,13 +644,13 @@ fn ramp(t: f32) -> V3 {
 fn cut_tris_colored(
     r: &VgeoReader,
     sel: &[SelectedCluster],
+    cam: &Cam,
     colour: &dyn Fn(&SelectedCluster, [V3; 3]) -> V3,
 ) -> Vec<[Vert; 3]> {
     let mut out = Vec::new();
     for s in sel {
-        let d = r.decode(s).unwrap();
-        for t in &d.tris {
-            let p = [0, 1, 2].map(|k| d.positions[t[k] as usize]);
+        for t in cluster_tris(r, s, cam) {
+            let p = t.map(|v| v.p);
             let c = colour(s, p);
             let n = [c[0] * 2.0 - 1.0, c[1] * 2.0 - 1.0, c[2] * 2.0 - 1.0];
             out.push(p.map(|p| Vert { p, n }));
@@ -662,10 +684,10 @@ fn debug_sheets(
             ((x >> 24) & 255) as f32 / 255.0 * 0.8 + 0.1,
         ]
     };
-    let clusters = cut_tris_colored(r, sel, &|s, _| {
+    let clusters = cut_tris_colored(r, sel, cam, &|s, _| {
         hash(s.page_id.wrapping_mul(7919) ^ s.cluster_index)
     });
-    let error = cut_tris_colored(r, sel, &|s, _| {
+    let error = cut_tris_colored(r, sel, cam, &|s, _| {
         let px = s.cluster.self_error * scale
             / dist([
                 s.cluster.sphere[0],
@@ -674,7 +696,7 @@ fn debug_sheets(
             ]);
         ramp((px.max(1e-4).log2() + 6.0) / 8.0)
     });
-    let size = cut_tris_colored(r, sel, &|_, p| {
+    let size = cut_tris_colored(r, sel, cam, &|_, p| {
         let e1 = sub3(p[1], p[0]);
         let e2 = sub3(p[2], p[0]);
         let c = cross3(e1, e2);
@@ -832,7 +854,7 @@ pub fn cpu_ab(
                 },
             )
             .unwrap();
-        let tris = cut_tris(&r, &sel);
+        let tris = cut_tris(&r, &sel, &cam);
         let (a, b) = rayon::join(
             || raster(&tris, &cam, w, height, 2),
             || raster(&full, &cam, w, height, 2),

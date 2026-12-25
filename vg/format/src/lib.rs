@@ -468,6 +468,10 @@ impl GpuCluster {
         }
         ((self.flags >> 16) as f32 / Self::CELL_SIZE_STEPS - 16.0).exp2()
     }
+    /// How far uv0 goes over a unit of the surface its cells stand for.
+    pub fn cell_uv_density(&self) -> f32 {
+        (((self.flags >> 8) & 0xff) as f32 / Self::CELL_DENSITY_STEPS - 32.0).exp2()
+    }
 
     pub fn part_index(&self) -> u32 {
         self.flags >> Self::PART_SHIFT
@@ -545,6 +549,41 @@ pub fn cell_record(attr: &VertexAttr, cover: f32) -> [u8; ATTR_STRIDE as usize] 
 /// The share of its square a cell covers.
 pub fn cell_cover(record: &[u8]) -> f32 {
     record.get(3).map_or(0.0, |&c| f32::from(c) / 255.0)
+}
+
+/// The corners of the leaf a cell stands for, where a surface is needed and no square that turns
+/// with the view: one triangle of equal sides, flat along the cell's normal and facing along it, seen
+/// from all around as large on average as what the cell covers.
+pub fn cell_leaf(
+    at: [f32; 3],
+    attr: &VertexAttr,
+    cover: f32,
+    size: f32,
+    uv_density: f32,
+) -> [([f32; 3], VertexAttr); 3] {
+    // The frame as stored: a unit normal, and a tangent across it.
+    let attr = VertexAttr::decode(&attr.encode()).expect("a whole record");
+    let (n, t) = (attr.normal, attr.tangent);
+    let across = [
+        n[1] * t[2] - n[2] * t[1],
+        n[2] * t[0] - n[0] * t[2],
+        n[0] * t[1] - n[1] * t[0],
+    ];
+    // A flat piece turned every way shows half its area; the area of the triangle is
+    // 3 sqrt(3) / 4 times its corners' distance from the middle, squared.
+    let root = 3.0f32.sqrt();
+    let reach = size * (8.0 * cover / (3.0 * root)).sqrt();
+    [(-0.5 * root, -0.5), (0.5 * root, -0.5), (0.0, 1.0)].map(|(x, y)| {
+        let (x, y) = (x * reach, y * reach);
+        let uv0 = [
+            attr.uv0[0] + x * uv_density,
+            attr.uv0[1] + y * attr.bitangent_sign * uv_density,
+        ];
+        (
+            std::array::from_fn(|a| at[a] + x * t[a] + y * across[a]),
+            VertexAttr { uv0, ..attr },
+        )
+    })
 }
 
 fn snorm8(v: f32) -> u32 {
@@ -1108,6 +1147,46 @@ impl PageHeader {
 mod tests {
     use super::*;
     use std::mem::size_of;
+
+    /// The leaf of a cell faces along the normal, carries the uv on at the cluster's density, and
+    /// seen from all around shows on average what the cell covers. Normal and tangent are stored to
+    /// 1/254 a component, so each is up to 0.7 % too long or short, and an area up to 1.4 %.
+    #[test]
+    fn a_cells_leaf_shows_what_the_cell_covers() {
+        let (size, density, at) = (0.5, 3.0, [1.0, 2.0, 3.0]);
+        let diagonal = 3.0f32.sqrt().recip();
+        for normal in [[0.0, 0.0, 1.0], [diagonal; 3], [0.0, -0.6, 0.8]] {
+            for cover in [0.1f32, 0.4, 1.0] {
+                let attr = VertexAttr {
+                    normal,
+                    tangent: [1.0, 0.0, 0.0],
+                    bitangent_sign: -1.0,
+                    uv0: [0.5, 0.25],
+                    uv1: [0.0; 2],
+                };
+                let corners = cell_leaf(at, &attr, cover, size, density);
+                let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+                let length = |v: [f32; 3]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                let p = corners.map(|c| c.0);
+                let (a, b) = (sub(p[1], p[0]), sub(p[2], p[0]));
+                let area = [
+                    0.5 * (a[1] * b[2] - a[2] * b[1]),
+                    0.5 * (a[2] * b[0] - a[0] * b[2]),
+                    0.5 * (a[0] * b[1] - a[1] * b[0]),
+                ];
+                let whole = length(area);
+                let along: f32 = (0..3).map(|k| area[k] * normal[k]).sum();
+                assert!(along > 0.999 * whole, "{normal:?}: {area:?}");
+                let shown = 0.5 * whole / (size * size);
+                assert!((shown / cover - 1.0).abs() < 0.014, "{shown} for {cover}");
+                let middle: [f32; 3] = std::array::from_fn(|k| (p[0][k] + p[1][k] + p[2][k]) / 3.0);
+                assert!(length(sub(middle, at)) < 1e-5);
+                let u = corners[1].1.uv0[0] - corners[0].1.uv0[0];
+                assert!((u / (length(a) * density) - 1.0).abs() < 0.008);
+                assert!(corners[2].1.uv0[1] < corners[0].1.uv0[1], "a mirrored uv");
+            }
+        }
+    }
 
     #[test]
     fn root_leaves_follow_infinite_parent_error_slots() {
