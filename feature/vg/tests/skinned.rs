@@ -19,7 +19,7 @@ use wgpu::util::DeviceExt;
 /// "World Normals" of the lighting pass's debug views.
 const WORLD_NORMALS: u32 = 5;
 /// A detail nothing is simplified at.
-const FINEST: f32 = 64.0;
+const FINEST: f32 = 4096.0;
 const JOINTS: usize = 4;
 const LENGTH: f32 = 2.0;
 const RADIUS: f32 = 0.18;
