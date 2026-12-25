@@ -1,6 +1,6 @@
 //! Geometry for owners that draw meshes without a level object each (stored
-//! foliage: plants in a packed file), and the second virtual-geometry run that
-//! draws it.
+//! foliage: plants in a packed file), and how they join the frame's
+//! virtual-geometry run.
 //!
 //! The meshes' host resolves what an owner asks for (a mesh asset and its
 //! material overrides, named by [`owned_geometry_key`]) into rows the owner's
@@ -15,19 +15,21 @@
 //!   copies a template per plant and sets the placement, normal matrix and
 //!   bounds, as the portal instances do (`VgRun::SECONDARY`).
 //!
-//! The owner publishes its instances ([`GpuVgInstance`], 16 bytes, and one
-//! object row per section) as registry buffers named by [`VgRun::FOLIAGE`] and
-//! offers a [`VgRunGate`] through [`VgRunOffers`]; the meshes' virtual-geometry
-//! feature adds the run's passes only for an offered gate, and the owner opens
-//! it only while it publishes some. A frame in which no owner has anything to
-//! draw schedules none of the run's passes. The feature answers with what one
-//! cluster bin of the run holds ([`VgRunOffers::cluster_capacity`]), so an owner
-//! never publishes more than the run can draw.
+//! The owner publishes its instances ([`GpuVgInstance`] with
+//! [`INST_PUBLISHED`], 16 bytes, and one object row per section) as registry
+//! buffers named by [`VgPublished`] ([`VgRun::DIRECT`]'s), and the run draws
+//! them with the scene's: one cull, one visibility buffer, one shade. Only one
+//! owner publishes. It offers a [`VgRunGate`] through [`VgRunOffers`]; the
+//! meshes' virtual-geometry feature answers there with what the owner needs to
+//! know of the run: whether its long pipelines landed
+//! ([`VgRunGate::pipelines_ready`]: until then the owner draws classic) and
+//! what one cluster bin of it holds ([`VgRunOffers::cluster_capacity`]), so an
+//! owner never publishes more than the run can draw.
 
 use std::sync::{Arc, Mutex};
 
 pub use helio_vg_format::{
-    GpuVgInstance, VgRun, VgRunGate, INST_COMPOSED, INST_CONE_CULL, INST_ENABLED, INST_IMPOSTOR, INST_SECTION_MASK, INST_SECTION_SHIFT,
+    GpuVgInstance, VgPublished, VgRun, VgRunGate, INST_COMPOSED, INST_CONE_CULL, INST_ENABLED, INST_IMPOSTOR, INST_PUBLISHED, INST_SECTION_MASK, INST_SECTION_SHIFT,
 };
 
 use crate::StaticObjectRow;
@@ -120,7 +122,7 @@ pub const VG_FORMAT_SNIPPET: helio_core::shader::ShaderSnippet =
 /// What one cluster bin of a run holds now (its settings can change while the graph runs).
 type ClusterCapacity = Arc<dyn Fn() -> u32 + Send + Sync>;
 
-/// The gates of the owners' virtual-geometry runs ([`VgRun::FOLIAGE`]): owners
+/// The gates of the owners that publish into the frame's virtual-geometry run: owners
 /// offer, the meshes' virtual-geometry feature reads when it builds the graph
 /// and answers with the run's capacity ([`Self::set_cluster_capacity`]).
 /// Clones share them.

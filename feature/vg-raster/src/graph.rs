@@ -193,11 +193,6 @@ impl VgRasterShared {
         })))
     }
 
-    /// The run's owner draws classic while the masked pipelines compile.
-    pub fn set_classic_while_compiling(&self, on: bool) {
-        lock(&self.0).raster.classic_while_compiling = on;
-    }
-
     /// Shares the masked pipelines ([`VgRaster::share_masked`]).
     pub fn share_masked(&self, share: &VgMaskedShare) {
         lock(&self.0).raster.share_masked(share);
@@ -313,6 +308,7 @@ fn record_phase(
         raster, targets, ..
     } = &mut *guard;
     let targets = targets.as_mut()?;
+    raster.classic_while_compiling = inputs.classic_while_compiling;
     let hw_offset = ARGS_BYTE_OFFSET + u64::from(phase) * ARGS_PHASE_BYTES;
     // Cut-out clusters need the material table; without it the cull emits none
     // either (it gets the same `materials` buffer).
@@ -377,7 +373,7 @@ fn record_phase(
         visible: &cull.visible_clusters,
         vg_instances: inputs.instances,
         objects: inputs.objects,
-        composed: inputs.composed_objects.zip(inputs.composed_parts),
+        published: inputs.published_objects.zip(inputs.composed_parts),
         // The contexts the run's cull wrote this frame, when it publishes them.
         contexts: contexts.as_ref(),
         hw_indirect: &cull.state,
@@ -406,7 +402,7 @@ fn record_phase(
     let timer: Option<crate::VgRasterTimer<'_>> = if timed { Some(&mut time) } else { None };
     raster.encode_phase(device, queue, &mut rec, targets, &raster_inputs, phase, timer);
     if phase == 1 && crate::probe::enabled(run.names.raster_early) {
-        crate::probe::record(ctx.device, &mut rec, run.names.raster_early, &cull.state, &cull.visible_clusters, inputs.instances, inputs.composed_objects.zip(inputs.composed_parts), inputs.stream.asset_quant, cull.bin_capacity);
+        crate::probe::record(ctx.device, &mut rec, run.names.raster_early, &cull.state, &cull.visible_clusters, inputs.instances, inputs.published_objects.zip(inputs.composed_parts), inputs.stream.asset_quant, cull.bin_capacity);
     }
     Some(VgRasterFrameData::of(targets))
 }
@@ -448,18 +444,8 @@ impl VgRasterEarlyPass {
 
 impl RenderPass for VgRasterEarlyPass {
     /// A gated run's pass is a member only while its gate is open.
-    /// A gated run's pass is a member only while its gate is open. The first
-    /// time it opens, a run whose owner draws classic meanwhile starts its
-    /// masked compile, so it is ready before the owner hands plants over.
     fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
-        let member = self.gate.as_ref().is_none_or(|gate| gate.is_open());
-        if member && self.gate.is_some() {
-            let shared = lock(&self.shared.0);
-            if shared.raster.classic_while_compiling {
-                shared.raster.start_masked_compile();
-            }
-        }
-        member
+        self.gate.as_ref().is_none_or(|gate| gate.is_open())
     }
 
     fn name(&self) -> &'static str {

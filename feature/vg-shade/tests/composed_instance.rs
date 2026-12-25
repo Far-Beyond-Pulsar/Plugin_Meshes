@@ -12,7 +12,7 @@ use common::*;
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 use helio_pass_vg_shade::{cpu_ref, VgShade, VgShadeGlobals, VgShadeInputs, VgShadeTargets, VgVisibleCluster};
 use helio_vg_format::composed::{part_placed, part_rank, ComposedHeader, ComposedPart, ROW_PARTS_WORD, ROW_RANK_WORD};
-use helio_vg_format::{vis_pack, GpuVgInstance, INST_COMPOSED};
+use helio_vg_format::{vis_pack, GpuVgInstance, INST_COMPOSED, INST_PUBLISHED};
 use wgpu::util::DeviceExt;
 
 /// `MP_KIND_NEEDLE | MP_KIND_FOLIAGE`: enlarged across its axis only.
@@ -105,7 +105,7 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
     let asset_quant = init("asset_quant", bytemuck::bytes_of(&page.quant), storage);
     let instances = init(
         "instances",
-        bytemuck::bytes_of(&GpuVgInstance { asset_slot: 0, flags: 1 | INST_COMPOSED, lod_error_scale: 1.0, object_row: 0 }),
+        bytemuck::bytes_of(&GpuVgInstance { asset_slot: 0, flags: 1 | INST_COMPOSED | INST_PUBLISHED, lod_error_scale: 1.0, object_row: 0 }),
         storage,
     );
     let visible = init("visible", bytemuck::bytes_of(&VgVisibleCluster { instance: 0, cluster_slot: page.slots[0] }), storage);
@@ -214,7 +214,7 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
         &VgShadeInputs {
             camera: &camera,
             static_objects: &static_objects,
-            composed: Some((&composed_rows, &composed_parts)),
+            published: Some((&composed_rows, &composed_parts)),
             coordinate_spaces: &coordinate_spaces,
             coordinate_spaces_prev: &coordinate_spaces,
             materials: &materials,

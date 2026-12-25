@@ -117,9 +117,10 @@ pub struct VgRasterInputs<'a> {
     pub vg_instances: &'a wgpu::Buffer,
     /// The scene join's `static_objects` rows (`abi::OBJECT_STRIDE` = 240 B stride).
     pub objects: &'a wgpu::Buffer,
-    /// `vg_composed_objects` and `vg_composed_parts` (`helio_vg_format::composed`):
-    /// what `INST_COMPOSED` instances read; `None` binds stand-ins (never read).
-    pub composed: Option<(&'a wgpu::Buffer, &'a wgpu::Buffer)>,
+    /// `vg_published_objects` and `vg_composed_parts` (`helio_vg_format::composed`):
+    /// what the instances an owner published read (`INST_PUBLISHED`,
+    /// `INST_COMPOSED`); `None` binds stand-ins (never read).
+    pub published: Option<(&'a wgpu::Buffer, &'a wgpu::Buffer)>,
     /// The run's instance contexts (`helio_vg_format::VgRun::instance_context`,
     /// `GpuVgInstanceContext` rows indexed like `vg_instances`), when its cull
     /// publishes them: every kernel then reads an instance's model, asset and
@@ -482,8 +483,8 @@ pub struct VgRaster {
     /// Built by a task ([`Self::start_masked_compile`]), one for every raster
     /// that shares it ([`Self::share_masked`]).
     masked: std::sync::Arc<MaskedSlot>,
-    /// The run's owner draws classic until `masked` landed; without one the
-    /// first masked draw waits for it.
+    /// Every instance of this frame's run is an owner's that draws it classic
+    /// until `masked` landed; otherwise the first masked draw waits for it.
     pub classic_while_compiling: bool,
     /// What the masked pipelines' worker compile builds them on.
     device: wgpu::Device,
@@ -900,9 +901,9 @@ impl VgRaster {
     /// Builds the masked pipelines on one registered task
     /// ([`helio_tasks::submit`]), once: the masked kernels are long, and built
     /// one after another on the frame at their first use they held it for most
-    /// of a second. A run whose owner draws classic meanwhile starts it early
-    /// (its gate opening) and draws no masked bin until it landed; any other
-    /// waits at its first masked draw.
+    /// of a second. While every instance is an owner's that draws it classic
+    /// meanwhile ([`Self::classic_while_compiling`]) no masked bin is drawn
+    /// until it landed; otherwise the first masked draw waits.
     pub fn start_masked_compile(&self) {
         if self
             .masked
@@ -1045,7 +1046,7 @@ impl VgRaster {
         rec.clear_buffer(&t.tile_bin_counts, 0, None);
 
         let composed = i
-            .composed
+            .published
             .unwrap_or((&self.composed_stand_in.0, &self.composed_stand_in.1));
         let contexts = i.contexts.unwrap_or(&self.context_stand_in);
         let g0 = |layout: &wgpu::BindGroupLayout, params_buf: &wgpu::Buffer| {

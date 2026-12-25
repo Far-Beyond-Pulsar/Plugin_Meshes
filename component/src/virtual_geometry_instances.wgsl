@@ -166,7 +166,7 @@ fn cs_classify(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Only authored bits; derived ones are set below.
             flags = VG_INST_ENABLED | (authored.x
                 & ~(OVERRIDE_PRESENT | VG_INST_LOD_SUPPRESS | VG_INST_CONE_CULL
-                    | VG_INST_IMPOSTOR | VG_INST_COMPOSED
+                    | VG_INST_IMPOSTOR | VG_INST_COMPOSED | VG_INST_PUBLISHED
                     | (VG_INST_SECTION_MASK << VG_INST_SECTION_SHIFT)));
             scale = bitcast<f32>(authored.y);
         }
