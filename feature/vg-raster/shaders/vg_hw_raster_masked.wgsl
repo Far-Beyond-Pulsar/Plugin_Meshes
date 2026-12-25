@@ -26,6 +26,8 @@ struct MVsOut {
     @location(5) @interpolate(flat) keep: u32,
     // Where in a cell's square, from -1 to 1 each way; 0 on a triangle.
     @location(6) square: vec2<f32>,
+    // The level fade word (`vg_level_fade`).
+    @location(7) @interpolate(flat) fade: u32,
 }
 
 // Whether the pipeline draws a clipped view (`helio_frame_api::view::CLIP_CONSTANT`).
@@ -47,6 +49,7 @@ fn vs_masked(
     out.instance = 0u;
     out.keep = VG_COMPOSED_KEEP_ALL;
     out.square = vec2<f32>(0.0);
+    out.fade = VG_LEVEL_FADE_ALL;
 
     let vis = vg_visible[ii];
     let cs = vis.cluster_slot;
@@ -69,6 +72,7 @@ fn vs_masked(
         out.id = vg_vis_pack(ii, tri);
         out.instance = vis.instance;
         out.keep = vg_cell_keep(cs, h, v);
+        out.fade = vg_level_fade(ii);
         out.world = world.xyz;
         out.uv = vga_uv0(cs, h, v);
         out.material = vg_material_of(ctx, cl);
@@ -83,6 +87,7 @@ fn vs_masked(
     out.id = vg_vis_pack(ii, tri);
     out.instance = vis.instance;
     out.keep = vg_part_keep(ctx, cs, cl, m, idx.x);
+    out.fade = vg_level_fade(ii);
     let blk = vgd_pos_block(cs, cl, ctx.asset_slot);
     // A corner of a part thinned out this frame sits at the part's centre: its
     // position is not decoded (`vg_placed_point`).
@@ -106,7 +111,7 @@ fn fs_masked(in: MVsOut, @builtin(front_facing) front: bool) -> @location(0) u32
     if HELIO_VIEW_CLIP && vg_view_clipped(in.world) {
         discard;
     }
-    if vg_dithered_out(in.keep, vec2<i32>(in.pos.xy)) || vg_dissolved(in.instance, vec2<i32>(in.pos.xy)) || vg_chain_clipped(in.instance, in.world, vec2<i32>(in.pos.xy)) {
+    if vg_level_faded_out(in.fade, in.instance, vec2<i32>(in.pos.xy)) || vg_dithered_out(in.keep, vec2<i32>(in.pos.xy)) || vg_dissolved(in.instance, vec2<i32>(in.pos.xy)) || vg_chain_clipped(in.instance, in.world, vec2<i32>(in.pos.xy)) {
         discard;
     }
     if (!front && !vga_double_sided(a)) {

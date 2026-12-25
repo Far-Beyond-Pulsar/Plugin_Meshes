@@ -103,6 +103,8 @@ pub(crate) const BIN_FIRST_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::Ver
 pub struct VgRasterInputs<'a> {
     /// The frame's number (`VgRasterParams::frame`).
     pub frame: u32,
+    /// `VgCullFrameData::fade_base` of the cull that wrote `visible` (0: no level cross-fade).
+    pub fade_base: u32,
     /// The share of the display's resolution it renders at (`PassContext::render_scale`).
     pub render_scale: f32,
     /// Camera storage buffer (`GpuCameraUniforms` layout; `view_index` selects).
@@ -1059,7 +1061,7 @@ impl VgRaster {
             switch_pixels: self.config.impostor_switch.size.at(i.render_scale),
             dissolve_band: self.config.impostor_switch.dissolve_band,
             frame: i.frame,
-            _pad: 0,
+            fade_base: i.fade_base,
         };
         queue.write_buffer(&t.params[slot], 0, bytemuck::bytes_of(&params));
         if let Some(mi) = &i.masked {

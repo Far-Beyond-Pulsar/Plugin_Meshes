@@ -388,6 +388,7 @@ fn draw(g: &Gpu, setup: Setup) -> Drawn {
     assert_eq!(raster.uses_tile_fallback(), setup.fallback || !g.int64);
     let mut targets = VgTargets::new(&g.device, W, H, &raster);
     let inputs = VgRasterInputs {
+        fade_base: 0,
         frame: 0,
         render_scale: 1.0,
         camera: &buffers.0,

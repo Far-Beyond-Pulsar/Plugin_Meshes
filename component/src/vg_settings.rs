@@ -101,6 +101,14 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             "How much closer to the threshold a part of a mesh must get before it changes back to the coarser level, so a camera that wavers about one distance does not make it flip. Higher keeps fine detail a little longer and draws somewhat more. 0: the level depends only on the view",
         ))),
         advanced(live(number(
+            "level_fade_band",
+            "Level Cross-fade",
+            PAGE,
+            (0.0, 1.0, 0.05),
+            0.0,
+            "While a level is about to change, both levels draw complementary pixels: the change spreads over this share of the threshold past it instead of popping at it. Costs the triangles of both levels for those parts, and replaces Level Hysteresis while it is on. 0: off",
+        ))),
+        advanced(live(number(
             "prefetch_factor",
             "Load Ahead",
             PAGE,
@@ -273,6 +281,8 @@ pub struct VirtualGeometrySettings {
     pub prefetch_factor: f32,
     /// Hysteresis of the level choice (`VgCullConfig::level_hysteresis`).
     pub level_hysteresis: f32,
+    /// Width of the cross-fade between levels (`VgCullConfig::level_fade_band`).
+    pub level_fade_band: f32,
     /// Overdraw valve: triangles per covered pixel one 16x16 screen tile may hold
     /// before the clusters over it are coarsened (0 = off). Only engages on
     /// pathological overdraw.
@@ -350,6 +360,7 @@ impl VirtualGeometrySettings {
             tau_pixels: f("shape_error"),
             prefetch_factor: f("prefetch_factor"),
             level_hysteresis: f("level_hysteresis"),
+            level_fade_band: f("level_fade_band"),
             tile_density_limit: f("tile_density_limit"),
             page_budget_mb: n("page_budget_mb"),
             page_uploads: n("page_uploads"),
@@ -409,6 +420,7 @@ impl VirtualGeometrySettings {
         self.tau_pixels = held("shape_error", self.tau_pixels);
         self.prefetch_factor = held("prefetch_factor", self.prefetch_factor);
         self.level_hysteresis = held("level_hysteresis", self.level_hysteresis);
+        self.level_fade_band = held("level_fade_band", self.level_fade_band);
         self.plant_detail = held("plant_detail", self.plant_detail);
         self.ask_margin = held("ask_margin", self.ask_margin);
         self.compute_edge = held("compute_edge", self.compute_edge);
@@ -452,6 +464,7 @@ mod tests {
         assert_eq!(s.tau_pixels, 1.33);
         assert_eq!(s.prefetch_factor, 2.0);
         assert_eq!(s.level_hysteresis, 0.25, "the hold the cut always had");
+        assert_eq!(s.level_fade_band, 0.0, "a level change is a step unless asked");
         assert_eq!(
             s.tile_density_limit,
             helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT
