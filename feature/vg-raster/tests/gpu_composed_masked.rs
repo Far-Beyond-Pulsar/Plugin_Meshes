@@ -204,6 +204,9 @@ fn covered_by(
     first: u32,
     sides: Sides,
 ) -> Option<usize> {
+    // Never row 0: DX12 clears the visibility target to 0 (the float clear cannot hold
+    // `VIS_EMPTY`), which names row 0, so an untouched pixel would count as covered.
+    let first = first.max(1);
     let binding = MaterialBindingConfig::for_device(&g.device);
     let white = g.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("white"),
@@ -407,6 +410,7 @@ fn covered_by(
     }
     let mut targets = VgTargets::new(&g.device, W, H, &raster);
     let inputs = VgRasterInputs {
+        fade_base: 0,
         frame: 0,
         render_scale: 1.0,
         camera: &camera,

@@ -229,6 +229,7 @@ pub fn virtual_geometry_runtime_settings(
         sw_edge_masked_px: settings.compute_edge_leaves,
         prefetch_factor: settings.prefetch_factor,
         level_hysteresis: settings.level_hysteresis,
+        level_fade_band: settings.level_fade_band,
         tile_density_limit: settings.tile_density_limit,
         ..helio_vg_stream::VgRuntimeSettings::default()
     }
@@ -568,6 +569,7 @@ mod tests {
             tau_pixels: 3.5,
             prefetch_factor: 4.5,
             level_hysteresis: 0.75,
+            level_fade_band: 0.3,
             tile_density_limit: 0.0,
             page_budget_mb: 777,
             page_uploads: 33,
@@ -588,6 +590,7 @@ mod tests {
         assert_eq!(runtime.tau_px, 3.5);
         assert_eq!(runtime.prefetch_factor, 4.5);
         assert_eq!(runtime.level_hysteresis, 0.75);
+        assert_eq!(runtime.level_fade_band, 0.3);
         assert_eq!(
             runtime.tile_density_limit, 0.0,
             "0 (valve off) is forwarded"
