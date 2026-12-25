@@ -1,4 +1,6 @@
-//! The Clade editor's numbers as MCP tools (`.agents/CLADE_EDITOR_PLAN.md`, C1): `clade_report` and `clade_why`.
+//! The Clade editor's numbers as MCP tools (`.agents/CLADE_EDITOR_PLAN.md`, C1): `clade_report` and `clade_why`,
+//! and `clade_frame_report`, what the running renderers' Clade culls count, beside what each render runtime's
+//! frame statistics say of the classic meshes and the impostors.
 //!
 //! Both open the plant the way the Clade editor does (`clade_editor::document::Document::open`) and answer from
 //! `clade_editor::distance`, the CPU twin of the GPU's decision. Neither needs the UI thread or a window; they read the files (a plant source and its cooked Clade).
@@ -40,6 +42,87 @@ const WHY_SCHEMA: &str = r#"{
   },
   "required": ["path", "placement", "piece"]
 }"#;
+
+/// The arguments of `clade_frame_report`.
+const FRAME_SCHEMA: &str = r#"{
+  "type": "object",
+  "properties": {
+    "lease_seconds": { "type": "number", "description": "How long the renderers keep counting after this call (default 10, 1 to 600)." }
+  }
+}"#;
+
+/// The lease a `clade_frame_report` call asks for, from its arguments.
+fn lease(arguments: &Value) -> std::time::Duration {
+    let seconds = arguments
+        .get("lease_seconds")
+        .and_then(Value::as_f64)
+        .filter(|s| s.is_finite())
+        .unwrap_or(10.0);
+    std::time::Duration::from_secs_f64(seconds.clamp(1.0, 600.0))
+}
+
+/// What a render runtime's frame statistics say of the two farther tiers. `None` (JSON `null`): the renderer
+/// has not counted it, which is not zero.
+///
+/// The classic meshes have no counter of their own: `vertices_all_geometry` is every draw of the renderer that
+/// counts vertices (meshes, foliage, other passes; not the Clade compute raster), so it bounds them from above.
+/// Impostors are counted as instances, not triangles; their fragments only while the pixel counts are on.
+fn tiers(label: &str, stats: &[(String, u64)]) -> Value {
+    use helio_mesh_api::stats as mesh;
+    let get = |name: &str| stats.iter().find(|(n, _)| n == name).map(|(_, v)| *v);
+    json!({
+        "renderer": label,
+        "classic": {
+            "vertices_all_geometry": get("vertices"),
+            "mesh_draws": get(mesh::DRAWS),
+        },
+        "impostor": {
+            "instances": get(mesh::IMPOSTOR_INSTANCES),
+            "instances_with_atlas_drawn_as_geometry": get(mesh::IMPOSTOR_AS_GEOMETRY),
+            "fragments": get(mesh::IMPOSTOR_FRAGMENTS),
+        },
+    })
+}
+
+fn frame_report(arguments: &str) -> ToolResult {
+    let arguments = match arguments_of(arguments) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let renderers: Vec<Value> =
+        meshes_component::virtual_geometry_host::clade_frame_reports(lease(&arguments))
+            .into_iter()
+            .map(|sample| match sample {
+                None => Value::Null,
+                Some((sample, r)) => {
+                    let (clusters, triangles) = r.totals();
+                    json!({
+                        "sample": sample,
+                        "clusters": clusters,
+                        "triangles": triangles,
+                        "level_clusters": r.level_clusters,
+                        "level_triangles": r.level_triangles,
+                        "instances_walked": r.instances_walked,
+                        "instances_not_ready": r.instances_not_ready,
+                        "instances_drawn_as_impostor": r.instances_impostor,
+                        "clusters_kept": r.clusters_kept,
+                        "clusters_thinned": r.clusters_thinned,
+                        "clusters_enlarged_under_2x": r.clusters_enlarged,
+                        "clusters_enlarged_2x_or_more": r.clusters_enlarged_more,
+                    })
+                }
+            })
+            .collect();
+    let frame_tiers: Vec<Value> = engine_backend::services::render_runtimes::global()
+        .performance(std::time::Duration::ZERO)
+        .iter()
+        .map(|runtime| tiers(&runtime.label, &runtime.stats))
+        .collect();
+    if renderers.is_empty() && frame_tiers.is_empty() {
+        return ToolResult::error("no renderer is running (open a level with a viewport)");
+    }
+    ToolResult::json(&json!({ "clade": renderers, "frame_tiers": frame_tiers }))
+}
 
 /// What a call names: the document and the view it is for.
 fn open(arguments: &Value) -> Result<(Document, View), String> {
@@ -114,7 +197,7 @@ fn why(arguments: &str) -> ToolResult {
     }
 }
 
-/// Adds the two tools (from the plugin's `editor::build`).
+/// Adds the tools (from the plugin's `editor::build`).
 pub(crate) fn add(p: &mut pulsar_plugins::PluginBuilder) {
     p.add(McpToolRegistration {
         origin: p.origin(),
@@ -134,6 +217,15 @@ pub(crate) fn add(p: &mut pulsar_plugins::PluginBuilder) {
         annotations: Annotations::READ_ONLY,
         call: why,
     });
+    p.add(McpToolRegistration {
+        origin: p.origin(),
+        name: "clade_frame_report",
+        title: "Clade: what the last frame drew",
+        description: "Asks every running renderer to count what its Clade cull emits and returns each one's latest sample: clusters and triangles drawn per cooked level, plants walked, not yet resident and left to impostors, clusters kept, thinned and enlarged. `clade` is the near tier, one entry a Clade cull, not named after its renderer (a Clade preview open beside the level has one of its own). `frame_tiers` names each render runtime and gives the other tiers from its frame statistics: impostor instances (and fragments while pixel counts are on; no triangle count), and for classic meshes only the renderer's total vertices over all geometry, since they have no counter of their own. The first call starts the counting and returns null; call again after a moment with the viewport drawing (`sample` grows with each new count). Read-only.",
+        input_schema: FRAME_SCHEMA,
+        annotations: Annotations::READ_ONLY,
+        call: frame_report,
+    });
 }
 
 #[cfg(test)]
@@ -152,6 +244,28 @@ mod tests {
                 assert!(v["properties"][key]["description"].is_string(), "{key} needs a description");
             }
         }
+    }
+
+    #[test]
+    fn a_tier_nothing_counted_is_null_not_zero() {
+        let stats = [
+            ("vertices".to_string(), 300),
+            ("meshes.impostor.instances".to_string(), 0),
+        ];
+        let v = tiers("Level viewport", &stats);
+        assert_eq!(v["renderer"], "Level viewport");
+        assert_eq!(v["classic"]["vertices_all_geometry"], 300);
+        assert_eq!(v["impostor"]["instances"], 0);
+        assert!(v["impostor"]["fragments"].is_null());
+        assert!(v["classic"]["mesh_draws"].is_null());
+    }
+
+    #[test]
+    fn the_lease_is_bounded() {
+        assert_eq!(lease(&json!({})).as_secs(), 10);
+        assert_eq!(lease(&json!({ "lease_seconds": 0 })).as_secs(), 1);
+        assert_eq!(lease(&json!({ "lease_seconds": 1.0e12 })).as_secs(), 600);
+        assert!(serde_json::from_str::<Value>(FRAME_SCHEMA).is_ok());
     }
 
     /// A bad call answers with an error a model can act on, never a panic.

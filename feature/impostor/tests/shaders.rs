@@ -189,6 +189,15 @@ fn the_traced_shadow_shaders_are_valid() {
     }
 }
 
+#[test]
+fn the_coarse_sun_map_shader_is_valid() {
+    use helio_pass_impostor::traced;
+    let source =
+        helio_core::shader::resolve_with(&traced::map_source(), &traced::traced_snippets())
+            .into_owned();
+    validate_resolved("impostor_coarse_sun", &source);
+}
+
 /// Both of the compute march's programs, over a short array of atlases.
 #[test]
 fn the_compute_march_shaders_are_valid() {

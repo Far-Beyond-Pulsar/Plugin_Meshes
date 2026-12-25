@@ -166,18 +166,32 @@ pub fn cut_draws_held(
     children_resident: bool,
     held: &dyn Fn([f32; 4], f32) -> bool,
 ) -> bool {
+    cut_draws_held_by(v, tau, crate::TAU_HYST, inst, c, children_resident, held)
+}
+
+/// [`cut_draws_held`] with a hysteresis other than the default
+/// ([`crate::VgCullConfig::level_hysteresis`]).
+pub fn cut_draws_held_by(
+    v: &RefView,
+    tau: f32,
+    hysteresis: f32,
+    inst: &RefInstance,
+    c: &GpuCluster,
+    children_resident: bool,
+    held: &dyn Fn([f32; 4], f32) -> bool,
+) -> bool {
     let tau = inst.tau(tau);
-    let hold = 1.0 / (1.0 + crate::TAU_HYST);
-    let refined = |sphere: [f32; 4], err: f32| -> bool {
-        if err >= INF_ERROR {
-            return true;
-        }
-        if err <= 0.0 {
-            return false;
-        }
+    let hold = 1.0 / (1.0 + hysteresis.max(0.0));
+    cut_rule(c, children_resident, &|sphere, err| {
         let px = instance_project(v, inst, err, sphere);
         px > if held(sphere, err) { tau * hold } else { tau }
-    };
+    })
+}
+
+/// The parent/child rule every cut shares, whatever projects the error: `exceeds(sphere, error)`
+/// says whether that finite, positive error is over the threshold.
+fn cut_rule(c: &GpuCluster, children_resident: bool, exceeds: &dyn Fn([f32; 4], f32) -> bool) -> bool {
+    let refined = |sphere: [f32; 4], err: f32| -> bool { err >= INF_ERROR || (err > 0.0 && exceeds(sphere, err)) };
     let self_refined = refined(c.sphere, c.self_error);
     let parent_refined = refined(c.parent_sphere, c.parent_error);
     parent_refined && (!self_refined || !children_resident)
@@ -478,6 +492,53 @@ pub fn select_clusters_prefetch(
 ) -> RefSelection {
     let mut out = RefSelection::default();
     let tau_i = inst.tau(tau);
+    let entered = |err: f32, sphere: [f32; 4]| instance_project(v, inst, err, sphere) > tau_i;
+    walk_hierarchy(asset, &entered, &mut |visit| {
+        let (pool, local) = match visit {
+            Visit::Missing { page } => {
+                // The entry test passed: the cut has to go through this group.
+                out.requested_pages.insert(page);
+                out.urgent_pages.insert(page);
+                return;
+            }
+            Visit::Cluster { pool, local } => (pool, local),
+        };
+        let c = (asset.cluster)(pool, local);
+        let kids = asset.children_resident(&c);
+        if !kids {
+            let s = instance_project(v, inst, c.self_error, c.sphere);
+            if s * prefetch_k > tau_i {
+                let page = asset.group_refs[c.group_id as usize].page_id;
+                out.requested_pages.insert(page);
+                if s > tau_i {
+                    out.urgent_pages.insert(page);
+                }
+            }
+        }
+        if cut_draws(v, tau, inst, &c, kids)
+            && !(apply_cone && cluster_cone_culled(v, inst, &c, &(asset.bounds)(pool, local)))
+        {
+            out.drawn.push(helio_vg_format::cluster_slot(pool, local));
+        }
+    });
+    out.drawn.sort_unstable();
+    out
+}
+
+/// What [`walk_hierarchy`] reaches.
+enum Visit {
+    /// A group the cut goes through whose page is not resident.
+    Missing { page: u32 },
+    /// A cluster of a resident group.
+    Cluster { pool: u32, local: u32 },
+}
+
+/// The hierarchy traversal: every group whose parent error passes `entered(error, sphere)`.
+fn walk_hierarchy(
+    asset: &RefAsset<'_>,
+    entered: &dyn Fn(f32, [f32; 4]) -> bool,
+    visit: &mut dyn FnMut(Visit),
+) {
     let mut stack: Vec<(u32, usize)> = Vec::new();
     for s in 0..4 {
         stack.push((asset.root_node, s));
@@ -485,40 +546,20 @@ pub fn select_clusters_prefetch(
     while let Some((parent, slot)) = stack.pop() {
         let node = &asset.nodes[parent as usize];
         let child = node.children[slot];
-        if child == NODE_INVALID {
-            continue;
-        }
-        let p = instance_project(v, inst, node.max_parent_error[slot], node.spheres[slot]);
-        if p <= tau_i {
+        if child == NODE_INVALID || !entered(node.max_parent_error[slot], node.spheres[slot]) {
             continue;
         }
         if child & NODE_LEAF_BIT != 0 {
             let g = asset.group_refs[(child & !NODE_LEAF_BIT) as usize];
             let Some(pool) = asset.slot_of(g.page_id) else {
-                // The entry test passed: the cut has to go through this group.
-                out.requested_pages.insert(g.page_id);
-                out.urgent_pages.insert(g.page_id);
+                visit(Visit::Missing { page: g.page_id });
                 continue;
             };
             for i in 0..g.cluster_count() {
-                let local = g.first_cluster() + i;
-                let c = (asset.cluster)(pool, local);
-                let kids = asset.children_resident(&c);
-                if !kids {
-                    let s = instance_project(v, inst, c.self_error, c.sphere);
-                    if s * prefetch_k > tau_i {
-                        let page = asset.group_refs[c.group_id as usize].page_id;
-                        out.requested_pages.insert(page);
-                        if s > tau_i {
-                            out.urgent_pages.insert(page);
-                        }
-                    }
-                }
-                if cut_draws(v, tau, inst, &c, kids)
-                    && !(apply_cone && cluster_cone_culled(v, inst, &c, &(asset.bounds)(pool, local)))
-                {
-                    out.drawn.push(helio_vg_format::cluster_slot(pool, local));
-                }
+                visit(Visit::Cluster {
+                    pool,
+                    local: g.first_cluster() + i,
+                });
             }
         } else {
             for s in 0..4 {
@@ -526,8 +567,74 @@ pub fn select_clusters_prefetch(
             }
         }
     }
-    out.drawn.sort_unstable();
-    out
+}
+
+/// An orthographic shadow face: a box as wide as `2 * half_extent` across `right` and `down`,
+/// unbounded along `forward` (a caster anywhere towards or away from the light is listed), drawn
+/// into `texels` x `texels`. The CPU half of the face cull of `.agents/CLADE_PLAN.md` ("M4
+/// revised"); `vg_cull.wgsl` has no orthographic mode yet, so nothing in the frame uses it.
+#[derive(Clone, Copy, Debug)]
+pub struct OrthoFace {
+    /// Unit vector along the face's width, world space.
+    pub right: [f32; 3],
+    /// Unit vector along the face's height, orthogonal to `right`.
+    pub down: [f32; 3],
+    /// Unit vector the light travels along.
+    pub forward: [f32; 3],
+    /// A point the face is centred on.
+    pub centre: [f32; 3],
+    /// Half the face's side, world units.
+    pub half_extent: f32,
+    /// The face's side in texels.
+    pub texels: u32,
+}
+
+impl OrthoFace {
+    /// Whether the box lies wholly beyond one of the four side planes.
+    pub fn excludes(&self, b: &RefBox) -> bool {
+        let d: [f32; 3] = std::array::from_fn(|k| b.center[k] - self.centre[k]);
+        [self.right, self.down].iter().any(|&n| {
+            (d[0] * n[0] + d[1] * n[1] + d[2] * n[2]).abs() - b.reach(n) > self.half_extent
+        })
+    }
+}
+
+/// Size in texels of the world-space error `err` in an orthographic face: the same at every
+/// distance.
+pub fn project_error_ortho(face: &OrthoFace, err: f32) -> f32 {
+    if err >= INF_ERROR {
+        return 3.0e38;
+    }
+    err * face.texels as f32 / (2.0 * face.half_extent)
+}
+
+/// The clusters of one instance a shadow face draws, as ascending `cluster_slot`s: the cut at
+/// `shadow_pixel_error` texels (a root-only instance keeps its own threshold) with no hysteresis,
+/// of the clusters inside the face's four side planes. There is no depth or Hi-Z test. A group
+/// that is not resident is stood in for by its resident parents; the face requests no pages.
+pub fn face_cut(
+    face: &OrthoFace,
+    inst: &RefInstance,
+    asset: &RefAsset<'_>,
+    shadow_pixel_error: f32,
+) -> Vec<u32> {
+    let tau = inst.tau(shadow_pixel_error);
+    let exceeds = |_: [f32; 4], err: f32| project_error_ortho(face, err * inst.error_scale()) > tau;
+    let entered = |err: f32, _: [f32; 4]| project_error_ortho(face, err * inst.error_scale()) > tau;
+    let mut drawn = Vec::new();
+    walk_hierarchy(asset, &entered, &mut |visit| {
+        let Visit::Cluster { pool, local } = visit else {
+            return;
+        };
+        let c = (asset.cluster)(pool, local);
+        if cut_rule(&c, asset.children_resident(&c), &exceeds)
+            && !face.excludes(&RefBox::new(inst, &(asset.bounds)(pool, local)))
+        {
+            drawn.push(helio_vg_format::cluster_slot(pool, local));
+        }
+    });
+    drawn.sort_unstable();
+    drawn
 }
 
 #[cfg(test)]
