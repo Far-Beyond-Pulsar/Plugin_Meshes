@@ -3,4 +3,5 @@
 
 pub mod architectural_materials;
 pub mod architectural_mesh;
+pub mod cathedral_detail;
 pub mod v3_demo_common;

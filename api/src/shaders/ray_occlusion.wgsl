@@ -25,9 +25,9 @@ const MESH_RAY_CANDIDATES: u32 = 1024u;
 const MESH_RAY_NONE: f32 = 1.0 / 2048.0;
 const_assert MESH_RAY_CANDIDATES > MAX_CUT_OUTS;
 
-// Times a ray starts again past its own surface's copy, at most: a copy crosses
-// the surface it stands for, so a ray near it can meet it going out, in and
-// out again.
+// Times a ray starts again past its own surface's copy, at most: a mesh of
+// several shells (a stone course on a wall) stands over one place more than
+// once.
 const MESH_RAY_RESTARTS: u32 = 3u;
 
 // How far along a ray the copy of the surface it leaves is looked for, in
@@ -36,10 +36,14 @@ const MESH_RAY_RESTARTS: u32 = 3u;
 const MESH_RAY_COPY_REACH: f32 = 32.0;
 
 // Whether `hit` is on the simplified copy of the very surface `ray` leaves: the
-// hit's triangle, extended, passes within the error between the two of the
-// ray's origin. That error is the copy's own (`RayInstance::copy_error`) and,
-// where the ray leaves a drawn surface that is a cut (`RAY_INSTANCE_CUT`), the
-// cut's: `drawn` times the ray's footprint there (what the tracer publishes, `RAY_DRAWN_ERROR`). Neither
+// ray goes out through the hit's triangle from behind, and that triangle,
+// extended, passes within the error between the two of the ray's origin. A
+// triangle met from its front is something in the way however near its plane:
+// the floor, for a ray from the foot of a wall. A cut-out or a sheet (a leaf, a
+// pane) is thin and left from either side, so its copy is passed both ways. The
+// error is the copy's own (`RayInstance::copy_error`) and, where the ray leaves a
+// drawn surface that is a cut (`RAY_INSTANCE_CUT`), the cut's: `drawn` times the
+// ray's footprint there (what the tracer publishes, `RAY_DRAWN_ERROR`). Neither
 // surface can say more about that place than that a surface is there, which the
 // ray's origin already says. In object space, where the copy's error holds
 // however the instance is scaled.
@@ -57,7 +61,8 @@ fn mesh_ray_own_copy(ray: SceneRay, hit: RayIntersection, drawn: f32) -> bool {
     let corners = ray_triangle(instances[row], hit.primitive_index).corners;
     let n = cross(corners[1] - corners[0], corners[2] - corners[0]);
     let off = dot(way, n);
-    return off * off <= error * error * dot(n, n);
+    let thin = is_cut_out(row) || any(instances[row].transmission > vec3<f32>(0.0));
+    return (off > 0.0 || thin) && off * off <= error * error * dot(n, n);
 }
 
 // Where a ray that met its own surface's copy at `t` starts again.
