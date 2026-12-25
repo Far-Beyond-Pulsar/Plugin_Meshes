@@ -11,7 +11,9 @@
 //! - a layer that was drawn before its detail streamed is drawn again when it has;
 //! - a redraw spread over several frames casts them once and loses none;
 //! - what moves casts into the dynamic layer from its clusters, where it moved to, by its own row or
-//!   by the rigid frame that carries it.
+//!   by the rigid frame that carries it;
+//! - composed plants an owner publishes (`ClusterCasterSource`), with nothing of the scene casting
+//!   from clusters, put the full mesh's depth into the sun's faces.
 mod common;
 
 use std::sync::Arc;
@@ -22,8 +24,10 @@ use helio_light_host::LightComponent;
 use helio_mats::host_rows::MaterialComponent;
 use helio_mesh_host::{MeshComponent, StaticObjectComponent};
 use helio_vg_build::{build_vgeo_observed, BuildOptions, MeshInput};
+use helio_vg_format::composed::{ComposedHeader, ComposedPart};
 use helio_vg_format::{
-    GpuVgInstance, VertexAttr, ATTR_STRIDE, INST_CONE_CULL, INST_ENABLED, INST_SHADOW_CASTER,
+    GpuVgInstance, VertexAttr, ATTR_STRIDE, INST_COMPOSED, INST_CONE_CULL, INST_ENABLED,
+    INST_PUBLISHED, INST_SHADOW_CASTER,
 };
 use helio_vg_stream::{VgRuntime, VgRuntimeSettings, VgeoBytes};
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
@@ -245,6 +249,44 @@ enum Draw<'a> {
     Unshadowed {
         file: &'a [u8],
     },
+    /// The balls as composed plants an owner publishes: no object of the scene is one of them.
+    Composed {
+        file: &'a [u8],
+    },
+}
+
+/// An owner's published casters, as the stored foliage offers its Clade plants.
+struct Owner(helio_mesh_api::PublishedCasters);
+
+impl helio_mesh_api::ClusterCasterSource for Owner {
+    fn revision(&self) -> u64 {
+        1
+    }
+
+    fn casters(
+        &self,
+        _frame: &helio_mesh_api::ShadowSourceFrame<'_>,
+        _cmds: &mut helio_core::CommandRecorder<'_>,
+    ) -> Option<helio_mesh_api::PublishedCasters> {
+        Some(self.0.clone())
+    }
+}
+
+/// The owner's feature: it offers its casters before any node is built.
+struct Publishes(Arc<Owner>);
+
+impl helio_feature_api::Feature for Publishes {
+    fn id(&self) -> &'static str {
+        "test.published_casters"
+    }
+
+    fn register(&self, registrar: &mut helio_feature_api::FeatureRegistrar<'_>) {
+        let owner = self.0.clone();
+        registrar.prepare(Arc::new(move |env| {
+            env.shared(helio_mesh_api::ShadowProxies::default)
+                .offer_cluster_source(owner.clone());
+        }));
+    }
 }
 
 struct Side {
@@ -265,9 +307,22 @@ impl Side {
         ball: &Ball,
         draw: Draw<'_>,
     ) -> Self {
+        Self::lit(device, queue, ball, draw, true)
+    }
+
+    /// `lamp`: with the point light; without it the balls stand still too, for a run that holds
+    /// only what casts into the sun's static faces.
+    fn lit(
+        device: &Arc<wgpu::Device>,
+        queue: &Arc<wgpu::Queue>,
+        ball: &Ball,
+        draw: Draw<'_>,
+        lamp: bool,
+    ) -> Self {
         let clusters = match draw {
             Draw::Clusters { file, detail, .. } => Some((file, detail)),
             Draw::Unshadowed { file } => Some((file, 1.0)),
+            Draw::Composed { file } => Some((file, FINEST)),
             _ => None,
         };
         let carried = matches!(draw, Draw::Clusters { carried: true, .. });
@@ -345,12 +400,12 @@ impl Side {
         world.insert(floor, object(ground, at, 3.0f32.sqrt(), 0));
         let mut movers = Vec::new();
         let mut rows = Vec::new();
-        for ball in 0..if matches!(draw, Draw::Ground) {
+        for ball in 0..if matches!(draw, Draw::Ground | Draw::Composed { .. }) {
             0
         } else {
             BALLS
         } {
-            let moves = ball + 1 == BALLS;
+            let moves = lamp && ball + 1 == BALLS;
             let flags = if moves {
                 helio_mesh_api::INSTANCE_FLAG_MOVABLE | helio_mesh_api::INSTANCE_FLAG_CASTS_SHADOW
             } else {
@@ -386,13 +441,15 @@ impl Side {
             light_type: helio_light_api::LightType::Directional as u32,
             ..Default::default()
         });
-        light(helio_light_api::GpuLight {
-            position_range: [0.5, 3.0, 1.0, 40.0],
-            color_intensity: [1.0, 1.0, 1.0, 500.0],
-            shadow_index: 0,
-            light_type: helio_light_api::LightType::Point as u32,
-            ..Default::default()
-        });
+        if lamp {
+            light(helio_light_api::GpuLight {
+                position_range: [0.5, 3.0, 1.0, 40.0],
+                color_intensity: [1.0, 1.0, 1.0, 500.0],
+                shadow_index: 0,
+                light_type: helio_light_api::LightType::Point as u32,
+                ..Default::default()
+            });
+        }
         world.flush_gpu_mirror(queue);
 
         let mut config = RendererConfig::new(320, 180, wgpu::TextureFormat::Rgba8Unorm);
@@ -417,7 +474,70 @@ impl Side {
             config.clone(),
             scene.world.gpu_mirror().cloned().expect("mirror"),
         );
-        if let Some((_, detail)) = clusters {
+        let published = matches!(draw, Draw::Composed { .. }).then(|| {
+            let init = |label, contents: &[u8]| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(label),
+                    contents,
+                    usage: wgpu::BufferUsages::STORAGE,
+                })
+            };
+            let instances: Vec<_> = (0..BALLS)
+                .map(|object_row| GpuVgInstance {
+                    asset_slot: 0,
+                    flags: INST_ENABLED | INST_PUBLISHED | INST_COMPOSED,
+                    lod_error_scale: FINEST,
+                    object_row: object_row as u32,
+                })
+                .collect();
+            // Each plant's object row: its transform, its part rows from 0 (`first_index`), its
+            // ranks from 0 (`index_count`).
+            let objects: Vec<_> = (0..BALLS)
+                .map(|ball| {
+                    let at = placed(ball, 0);
+                    let radius = 1.1
+                        * at.x_axis
+                            .length()
+                            .max(at.y_axis.length())
+                            .max(at.z_axis.length());
+                    helio_mesh_api::StaticObjectRow::new(
+                        0,
+                        0,
+                        material.index(),
+                        material.generation().wrapping_add(1),
+                        at,
+                        at.w_axis.truncate().extend(radius).to_array(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    )
+                })
+                .collect();
+            // One solid part, which no rule thins: the whole ball, placed by the plant's row.
+            let header = ComposedHeader {
+                tuning: [1.0, 1.0, 4.0, 1000.0, 0.0, 0.0, 1.0, 0.0],
+                frame: 0,
+                flags: 0,
+                forced_level: 0,
+                highlight: 0,
+            };
+            let part = ComposedPart {
+                radius: 1.2,
+                level_widen: 1.0,
+                ..Default::default()
+            };
+            let mut parts = bytemuck::bytes_of(&header).to_vec();
+            parts.extend_from_slice(bytemuck::bytes_of(&part));
+            helio_mesh_api::PublishedCasters {
+                instances: init("test published", bytemuck::cast_slice(&instances)),
+                objects: init("test published objects", bytemuck::cast_slice(&objects)),
+                composed_parts: init("test published parts", &parts),
+            }
+        });
+        if let Some((_, detail)) = clusters.filter(|_| published.is_none()) {
             let init = |label, contents: &[u8]| {
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(label),
@@ -449,9 +569,16 @@ impl Side {
                 suppressed: init("test suppressed", bytemuck::cast_slice(&suppressed)),
             }));
         }
+        let mut features = helio_feature_api::FeatureSet::new();
+        if let Some(casters) = published {
+            features = features.with(Publishes(Arc::new(Owner(casters))));
+        }
         let mut renderer = builder
             .with_external_device()
-            .with_pass_build_context(Box::new(helio_mesh_host::presets::deferred))
+            .with_pass_build_context(Box::new(move |ctx: helio::PassBuildContext<'_>| {
+                helio_mesh_host::presets::with(helio_presets::Preset::Deferred, &features)
+                    .build(ctx)
+            }))
             .build(
                 Arc::clone(device),
                 Arc::clone(queue),
@@ -806,6 +933,45 @@ fn clusters_cast_the_shadow_of_the_mesh_they_are_cut_from() {
         "told to cast none",
     );
     assert_eq!((apart.held, apart.depth), (0, 0.0), "{apart:?}");
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "GPU validation: {error:?}");
+}
+
+#[test]
+fn published_composed_plants_cast_the_shadow_of_their_mesh() {
+    let Some((device, queue)) = common::device_with(false) else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: published cluster casters");
+        return;
+    };
+    if !helio_pass_vg::virtual_geometry_supported(&device)
+        || !device
+            .features()
+            .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+    {
+        return;
+    }
+    let ball = Ball::new(192, 256);
+    let file = ball.file();
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut ground = Side::lit(&device, &queue, &ball, Draw::Ground, false);
+    let mut whole = Side::lit(&device, &queue, &ball, Draw::Whole, false);
+    let mut composed = Side::lit(
+        &device,
+        &queue,
+        &ball,
+        Draw::Composed { file: &file },
+        false,
+    );
+    ground.settle(48);
+    whole.settle(48);
+    composed.settle(48);
+    let apart = compare(&mut composed, &mut whole, &mut ground, false, "published plants");
+    assert!(apart.held > 1000, "{apart:?}");
+    assert_eq!(apart.outside, 0, "{apart:?}");
+    assert!(
+        apart.alone * 200 <= apart.held && apart.depth < 4.0,
+        "{apart:?}"
+    );
     let error = pollster::block_on(scope.pop());
     assert!(error.is_none(), "GPU validation: {error:?}");
 }
