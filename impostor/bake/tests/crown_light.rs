@@ -58,9 +58,9 @@ fn crown() -> (Vec<Vec3>, Vec<Vec3>, Vec<u32>) {
     (positions, normals, indices)
 }
 
-/// The atlas's views around `toward` (the others stay empty), texel by texel as
-/// `bake_texels` makes them.
-fn bake(plan: &Plan, bvh: &Bvh, normals: &[Vec3], indices: &[u32], toward: Vec3) -> Impostor {
+/// The atlas's views around each of `toward` (the others stay empty), texel by
+/// texel as `bake_texels` makes them.
+fn bake(plan: &Plan, bvh: &Bvh, normals: &[Vec3], indices: &[u32], toward: &[Vec3]) -> Impostor {
     let d = plan.desc;
     let (width, height) = (d.frame[0] as usize, d.frame[1] as usize);
     let crop = Vec2::new(
@@ -70,7 +70,13 @@ fn bake(plan: &Plan, bvh: &Bvh, normals: &[Vec3], indices: &[u32], toward: Vec3)
     let per = plan.options.supersample;
     let reach = TEXEL_LAYER * 2.0 / d.square as f32;
     let mut sheet = plan.sheet();
-    for (cell, _) in pick_frames(d.mapping, toward, d.grid) {
+    let mut cells: Vec<[u32; 2]> = toward
+        .iter()
+        .flat_map(|&to| pick_frames(d.mapping, to, d.grid).map(|(cell, _)| cell))
+        .collect();
+    cells.sort_unstable();
+    cells.dedup();
+    for cell in cells {
         let view = (cell[1] * d.grid + cell[0]) as usize;
         let [f, r, u] = plan.views[view];
         let texels: Vec<Texel> = (0..width * height)
@@ -184,7 +190,7 @@ fn a_crown_under_the_sun_as_triangles_and_as_an_atlas() {
         elevation.sin(),
         0.35f32.cos() * elevation.cos(),
     );
-    let impostor = bake(&plan, &bvh, &normals, &indices, eye);
+    let impostor = bake(&plan, &bvh, &normals, &indices, &[eye]);
     let bounds = frame_bounds(&impostor);
 
     let view = View {
@@ -286,6 +292,181 @@ fn a_crown_under_the_sun_as_triangles_and_as_an_atlas() {
                 assert!(seen_and_lit[0].0 < 0.95, "{name}: {}", seen_and_lit[0].0);
                 assert!(seen_and_lit[2].1 > 1.05, "{name}: {}", seen_and_lit[2].1);
             }
+        }
+    }
+}
+
+/// The triangle point of the view ray nearest along it to `t`: where the leaf
+/// the atlas point stands for is.
+fn snapped(bvh: &Bvh, origin: Vec3, direction: Vec3, t: f32) -> Option<(f32, u32)> {
+    let (mut after, mut skip) = (0.0, u32::MAX);
+    let mut before: Option<(f32, u32)> = None;
+    while let Some(hit) = bvh.intersect(origin, direction, after, f32::INFINITY, skip) {
+        if hit.t >= t {
+            return match before {
+                Some(b) if t - b.0 < hit.t - t => Some(b),
+                _ => Some((hit.t, hit.triangle)),
+            };
+        }
+        before = Some((hit.t, hit.triangle));
+        (after, skip) = (hit.t, hit.triangle);
+    }
+    before
+}
+
+/// Whether the sun reaches each point past `bias` metres when the crown's
+/// caster is its own atlas, marched along the sun's rays as
+/// `impostor_shadow.wgsl` marches it into a shadow face: the point is blocked
+/// where the march meets a surface more than `bias` sunward of it.
+fn atlas_visibility(impostor: &Impostor, seen: &[Seen], sun: Vec3, bias: f32) -> Vec<f32> {
+    let bounds = frame_bounds(impostor);
+    let back = 4.0 * impostor.desc.radius;
+    let mut state = 17u32;
+    seen.iter()
+        .map(|s| {
+            let mut xi: [f32; 4] = std::array::from_fn(|_| random(&mut state));
+            // A depth takes no normal draw.
+            xi[2] = 0.0;
+            let origin = s.at + sun * back;
+            let caster = sample(
+                impostor,
+                &bounds,
+                0,
+                Reconstruction::Stochastic,
+                origin,
+                -sun,
+                xi,
+            );
+            if caster.is_some_and(|c| c.t < back - bias) {
+                0.0
+            } else {
+                1.0
+            }
+        })
+        .collect()
+}
+
+/// Pulsar-Native#2216: do the atlas's points shadow themselves, and by what.
+/// Each row is the share of points the sun reaches, for the triangles' own
+/// points, the atlas's points and the atlas's points moved along the view ray
+/// onto the nearest leaf, with the leaves as caster and with the atlas as
+/// caster (the engine's case with impostor shadows). Read it as:
+///
+/// - atlas below moved, leaves casting: the stored depth is off its leaf;
+/// - atlas casting below leaves casting on the same points: the caster's
+///   march (another view's depths) covers the receiver's points;
+/// - loss that stays at a large bias: not self-shadow.
+///
+/// `cargo test -p helio-impostor-bake --release --test crown_light atlas_points -- --nocapture`
+#[test]
+fn atlas_points_against_the_leaves_and_against_their_own_atlas() {
+    let (positions, normals, indices) = crown();
+    let uvs = vec![Vec2::ZERO; positions.len()];
+    let tangents = vec![Vec4::ZERO; positions.len()];
+    let materials = vec![0; indices.len() / 3];
+    let mesh = Mesh {
+        positions: &positions,
+        normals: &normals,
+        uvs: &uvs,
+        tangents: &tangents,
+        indices: &indices,
+        materials: &materials,
+    };
+    let bvh = Bvh::new(&positions, &indices);
+    let plan = plan(&mesh, &BakeOptions::default()).unwrap();
+    let elevation = 10f32.to_radians();
+    let eye = Vec3::new(
+        0.35f32.sin() * elevation.cos(),
+        elevation.sin(),
+        0.35f32.cos() * elevation.cos(),
+    );
+    let suns = [25.0f32, 90.0, 155.0].map(|azimuth| {
+        let (a, e) = (0.35 + azimuth.to_radians(), 45f32.to_radians());
+        Vec3::new(a.sin() * e.cos(), e.sin(), a.cos() * e.cos())
+    });
+    let impostor = bake(
+        &plan,
+        &bvh,
+        &normals,
+        &indices,
+        &[eye, suns[0], suns[1], suns[2]],
+    );
+    let bounds = frame_bounds(&impostor);
+    let view = View {
+        direction: eye,
+        size: 80,
+    };
+
+    let mut state = 3u32;
+    let (mut triangles, mut atlas, mut moved) = (Vec::new(), Vec::new(), Vec::new());
+    // How far each atlas point lies behind (positive) its nearest leaf, along
+    // the view ray.
+    let mut behind = Vec::new();
+    for p in 0..view.size * view.size {
+        let jitter = Vec2::new(random(&mut state), random(&mut state));
+        let (origin, direction) = view_ray(&view, &impostor, p, jitter);
+        let xi = std::array::from_fn(|_| random(&mut state));
+        if let Some(hit) = bvh.intersect(origin, direction, 0.0, f32::INFINITY, u32::MAX) {
+            triangles.push(Seen {
+                at: origin + direction * hit.t,
+                normal: Vec3::Y,
+                triangle: hit.triangle,
+            });
+        }
+        let Some(s) = sample(
+            &impostor,
+            &bounds,
+            0,
+            Reconstruction::Stochastic,
+            origin,
+            direction,
+            xi,
+        ) else {
+            continue;
+        };
+        let Some((t, triangle)) = snapped(&bvh, origin, direction, s.t) else {
+            continue;
+        };
+        behind.push(s.t - t);
+        atlas.push(Seen {
+            at: origin + direction * s.t,
+            normal: s.normal,
+            triangle: u32::MAX,
+        });
+        moved.push(Seen {
+            at: origin + direction * t,
+            normal: s.normal,
+            triangle,
+        });
+    }
+    assert!(atlas.len() > 1000, "{} atlas points", atlas.len());
+
+    behind.sort_by(f32::total_cmp);
+    let at = |share: f32| behind[((behind.len() - 1) as f32 * share) as usize];
+    println!(
+        "atlas points behind their leaf (m): 10% {:.3}, median {:.3}, 90% {:.3}; {:.2} of them behind",
+        at(0.1),
+        at(0.5),
+        at(0.9),
+        behind.iter().filter(|d| **d > 0.0).count() as f32 / behind.len() as f32,
+    );
+    let share = |v: Vec<f32>| v.iter().sum::<f32>() / v.len() as f32;
+    for sun in suns {
+        let mut last = [0.0f32; 3];
+        for bias in [0.001f32, 0.01, 0.05, 0.2, 0.5] {
+            let leaves =
+                [&triangles, &atlas, &moved].map(|seen| share(visibility(&bvh, seen, sun, bias)));
+            let cast = [&triangles, &atlas, &moved]
+                .map(|seen| share(atlas_visibility(&impostor, seen, sun, bias)));
+            println!(
+                "sun {sun:.2} bias {bias}: leaves cast: triangles {:.3} atlas {:.3} moved {:.3}; atlas casts: triangles {:.3} atlas {:.3} moved {:.3}",
+                leaves[0], leaves[1], leaves[2], cast[0], cast[1], cast[2],
+            );
+            // A larger bias only drops blockers.
+            for (now, before) in leaves.iter().zip(last) {
+                assert!(*now >= before, "{now} below {before} at bias {bias}");
+            }
+            last = leaves;
         }
     }
 }

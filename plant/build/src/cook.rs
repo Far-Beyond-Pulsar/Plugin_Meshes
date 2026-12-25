@@ -564,7 +564,7 @@ pub fn largest_scale(m: &[[f32; 4]; 3]) -> f32 {
     (0..3).map(|c| (m[0][c] * m[0][c] + m[1][c] * m[1][c] + m[2][c] * m[2][c]).sqrt()).fold(0.0, f32::max)
 }
 
-/// How [`choose`] thins small pieces (the L3 rule of plan section 3.5, from smart parts).
+/// How [`choose`] thins small pieces (the L3 rule of plan section 3.5).
 #[derive(Clone, Copy, Debug)]
 pub struct Thinning {
     /// A foliage-only placement whose bounding diameter projects under this many pixels is thinned

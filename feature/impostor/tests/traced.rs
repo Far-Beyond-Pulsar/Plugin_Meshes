@@ -62,6 +62,38 @@ fn brute(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     results[id.x] = vec4<u32>(ray.mask, ray.entered, 0u, ray.steps << 1u);
 }
+
+// One sun line of the coarse map against every caster, with the map's own
+// random draws: the texel `id.x` of a map `MAP_SIDE` a side. xy of the result:
+// the rays stopped, the highest stopping caster's height.
+const MAP_SIDE: u32 = 128u;
+
+@compute @workgroup_size(64)
+fn column(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= arrayLength(&points) { return; }
+    let p = points[id.x];
+    var mask = 0u;
+    var height = -1e30;
+    for (var i = 0u; i < arrayLength(&representation); i++) {
+        let inst = instances[i];
+        let bits = representation[inst.object_row];
+        if (bits & REPRESENTATION_IMPOSTOR_FIRST) == 0u { continue; }
+        let slot = bits >> REPRESENTATION_SLOT_SHIFT;
+        var texels = 0u;
+        if slot < MESH_TRACED_SLOTS { texels = traced_descs[slot].square; }
+        if !mesh_traced_caster(inst.flags, bits, inst.bounds.w, texels) { continue; }
+        var one: TracedRay;
+        traced_instance(i, slot, p.xyz, p.w, vec3<u32>(id.x % MAP_SIDE, id.x / MAP_SIDE, 0u), &one);
+        if one.mask != 0u {
+            mask |= one.mask;
+            // The grid's centre of the caster (its box's, not the bounds').
+            let desc = traced_descs[slot];
+            let centre = (impostor_world(inst) * vec4<f32>(0.5 * (desc.bounds_min + desc.bounds_max), 1.0)).xyz;
+            height = max(height, dot(centre, traced_frame.toward.xyz));
+        }
+    }
+    results[id.x] = vec4<u32>(mask, bitcast<u32>(height), 0u, 0u);
+}
 ";
 
 fn random(state: &mut u32) -> f32 {
@@ -255,6 +287,7 @@ struct Rig {
     core_layout: wgpu::BindGroupLayout,
     io_layout: wgpu::BindGroupLayout,
     pipelines: [wgpu::ComputePipeline; 2],
+    column: wgpu::ComputePipeline,
     sampler: wgpu::Sampler,
     views: Vec<wgpu::TextureView>,
 }
@@ -403,7 +436,7 @@ impl Rig {
             bind_group_layouts: &[Some(&core_layout), Some(&io_layout)],
             immediate_size: 0,
         });
-        let pipelines = ["grid", "brute"].map(|name| {
+        let pipeline = |name| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(name),
                 layout: Some(&layout),
@@ -412,7 +445,9 @@ impl Rig {
                 compilation_options: Default::default(),
                 cache: None,
             })
-        });
+        };
+        let pipelines = ["grid", "brute"].map(pipeline);
+        let column = pipeline("column");
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -440,6 +475,7 @@ impl Rig {
             core_layout,
             io_layout,
             pipelines,
+            column,
             sampler,
             views,
         };
@@ -484,65 +520,70 @@ impl Rig {
 
     /// Every receiver (`xyz`, `w` its footprint) looked up in the grid, and traced against every caster.
     fn trace(&self, points: &[[f32; 4]]) -> [Vec<Lookup>; 2] {
+        self.pipelines.each_ref().map(|pipeline| {
+            self.run(pipeline, points)
+                .chunks_exact(4)
+                .map(Lookup::from)
+                .collect()
+        })
+    }
+
+    /// One dispatch of `pipeline` over `points`: four words a point.
+    fn run(&self, pipeline: &wgpu::ComputePipeline, points: &[[f32; 4]]) -> Vec<u32> {
         use wgpu::BufferUsages as U;
         let storage = U::STORAGE | U::COPY_DST | U::COPY_SRC;
         let device = &self.device;
         let points_buffer = init(device, bytemuck::cast_slice(points), storage);
         let views: Vec<&wgpu::TextureView> = self.views.iter().collect();
-        self.pipelines.each_ref().map(|pipeline| {
-            let out = init(device, &vec![0u8; points.len() * 16], storage);
-            let mut resources: Vec<_> = [
-                &self.grid.frame,
-                &self.grid.cells,
-                &self.grid.refs,
-                &self.grid.trees,
-                &self.instances,
-                &self.spaces,
-                &self.grid.descs,
-            ]
-            .iter()
-            .map(|b| b.as_entire_binding())
-            .collect();
-            resources.push(wgpu::BindingResource::TextureViewArray(&views));
-            resources.push(wgpu::BindingResource::Sampler(&self.sampler));
-            let group = |layout, resources: Vec<wgpu::BindingResource<'_>>| {
-                let entries: Vec<_> = resources
-                    .into_iter()
-                    .enumerate()
-                    .map(|(b, resource)| wgpu::BindGroupEntry {
-                        binding: b as u32,
-                        resource,
-                    })
-                    .collect();
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout,
-                    entries: &entries,
+        let out = init(device, &vec![0u8; points.len() * 16], storage);
+        let mut resources: Vec<_> = [
+            &self.grid.frame,
+            &self.grid.cells,
+            &self.grid.refs,
+            &self.grid.trees,
+            &self.instances,
+            &self.spaces,
+            &self.grid.descs,
+        ]
+        .iter()
+        .map(|b| b.as_entire_binding())
+        .collect();
+        resources.push(wgpu::BindingResource::TextureViewArray(&views));
+        resources.push(wgpu::BindingResource::Sampler(&self.sampler));
+        let group = |layout, resources: Vec<wgpu::BindingResource<'_>>| {
+            let entries: Vec<_> = resources
+                .into_iter()
+                .enumerate()
+                .map(|(b, resource)| wgpu::BindGroupEntry {
+                    binding: b as u32,
+                    resource,
                 })
-            };
-            let core = group(&self.core_layout, resources);
-            let io = group(
-                &self.io_layout,
-                vec![
-                    points_buffer.as_entire_binding(),
-                    out.as_entire_binding(),
-                    self.representation.as_entire_binding(),
-                ],
-            );
-            let mut encoder = device.create_command_encoder(&Default::default());
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &core, &[]);
-                pass.set_bind_group(1, &io, &[]);
-                pass.dispatch_workgroups((points.len() as u32).div_ceil(64), 1, 1);
-            }
-            self.queue.submit([encoder.finish()]);
-            read(device, &self.queue, &out)
-                .chunks_exact(4)
-                .map(Lookup::from)
-                .collect()
-        })
+                .collect();
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout,
+                entries: &entries,
+            })
+        };
+        let core = group(&self.core_layout, resources);
+        let io = group(
+            &self.io_layout,
+            vec![
+                points_buffer.as_entire_binding(),
+                out.as_entire_binding(),
+                self.representation.as_entire_binding(),
+            ],
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &core, &[]);
+            pass.set_bind_group(1, &io, &[]);
+            pass.dispatch_workgroups((points.len() as u32).div_ceil(64), 1, 1);
+        }
+        self.queue.submit([encoder.finish()]);
+        read(device, &self.queue, &out)
     }
 }
 
@@ -780,4 +821,113 @@ fn a_lookup_in_a_crowded_cell_does_bounded_work_and_counts_the_cut() {
             assert!(!lookup.cut);
         }
     }
+}
+
+/// The coarse sun map against every caster: each texel's sun line, from the map
+/// the GPU built over the grid, is what a march of every caster along the same
+/// line with the same draws stops. It is built again only when its key moves.
+#[test]
+fn the_coarse_map_holds_what_every_caster_stops_of_its_sun_lines() {
+    use helio_light_api::CoarseSunFrame;
+    use helio_pass_impostor::traced::{CoarseSunBuilder, MapInputs, MapParams};
+    const SIDE: u32 = 128;
+    let Some((mut rig, scene)) = Rig::new(
+        |device, queue| vec![crown(device, queue, 21, 1.0), crown(device, queue, 77, 2.5)],
+        scene,
+    ) else {
+        return;
+    };
+    let counts = rig.build(Vec3::new(0.3, 0.9, 0.2).normalize());
+    assert_eq!(counts[2], scene.expected[0]);
+
+    let mut kit = CoarseSunBuilder::new(&rig.device);
+    let (frame, map) = CoarseSunBuilder::outputs(&rig.device, SIDE);
+    let atlas_views = rig.views.clone();
+    let record = |rig: &Rig, kit: &mut CoarseSunBuilder, params: MapParams| {
+        let mut encoder = rig.device.create_command_encoder(&Default::default());
+        {
+            let mut cmds = helio_core::CommandRecorder::from_encoder(&mut encoder);
+            let queue = &rig.queue;
+            let matrices = kit.no_matrices().clone();
+            let depths = |slot: u32| atlas_views.get(slot as usize).cloned();
+            kit.record(
+                &rig.device,
+                &mut cmds,
+                &|buffer, offset, data| queue.write_buffer(buffer, offset, data),
+                &MapInputs {
+                    camera: &rig.camera,
+                    lights: &rig.light_list,
+                    matrices: &matrices,
+                    grid: &rig.grid,
+                    instances: &rig.instances,
+                    coordinate_spaces: &rig.spaces,
+                    atlas_revision: 1,
+                    depths: &depths,
+                },
+                params,
+                &frame,
+                &map,
+            );
+        }
+        rig.queue.submit([encoder.finish()]);
+    };
+    let params = MapParams {
+        side: SIDE,
+        kept_cascades: 0,
+        traced: 1,
+        reach: 256.0,
+    };
+    let builds = |rig: &Rig, kit: &CoarseSunBuilder| read(&rig.device, &rig.queue, kit.state())[7];
+    record(&rig, &mut kit, params);
+    assert_eq!(builds(&rig, &kit), 1);
+    record(&rig, &mut kit, params);
+    assert_eq!(builds(&rig, &kit), 1, "an unchanged map is kept");
+
+    let row: CoarseSunFrame =
+        bytemuck::pod_read_unaligned(bytemuck::cast_slice(&read(&rig.device, &rig.queue, &frame)));
+    assert!(row.toward[3] > 0.5, "the map holds the sun");
+    let vec3 = |v: [f32; 4]| Vec3::new(v[0], v[1], v[2]);
+    let (toward, u, v) = (vec3(row.toward), vec3(row.u), vec3(row.v));
+    let texel = row.u[3];
+    // The camera is at the origin: lines start 2048 m below it.
+    let points: Vec<[f32; 4]> = (0..SIDE * SIDE)
+        .map(|i| {
+            let at = Vec2::new(row.window[0], row.window[1])
+                + (Vec2::new((i % SIDE) as f32, (i / SIDE) as f32) + 0.5) * texel;
+            let p = u * at.x + v * at.y - toward * 2048.0;
+            [p.x, p.y, p.z, texel]
+        })
+        .collect();
+    let every = rig.run(&rig.column, &points);
+    let held: Vec<f32> =
+        bytemuck::cast_slice::<u32, f32>(&read(&rig.device, &rig.queue, &map)).to_vec();
+    let (mut stopped, mut differing) = (0u32, 0u32);
+    for i in 0..(SIDE * SIDE) as usize {
+        let (height, share) = (held[2 * i], held[2 * i + 1]);
+        let wanted = every[4 * i].count_ones() as f32 / 16.0;
+        stopped += u32::from(share > 0.0);
+        // The points are the CPU's arithmetic of the shader's: an edge texel
+        // may round the other way.
+        if share != wanted
+            || (share > 0.0 && (height - f32::from_bits(every[4 * i + 1])).abs() > 0.05)
+        {
+            differing += 1;
+        }
+    }
+    println!("{stopped} texels stopped, {differing} differing");
+    assert!(stopped > 200, "only {stopped} sun lines are stopped");
+    assert!(differing <= SIDE * SIDE / 100, "{differing} texels differ");
+
+    // Casters back in the faces: the map says nothing.
+    record(
+        &rig,
+        &mut kit,
+        MapParams {
+            traced: 0,
+            ..params
+        },
+    );
+    let row: CoarseSunFrame =
+        bytemuck::pod_read_unaligned(bytemuck::cast_slice(&read(&rig.device, &rig.queue, &frame)));
+    assert_eq!(row.toward[3], 0.0);
 }

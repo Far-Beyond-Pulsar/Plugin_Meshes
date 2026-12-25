@@ -285,6 +285,11 @@ pub struct VgCullConfig {
     /// worst leaf of each group: 99 % of the surface is within about 0.3 of it (measured on two
     /// plants). Composed plants have their own error.
     pub crowded_error: f32,
+    /// Hysteresis of the cut, 0 to 1: a group refined last frame stays refined until its
+    /// projected error drops under `tau / (1 + level_hysteresis)`, so a camera that wavers about a
+    /// level change does not change level back and forth. 0: the level is a pure function of the
+    /// view. Default [`crate::TAU_HYST`].
+    pub level_hysteresis: f32,
     /// Ask for finer pages only where the asking cluster is in the view, widened on every side by
     /// this share of its size; `None`: every cluster of the cut asks, also those outside.
     pub ask_in_view: Option<f32>,
@@ -365,6 +370,7 @@ impl Default for VgCullConfig {
             sw_edge_px: 4.0,
             sw_edge_masked_px: 4.0,
             crowded_error: 1.0,
+            level_hysteresis: crate::TAU_HYST,
             ask_in_view: None,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
             prefetch_factor: 2.0,
@@ -729,6 +735,9 @@ struct GpuParams {
     crowded_error: f32,
     ask_margin: f32,
     sw_edge_masked_px: f32,
+    /// `1 / (1 + level_hysteresis)`.
+    tau_hold: f32,
+    _pad: [u32; 3],
 }
 
 #[repr(C)]
@@ -1642,6 +1651,8 @@ impl VgCullCore {
             crowded_error: self.config.crowded_error,
             ask_margin: self.config.ask_in_view.unwrap_or(-1.0),
             sw_edge_masked_px: self.config.sw_edge_masked_px,
+            tau_hold: 1.0 / (1.0 + self.config.level_hysteresis.max(0.0)),
+            _pad: [0; 3],
         };
         helio_core::upload::write_buffer(queue, &self.params_buf, 0, bytemuck::bytes_of(&params));
         self.prepared = true;

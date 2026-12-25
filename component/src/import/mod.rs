@@ -38,6 +38,9 @@ impl Importer for ModelImporter {
     fn asset_path(&self, dir: &Path, source: &Path) -> PathBuf {
         mesh_cache::native_mesh_path(dir, source)
     }
+    fn may_write(&self, asset: &Path, file: &Path) -> bool {
+        may_write(asset, file)
+    }
     fn stored_options(&self, asset: &Path, ext: &str, saved: Option<&Value>) -> OptionValues {
         saved
             .and_then(mesh_cache::option_values_from_json)
@@ -97,6 +100,23 @@ impl Importer for ModelImporter {
     ) -> Result<(), String> {
         assign_default_materials(asset, assignments)
     }
+}
+
+/// The files an import into `asset` writes without looking whether they are
+/// there: the mesh, one `<stem>_<mesh>.mesh` for each mesh of a source with
+/// several, and the list of their instances. A rigged model's set takes free
+/// names. Case is ignored, as some file systems do.
+fn may_write(asset: &Path, file: &Path) -> bool {
+    let lower = |part: Option<&std::ffi::OsStr>| {
+        part.map(|part| part.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    };
+    let stem = lower(asset.file_stem());
+    let name = lower(file.file_stem());
+    let ext = lower(file.extension());
+    asset.parent() == file.parent()
+        && (ext == "mesh" || ext == instances::EXTENSION)
+        && (name == stem || name.starts_with(&format!("{stem}_")))
 }
 
 /// Make each `(slot, material)` the native mesh's default for that slot, for
@@ -626,4 +646,21 @@ def Mesh "Back" {
 
 fn file_name_safe(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+}
+
+#[cfg(test)]
+mod may_write_tests {
+    use super::*;
+
+    #[test]
+    fn an_import_may_write_the_mesh_its_parts_and_their_instances() {
+        let asset = Path::new("models/Chair.mesh");
+        for file in ["chair.mesh", "Chair_leg.mesh", "Chair.meshinstances"] {
+            assert!(may_write(asset, &asset.with_file_name(file)), "{file}");
+        }
+        for file in ["Chair_wood.png", "Chairs.mesh", "Chair.fbx", "Chair.material"] {
+            assert!(!may_write(asset, &asset.with_file_name(file)), "{file}");
+        }
+        assert!(!may_write(asset, Path::new("other/Chair.mesh")));
+    }
 }

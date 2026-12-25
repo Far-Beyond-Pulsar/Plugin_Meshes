@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{bounds_of, build, SynthDag};
+use common::{bounds_of, build, check_paths, SynthDag};
 use helio_pass_vg_cull::reference::{
     choose_bin, cut_draws, project_error, select_clusters, RefInstance, RefView,
 };
@@ -50,32 +50,6 @@ fn independent(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect()
-}
-
-fn check_paths(dag: &SynthDag, drawn: &[u32], what: &str) {
-    let mut is_drawn = vec![false; dag.clusters.len()];
-    for &s in drawn {
-        is_drawn[dag.index_of(s)] = true;
-    }
-    fn walk(dag: &SynthDag, is_drawn: &[bool], c: u32, count: u32, what: &str, leaf: u32) {
-        let count = count + is_drawn[c as usize] as u32;
-        match dag.consumer_group[c as usize] {
-            None => assert_eq!(
-                count, 1,
-                "{what}: path from leaf {leaf} to root {c} draws {count} clusters"
-            ),
-            Some(h) => {
-                for &p in &dag.produced_by[h as usize] {
-                    walk(dag, is_drawn, p, count, what, leaf);
-                }
-            }
-        }
-    }
-    for s in 0..dag.clusters.len() as u32 {
-        if dag.level[dag.index_of(s)] == 0 {
-            walk(dag, &is_drawn, s, 0, what, s);
-        }
-    }
 }
 
 fn instance(scale: f32, lod: f32, flags: u32) -> RefInstance {

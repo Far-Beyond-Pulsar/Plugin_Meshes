@@ -303,7 +303,7 @@ fn vg_composed_growth_px_of(part: VgComposedPart) -> f32 {
     let t = vg_composed_parts.header.tuning;
     let kind = vg_composed_kind(part);
     let e = max(mp_exponents(kind), vec2<f32>(1.0));
-    let b = max(t.max_boost, 1.0);
+    let b = max(mp_max_boost(kind, t), 1.0);
     let leaf_power = select(e.x - 1.0, 2.0 * e.x - 1.0, (part.kind & MP_KIND_NEEDLE) != 0u);
     let leaf = mp_part_px(kind, t) * pow(b, leaf_power);
     let twig = mp_twig_px(kind, t) * pow(max(mp_twig_cap(kind, t), 1.0), e.y - 1.0);

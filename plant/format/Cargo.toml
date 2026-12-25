@@ -11,3 +11,4 @@ license = "MIT OR Apache-2.0"
 # The WGSL twin of the thinning rules, checked on a software adapter (tests/thinning_gpu.rs).
 wgpu = { workspace = true }
 pollster = "0.4"
+helio-core = { workspace = true }
