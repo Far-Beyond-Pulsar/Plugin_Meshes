@@ -985,6 +985,22 @@ impl VirtualGeometryHost {
     }
 }
 
+/// Asks every live renderer to count its Clade frame report for `lease` and returns each one's
+/// latest sample (its number, which grows with every sample, and the counts); `None` for a
+/// renderer that has published none yet. Samples are a few frames old, and arrive only while the
+/// renderer draws. For tools (the `clade_frame_report` MCP tool).
+pub fn clade_frame_reports(
+    lease: std::time::Duration,
+) -> Vec<Option<(u64, helio_vg_format::report::CladeFrameReport)>> {
+    VgRuntime::live()
+        .into_iter()
+        .map(|runtime| {
+            runtime.request_report_for(lease);
+            runtime.clade_report()
+        })
+        .collect()
+}
+
 /// The columns of [`memory_rows`].
 pub const MEMORY_COLUMNS: &[&str] = &["Classic geometry", "Fallback", "Resident pages"];
 
