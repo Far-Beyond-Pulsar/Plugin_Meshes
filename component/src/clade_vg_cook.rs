@@ -457,6 +457,8 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
         placements,
         proxy,
         mean_look,
+        // Counted by the caller, which reports it (`crate::clade_prepare`).
+        hand_over: None,
     };
     Ok((composed, report))
 }
