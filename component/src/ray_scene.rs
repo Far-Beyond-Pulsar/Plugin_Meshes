@@ -147,8 +147,8 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::components::{
     MeshGeometryKey, MeshSectionDraw, SkeletalMeshComponent, StaticMeshComponent, StaticMeshDraw,
 };
-use crate::instanced_mesh_rays::{NearInstances, RaySets, StandinInput, Structure};
 use crate::cut_out_micromaps::{CutOut, CutOutMesh, CutOutSection, Micromaps, SectionMicromaps};
+use crate::instanced_mesh_rays::{NearInstances, RaySets, StandinInput, Structure};
 use crate::canopy_scene::{CanopyTail, TailKey, BOX_INDICES, BOX_VERTICES, VOLUME_MASK};
 use crate::mesh_materials::MeshMaterials;
 use crate::ray_standins::{Brick, MeshShade, Shades};
@@ -1981,7 +1981,9 @@ impl WorldRayScene {
             )
         } else {
             if self.settings.cut_out_micromaps
-                && sections.iter().any(|(_, _, surface)| surface.cut_out.is_some())
+                && sections
+                    .iter()
+                    .any(|(_, _, surface)| surface.cut_out.is_some())
             {
                 cut_outs = Some(Arc::new(CutOutMesh {
                     geometry: mesh.geometry_key.0,
@@ -1990,14 +1992,15 @@ impl WorldRayScene {
                     sections: sections
                         .iter()
                         .map(|(s, _, surface)| {
-                            surface.cut_out.zip(surface.alpha).map(|(cut_out, texture)| {
-                                CutOutSection {
+                            surface
+                                .cut_out
+                                .zip(surface.alpha)
+                                .map(|(cut_out, texture)| CutOutSection {
                                     first_index: s.first_index,
                                     index_count: s.index_count,
                                     cut_out,
                                     texture,
-                                }
-                            })
+                                })
                         })
                         .collect(),
                 }));
@@ -2196,8 +2199,12 @@ impl WorldRayScene {
                     source @ Source::Mesh { .. },
                 ) => match (&vertex_pool, &index_pool) {
                     (Some(vertex_pool), Some(index_pool)) => {
-                        let segments =
-                            mesh_segments(source, &vertex_pool.buffer, &index_pool.buffer, sections);
+                        let segments = mesh_segments(
+                            source,
+                            &vertex_pool.buffer,
+                            &index_pool.buffer,
+                            sections,
+                        );
                         match key.shared() {
                             // The shared builds' encoder, submitted below, before any
                             // TLAS can take it.
@@ -3691,8 +3698,13 @@ mod culling_tests {
             let mut rays = WorldRayScene::new(device.clone(), queue.clone()).unwrap();
             let mut world = World::new();
             let holder = world.spawn();
-            let key = BlasKey::Mesh { geometry: 1, sections: vec![(0, 3, true)], cut_outs: Vec::new() };
-            rays.blases.insert(key.clone(), blas(7, 1, BlasState::Built));
+            let key = BlasKey::Mesh {
+                geometry: 1,
+                sections: vec![(0, 3, true)],
+                cut_outs: Vec::new(),
+            };
+            rays.blases
+                .insert(key.clone(), blas(7, 1, BlasState::Built));
             let mut template = traced(key, vec![RayInstance::default(); 2], DVec3::ZERO, 1.0);
             (template.template, template.culled) = (true, true);
             rays.entries.insert(holder, Entry { chain: Vec::new(), state: Ok(template) });
