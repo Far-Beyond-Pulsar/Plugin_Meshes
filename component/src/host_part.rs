@@ -425,6 +425,7 @@ impl RenderHostPart for MeshesHostPart {
             self.ray_scene = match crate::ray_scene::WorldRayScene::new(
                 renderer.device().clone(),
                 renderer.queue().clone(),
+                self.impostors.plant_cards(),
             ) {
                 Some(rays) => RayScene::Ready(Box::new(rays)),
                 None => {

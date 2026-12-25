@@ -50,8 +50,10 @@ fn cut_out_shadow(c: RayIntersection, dir: vec3<f32>, width: f32, seed: u32) -> 
 }
 
 // The share of row `i`'s material that is there, on average: its alpha at the
-// coarsest mip. One material read and one texel, no triangle.
+// coarsest mip. One material read and one texel, no triangle. Of plants' cards
+// their pictures' mean.
 fn cut_out_mean(i: u32) -> f32 {
+    if (instances[i].flags & RAY_INSTANCE_CARD) != 0u { return plant_card_mean(instances[i]); }
     return saturate(vga_alpha_level(vga_load(instances[i].material), vec2<f32>(0.5), 16.0));
 }
 
@@ -71,6 +73,13 @@ fn cut_out_test(c: RayIntersection, dir: vec3<f32>, width: f32, seed: u32, both_
         let outside = ray_triangle_outside(t, b);
         if dot(outside, c.world_to_object * vec4<f32>(dir, 0.0)) > 0.0 { return false; }
     }
+    let u = cut_out_draw(c, seed);
+    if (instance.flags & RAY_INSTANCE_CARD) != 0u {
+        // Its groups are placed at scale 1 (`plant_scene.rs`): object units are metres.
+        let texel = plant_card_texel(instance, c.primitive_index, uv[0] * b.x + uv[1] * b.y + uv[2] * b.z, plant_card_metres(t, 1.0), width);
+        // The texel's coverage is a share at every level, the finest too.
+        return texel != 0u && plant_card_coverage(texel) > u;
+    }
     let a = vga_load(instance.material);
     // Twice the triangle's world area and twice its uv area.
     let w = c.object_to_world;
@@ -84,6 +93,5 @@ fn cut_out_test(c: RayIntersection, dir: vec3<f32>, width: f32, seed: u32, both_
     let footprint = max(width * width / slant, 1e-12);
     let lod = vga_lod_for_area(a, uv_area, area / footprint);
     let alpha = vga_alpha_level(a, uv[0] * b.x + uv[1] * b.y + uv[2] * b.z, lod);
-    let u = cut_out_draw(c, seed);
     return alpha > 0.001 && alpha >= mix(a.cutoff, u, saturate(lod));
 }

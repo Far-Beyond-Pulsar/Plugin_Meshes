@@ -84,13 +84,27 @@ pub const RAY_INSTANCES_WAITING: &str = "meshes.ray_instances_waiting";
 /// those whose micromaps are being made (the project's Cut-out Micromaps).
 pub const RAY_MICROMAPS: &str = "meshes.ray_micromaps";
 pub const RAY_MICROMAPS_MAKING: &str = "meshes.ray_micromaps_making";
-/// Coarse volumes (`CanopyVolumes`: a forest's canopy, one box a cell) the traced scene holds as the last
-/// TLAS slots; `meshes.ray_instances` counts the meshes alone.
-pub const RAY_CANOPY_VOLUMES: &str = "meshes.ray_canopy_volumes";
 /// Cells of untraced mesh instances the traced scene holds as stand-ins, and those left out for the
 /// project's limit (`mesh_instances.ray_standins`).
 pub const RAY_STANDINS: &str = "meshes.ray_standins";
 pub const RAY_STANDINS_LEFT_OUT: &str = "meshes.ray_standins_left_out";
+/// Acceleration structure builds of the traced scene that wait for a later frame, and those that failed (their
+/// meshes are not traced).
+pub const RAY_BUILDS_QUEUED: &str = "meshes.ray_builds_queued";
+pub const RAY_BUILDS_FAILED: &str = "meshes.ray_builds_failed";
+/// Meshes the traced scene leaves out, by why, as counted when it last settled.
+pub const RAY_SKIPPED_UNLOADED: &str = "meshes.ray_skipped.not_loaded";
+pub const RAY_SKIPPED_UNMIRRORED: &str = "meshes.ray_skipped.not_on_gpu_yet";
+pub const RAY_SKIPPED_NO_MATERIALS: &str = "meshes.ray_skipped.without_materials";
+pub const RAY_SKIPPED_DISABLED: &str = "meshes.ray_skipped.disabled";
+pub const RAY_SKIPPED_HIDDEN: &str = "meshes.ray_skipped.hidden";
+pub const RAY_SKIPPED_GLASS: &str = "meshes.ray_skipped.only_glass";
+/// Groups of plants that are no entities (`RayPlants`: stored foliage, a cell each) the traced scene holds as
+/// the last TLAS slots, the plants in them and the bytes of their corners and pictures;
+/// `meshes.ray_instances` counts the meshes alone.
+pub const RAY_PLANT_GROUPS: &str = "meshes.ray_plant_groups";
+pub const RAY_PLANTS: &str = "meshes.ray_plants";
+pub const RAY_PLANT_BYTES: &str = "meshes.ray_plant_bytes";
 /// Bytes of the virtual-geometry ray proxies a standalone projection holds
 /// (vertices and indices), and the scene budget they live in.
 pub const VG_RAY_PROXY_BYTES: &str = "meshes.vg_ray_proxy_bytes";

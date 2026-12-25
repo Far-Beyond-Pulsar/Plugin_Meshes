@@ -51,6 +51,7 @@ pub const HIT_KERNEL: MaterialKernel = MaterialKernel {
         helio_mesh_api::RAY_ROWS_SNIPPET,
         helio_mesh_api::MESH_VERTEX_DECODE_SNIPPET,
         helio_mesh_api::RAY_SURFACE_SNIPPET,
+        helio_mesh_api::IMPOSTOR_MEAN_SNIPPET,
     ],
     points: include_str!("../shaders/mesh_hit_points.wgsl"),
     point_snippets: &[

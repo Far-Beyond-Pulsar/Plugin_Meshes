@@ -73,12 +73,12 @@ pub static RAY_TRACING: Group = Group {
             "Changed meshes the ray-traced scene takes in a frame; the rest follow in later frames",
         )),
         live(number(
-            "volume_density_scale",
-            "Traced Volume Density",
+            "plant_radius",
+            "Traced Plant Radius",
             "Ray Tracing",
-            (0.0, 2.0, 0.05),
-            1.0,
-            "Times the density of the coarse volumes (a forest's canopy, one box a cell) the ray-traced scene holds within the culling radius: they block and tint rays; 0 leaves them out, higher darkens the ground under them more",
+            (0.0, 10_000.0, 50.0),
+            1000.0,
+            "Metres from the eye inside which a forest's plants are in the ray-traced scene, so reflections and bounced light see each of them: a plant is three triangles with its impostor's pictures. Memory grows with the area; 0 leaves them out. Needs the plants' impostors",
         )),
         live(number(
             "canopy_cover_radius",
@@ -223,10 +223,9 @@ pub struct RayTracingSettings {
     pub build_triangles: u64,
     /// Meshes (re-)evaluated a frame.
     pub mesh_updates: usize,
-    /// Times the density of the coarse volumes plugins offer for what they draw without an entity a
-    /// plant (`helio_mesh_api::CanopyVolumes`: a forest's canopy); 0 leaves them out of the traced scene.
-    /// They are traced within `culling_radius`.
-    pub volume_density_scale: f32,
+    /// Metres from the eye inside which plants that are no entities (`helio_mesh_api::RayPlants`: stored
+    /// foliage) are traced, whole groups at a time; 0 leaves them out.
+    pub plant_radius: f64,
     /// Half-size of the canopy cover grid about the eye, metres (0: none).
     pub canopy_cover_radius: f32,
     /// Times the crowns the grid holds for the canopy's sky occlusion (0: none).
@@ -261,7 +260,7 @@ impl RayTracingSettings {
             skinned_refit_triangles: settings.number("skinned_refit_triangles").max(1.0) as u64,
             build_triangles: settings.number("build_triangles").max(1.0) as u64,
             mesh_updates: settings.number("mesh_updates").max(1.0) as usize,
-            volume_density_scale: settings.number("volume_density_scale").clamp(0.0, 2.0) as f32,
+            plant_radius: settings.number("plant_radius").max(0.0),
             canopy_cover_radius: settings.number("canopy_cover_radius").clamp(0.0, 16_000.0) as f32,
             canopy_sky_occlusion: settings.number("canopy_sky_occlusion").clamp(0.0, 2.0) as f32,
             canopy_leaf_reflectance: rgb(settings.color("canopy_leaf_reflectance")),

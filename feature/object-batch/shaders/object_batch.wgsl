@@ -125,9 +125,10 @@ struct BatchUniforms {
 @group(0) @binding(4) var<storage, read_write> gather_count: array<atomic<u32>>;
 
 /// Each static_objects row's transform as of the last frame it was drawn,
-/// with the identity it was drawn under. Supplies per-frame motion vectors:
-/// a row's authored `prev_transform` is the transform before its last edit,
-/// which stays different from `transform` after the object stops moving.
+/// with the identity it was drawn under. Supplies per-frame motion vectors
+/// whoever writes the rows: the scene join keeps `prev_transform` last
+/// frame's, but a host that writes the rows itself leaves the transform from
+/// before its last edit there, after the object has stopped too.
 struct PrevRow {
     transform: array<array<f32, 4>, 4>,
     /// (mesh_slot, mesh_generation, material_slot, material_generation);

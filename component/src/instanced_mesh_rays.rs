@@ -5,11 +5,11 @@
 //! InstancedMeshHost    RaySets          what is placed where, made when a set changes
 //! a worker             gather           cells by size over distance, their records read from the file
 //! WorldRayScene        a template       the mesh's holder: its BLAS, its rows; no slot of its own
-//!                      NearInstances    the TLAS slots after the meshes, before the coarse volumes, which come and go without them
+//!                      NearInstances    the TLAS slots after the meshes, before the plants, which come and go without them
 //! ```
 //!
-//! An instance has no entity: its slot's is [`Entity::DANGLING`], as a volume's
-//! (`crate::canopy_scene`), and it comes off the end of the lists before a mesh
+//! An instance has no entity: its slot's is [`Entity::DANGLING`], as a group of
+//! plants' (`crate::plant_scene`), and it comes off the end of the lists before a mesh
 //! joins or leaves. A new gathering takes over from the last once its meshes'
 //! structures are built, so no instance leaves before those that follow it are
 //! there. It is an instance of the holder's own BLAS, which holds the
@@ -29,10 +29,12 @@ use helio_core::TlasInstanceInput;
 use helio_mesh_api::RayInstance;
 use pulsar_scenedb::Entity;
 
-use crate::canopy_scene::VOLUME_MASK;
 use crate::instanced_mesh_host::Placements;
 use crate::ray_standins::{Brick, Shades, Standin, StandinSet, StandinSettings, Standins};
 use crate::ray_table::RayTable;
+
+/// The mask of the instances' and stand-ins' slots: the world's space, casters that never move.
+const SET_MASK: u8 = helio_mesh_api::ray_instance_mask(0, false);
 
 /// The sets as rays need them, made anew by the host when one changed.
 #[derive(Default)]
@@ -322,7 +324,7 @@ impl NearInstances {
                 transform: transform(near.world),
                 custom_data: first,
             });
-            masks.push(VOLUME_MASK);
+            masks.push(SET_MASK);
         }
         for cell in &self.standins.cells {
             let Some((geometry_id, brick)) = brick(cell.level) else {
@@ -337,7 +339,7 @@ impl NearInstances {
                 transform: standin_transform(cell),
                 custom_data: first,
             });
-            masks.push(VOLUME_MASK);
+            masks.push(SET_MASK);
         }
         self.stale = false;
     }

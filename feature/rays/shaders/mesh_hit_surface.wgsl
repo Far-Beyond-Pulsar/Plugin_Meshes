@@ -7,6 +7,7 @@ enable wgpu_binding_array;
 //!use mesh_ray_rows
 //!use mesh_vertex_decode
 //!use mesh_ray_surface
+//!use mesh_impostor_mean
 //!use specular_aa
 //!use material_row
 //!use material_surface
@@ -108,6 +109,27 @@ fn mesh_hit_normal_at(t: RayTriangle, x: RayTransform, b: vec3<f32>, flip: bool)
     return select(unit, -unit, flip);
 }
 
+// The surface of a hit on a plant's card (`RAY_INSTANCE_CARD`): the crown its picture shows there, as the
+// impostor's G-buffer writes one (`impostor_shade`). From behind, the picture is the plant's back: its
+// normals turn with the side the ray met.
+fn mesh_hit_card(instance: RayInstance, primitive: u32, t: RayTriangle, x: RayTransform, b: vec3<f32>, uv: vec2<f32>, face: vec3<f32>, flipped: bool, width: f32) -> SurfaceData {
+    let texel = plant_card_texel(instance, primitive, uv, plant_card_metres(t, 1.0), width);
+    if texel == 0u { return surface_data(vec3<f32>(0.0), face, 1.0, 0.0, vec3<f32>(0.0)); }
+    let look = plant_card_look(texel);
+    let tangent = ray_triangle_tangent(t, b);
+    let right = normalize(ray_transform_vector(x, tangent.xyz));
+    // `face` is the side the ray met; the card's front is towards its picture's viewer.
+    let front = select(face, -face, flipped);
+    let up = cross(front, right);
+    let normal = normalize(right * look.normal.x + up * look.normal.y + face * look.normal.z);
+    var surface = surface_data(look.albedo, normal, clamp(look.roughness, 0.045, 1.0), look.metallic, vec3<f32>(0.0));
+    surface.ao = look.occlusion;
+    let through = impostor_light_through(plant_card_light_through(instance));
+    surface = surface_with_transmission(surface, look.albedo * through.rgb * look.transmission);
+    surface = surface_with_directional_transmission(surface, through.w);
+    return surface_with_crown_spread(surface_as_crown(surface), look.spread);
+}
+
 @compute @workgroup_size(64)
 fn mesh_hit_surface(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let point = material_dispatch_point(group, lane);
@@ -136,6 +158,11 @@ fn mesh_hit_surface(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invo
     let outside = ray_transform_normal(x, mesh_ray_outside(t, b));
     let normals = mesh_ray_normals(instance, cross(p[1] - p[0], p[2] - p[0]), outside, ray.dir);
     let uv = mesh_hit_at2(t.uv, b);
+    if (instance.flags & RAY_INSTANCE_CARD) != 0u {
+        let card = mesh_hit_card(instance, hit.b, t, x, b, uv, normals.face, normals.flipped, scene_ray_footprint(ray, hit.t));
+        surfaces[i] = scene_surface_pack(card, normals.face);
+        return;
+    }
 
     // Where the ray cone's footprint reaches on the surface, as the
     // barycentrics of its axes' ends: UV0 and the shading normal there

@@ -27,9 +27,9 @@
 //! simplifier placed one.
 
 use crate::deviation::{uv_scale, Surface as Shaded};
-use crate::widen::{widen, Surface};
 use crate::math::{add, dist, dot, edge_key, scale, sub, V3};
 use crate::mesh::{Tri, VertexStore};
+use crate::widen::{widen, Surface};
 use helio_vg_format::{VertexAttr, ATTR_STRIDE};
 use meshopt::SimplifyVertex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -312,7 +312,11 @@ fn outline(
 fn segment_distance(p: V3, a: V3, b: V3) -> f32 {
     let ab = sub(b, a);
     let len2 = dot(ab, ab);
-    let t = if len2 > 0.0 { (dot(sub(p, a), ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    let t = if len2 > 0.0 {
+        (dot(sub(p, a), ab) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     dist(p, add(a, scale(ab, t)))
 }
 
@@ -440,7 +444,9 @@ pub fn simplify_group(
         // the edges they share. Each is sound by itself, the mesh is not.
         let input: Vec<[u32; 3]> = tris.iter().map(|t| t.v).collect();
         let folded: Vec<[u32; 3]> = output.iter().map(|t: &([u32; 3], u32)| t.0).collect();
-        if nonmanifold(&folded, &|v| placed.pid(vs, v)) > nonmanifold(&input, &|v| vs.pid[v as usize]) {
+        if nonmanifold(&folded, &|v| placed.pid(vs, v))
+            > nonmanifold(&input, &|v| vs.pid[v as usize])
+        {
             output = tris.iter().map(|t| (t.v, t.mat)).collect();
             placed.verts.clear();
             placed.wedges = 0;
@@ -525,21 +531,34 @@ impl Placed {
         for &v in input.iter().flat_map(|t| &t.v) {
             pos.insert(vs.pid[v as usize], vs.pos[v as usize]);
         }
-        let before: Vec<[u32; 3]> =
-            input.iter().map(|t| t.v.map(|v| vs.pid[v as usize])).collect();
+        let before: Vec<[u32; 3]> = input
+            .iter()
+            .map(|t| t.v.map(|v| vs.pid[v as usize]))
+            .collect();
         for &v in output.iter().flat_map(|(t, _)| t) {
             pos.insert(self.pid(vs, v), self.pos(vs, v));
         }
-        let after: Vec<[u32; 3]> =
-            output.iter().map(|(t, _)| t.map(|v| self.pid(vs, v))).collect();
+        let after: Vec<[u32; 3]> = output
+            .iter()
+            .map(|(t, _)| t.map(|v| self.pid(vs, v)))
+            .collect();
         let fixed = |p: u32| boundary.binary_search(&p).is_ok();
         let moved = widen(
-            &Surface { tris: &before, pos: &pos },
-            &Surface { tris: &after, pos: &pos },
+            &Surface {
+                tris: &before,
+                pos: &pos,
+            },
+            &Surface {
+                tris: &after,
+                pos: &pos,
+            },
             &fixed,
             limit,
         );
-        let moved: HashMap<u32, V3> = moved.into_iter().map(|(p, to)| (p, vs.inside(to))).collect();
+        let moved: HashMap<u32, V3> = moved
+            .into_iter()
+            .map(|(p, to)| (p, vs.inside(to)))
+            .collect();
         self.move_to(vs, output, &moved);
     }
 
@@ -565,7 +584,12 @@ impl Placed {
                     Some(v) => (v.attr, v.piece),
                     None => (NewAttr::Record(vs.attr[*v as usize]), vs.piece[*v as usize]),
                 };
-                self.verts.push(NewVertex { pos: to, attr, pid: NewPid::Wedge(wedge), piece });
+                self.verts.push(NewVertex {
+                    pos: to,
+                    attr,
+                    pid: NewPid::Wedge(wedge),
+                    piece,
+                });
                 self.base0 + self.verts.len() as u32 - 1
             });
         }
@@ -580,8 +604,12 @@ impl Placed {
         small: &[bool],
         output: &[([u32; 3], u32)],
     ) -> (BTreeMap<u32, Vec<usize>>, Vec<Candidate>) {
-        let mut whole: Vec<u32> =
-            input.iter().zip(small).filter(|x| *x.1).map(|(t, _)| vs.piece[t.v[0] as usize]).collect();
+        let mut whole: Vec<u32> = input
+            .iter()
+            .zip(small)
+            .filter(|x| *x.1)
+            .map(|(t, _)| vs.piece[t.v[0] as usize])
+            .collect();
         whole.sort_unstable();
         whole.dedup();
         // Triangles of `output` by piece.
@@ -593,10 +621,20 @@ impl Placed {
         let pieces: Vec<Candidate> = by_piece
             .values()
             .map(|ids| {
-                let tris: Vec<[V3; 3]> = ids.iter().map(|&i| output[i].0.map(|v| self.pos(vs, v))).collect();
-                let pids: Vec<[u32; 3]> = ids.iter().map(|&i| output[i].0.map(|v| self.pid(vs, v))).collect();
-                let pos: HashMap<u32, V3> =
-                    pids.iter().flatten().copied().zip(tris.iter().flatten().copied()).collect();
+                let tris: Vec<[V3; 3]> = ids
+                    .iter()
+                    .map(|&i| output[i].0.map(|v| self.pos(vs, v)))
+                    .collect();
+                let pids: Vec<[u32; 3]> = ids
+                    .iter()
+                    .map(|&i| output[i].0.map(|v| self.pid(vs, v)))
+                    .collect();
+                let pos: HashMap<u32, V3> = pids
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .zip(tris.iter().flatten().copied())
+                    .collect();
                 Candidate {
                     shape: Piece::of(pids, &pos, &|_| false),
                     pos,
@@ -609,10 +647,19 @@ impl Placed {
     }
 
     /// Gives the small pieces of `output` the cover back that simplifying took.
-    fn regain(&mut self, vs: &VertexStore, input: &[Tri], small: &[bool], output: &mut [([u32; 3], u32)]) {
+    fn regain(
+        &mut self,
+        vs: &VertexStore,
+        input: &[Tri],
+        small: &[bool],
+        output: &mut [([u32; 3], u32)],
+    ) {
         let mut before: HashMap<u32, Vec<[V3; 3]>> = HashMap::new();
         for (t, _) in input.iter().zip(small).filter(|x| *x.1) {
-            before.entry(vs.piece[t.v[0] as usize]).or_default().push(t.v.map(|v| vs.pos[v as usize]));
+            before
+                .entry(vs.piece[t.v[0] as usize])
+                .or_default()
+                .push(t.v.map(|v| vs.pos[v as usize]));
         }
         let (by_piece, pieces) = self.pieces(vs, input, small, output);
         let mut moved: HashMap<u32, V3> = HashMap::new();
@@ -648,7 +695,13 @@ impl Placed {
             .filter(|x| *x.1)
             .map(|(t, _)| t.v.map(|v| vs.pos[v as usize]))
             .collect();
-        let Some(thinned) = thin(&pieces, &before, want.saturating_sub(others).max(1), limit, vs.bounds) else {
+        let Some(thinned) = thin(
+            &pieces,
+            &before,
+            want.saturating_sub(others).max(1),
+            limit,
+            vs.bounds,
+        ) else {
             return (0.0, Vec::new());
         };
         let mut moved: HashMap<u32, V3> = HashMap::new();
@@ -772,8 +825,11 @@ fn simplify_anchored(
     let corners = if rim_edges.is_empty() {
         Vec::new()
     } else {
-        let at: HashMap<u32, V3> =
-            ids.iter().zip(&positions).map(|(&g, &p)| (vs.pid[g as usize], p)).collect();
+        let at: HashMap<u32, V3> = ids
+            .iter()
+            .zip(&positions)
+            .map(|(&g, &p)| (vs.pid[g as usize], p))
+            .collect();
         outline(&rim_edges, &|p| at[&p], &is_fixed, limit)
     };
     // With a border that may move, what is locked is checked more loosely.
@@ -905,6 +961,12 @@ fn simplify_anchored(
             out.push(tri);
         }
         let pid = |v: u32| placed.pid(vs, v);
+        // Two wedges of a pole can come to lie at one place: such a triangle covers nothing,
+        // and its edge from that place to itself is one no later level could keep.
+        out.retain(|t| {
+            let [a, b, c] = t.map(pid);
+            a != b && b != c && c != a
+        });
         let actual = protected(&out, &pid);
         // Any other open edge is a hole.
         let open_edges = edge_counts(&out, &pid);
@@ -937,10 +999,7 @@ fn simplify_anchored(
         } else {
             expected == actual
         };
-        if kept
-            && !holes
-            && !out.is_empty()
-            && (!whole || free || nonmanifold(&out, &pid) <= nm_in)
+        if kept && !holes && !out.is_empty() && (!whole || free || nonmanifold(&out, &pid) <= nm_in)
         {
             let mut pieces: BTreeMap<u32, (Vec<usize>, Vec<[V3; 3]>)> = BTreeMap::new();
             for (i, &g) in ids.iter().enumerate() {
@@ -955,7 +1014,11 @@ fn simplify_anchored(
             for (piece, (of, tris)) in pieces {
                 let gone = tris.is_empty();
                 let leaf = vs.pieces[piece as usize].outlined;
-                let lost = if gone || !leaf { Vec::new() } else { lost_tips(&positions, &of, tris, limit) };
+                let lost = if gone || !leaf {
+                    Vec::new()
+                } else {
+                    lost_tips(&positions, &of, tris, limit)
+                };
                 if gone || !lost.is_empty() {
                     short.push(piece);
                 }
@@ -968,7 +1031,9 @@ fn simplify_anchored(
                 // the limit, whose sides fell together: it needs its triangles.
                 let mut hold: Vec<u32> = tips.clone();
                 for t in section.iter().map(|t| t.map(orig_pid)) {
-                    if t.iter().any(|p| tried.contains(p) && tips.binary_search(p).is_ok()) {
+                    if t.iter()
+                        .any(|p| tried.contains(p) && tips.binary_search(p).is_ok())
+                    {
                         hold.extend(t);
                     }
                 }
@@ -976,7 +1041,9 @@ fn simplify_anchored(
                 tried.extend(tips);
                 let mut changed = false;
                 for (lock, &g) in locks.iter_mut().zip(&ids) {
-                    if !lock.contains(SimplifyVertex::Lock) && hold.binary_search(&vs.pid[g as usize]).is_ok() {
+                    if !lock.contains(SimplifyVertex::Lock)
+                        && hold.binary_search(&vs.pid[g as usize]).is_ok()
+                    {
                         *lock = SimplifyVertex::Lock;
                         changed = true;
                     }
@@ -990,7 +1057,11 @@ fn simplify_anchored(
             if small {
                 // They stay as they were; which pieces go is for `thin` to say.
                 out.retain(|t| short.binary_search(&placed.piece(vs, t[0])).is_err());
-                out.extend(section.iter().filter(|t| short.binary_search(&vs.piece[t[0] as usize]).is_ok()));
+                out.extend(
+                    section
+                        .iter()
+                        .filter(|t| short.binary_search(&vs.piece[t[0] as usize]).is_ok()),
+                );
             }
             return (out, n_locked, ids.len());
         }
@@ -1021,7 +1092,9 @@ fn simplify_anchored(
             }
             affected.sort_unstable();
             for (lock, &g) in locks.iter_mut().zip(&ids) {
-                if !lock.contains(SimplifyVertex::Lock) && affected.binary_search(&vs.pid[g as usize]).is_ok() {
+                if !lock.contains(SimplifyVertex::Lock)
+                    && affected.binary_search(&vs.pid[g as usize]).is_ok()
+                {
                     *lock = SimplifyVertex::Lock;
                     frozen = true;
                 }

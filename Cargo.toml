@@ -101,6 +101,8 @@ bytemuck = { workspace = true, features = ["derive"] }
 image = { workspace = true }
 helio = { workspace = true }
 helio-core = { workspace = true }
+# The ray streams the plants' test traces (`tests/ray_plants_gpu.rs`).
+helio-frame-api = { workspace = true }
 helio-asset-compat = { workspace = true }
 helio-vg-format = { workspace = true }
 helio-vg-build = { workspace = true }

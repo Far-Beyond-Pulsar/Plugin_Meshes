@@ -132,7 +132,11 @@ fn the_ray_surface_rows_match_the_rust() {
     assert_eq!(constant(&m, "RAY_INSTANCE_PROXY"), RAY_INSTANCE_PROXY);
     assert_eq!(constant(&m, "RAY_INSTANCE_MASKED"), RAY_INSTANCE_MASKED);
     assert_eq!(constant(&m, "RAY_INSTANCE_GROUND"), RAY_INSTANCE_GROUND);
-    assert_eq!(constant(&m, "RAY_INSTANCE_VOLUME"), RAY_INSTANCE_VOLUME);
+    assert_eq!(constant(&m, "RAY_INSTANCE_CARD"), RAY_INSTANCE_CARD);
+    assert_eq!(constant(&m, "RAY_CARD_MASK"), u32::from(RAY_CARD_MASK));
+    assert_eq!(constant(&m, "CARD_VIEWS") as usize, CARD_VIEWS);
+    assert_eq!(constant(&m, "CARD_HEADER_WORDS") as usize, CARD_HEADER_WORDS);
+    assert_eq!(constant(&m, "CARD_TEXEL_WORDS") as usize, CARD_TEXEL_WORDS);
     assert_eq!(
         constant(&m, "RAY_INSTANCE_TWO_SIDED"),
         RAY_INSTANCE_TWO_SIDED
@@ -279,14 +283,16 @@ fn the_draw_rows_match_the_rust() {
 }
 
 /// The space groups: the world alone in group 0 (its masks the frame's
-/// `MASK_STATIC` / `MASK_MOVABLE`), up to three other spaces a group each,
+/// `MASK_STATIC` / `MASK_MOVABLE`), up to two other spaces a group each,
 /// shared past that.
 #[test]
 fn spaces_take_mask_groups() {
     use helio_frame_api::rays::stream::{MASK_MOVABLE, MASK_STATIC};
     assert_eq!(ray_instance_mask(0, false), MASK_STATIC);
     assert_eq!(ray_instance_mask(0, true), MASK_MOVABLE);
-    assert_eq!(ray_instance_mask(3, true), 0x80);
+    let groups: u8 = (0..RAY_SPACE_MASK_GROUPS).map(|g| ray_instance_mask(g, false) | ray_instance_mask(g, true)).sum();
+    assert_eq!((groups, groups & RAY_CARD_MASK), (0x3f, 0), "the cards' bit is no group's");
+    assert_eq!(RAY_CARD_MASK, helio_frame_api::rays::stream::INSTANCE_PARTIAL);
     let table = ray_space_groups([0, 5, 9, 5]);
     assert_eq!(table[0], RAY_SPACE_PRESENT);
     assert_eq!(table[5], 1 | RAY_SPACE_PRESENT);
@@ -294,7 +300,7 @@ fn spaces_take_mask_groups() {
     assert_eq!(table[7], 0, "a space with nothing traced");
     let table = ray_space_groups([1, 2, 3, 4]);
     assert_eq!(table[0], 0, "no world instance traced");
-    for (slot, group) in [(1, 1), (2, 2), (3, 3), (4, 1)] {
+    for (slot, group) in [(1, 1), (2, 2), (3, 1), (4, 2)] {
         assert_eq!(
             table[slot],
             group | RAY_SPACE_PRESENT | RAY_SPACE_SHARED,

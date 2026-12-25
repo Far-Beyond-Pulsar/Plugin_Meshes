@@ -16,7 +16,7 @@ const MESH_RAY_FORCE_NON_OPAQUE: u32 = 0x02u;
 const MESH_RAY_FIRST_HIT: u32 = 0x04u;
 
 // Candidates one ray looks at, at most: the loop's length is the scene's
-// otherwise (every canopy volume and sheet along the ray), and a driver resets
+// otherwise (every cut-out and sheet along the ray), and a driver resets
 // the device on a dispatch that runs too long. A ray that meets more is
 // stopped there and says so (`MeshRayThrough::cut`).
 const MESH_RAY_CANDIDATES: u32 = 1024u;
@@ -34,6 +34,12 @@ const MESH_RAY_RESTARTS: u32 = 3u;
 // errors of the copy: down to 2 degrees from the triangle. A longer hit is
 // something in the way whatever plane it lies in, and costs no vertex reads.
 const MESH_RAY_COPY_REACH: f32 = 32.0;
+// The same of a plant's card, whose plane reaches past the plant: a ray that
+// left the plant met its cards within the plant's width.
+const MESH_RAY_CARD_REACH: f32 = 2.0;
+
+// `drawn` of a ray that leaves no drawn surface.
+const MESH_RAY_LEAVES_NONE: f32 = -1.0;
 
 // Whether `hit` is on the simplified copy of the very surface `ray` leaves: the
 // ray goes out through the hit's triangle from behind, and that triangle,
@@ -45,18 +51,22 @@ const MESH_RAY_COPY_REACH: f32 = 32.0;
 // drawn surface that is a cut (`RAY_INSTANCE_CUT`), the cut's: `drawn` times the
 // ray's footprint there (what the tracer publishes, `RAY_DRAWN_ERROR`). Neither
 // surface can say more about that place than that a surface is there, which the
-// ray's origin already says. In object space, where the copy's error holds
+// ray's origin already says. A plant is drawn as its leaves and traced as cards
+// (`RAY_INSTANCE_CARD`) that error, its width, apart: only a ray that leaves a
+// drawn surface may have left the plant, any other meets its cards. In object space, where the copy's error holds
 // however the instance is scaled.
 fn mesh_ray_own_copy(ray: SceneRay, hit: RayIntersection, drawn: f32) -> bool {
     let row = ray_row(hit);
     if row >= arrayLength(&instances) { return false; }
+    let card = (instances[row].flags & RAY_INSTANCE_CARD) != 0u;
+    if card && drawn < 0.0 { return false; }
     let way = hit.world_to_object * vec4<f32>(ray.dir * hit.t, 0.0);
     var error = instances[row].copy_error;
     if (instances[row].flags & RAY_INSTANCE_CUT) != 0u {
-        error += drawn * scene_ray_width(ray) * length(way) / max(hit.t, 1e-6);
+        error += max(drawn, 0.0) * scene_ray_width(ray) * length(way) / max(hit.t, 1e-6);
     }
     if error <= 0.0 { return false; }
-    let reach = MESH_RAY_COPY_REACH * error;
+    let reach = select(MESH_RAY_COPY_REACH, MESH_RAY_CARD_REACH, card) * error;
     if dot(way, way) > reach * reach { return false; }
     let corners = ray_triangle(instances[row], hit.primitive_index).corners;
     let n = cross(corners[1] - corners[0], corners[2] - corners[0]);
@@ -97,18 +107,16 @@ struct MeshRayThrough {
 // average), tinted by each sheet it crosses (its candidates;
 // traversal order does not matter for a product). A ray tested by space
 // passes rows of another space, and its forced opaque triangles (no
-// transmission) stop it. Coarse volumes dim only a ray that asks for them
-// (`RAY_MASK_VOLUMES`): the TLAS mask has no bit left for them, and they are
-// candidates (sheets) anyway. `cull` is `mesh_ray_cull(ray)`.
+// transmission) stop it. `cull` is `mesh_ray_cull(ray)`.
 fn mesh_ray_through(ray: SceneRay, seed: u32, cull: vec2<u32>) -> MeshRayThrough {
-    return mesh_ray_through_from(ray, seed, cull, 0.0);
+    return mesh_ray_through_from(ray, seed, cull, MESH_RAY_LEAVES_NONE);
 }
 
 // The same for a ray that leaves a drawn surface, which may be `drawn` of the
-// ray's footprints off its mesh (`mesh_ray_own_copy`).
+// ray's footprints off its mesh (`mesh_ray_own_copy`), or that leaves none
+// (`MESH_RAY_LEAVES_NONE`).
 fn mesh_ray_through_from(ray: SceneRay, seed: u32, cull: vec2<u32>, drawn: f32) -> MeshRayThrough {
     let by_space = cull.y != 0u;
-    let volumes = (scene_ray_mask(ray) & RAY_MASK_VOLUMES) != 0u;
     var candidates = 0u;
     var start = 0.0;
     var stopped = ray.t_max;
@@ -141,7 +149,6 @@ fn mesh_ray_through_from(ray: SceneRay, seed: u32, cull: vec2<u32>, drawn: f32) 
                 return MeshRayThrough(vec3<f32>(0.0), sheet.t, false);
             }
             let known = row < arrayLength(&instances);
-            if !volumes && known && (instances[row].flags & RAY_INSTANCE_VOLUME) != 0u { continue; }
             through *= select(vec3<f32>(0.0), instances[row].transmission.rgb, known);
             if all(through <= vec3<f32>(0.0)) {
                 rayQueryTerminate(&q);

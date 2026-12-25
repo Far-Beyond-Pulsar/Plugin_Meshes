@@ -69,6 +69,8 @@ pub mod quality;
 #[cfg(feature = "gpu")]
 mod ray_occluders;
 #[cfg(feature = "gpu")]
+mod ray_plants;
+#[cfg(feature = "gpu")]
 mod rays;
 #[cfg(feature = "gpu")]
 mod representation;
@@ -89,6 +91,8 @@ pub use vg_columns::{
 };
 
 pub use asset_types::{MeshUpload, PackedVertex, SectionedMeshUpload, SkinVertex};
+#[cfg(feature = "gpu")]
+pub(crate) use canopy_volumes::box_distance_squared;
 #[cfg(feature = "gpu")]
 pub use canopy_volumes::{volume_within, CanopyVolume, CanopyVolumeSource, CanopyVolumes};
 #[cfg(feature = "gpu")]
@@ -175,6 +179,11 @@ pub use portal_occurrence_frame_data::{PortalOccurrenceFrameData, PORTAL_OCCURRE
 #[cfg(feature = "gpu")]
 pub use ray_occluders::{
     OccluderAlpha, OccluderScene, RayOccluderPorts, RayOccluders, RAY_OCCLUDER_SNIPPETS,
+};
+#[cfg(feature = "gpu")]
+pub use ray_plants::{
+    RayPlant, RayPlantGroup, RayPlantSource, RayPlants, CARD_HEADER_WORDS, CARD_TEXEL_WORDS,
+    CARD_TRANSMISSION_SCALE, CARD_VIEWS,
 };
 #[cfg(feature = "gpu")]
 pub use representation::{

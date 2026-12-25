@@ -32,8 +32,6 @@ pub use drawing::*;
 pub mod authored_lod;
 #[cfg(feature = "gpu")]
 mod canopy_cover;
-#[cfg(feature = "gpu")]
-mod canopy_scene;
 #[cfg(feature = "prepare")]
 pub mod clade_job;
 #[cfg(feature = "prepare")]
@@ -113,6 +111,12 @@ pub mod owned_composed_host;
 pub mod owned_geometry_host;
 /// Mesh objects drawn as composed plants.
 pub mod plant_objects_host;
+#[cfg(feature = "gpu")]
+pub mod plant_cards;
+#[cfg(feature = "gpu")]
+mod plant_scene;
+#[cfg(feature = "gpu")]
+mod proxy_pool;
 #[cfg(feature = "gpu")]
 pub mod ray_scene;
 #[cfg(feature = "gpu")]

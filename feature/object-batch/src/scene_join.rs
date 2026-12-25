@@ -61,6 +61,11 @@ const OBJECT_ROW_BYTES: u64 = std::mem::size_of::<helio_mesh_api::StaticObjectRo
 /// A row of [`helio_mesh_api::STATIC_OBJECT_OWNERS`].
 const OWNER_OUT_ROW_BYTES: u64 = helio_core::BufferContract::<u32>::ROW_BYTES;
 const WORKGROUP: u32 = 64;
+/// Where the settling dispatch's arguments follow the carry's.
+const SETTLE_ARGS: u64 = 16;
+/// Of the kernels over every object row: one dimension of a dispatch then
+/// covers more rows than a storage binding of 2 GiB holds.
+const EVERY_ROW_WORKGROUP: u32 = 256;
 
 /// The mesh join's shader as compiled (shader validation without a device).
 pub fn mesh_join_source() -> String {
@@ -216,6 +221,10 @@ pub struct SceneJoin {
     mesh_bind: Option<(Vec<wgpu::Buffer>, wgpu::BindGroup)>,
     reported: Vec<BufferKey>,
     moved: MovedJoin,
+    motion: MotionKernels,
+    unsettled: Unsettled,
+    /// The world origin the object rows are relative to.
+    origin: glam::DVec3,
 }
 
 /// What a transform flush looked like to the join's last run, to tell whether
@@ -227,6 +236,59 @@ struct PlacementState {
     size: u64,
     origin: [u64; 3],
     sequence: Option<u64>,
+}
+
+/// The object rows whose previous transform is not their transform yet
+/// although nothing has moved them since the last run.
+#[derive(Clone, Copy, PartialEq)]
+enum Unsettled {
+    None,
+    /// Any: the last run was a full join.
+    All,
+    /// The last moved list's own.
+    Listed,
+}
+
+/// The kernels that keep [`helio_mesh_api::StaticObjectRow`]'s previous
+/// transform last frame's across full joins and idle frames
+/// (`shaders/scene_join_motion.wgsl`).
+struct MotionKernels {
+    retire: helio_core::shader::DeferredCompute,
+    settle: helio_core::shader::DeferredCompute,
+    settle_moved: helio_core::shader::DeferredCompute,
+    /// Last frame's world origin from this frame's (`cs_retire`).
+    origin_from: wgpu::Buffer,
+}
+
+impl MotionKernels {
+    fn new(device: &wgpu::Device) -> Self {
+        let source = join_wgsl(include_str!("../shaders/scene_join_motion.wgsl"));
+        let module = helio_core::shader::module(device, "Scene Join Motion", &source);
+        let pipeline = |entry: &str| {
+            helio_core::shader::create_compute_pipeline_deferred(
+                &device,
+                wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                },
+            )
+        };
+        Self {
+            retire: pipeline("cs_retire"),
+            settle: pipeline("cs_settle"),
+            settle_moved: pipeline("cs_settle_moved"),
+            origin_from: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Scene Join Motion Origin"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        }
+    }
 }
 
 /// The moved-owner join: a frame whose only change is some owners'
@@ -381,7 +443,7 @@ impl MovedJoin {
             current: 0,
             carry_args: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Scene Join Moved Args"),
-                size: 16,
+                size: 2 * SETTLE_ARGS,
                 usage: wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::INDIRECT
                     | wgpu::BufferUsages::COPY_DST,
@@ -489,7 +551,64 @@ impl SceneJoin {
             mesh_bind: None,
             reported: Vec::new(),
             moved: MovedJoin::new(device),
+            motion: MotionKernels::new(device),
+            unsettled: Unsettled::None,
+            origin: glam::DVec3::ZERO,
         }
+    }
+
+    /// Runs `kernel` of [`MotionKernels`] over every object row, with what it
+    /// binds beside them.
+    fn over_every_row(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        kernel: &helio_core::shader::DeferredCompute,
+        beside: Option<wgpu::BindGroupEntry<'_>>,
+    ) {
+        let entries: Vec<_> = std::iter::once(entry(0, &self.objects.buffer))
+            .chain(beside)
+            .collect();
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Scene Join Motion"),
+            layout: &kernel.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Scene Join Motion"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(kernel);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(self.objects.rows.div_ceil(EVERY_ROW_WORKGROUP), 1, 1);
+    }
+
+    /// Nothing moved since the last run: what it moved stands still now.
+    /// Returns whether it recorded anything. The rows' generation stays: only
+    /// readers of the previous transform see a difference, and they read the
+    /// rows every frame.
+    fn settle(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) -> bool {
+        match std::mem::replace(&mut self.unsettled, Unsettled::None) {
+            Unsettled::None => return false,
+            Unsettled::All => self.over_every_row(device, encoder, &self.motion.settle, None),
+            Unsettled::Listed => {
+                let kernel = &self.motion.settle_moved;
+                let list = &self.moved.lists[self.moved.current];
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Scene Join Motion"),
+                    layout: &kernel.get_bind_group_layout(0),
+                    entries: &[entry(0, &self.objects.buffer), entry(1, list)],
+                });
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Scene Join Motion"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(kernel);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups_indirect(&self.moved.carry_args, SETTLE_ARGS);
+            }
+        }
+        true
     }
 
     /// The moved-owner join (see `MovedJoin`): rewrites the object rows of
@@ -702,14 +821,16 @@ impl SceneDerivation for SceneJoin {
             self.input(inputs, placement_key, TRANSFORM_ROW_BYTES)
         };
         let spaces = self.input(inputs, helio_scene_join::OBJECT_SPACE_KEY, 4);
-        let mut recorded = false;
+        let recorded;
         let (origin_hi, origin_lo) = origin_pair(ctx.world_origin);
         let [ox, oy, oz] = origin_bits(ctx.world_origin);
 
         // ── Meshes ──────────────────────────────────────────────────────
         let instance_rows = section_handles.map_or(0, |h| rows_of(h, HANDLE_ROW_BYTES));
         let output_rows = sections.map_or(0, |h| rows_of(h, MESH_SECTION_ROW_BYTES));
+        let outgrown = self.objects.buffer.clone();
         let grew = self.objects.ensure(ctx.device, output_rows);
+        let outgrown = grew.then_some(outgrown);
         let grew = self.owners.ensure(ctx.device, output_rows) || grew;
         // What the join's rows are made of splits in two. The *structure*
         // (which objects exist, their meshes, materials, flags, visibility)
@@ -791,6 +912,10 @@ impl SceneDerivation for SceneJoin {
             if let (Some(rows), Some(transforms), Some(section_handles)) =
                 (moved_rows, transforms, section_handles)
             {
+                // The list the carry follows covers only a moved run's rows.
+                if self.unsettled == Unsettled::All {
+                    self.settle(ctx.device, encoder);
+                }
                 moved_ran = Some(self.record_moved(
                     ctx,
                     encoder,
@@ -801,6 +926,7 @@ impl SceneDerivation for SceneJoin {
                     sections,
                     mesh_bounds,
                 ));
+                self.unsettled = Unsettled::Listed;
             } else {
                 self.moved.link_built = false;
                 self.moved.previous_complete = false;
@@ -810,7 +936,21 @@ impl SceneDerivation for SceneJoin {
                     .ensure(ctx.device, owner_rows, instance_rows, self.objects.rows);
                 encoder.clear_buffer(&self.moved.link, 0, None);
                 encoder.clear_buffer(&self.moved.lists[self.moved.current], 0, Some(8));
-                encoder.clear_buffer(&self.objects.buffer, 0, None);
+                if let Some(outgrown) = outgrown {
+                    let bytes = outgrown.size();
+                    encoder.copy_buffer_to_buffer(&outgrown, 0, &self.objects.buffer, 0, bytes);
+                }
+                let origin_from =
+                    std::mem::replace(&mut self.origin, ctx.world_origin) - ctx.world_origin;
+                let origin_from = origin_from.as_vec3().extend(0.0).to_array();
+                ctx.queue.write_buffer(
+                    &self.motion.origin_from,
+                    0,
+                    bytemuck::cast_slice(&origin_from),
+                );
+                let origin_from = entry(2, &self.motion.origin_from);
+                self.over_every_row(ctx.device, encoder, &self.motion.retire, Some(origin_from));
+                self.unsettled = Unsettled::All;
                 encoder.clear_buffer(&self.owners.buffer, 0, None);
                 if let (
                     Some(owners),
@@ -923,6 +1063,8 @@ impl SceneDerivation for SceneJoin {
                 self.owners.content_generation = self.structure_generation;
             }
             recorded = true;
+        } else {
+            recorded = self.settle(ctx.device, encoder);
         }
 
         let buffers = vec![

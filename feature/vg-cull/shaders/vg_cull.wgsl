@@ -959,8 +959,8 @@ fn group_refines(inst: u32, sph: vec4<f32>, err: f32, px: f32, tau: f32) -> bool
 fn level_share(px: f32, tau: f32) -> u32 {
     return u32(clamp((px / tau - 1.0) / params.level_fade, 0.0, 1.0) * f32(VGC_FADE_ONE));
 }
-// A test that drops a whole refined group before its clusters must wait until the group's error
-// is above `tau * (1 + level_fade)`: below that its clusters still draw part of the pixels.
+// A cluster gives the last of its pixels to the finer side at `tau * (1 + level_fade)`, which is
+// what a test that drops a whole refined group compares with (`group_too_coarse`).
 
 // ── Binning ────────────────────────────────────────────────────────────────
 
@@ -1154,9 +1154,14 @@ fn forced_level_draws(ic: InstCtx, row: u32, parent_error: f32, forced: u32) -> 
 // errors are projected from reach groups that lie wholly outside the view. A composed cluster's
 // box is not where its parts are drawn: it always asks.
 fn may_ask(cs: u32, ic: InstCtx, err: f32) -> bool {
-    if params.ask_margin < 0.0 || (ic.flags & VG_INST_COMPOSED) != 0u { return true; }
+    if params.ask_margin < 0.0 { return true; }
     let extent = vg_load_cluster_bounds(cs >> VG_PAGE_CLUSTER_SHIFT, cs & VG_PAGE_CLUSTER_MASK);
-    let b = bound_cluster(extent, ic.m, err * ic.scale);
+    return may_ask_within(bound_cluster(extent, ic.m, err * ic.scale), ic);
+}
+
+// The same for what is inside `b`.
+fn may_ask_within(b: VgBound, ic: InstCtx) -> bool {
+    if params.ask_margin < 0.0 || (ic.flags & VG_INST_COMPOSED) != 0u { return true; }
     for (var i = 0u; i < 5u; i++) {
         if bound_outside(b, wg_ask_planes[i]) { return false; }
     }
@@ -1316,6 +1321,63 @@ fn parent_refines(c: VgCluster, ic: InstCtx) -> bool {
     return group_refines(ic.key, c.parent_sphere, c.parent_error, p_px, ic.tau * scale_p);
 }
 
+// The largest valve scale a cluster inside `b` can have (`tile_scale` of its own
+// sphere, whose disc is inside b's rectangle). Not looked up where the rectangle
+// is wider than two of the widest footprints the valve reads: the most it can be.
+fn tile_scale_within(b: VgBound) -> f32 {
+    if params.tile_limit <= 0.0 || params.tiles_x == 0u || params.tiles_y == 0u { return 1.0; }
+    let rect = bound_px(b);
+    let size = rect.zw - rect.xy;
+    if !all(size >= vec2<f32>(0.0)) || any(size > vec2<f32>(2.0 * TILE_MAX_PX)) { return VGC_TILE_SCALE_MAX; }
+    // A footprint counts as a pixel at least, half of it past the disc's centre.
+    let last = vec2<i32>(i32(params.tiles_x) - 1, i32(params.tiles_y) - 1);
+    let lo = clamp(vec2<i32>(floor((rect.xy - 0.5) / f32(VGC_TILE))), vec2<i32>(0), last);
+    let hi = clamp(vec2<i32>(floor((rect.zw + 0.5) / f32(VGC_TILE))), vec2<i32>(0), last);
+    var g = 1.0;
+    for (var y = lo.y; y <= hi.y; y++) {
+        for (var x = lo.x; x <= hi.x; x++) {
+            g = max(g, tile_scale_of(u32(y) * params.tiles_x + u32(x)));
+        }
+    }
+    return g;
+}
+
+fn finer_page(g: ptr<function, VgGroupRef>, i: u32) -> u32 {
+    return ((*g).finer_pages[i >> 1u] >> (16u * (i & 1u))) & 0xffffu;
+}
+
+// Whether every cluster of group `gref` is refined and all of what they were
+// simplified from is resident: `try_cluster` would draw none. `c` is one of them:
+// they share the parent's sphere, which holds their own, so each has at least
+// `min_self_error` as seen from its far side. In a level's cross-fade they still
+// draw some pixels, up to the end of the band. Asks for the finer pages as the
+// clusters would.
+fn group_too_coarse(gref: VgGroupRef, c: VgCluster, ic: InstCtx) -> bool {
+    // (Root clusters share no sphere.)
+    if !(gref.min_self_error > 0.0) || c.parent_error >= INF_ERR { return false; }
+    let err = gref.min_self_error * (ic.err_scale * ic.scale);
+    let b = bound_sphere((ic.m * vec4<f32>(c.parent_sphere.xyz, 1.0)).xyz, c.parent_sphere.w * ic.scale);
+    let px = proj_err(err, b.c, -b.r);
+    if !(px > ic.tau) { return false; }
+    let tau = ic.tau * tile_scale_within(b);
+    if !(px > tau * (1.0 + params.level_fade)) { return false; }
+    var g = gref;
+    let base = vg_page_base(ic.asset);
+    for (var i = 0u; i < 2u * VG_FINER_PAGE_WORDS; i++) {
+        let page = finer_page(&g, i);
+        if page == VG_NO_FINER_PAGE { break; }
+        if !vg_page_resident(base + page) { return false; }
+    }
+    let asks = may_ask_within(b, ic);
+    let ratio = proj_err(err, b.c, b.r) / tau;
+    for (var i = 0u; i < 2u * VG_FINER_PAGE_WORDS; i++) {
+        let page = finer_page(&g, i);
+        if page == VG_NO_FINER_PAGE { break; }
+        if asks { vg_want_page(base + page, ratio); } else { vg_leave_page_out(base + page); }
+    }
+    return true;
+}
+
 // `gidx` is an asset-local group-ref index.
 // `ratio`: the error on screen without the group, over tau; what its page is
 // worth. A group reached only through the hysteresis band of the entry test (at
@@ -1334,7 +1396,15 @@ fn do_group(inst: u32, gidx: u32, ic: InstCtx, ratio: f32) {
     // is drawn and none becomes a job. (Root clusters have an infinite parent
     // error and spheres of their own: always refined.) A forced level draws
     // whatever the errors say.
-    if forced_level_of(ic.flags) == 0u && !parent_refines(vg_load_cluster(slot, first), ic) { return; }
+    // Where every cluster is itself refined, none is drawn either.
+    if forced_level_of(ic.flags) == 0u {
+        let c = vg_load_cluster(slot, first);
+        if !parent_refines(c, ic) { return; }
+        if group_too_coarse(g, c, ic) {
+            stat_add(VGC_STAT_CULLED_SSE);
+            return;
+        }
+    }
     // Each cluster becomes its own job on the workgroup stack, so the 64
     // threads of the next wave test 64 clusters instead of this thread looping
     // over the group while the other 63 wait at the wave's barrier. The group
