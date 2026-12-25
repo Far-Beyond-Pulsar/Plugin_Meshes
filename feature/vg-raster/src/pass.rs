@@ -103,6 +103,8 @@ pub(crate) const BIN_FIRST_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::Ver
 pub struct VgRasterInputs<'a> {
     /// The frame's number (`VgRasterParams::frame`).
     pub frame: u32,
+    /// The share of the display's resolution it renders at (`PassContext::render_scale`).
+    pub render_scale: f32,
     /// Camera storage buffer (`GpuCameraUniforms` layout; `view_index` selects).
     pub camera: &'a wgpu::Buffer,
     pub view_index: u32,
@@ -423,7 +425,7 @@ pub(crate) fn module(device: &wgpu::Device, label: &str, src: String) -> wgpu::S
 /// `vg_dissolved`: on only when the switch has a dissolve band, so a run
 /// without one compiles the test away.
 fn dissolve_constants(config: &VgRasterConfig) -> [(&'static str, f64); 2] {
-    let on = config.impostor_switch.pixels > 0.0 && config.impostor_switch.dissolve_band > 0.0;
+    let on = config.impostor_switch.size.0 > 0.0 && config.impostor_switch.dissolve_band > 0.0;
     [
         ("VG_DISSOLVE", if on { 1.0 } else { 0.0 }),
         ("VG_ROW_DISSOLVE", if config.row_dissolve { 1.0 } else { 0.0 }),
@@ -1025,7 +1027,7 @@ impl VgRaster {
             tile_bin_cap: self.tile_bin_cap(),
             view_index: i.view_index,
             sw_meta_word: i.sw_meta_offset_words,
-            switch_pixels: self.config.impostor_switch.pixels,
+            switch_pixels: self.config.impostor_switch.size.at(i.render_scale),
             dissolve_band: self.config.impostor_switch.dissolve_band,
             frame: i.frame,
             _pad: 0,

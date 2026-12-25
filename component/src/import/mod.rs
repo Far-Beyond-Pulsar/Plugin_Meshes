@@ -5,6 +5,8 @@
 
 pub mod gltf_extras;
 pub mod instances;
+#[cfg(feature = "prepare")]
+mod plant;
 pub mod rig;
 pub mod settings;
 mod simpler;
@@ -63,7 +65,8 @@ impl Importer for ModelImporter {
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.to_ascii_lowercase().starts_with("usd"));
-        let keep = usd && settings.keep_instances && !settings.combine_meshes;
+        let plant = usd && settings.plant;
+        let keep = plant || (usd && settings.keep_instances && !settings.combine_meshes);
         let scene = mesh_cache::load_import_scene(source, options, keep)?;
         // A rigged model becomes a linked skeleton, skeletal mesh and
         // animations; anything else is the static mesh it always was.
@@ -80,6 +83,25 @@ impl Importer for ModelImporter {
                 );
             }
             let surfaces = surfaces_of(&scene, source, asset, settings);
+            if plant && !scene.instances.is_empty() {
+                #[cfg(feature = "prepare")]
+                return plant::import(&scene, source, asset, options, previous, surfaces);
+                #[cfg(not(feature = "prepare"))]
+                return Err("a plant is imported by the editor, which this build is not".into());
+            }
+            if plant {
+                tracing::warn!(
+                    source = %source.display(),
+                    "no mesh of this plant is drawn twice: it has no plant source, and is \
+                     cooked from the mesh like any other"
+                );
+                return mesh_cache::write_static_mesh(scene, asset).map(|asset| Imported {
+                    asset,
+                    outputs: Vec::new(),
+                    surfaces,
+                    parts: Vec::new(),
+                });
+            }
             if !scene.instances.is_empty()
                 || (scene.parts.len() > 1 && !settings.combine_meshes)
             {
@@ -104,7 +126,7 @@ impl Importer for ModelImporter {
 
 /// The files an import into `asset` writes without looking whether they are
 /// there: the mesh, one `<stem>_<mesh>.mesh` for each mesh of a source with
-/// several, and the list of their instances. A rigged model's set takes free
+/// several, and the list of their instances or the plant source. A rigged model's set takes free
 /// names. Case is ignored, as some file systems do.
 fn may_write(asset: &Path, file: &Path) -> bool {
     let lower = |part: Option<&std::ffi::OsStr>| {
@@ -115,7 +137,9 @@ fn may_write(asset: &Path, file: &Path) -> bool {
     let name = lower(file.file_stem());
     let ext = lower(file.extension());
     asset.parent() == file.parent()
-        && (ext == "mesh" || ext == instances::EXTENSION)
+        && (ext == "mesh"
+            || ext == instances::EXTENSION
+            || (ext == helio_clade_format::source::EXTENSION && name == stem))
         && (name == stem || name.starts_with(&format!("{stem}_")))
 }
 
@@ -655,7 +679,7 @@ mod may_write_tests {
     #[test]
     fn an_import_may_write_the_mesh_its_parts_and_their_instances() {
         let asset = Path::new("models/Chair.mesh");
-        for file in ["chair.mesh", "Chair_leg.mesh", "Chair.meshinstances"] {
+        for file in ["chair.mesh", "Chair_leg.mesh", "Chair.meshinstances", "Chair.plantsrc"] {
             assert!(may_write(asset, &asset.with_file_name(file)), "{file}");
         }
         for file in ["Chair_wood.png", "Chairs.mesh", "Chair.fbx", "Chair.material"] {

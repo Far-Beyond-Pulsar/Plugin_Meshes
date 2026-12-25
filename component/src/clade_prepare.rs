@@ -21,8 +21,8 @@
 //! (a current plant republishes its own from the stored file when the project is scanned).
 //!
 //! The input is an instanced plant source (`.plantsrc`): what the species generator writes and what
-//! a composed USD plant becomes. A `.mesh` flagged as a plant is cooked through the same function
-//! once the import keeps instancing (plan, "As built", M0 revision 4).
+//! a USD imported as a plant writes beside its `.mesh` ([`crate::import`], "Plant"): the meshes the
+//! file instances, each as one prototype, placed where the file draws them.
 
 use std::path::Path;
 

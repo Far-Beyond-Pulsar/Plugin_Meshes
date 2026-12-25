@@ -64,9 +64,9 @@ impl VgShadeSources {
     }
 }
 
-/// Source of the LOD error threshold (pixels), re-read every frame; only the
-/// debug views use it.
-pub type VgTauSource = Arc<dyn Fn() -> f32 + Send + Sync>;
+/// Source of the LOD error threshold, re-read every frame; only the debug
+/// views use it.
+pub type VgTauSource = Arc<dyn Fn() -> helio_core::DisplayPixels + Send + Sync>;
 
 const VIEW_COUNT: usize = debug_view::ALL.len();
 
@@ -481,6 +481,8 @@ impl RenderPass for VgShadePass {
             screen_width: ctx.width as f32,
             screen_height: ctx.height as f32,
             time: ctx.time,
+            render_scale: ctx.render_scale(),
+            _pad: [0; 3],
         };
         Ok(())
     }
@@ -541,13 +543,13 @@ impl RenderPass for VgShadePass {
             view_remaps: view_remaps.as_ref(),
             debug: painted_mode(self.debug_mode).map(|mode| VgShadeDebug {
                 mode,
-                switch_pixels: self.impostor_switch.pixels,
+                switch_pixels: self.impostor_switch.size.at(ctx.render_scale()),
                 stream: cull_inputs.stream,
                 cull_state: &cull.state,
                 bin_capacity: cull.bin_capacity,
                 tile_counters: &raster.tile_counters,
                 tiles: raster.tiles,
-                tau_px: self.tau.as_ref().map_or(1.0, |tau| tau()),
+                tau_px: self.tau.as_ref().map_or(1.0, |tau| tau().at(ctx.render_scale())),
             }),
         };
         let targets = VgShadeTargets {

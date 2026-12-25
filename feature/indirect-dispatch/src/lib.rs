@@ -33,7 +33,7 @@ struct CullUniforms {
     draw_capacity: u32,
     /// Rows of the view, for the impostor test.
     view_height: f32,
-    /// `ImpostorSwitch::pixels`.
+    /// `ImpostorSwitch::size` in the frame's pixels.
     impostor_switch: f32,
     _pad: u32,
 }
@@ -363,7 +363,7 @@ impl RenderPass for IndirectDispatchPass {
             frustum_planes: planes,
             draw_capacity: batch.group_capacity,
             view_height: ctx.height as f32,
-            impostor_switch: self.impostor_switch.pixels,
+            impostor_switch: self.impostor_switch.size.at(ctx.render_scale()),
             _pad: 0,
         };
         ctx.queue

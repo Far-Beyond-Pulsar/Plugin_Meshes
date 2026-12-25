@@ -78,7 +78,7 @@ pub(crate) struct CullInputs<'a> {
     pub camera: &'a wgpu::Buffer,
     /// The representation rows; `None`: no caster has a proxy.
     pub representation: Option<&'a wgpu::Buffer>,
-    pub view_height: u32,
+    pub display_height: u32,
     /// `ShadowBudget::min_caster_texels`.
     pub min_texels: f32,
     /// The word of `batch_counts` with how many of `casters` are live.
@@ -302,7 +302,7 @@ impl CasterCull {
     pub fn proxies(&mut self, drawer: Option<&dyn ShadowProxyDrawer>) -> ShadowProxyState {
         self.texels.clear();
         self.state = drawer.map_or_else(Default::default, |d| d.slots(&mut self.texels));
-        if (self.state.switch_pixels <= 0.0 && !self.state.traced)
+        if (self.state.switch_size.0 <= 0.0 && !self.state.traced)
             || self.texels.iter().all(|&t| t == 0)
         {
             self.texels.clear();
@@ -339,8 +339,8 @@ impl CasterCull {
             capacity,
             slots,
             vertices: self.state.vertices,
-            view_height: inputs.view_height as f32,
-            switch_pixels: self.state.switch_pixels,
+            view_height: inputs.display_height as f32,
+            switch_pixels: self.state.switch_size.0,
             min_texels: inputs.min_texels,
             live: inputs.live,
             clusters: inputs.cluster_rows,

@@ -385,6 +385,7 @@ fn run_counting(
     let r = resources(g, s);
     let inputs = VgRasterInputs {
         frame: 0,
+        render_scale: 1.0,
         camera: &r.camera,
         view_index: 0,
         pages: &r.pages,
