@@ -32,7 +32,7 @@
 //! expected size is reported once and that half of the join is skipped
 //! (nothing drawn) rather than read with the wrong layout.
 //!
-//! Requires up to 13 storage buffers in one compute stage (native backends
+//! Requires up to 17 storage buffers in one compute stage (native backends
 //! report far more; WebGPU's default of 8 does not suffice).
 
 pub use helio_core::{
@@ -40,11 +40,11 @@ pub use helio_core::{
     SceneDerivationOutput, ENTITY_GENERATIONS_KEY,
 };
 
+use helio_scene_join::origin_pair;
 pub use helio_scene_join::{
     join_source, GENERATION_ROW_BYTES, HIDDEN_ROW_BYTES, OWNER_BOUNDS_ROW_BYTES, OWNER_ROW_BYTES,
     TRANSFORM_ROW_BYTES,
 };
-use helio_scene_join::{origin_bits, origin_pair};
 
 /// A var-len handle: `offset`, `count` (u32 each).
 pub const HANDLE_ROW_BYTES: u64 = 8;
@@ -209,10 +209,9 @@ pub struct SceneJoin {
     /// ([`helio_mesh_api::STATIC_OBJECT_OWNERS`]), written by the full join
     /// with the rows' structure.
     owners: Output,
-    /// Signatures of the mesh join's inputs at its last run, split into the
-    /// structure and the placement (see `derive`).
+    /// The signature of the structure the mesh join last read (see `derive`;
+    /// the placement's columns are in `moved`, the world origin in `origin`).
     last_structure_inputs: Option<u64>,
-    last_placement_inputs: Option<u64>,
     /// Moves with every structural change; published on `structure_marker`.
     structure_generation: u64,
     structure_marker: wgpu::Buffer,
@@ -227,14 +226,13 @@ pub struct SceneJoin {
     origin: glam::DVec3,
 }
 
-/// What a transform flush looked like to the join's last run, to tell whether
-/// the next flush follows it directly (see `MovedJoin::eligible`).
+/// A column as a run of the join read it, to tell whether what the next run
+/// reads follows from it by one flush.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct PlacementState {
+struct ColumnState {
     epoch: u64,
     content_generation: u64,
     size: u64,
-    origin: [u64; 3],
     sequence: Option<u64>,
 }
 
@@ -291,11 +289,58 @@ impl MotionKernels {
     }
 }
 
-/// The moved-owner join: a frame whose only change is some owners'
-/// transforms rewrites just those owners' object rows instead of every row.
-/// See `shaders/scene_join_moved.wgsl`.
+/// What of a column changed between two runs.
+enum Changed<'a> {
+    Nothing,
+    /// The rows of the one flush in between.
+    Rows(&'a helio_core::FlushedRows),
+    /// Any row may have.
+    Anything,
+}
+
+impl ColumnState {
+    fn of(handle: &BufferHandle, flushed: Option<&helio_core::FlushedRows>) -> Self {
+        Self {
+            epoch: handle.epoch,
+            content_generation: handle.content_generation,
+            size: handle.buffer.size(),
+            sequence: flushed.map(|rows| rows.sequence),
+        }
+    }
+
+    fn change<'a>(
+        last: Option<Self>,
+        now: Option<Self>,
+        flushed: Option<&'a helio_core::FlushedRows>,
+    ) -> Changed<'a> {
+        let (last, now) = match (last, now) {
+            (None, None) => return Changed::Nothing,
+            (Some(last), Some(now)) if (last.epoch, last.size) == (now.epoch, now.size) => {
+                (last, now)
+            }
+            _ => return Changed::Anything,
+        };
+        if last.content_generation == now.content_generation {
+            return Changed::Nothing;
+        }
+        match flushed {
+            Some(rows)
+                if rows.count > 0
+                    && last.sequence.is_some_and(|s| rows.sequence == s + 1)
+                    && last.content_generation.wrapping_add(1) == now.content_generation =>
+            {
+                Changed::Rows(rows)
+            }
+            _ => Changed::Anything,
+        }
+    }
+}
+
+/// The moved join: a frame whose only change is some owners' transforms or
+/// some instances' bounds rewrites just their object rows instead of every
+/// row. See `shaders/scene_join_moved.wgsl`.
 struct MovedJoin {
-    pipelines: [helio_core::shader::DeferredCompute; 3],
+    pipelines: [helio_core::shader::DeferredCompute; 4],
     /// Every binding, for the finish kernel that sizes the carry dispatch.
     layout: wgpu::BindGroupLayout,
     /// Without the indirect arguments, which the dispatch they size must not
@@ -319,7 +364,8 @@ struct MovedJoin {
     binds: Vec<(Vec<wgpu::Buffer>, wgpu::BindGroup, wgpu::BindGroup)>,
     /// A full join has built `link` for the current structure.
     link_built: bool,
-    last_placement: Option<PlacementState>,
+    last_transforms: Option<ColumnState>,
+    last_bounds: Option<ColumnState>,
     /// The list left by the last run covers every row that moved since the
     /// consumers last settled: false right after a full join.
     previous_complete: bool,
@@ -367,9 +413,10 @@ impl MovedJoin {
                 storage(8, false),
                 storage(9, true),
                 storage(10, true),
+                storage(11, true),
             ];
             if with_args {
-                entries.push(storage(11, false));
+                entries.push(storage(12, false));
             }
             entries
         };
@@ -412,6 +459,7 @@ impl MovedJoin {
         Self {
             pipelines: [
                 pipeline("cs_join_moved", &layout_plain),
+                pipeline("cs_join_reshaped", &layout_plain),
                 pipeline("cs_moved_finish", &layout),
                 pipeline("cs_moved_carry", &layout_plain),
             ],
@@ -451,7 +499,8 @@ impl MovedJoin {
             }),
             binds: Vec::new(),
             link_built: false,
-            last_placement: None,
+            last_transforms: None,
+            last_bounds: None,
             previous_complete: false,
             generation: 0,
             run: 0,
@@ -497,6 +546,48 @@ impl MovedJoin {
             self.lists = [list(), list()];
         }
     }
+
+    /// The bind groups over `bound` (bindings 1..), without and with the
+    /// carry's arguments; kept, since the same few sets alternate.
+    fn bind(
+        &mut self,
+        device: &wgpu::Device,
+        bound: [&wgpu::Buffer; 12],
+    ) -> (wgpu::BindGroup, wgpu::BindGroup) {
+        let kept = self
+            .binds
+            .iter()
+            .find(|(buffers, _, _)| buffers.iter().zip(bound).all(|(kept, now)| kept == now));
+        if let Some((_, plain, full)) = kept {
+            return (plain.clone(), full.clone());
+        }
+        let mut entries = vec![entry(0, &self.uniforms)];
+        entries.extend(
+            (1..)
+                .zip(bound)
+                .map(|(binding, buffer)| entry(binding, buffer)),
+        );
+        let plain = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Scene Join Moved"),
+            layout: &self.layout_plain,
+            entries: &entries[..entries.len() - 1],
+        });
+        let full = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Scene Join Moved Finish"),
+            layout: &self.layout,
+            entries: &entries,
+        });
+        // Two lists alternate, each with the transforms' and the bounds' rows.
+        if self.binds.len() >= 4 {
+            self.binds.remove(0);
+        }
+        self.binds.push((
+            bound.map(wgpu::Buffer::clone).to_vec(),
+            plain.clone(),
+            full.clone(),
+        ));
+        (plain, full)
+    }
 }
 
 impl SceneJoin {
@@ -540,7 +631,6 @@ impl SceneJoin {
             objects: Output::new(device, "Scene Join Objects", OBJECT_ROW_BYTES),
             owners: Output::new(device, "Scene Join Object Owners", OWNER_OUT_ROW_BYTES),
             last_structure_inputs: None,
-            last_placement_inputs: None,
             structure_generation: 0,
             structure_marker: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Scene Join Structure Marker"),
@@ -611,16 +701,18 @@ impl SceneJoin {
         true
     }
 
-    /// The moved-owner join (see `MovedJoin`): rewrites the object rows of
-    /// the owners `rows` names, then builds the list of every slot a consumer
-    /// has to refresh. Returns whether that list is complete, i.e. follows a
-    /// run that was itself a moved-owner join.
+    /// The moved join (see `MovedJoin`): rewrites the object rows of the
+    /// owners `moves` names (with the arguments of its dispatch when the list
+    /// was built on the GPU) and of the instances `reshapes` names, then
+    /// builds the list of every slot a consumer has to refresh. Returns
+    /// whether that list is complete, i.e. follows a run that was itself a
+    /// moved join.
     fn record_moved(
         &mut self,
         ctx: &SceneDerivationContext<'_>,
         encoder: &mut wgpu::CommandEncoder,
-        rows: &helio_core::FlushedRows,
-        dispatch_args: Option<&wgpu::Buffer>,
+        moves: Option<(&helio_core::FlushedRows, Option<&wgpu::Buffer>)>,
+        reshapes: Option<&helio_core::FlushedRows>,
         transforms: &BufferHandle,
         section_handles: &BufferHandle,
         sections: Option<&BufferHandle>,
@@ -645,79 +737,59 @@ impl SceneJoin {
                 origin_lo,
             }),
         );
-        let bound = [
-            &transforms.buffer,
-            &section_handles.buffer,
-            mesh_bounds.map_or(&self.empty, |h| &h.buffer),
-            &self.objects.buffer,
-            &rows.buffer,
-            &self.moved.link,
-            &self.moved.stamp,
-            &self.moved.lists[next],
-            &self.moved.lists[previous],
-            sections.map_or(&self.empty, |h| &h.buffer),
-            &self.moved.carry_args,
-        ];
-        let at = match self.moved.binds.iter().position(|(buffers, _, _)| {
-            buffers.iter().zip(bound).all(|(cached, now)| cached == now)
-        }) {
-            Some(at) => at,
-            None => {
-                let mut entries = vec![entry(0, &self.moved.uniforms)];
-                entries.extend(
-                    bound
-                        .iter()
-                        .enumerate()
-                        .map(|(i, b)| entry(i as u32 + 1, b)),
-                );
-                let plain = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Scene Join Moved"),
-                    layout: &self.moved.layout_plain,
-                    entries: &entries[..11],
-                });
-                let full = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Scene Join Moved Finish"),
-                    layout: &self.moved.layout,
-                    entries: &entries,
-                });
-                if self.moved.binds.len() >= 4 {
-                    self.moved.binds.remove(0);
-                }
-                self.moved
-                    .binds
-                    .push((bound.iter().map(|b| (*b).clone()).collect(), plain, full));
-                self.moved.binds.len() - 1
-            }
-        };
-        let (_, plain, full) = &self.moved.binds[at];
         encoder.clear_buffer(&self.moved.lists[next], 0, Some(8));
-        let [join, finish, carry] = &self.moved.pipelines;
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Scene Join Moved"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(join);
-        pass.set_bind_group(0, plain, &[]);
-        match dispatch_args {
-            // The moved list was built on the GPU: its size is not known here.
-            Some(args) => pass.dispatch_workgroups_indirect(args, 0),
-            None => pass.dispatch_workgroups(rows.count.div_ceil(WORKGROUP), 1, 1),
+        let passes = [
+            moves.map(|(rows, args)| ("Scene Join Moved", 0, rows, args)),
+            reshapes.map(|rows| ("Scene Join Reshaped", 1, rows, None)),
+        ];
+        let mut settle = None;
+        for (label, pipeline, rows, args) in passes.into_iter().flatten() {
+            let (plain, full) = self.moved.bind(
+                ctx.device,
+                [
+                    &transforms.buffer,
+                    &section_handles.buffer,
+                    mesh_bounds.map_or(&self.empty, |h| &h.buffer),
+                    &self.objects.buffer,
+                    &rows.buffer,
+                    &self.moved.link.clone(),
+                    &self.moved.stamp.clone(),
+                    &self.moved.lists[next].clone(),
+                    &self.moved.lists[previous].clone(),
+                    sections.map_or(&self.empty, |h| &h.buffer),
+                    &self.owners.buffer,
+                    &self.moved.carry_args.clone(),
+                ],
+            );
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.moved.pipelines[pipeline]);
+            pass.set_bind_group(0, &plain, &[]);
+            match args {
+                // The moved list was built on the GPU: its size is not known here.
+                Some(args) => pass.dispatch_workgroups_indirect(args, 0),
+                None => pass.dispatch_workgroups(rows.count.div_ceil(WORKGROUP), 1, 1),
+            }
+            drop(pass);
+            settle = Some((plain, full));
         }
-        drop(pass);
+        let (plain, full) = settle.expect("the moved join runs for rows that changed");
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Scene Join Moved Finish"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(finish);
-        pass.set_bind_group(0, full, &[]);
+        pass.set_pipeline(&self.moved.pipelines[2]);
+        pass.set_bind_group(0, &full, &[]);
         pass.dispatch_workgroups(1, 1, 1);
         drop(pass);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Scene Join Moved Carry"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(carry);
-        pass.set_bind_group(0, plain, &[]);
+        pass.set_pipeline(&self.moved.pipelines[3]);
+        pass.set_bind_group(0, &plain, &[]);
         pass.dispatch_workgroups_indirect(&self.moved.carry_args, 0);
         complete
     }
@@ -823,7 +895,6 @@ impl SceneDerivation for SceneJoin {
         let spaces = self.input(inputs, helio_scene_join::OBJECT_SPACE_KEY, 4);
         let recorded;
         let (origin_hi, origin_lo) = origin_pair(ctx.world_origin);
-        let [ox, oy, oz] = origin_bits(ctx.world_origin);
 
         // ── Meshes ──────────────────────────────────────────────────────
         let instance_rows = section_handles.map_or(0, |h| rows_of(h, HANDLE_ROW_BYTES));
@@ -835,18 +906,19 @@ impl SceneDerivation for SceneJoin {
         // What the join's rows are made of splits in two. The *structure*
         // (which objects exist, their meshes, materials, flags, visibility)
         // changes rarely and decides how the object batch sorts and groups
-        // them. The *placement* (the shared `Transform` column and the world
-        // origin) changes every frame an object is dragged or simulated, and
-        // only moves numbers inside rows already sorted and grouped. Telling
-        // the two apart is what lets moving one object cost one object's
-        // worth of downstream work instead of re-sorting the scene.
+        // them. The *placement* (the shared `Transform` column, the world
+        // origin and the instances' bounds, which follow an animated mesh's
+        // pose) changes every frame an object is dragged, simulated or
+        // animated, and only moves numbers inside rows already sorted and
+        // grouped. Telling the two apart is what lets moving one object
+        // cost one object's worth of downstream work instead of re-sorting the
+        // scene.
         let structure_inputs = [
             owners,
             generations,
             hidden,
             vertex_handles,
             index_handles,
-            mesh_bounds,
             mesh_flags,
             section_handles,
             sections,
@@ -858,17 +930,29 @@ impl SceneDerivation for SceneJoin {
             material_keys,
         ];
         let structure_signature = signature(&structure_inputs, &[self.objects.epoch]);
-        let placement_signature = signature(&[transforms], &[ox, oy, oz]);
+        let origin_changed = self.origin != ctx.world_origin;
+        let flushed_transforms = inputs.flushed_rows(placement_key);
+        let flushed_bounds = inputs.flushed_rows(keys.mesh_bounds);
+        let transforms_now = transforms.map(|h| ColumnState::of(h, flushed_transforms));
+        let bounds_now = mesh_bounds.map(|h| ColumnState::of(h, flushed_bounds));
+        let moves = ColumnState::change(
+            self.moved.last_transforms,
+            transforms_now,
+            flushed_transforms,
+        );
+        let reshapes = ColumnState::change(self.moved.last_bounds, bounds_now, flushed_bounds);
         let structure_changed = grew || self.last_structure_inputs != Some(structure_signature);
-        let placement_changed = self.last_placement_inputs != Some(placement_signature);
+        let placement_changed =
+            origin_changed || !matches!((&moves, &reshapes), (Changed::Nothing, Changed::Nothing));
         if structure_changed || placement_changed {
             helio_core::cpu_scope!("SceneJoin: meshes");
             self.last_structure_inputs = Some(structure_signature);
-            self.last_placement_inputs = Some(placement_signature);
-            // Only some owners' transforms moved since the last run, which
-            // SceneDB's flush reports row by row: rewrite just their objects.
+            self.moved.last_transforms = transforms_now;
+            self.moved.last_bounds = bounds_now;
+            // Only some owners' transforms or some instances' bounds changed
+            // since the last run, which SceneDB's flush reports row by row:
+            // rewrite just their objects.
             let mut moved_ran: Option<bool> = None;
-            let flushed = transforms.and_then(|_| inputs.flushed_rows(placement_key));
             // A hierarchy resolve ahead of this join builds its own moved list on
             // the GPU (its count is not known here, so the dispatch is indirect).
             // It is only usable when it describes the rows being read.
@@ -880,37 +964,31 @@ impl SceneDerivation for SceneJoin {
                             .is_some_and(|t| args.content_generation == t.content_generation)
                 })
                 .map(|args| &args.buffer);
-            let list_unusable = resolved.is_some() && gpu_list.is_none();
-            let placement_now = transforms.map(|t| PlacementState {
-                epoch: t.epoch,
-                content_generation: t.content_generation,
-                size: t.buffer.size(),
-                origin: [ox, oy, oz],
-                sequence: flushed.map(|f| f.sequence),
-            });
-            let moved_rows = match (self.moved.last_placement, placement_now, flushed) {
-                (Some(last), Some(now), Some(rows))
-                    if !structure_changed
-                        && self.moved.link_built
-                        && last.sequence.is_some_and(|s| rows.sequence == s + 1)
-                        && last.epoch == now.epoch
-                        && last.size == now.size
-                        && last.origin == now.origin
-                        && last.content_generation.wrapping_add(1) == now.content_generation
-                        && rows.count > 0
-                        && !list_unusable
-                        // A large share of the scene moving is cheaper (and
-                        // simpler) as one pass over all of it.
-                        && (gpu_list.is_some()
-                            || u64::from(rows.count) * 4 <= u64::from(instance_rows)) =>
-                {
-                    Some(rows)
-                }
-                _ => None,
+            let moves = match moves {
+                Changed::Nothing => Some(None),
+                Changed::Rows(_) if resolved.is_some() && gpu_list.is_none() => None,
+                Changed::Rows(rows) => Some(Some((rows, gpu_list))),
+                Changed::Anything => None,
             };
-            self.moved.last_placement = placement_now;
-            if let (Some(rows), Some(transforms), Some(section_handles)) =
-                (moved_rows, transforms, section_handles)
+            let reshapes = match reshapes {
+                Changed::Nothing => Some(None),
+                Changed::Rows(rows) => Some(Some(rows)),
+                Changed::Anything => None,
+            };
+            let changed_rows = moves.zip(reshapes).filter(|(moves, reshapes)| {
+                // A large share of the scene moving is cheaper (and simpler)
+                // as one pass over all of it.
+                let counted = moves.map_or(0, |(rows, on_gpu)| match on_gpu {
+                    Some(_) => 0,
+                    None => u64::from(rows.count),
+                }) + reshapes.map_or(0, |rows| u64::from(rows.count));
+                !structure_changed
+                    && !origin_changed
+                    && self.moved.link_built
+                    && counted * 4 <= u64::from(instance_rows)
+            });
+            if let (Some((moves, reshapes)), Some(transforms), Some(section_handles)) =
+                (changed_rows, transforms, section_handles)
             {
                 // The list the carry follows covers only a moved run's rows.
                 if self.unsettled == Unsettled::All {
@@ -919,8 +997,8 @@ impl SceneDerivation for SceneJoin {
                 moved_ran = Some(self.record_moved(
                     ctx,
                     encoder,
-                    rows,
-                    gpu_list,
+                    moves,
+                    reshapes,
                     transforms,
                     section_handles,
                     sections,
