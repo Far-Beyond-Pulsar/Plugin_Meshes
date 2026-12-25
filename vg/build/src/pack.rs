@@ -140,7 +140,8 @@ fn encode_cluster(dag: &Dag, ci: usize, attrs: &[u8], stride: usize, lat: &Latti
     let c = &dag.clusters[ci];
     let mut verts: Vec<u32> = Vec::new();
     let mut idx = Vec::with_capacity(c.tris.len() * 3 + 3);
-    for t in helio_vg_codec::walk(&c.tris) {
+    let walked = if c.cells.is_none() { helio_vg_codec::walk(&c.tris) } else { c.tris.clone() };
+    for t in walked {
         for v in t {
             let li = match verts.iter().position(|&x| x == v) {
                 Some(p) => p,
@@ -213,7 +214,13 @@ fn encode_cluster(dag: &Dag, ci: usize, attrs: &[u8], stride: usize, lat: &Latti
 
     let decoded: Vec<V3> = q.iter().map(|&q| lat.decode(q)).collect();
     let tris = idx[..c.tris.len() * 3].chunks_exact(3).map(|t| [t[0], t[1], t[2]]);
-    let bounds = GpuClusterBounds::of(&decoded, tris);
+    let mut bounds = GpuClusterBounds::of(&decoded, tris);
+    if let Some(cells) = c.cells {
+        // A cell's square faces the view: half its diagonal around the vertex.
+        let reach = (cells.size * std::f32::consts::FRAC_1_SQRT_2).next_up();
+        bounds.half = bounds.half.map(|h| (h + reach).next_up());
+        bounds.max_edge = cells.size;
+    }
 
     Ok(Enc {
         bounds,
@@ -555,7 +562,10 @@ pub fn write_vgeo(
             if skinned {
                 flags |= GpuCluster::FLAG_SKINNED;
             }
-            flags |= c.part << GpuCluster::PART_SHIFT;
+            flags |= match c.cells {
+                Some(cells) => GpuCluster::cell_flags(cells.size, cells.uv_density),
+                None => c.part << GpuCluster::PART_SHIFT,
+            };
             let rec = GpuCluster {
                 sphere: c.sphere,
                 parent_sphere: c.parent_sphere,

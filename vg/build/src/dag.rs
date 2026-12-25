@@ -49,6 +49,7 @@ use rayon::prelude::*;
 
 use helio_vg_format::{skin::Influences, VertexAttr};
 
+use crate::cells::{self, Cells};
 use crate::cluster::cluster_tris;
 use crate::deviation::{measure, Measured, Region, Surface};
 use crate::math::*;
@@ -128,6 +129,8 @@ pub struct ClusterNode {
     pub part: u32,
     /// Whether nothing finer replaces the cluster (no group produced it from finer clusters).
     pub leaf: bool,
+    /// When its triangles are volume cells (each one vertex three times), what they are.
+    pub cells: Option<Cells>,
     /// Build-time only: the original (level-0) triangles this cluster stands
     /// for, as indices into the build's original triangle list. Every
     /// original triangle belongs to exactly one cluster of the current level;
@@ -136,6 +139,9 @@ pub struct ClusterNode {
     /// Build-time only: further original triangles near this cluster's
     /// surface (see `deviation::Region::claimed`).
     pub(crate) claimed: Vec<u32>,
+    /// Build-time only: original triangles of pieces left out below it (`thin`). It is not
+    /// measured against them; cells that replace it are made of them too.
+    pub(crate) left_out: Vec<u32>,
 }
 
 /// A set of clusters sharing one parent: either the inputs of one
@@ -218,6 +224,146 @@ fn split_into_clusters(vs: &VertexStore, tris: &[MatTri]) -> Vec<Piece> {
     out
 }
 
+/// Gives what a group left out, pieces `left_out` of its `members`' triangles and what those had
+/// been given, to the nearest of what it `produced`.
+fn pass_on(dag: &mut Dag, members: &[u32], produced: &[u32], original: &[[u32; 3]], left_out: &[u32]) {
+    let middle = |tris: &mut dyn Iterator<Item = [u32; 3]>| -> V3 {
+        let (sum, n) = tris.flatten().fold(([0.0; 3], 0usize), |(s, n), v| (add(s, dag.vs.pos[v as usize]), n + 1));
+        scale(sum, 1.0 / n.max(1) as f32)
+    };
+    let at: Vec<V3> = produced.iter().map(|&c| middle(&mut dag.clusters[c as usize].tris.iter().copied())).collect();
+    let mut given: Vec<Vec<u32>> = vec![Vec::new(); produced.len()];
+    for c in members.iter().map(|&c| &dag.clusters[c as usize]) {
+        let own = c.refs.iter().filter(|&&t| left_out.binary_search(&dag.vs.piece[original[t as usize][0] as usize]).is_ok());
+        for &t in own.chain(&c.left_out) {
+            let p = middle(&mut std::iter::once(original[t as usize]));
+            if let Some(i) = (0..at.len()).min_by(|&a, &b| dist(at[a], p).total_cmp(&dist(at[b], p))) {
+                given[i].push(t);
+            }
+        }
+    }
+    for (&c, given) in produced.iter().zip(given) {
+        dag.clusters[c as usize].left_out = given;
+    }
+}
+
+/// Undoes every group whose error is above `error`, and returns the clusters `cur` becomes: those
+/// that such groups were made from are in it again. Errors only grow up the DAG, so what was
+/// made from what such a group produced is undone too.
+///
+/// A cell stands for the original surface, so its error is its size whatever it replaces; but
+/// what replaces a cluster has at least the cluster's error. A few groups far beyond their
+/// level's error would keep all the levels of cells above them as far off, on paper.
+fn take_back(dag: &mut Dag, cur: Vec<u32>, error: f32) -> Vec<u32> {
+    let undone = |g: u32| g != NONE && dag.groups[g as usize].error > error;
+    let gone: Vec<bool> = dag.clusters.iter().map(|c| undone(c.producer)).collect();
+    let new_ids = |gone: &mut dyn Iterator<Item = bool>| -> Vec<u32> {
+        let mut next = 0;
+        gone.map(|gone| if gone { NONE } else { next += 1; next - 1 }).collect()
+    };
+    let cluster = new_ids(&mut gone.iter().copied());
+    let group = new_ids(&mut (0..dag.groups.len() as u32).map(undone));
+    let mut at = 0;
+    dag.clusters.retain(|_| {
+        at += 1;
+        !gone[at - 1]
+    });
+    dag.groups.retain(|g| g.error <= error);
+    for g in &mut dag.groups {
+        g.clusters.iter_mut().chain(&mut g.produced).for_each(|c| *c = cluster[*c as usize]);
+    }
+    let mut now: Vec<u32> = cur.iter().map(|&c| cluster[c as usize]).filter(|&c| c != NONE).collect();
+    for (i, c) in dag.clusters.iter_mut().enumerate() {
+        if c.producer != NONE {
+            c.producer = group[c.producer as usize];
+        }
+        if c.consumer != NONE {
+            c.consumer = group[c.consumer as usize];
+            if c.consumer == NONE {
+                (c.parent_error, c.parent_sphere) = (f32::INFINITY, c.sphere);
+                now.push(i as u32);
+            }
+        }
+    }
+    now.sort_unstable();
+    now
+}
+
+/// The clusters of the level above `cur`, of cells `size` large. A group's cells are taken from
+/// the original triangles its clusters stand for, not from what those had become.
+#[allow(clippy::too_many_arguments)]
+fn level_of_cells(
+    dag: &mut Dag,
+    cur: Vec<u32>,
+    level: u32,
+    original: &[[u32; 3]],
+    material: &[u16],
+    attributes: &[u8],
+    size: f32,
+    footprint: &Footprint,
+) -> Vec<u32> {
+    let loads: Vec<Load> = cur.iter().map(|&c| footprint.load_of(&dag.clusters[c as usize].tris)).collect();
+    let groups = partition(&dag.vs, &cur, &dag.clusters, &loads);
+    let refs: Vec<Vec<u32>> = groups
+        .par_iter()
+        .map(|g| {
+            let mut refs: Vec<u32> = g.iter().map(|&c| &dag.clusters[c as usize]).flat_map(|c| c.refs.iter().chain(&c.left_out).copied()).collect();
+            refs.sort_unstable();
+            refs
+        })
+        .collect();
+    let laid: Vec<Vec<cells::Laid>> = {
+        let attr = |v: u32| VertexAttr::decode(dag.vs.record(v, attributes));
+        let source = cells::Source { vs: &dag.vs, tris: original, material, attr: &attr };
+        let of: Vec<Vec<cells::Cell>> = refs.par_iter().map(|refs| cells::cells_of(&source, refs, size)).collect();
+        let all: Vec<&cells::Cell> = of.iter().flatten().collect();
+        let thinning = cells::thinning(&source, &all, size);
+        refs.par_iter().zip(&of).map(|(refs, of)| cells::lay_out(&source, refs, of, size, thinning)).collect()
+    };
+    let mut next = Vec::new();
+    for (members, laid) in groups.into_iter().zip(laid) {
+        let pieces = cells::place(&mut dag.vs, laid, size);
+        let first = dag.clusters[members[0] as usize].sphere;
+        let mut sphere = members.iter().fold(first, |s, &c| sphere_union(s, dag.clusters[c as usize].sphere));
+        for t in pieces.iter().flat_map(|p| &p.tris) {
+            let p = dag.vs.pos[t[0] as usize];
+            sphere = sphere_union(sphere, [p[0], p[1], p[2], 0.0]);
+        }
+        let below = members.iter().map(|&c| dag.clusters[c as usize].self_error).fold(0.0f32, f32::max);
+        let error = size.max(below.next_up());
+        let gid = dag.groups.len() as u32;
+        for &c in &members {
+            let c = &mut dag.clusters[c as usize];
+            (c.parent_error, c.parent_sphere, c.consumer) = (error, sphere, gid);
+            (c.refs, c.claimed, c.left_out) = (Vec::new(), Vec::new(), Vec::new());
+        }
+        let mut produced = Vec::new();
+        for piece in pieces {
+            produced.push(dag.clusters.len() as u32);
+            dag.clusters.push(ClusterNode {
+                tris: piece.tris,
+                mat: piece.material,
+                sphere,
+                parent_sphere: sphere,
+                self_error: error,
+                parent_error: f32::INFINITY,
+                level: level + 1,
+                producer: gid,
+                consumer: NONE,
+                part: 0,
+                leaf: false,
+                cells: Some(piece.cells),
+                refs: piece.refs,
+                claimed: Vec::new(),
+                left_out: Vec::new(),
+            });
+        }
+        next.extend_from_slice(&produced);
+        dag.groups.push(Group { clusters: members, level, sphere, error, is_root: false, produced });
+    }
+    next
+}
+
 /// The DAG [`crate::build_vgeo`] writes.
 pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
     build_dag_observed(mesh, None, false, &mut |_| {}, &mut |dag| {
@@ -284,6 +430,7 @@ pub(crate) fn build_dag_observed(
         .collect();
     // The original surface every level is measured against.
     let mut original: Vec<[u32; 3]> = Vec::new();
+    let mut material: Vec<u16> = Vec::new();
     let mut cur: Vec<u32> = Vec::new();
     for (mat, ts, parts) in per_mat {
         for cl in parts {
@@ -294,10 +441,12 @@ pub(crate) fn build_dag_observed(
             );
             let first = original.len() as u32;
             original.extend_from_slice(&tris);
+            material.resize(original.len(), mat as u16);
             cur.push(dag.clusters.len() as u32);
             dag.clusters.push(ClusterNode {
                 refs: (first..original.len() as u32).collect(),
                 claimed: Vec::new(),
+                left_out: Vec::new(),
                 tris,
                 mat,
                 sphere,
@@ -309,6 +458,7 @@ pub(crate) fn build_dag_observed(
                 consumer: NONE,
                 part: 0,
                 leaf: true,
+                cells: None,
             });
         }
     }
@@ -317,6 +467,8 @@ pub(crate) fn build_dag_observed(
 
     // ── levels ─────────────────────────────────────────────────────────────
     let footprint = Footprint::new(mesh.attribute_stride, skin.is_some(), false);
+    // Whether the mesh may go on in cells (`cells`).
+    let loose = skin.is_none() && format_layout && cells::loose(&dag.vs, &original);
     let mut level = 0u32;
     // The first level a group did not get through.
     let mut stalled: Option<u32> = None;
@@ -326,8 +478,30 @@ pub(crate) fn build_dag_observed(
     let mut chart: Option<Vec<u32>> = None;
     // In the second attempt, the level from which on more is free to move.
     let mut again: Option<u32> = None;
+    // The size of the cells the next level is made of, once they are fewer than triangles.
+    let mut cells: Option<f32> = None;
     loop {
     while cur.len() > 1 {
+        if cells.is_none() && loose && level > 0 {
+            let attr = |v: u32| attr_of(&dag.vs, v);
+            let source = cells::Source { vs: &dag.vs, tris: &original, material: &material, attr: &attr };
+            let error = cells::middle_error(&cur, &dag.clusters);
+            let triangles = cur.iter().map(|&c| dag.clusters[c as usize].tris.len()).sum();
+            cells = cells::start(&source, triangles, error, GROWTH * error);
+            if let Some(size) = cells {
+                cur = take_back(&mut dag, cur, size);
+            }
+        }
+        if let Some(size) = cells {
+            if cells::coarsest(size, 2.0 * bounding_sphere(dag.vs.bounds.iter().copied())[3]) {
+                break;
+            }
+            cur = level_of_cells(&mut dag, cur, level, &original, &material, mesh.attributes, size, &footprint);
+            level += 1;
+            cells = Some(size * cells::GROWTH);
+            done(Stage::Split);
+            continue;
+        }
         let loads: Vec<Load> = cur.iter().map(|&c| footprint.load_of(&dag.clusters[c as usize].tris)).collect();
         let groups = partition(&dag.vs, &cur, &dag.clusters, &loads);
         // A group that covers everything left has no interior boundary to
@@ -756,7 +930,7 @@ pub(crate) fn build_dag_observed(
         }
         done(Stage::Measure);
         let mut next: Vec<u32> = Vec::with_capacity(cur.len());
-        for ((((members, pieces), meas), (thinned, _)), sphere) in groups
+        for ((((members, pieces), meas), (thinned, left_out)), sphere) in groups
             .into_iter()
             .zip(parts)
             .zip(measured)
@@ -789,7 +963,10 @@ pub(crate) fn build_dag_observed(
                 cn.parent_error = error;
                 cn.parent_sphere = sphere;
                 cn.consumer = gid;
-                cn.refs = Vec::new();
+                // Cells may take the group's place later (`take_back`).
+                if !loose {
+                    cn.refs = Vec::new();
+                }
                 cn.claimed = Vec::new();
             }
             let mut produced = Vec::new();
@@ -812,9 +989,14 @@ pub(crate) fn build_dag_observed(
                     consumer: NONE,
                     part: 0,
                     leaf: false,
+                    cells: None,
                     refs,
                     claimed,
+                    left_out: Vec::new(),
                 });
+            }
+            if loose {
+                pass_on(&mut dag, &members, &produced, &original, &left_out);
             }
             dag.groups.push(Group {
                 clusters: members,
@@ -859,11 +1041,13 @@ pub(crate) fn build_dag_observed(
         break;
     };
     (cur, level) = before.restore(&mut dag);
+    cells = None;
     again = Some(stalled.unwrap_or(level));
     }
-    for c in &cur {
-        dag.clusters[*c as usize].refs = Vec::new();
-        dag.clusters[*c as usize].claimed = Vec::new();
+    for c in &mut dag.clusters {
+        c.refs = Vec::new();
+        c.claimed = Vec::new();
+        c.left_out = Vec::new();
     }
     Ok(dag)
 }

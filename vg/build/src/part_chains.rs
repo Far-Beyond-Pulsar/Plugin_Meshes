@@ -454,8 +454,10 @@ impl Build {
                 part,
                 // Nothing finer replaces it (a lane may start above level 0).
                 leaf: at.producer == NONE,
+                cells: None,
                 refs: Vec::new(),
                 claimed: Vec::new(),
+                left_out: Vec::new(),
             });
         }
         (first..self.dag.clusters.len() as u32).collect()
@@ -802,8 +804,10 @@ pub fn part_chain_dag(input: &PartChainsInput<'_>) -> Result<(Dag, Vec<PartRow>)
                             consumer: NONE,
                             part: row,
                             leaf: false,
+                            cells: None,
                             refs: Vec::new(),
                             claimed: Vec::new(),
+                            left_out: Vec::new(),
                         });
                     }
                 }

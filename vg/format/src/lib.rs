@@ -359,7 +359,8 @@ pub const PAGE_MAGIC: [u8; 4] = *b"VGPG";
 /// 8: pages are stored coded (`helio-vg-codec`), found through the page directory;
 ///    a group says when all of its clusters are too coarse ([`GpuGroupRef::min_self_error`]).
 /// 9: a cluster has up to [`CLUSTER_MAX_VERTS`] vertices, not one a triangle at most.
-pub const FORMAT_VERSION: u32 = 9;
+/// 10: clusters of volume cells ([`GpuCluster::FLAG_CELLS`]).
+pub const FORMAT_VERSION: u32 = 10;
 
 // ── Cluster ─────────────────────────────────────────────────────────────────
 
@@ -415,6 +416,10 @@ impl GpuCluster {
     /// Joints move the cluster's vertices: a block after its attribute records says
     /// which ([`skin`]). Set on every cluster of a skinned asset and on no other.
     pub const FLAG_SKINNED: u32 = 8;
+    /// The cluster's vertices are volume cells, one a triangle (whose three corners it is): a
+    /// square of [`Self::cell_size`] around the vertex, drawn on as many of its pixels as its
+    /// cover says ([`cell_cover`]). Never with [`Self::FLAG_PARTS`] or [`Self::FLAG_SKINNED`].
+    pub const FLAG_CELLS: u32 = 16;
     /// `flags >> PART_SHIFT`: in an asset cooked from parts with their own
     /// level chains (`helio_vg_build::build_part_chains`), the first part row
     /// of the cluster's parts; a vertex's own row is that plus its part byte
@@ -425,6 +430,21 @@ impl GpuCluster {
     pub const MAX_CLUSTER_PARTS: u32 = 256;
     /// The most parts one asset may hold.
     pub const MAX_PARTS: u32 = 1 << (32 - Self::PART_SHIFT);
+
+    /// The flags of a cluster of cells `size` large, over whose surface uv0 goes `uv_density`
+    /// a unit: the size as a half in the upper 16 bits, the density's logarithm in quarters in
+    /// the 8 below them.
+    pub fn cell_flags(size: f32, uv_density: f32) -> u32 {
+        let density = (uv_density.max(1e-9).log2() * 4.0 + 128.0).round().clamp(0.0, 255.0) as u32;
+        Self::FLAG_CELLS | density << 8 | u32::from(f32_to_f16(size)) << 16
+    }
+    /// The size of its cells; 0 of a cluster of triangles.
+    pub fn cell_size(&self) -> f32 {
+        if self.flags & Self::FLAG_CELLS == 0 {
+            return 0.0;
+        }
+        f16_to_f32((self.flags >> 16) as u16)
+    }
 
     pub fn part_index(&self) -> u32 {
         self.flags >> Self::PART_SHIFT
@@ -486,6 +506,19 @@ impl GpuClusterBounds {
         b.max_edge = up(longest.sqrt());
         b
     }
+}
+
+/// The attribute record of a volume cell ([`GpuCluster::FLAG_CELLS`]) that looks like `attr`
+/// and covers `cover` of its square: the share in the byte after the normal.
+pub fn cell_record(attr: &VertexAttr, cover: f32) -> [u8; ATTR_STRIDE as usize] {
+    let mut out = attr.encode();
+    out[3] = (cover.clamp(0.0, 1.0) * 255.0).round().max(1.0) as u8;
+    out
+}
+
+/// The share of its square a cell covers.
+pub fn cell_cover(record: &[u8]) -> f32 {
+    record.get(3).map_or(0.0, |&c| f32::from(c) / 255.0)
 }
 
 fn snorm8(v: f32) -> u32 {

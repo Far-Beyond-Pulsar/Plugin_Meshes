@@ -10,7 +10,8 @@
 //! { [`partition`] (`meshopt_partitionClusters`), [`simplify`] toward half
 //! the triangles with the group border locked, attribute-aware quadrics,
 //! optimal vertex placement and an error limit (see [`dag`]), split,
-//! [`deviation`] } -> [`pack::write_vgeo`].
+//! [`deviation`] } -> [`pack::write_vgeo`]. Loose leaves go on as volume [`cells`] once
+//! those are fewer.
 //!
 //! Error metric: every group's error is a rigorous two-sided Hausdorff bound
 //! between its simplified surface and the original (level-0) surface it
@@ -20,6 +21,7 @@
 //! the collapses.
 
 pub mod batch;
+mod cells;
 mod cluster;
 mod dag;
 mod deviation;
@@ -43,6 +45,7 @@ mod widen;
 #[cfg(target_arch = "wasm32")]
 mod wasm_cpp_alloc;
 
+pub use cells::Cells;
 pub use dag::{build_dag, ClusterNode, Dag, Group, Stage, NONE};
 pub use file::{
     DecodedCluster, Projection, SelectedCluster, VgeoMeta, LATTICE_BITS, LATTICE_MAX,
@@ -77,7 +80,8 @@ pub use helio_vg_format::skin::Influences;
 /// Revision 20 leaves out triangles that fell onto an edge, which kept what is around them
 /// from being simplified.
 /// Revision 21 fills the clusters of loose pieces and sizes groups by what clusters share.
-pub const COOK_REVISION: u32 = 21;
+/// Revision 22 goes on in volume cells where a mesh of loose pieces takes fewer of them.
+pub const COOK_REVISION: u32 = 22;
 
 pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {
     header.asset.flags >> 16 == COOK_REVISION
