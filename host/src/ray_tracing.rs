@@ -527,7 +527,7 @@ impl SceneDbRayTracing {
     /// the TLAS and the buffers that follow it, after a successful
     /// preparation.
     pub fn scene_rays(&self) -> Option<helio_frame_api::rays::SceneRays> {
-        let mut rays = helio_frame_api::rays::SceneRays::new(self.tlas()?.clone());
+        let mut rays = helio_frame_api::rays::SceneRays::new(self.tlas.shared()?);
         if let Some(transmission) = self.transmission() {
             rays = rays.with(
                 helio_frame_api::rays::RAY_TRANSMISSION,
