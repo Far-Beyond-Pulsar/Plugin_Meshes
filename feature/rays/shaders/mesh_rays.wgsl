@@ -1,4 +1,6 @@
 //!use frame_ray_stream
+//!use frame_ray_surface
+//!use frame_surface
 //!use mesh_ray_rows
 //!use mesh_vertex_decode
 //!use mesh_ray_surface
@@ -11,8 +13,9 @@ enable wgpu_ray_query;
 // nearest hit its row already holds (another tracer's), with its caster
 // mask and its coordinate space's mask group (`ray_space_cull`). Opaque
 // triangles commit. Thin transmitting sheets (glass: non-opaque in their
-// BLAS, `RayInstance::transmission`) are passed by nearest-hit rays and tint
-// occlusion rays. Cut-outs (`RAY_INSTANCE_MASKED`: alpha-tested materials,
+// BLAS, `RayInstance::transmission`) tint occlusion rays; nearest-hit rays
+// pass them, and `mesh_rays_way` tints what comes back along those that did
+// once their hits are known. Cut-outs (`RAY_INSTANCE_MASKED`: alpha-tested materials,
 // non-opaque too) stop a ray only where their alpha says the surface is
 // (`cut_out_surface`; occlusion rays from either side: `mesh_ray_occlusion`).
 //
@@ -50,8 +53,17 @@ enable wgpu_ray_query;
 @group(0) @binding(12) var<storage, read> space_groups: array<u32>;
 // The frame's statistics (a stand-in where none are kept).
 @group(0) @binding(10) var<storage, read_write> stats: array<atomic<u32>>;
+// The rows of a nearest-hit stream whose ray passed a sheet: how many, then
+// the rows (`mesh_rays_nearest` writes them, `mesh_rays_way` answers them).
+@group(0) @binding(13) var<storage, read_write> sheet_rows: array<atomic<u32>>;
 // Group 1: the material rows and the texture table for cut-outs' alpha
 // (`helio_mats::vg_alpha`, spliced in before this file, from binding 1).
+// Group 2: the stream's surfaces, or the dispatch over `sheet_rows`.
+@group(2) @binding(0) var<storage, read_write> way_surfaces: array<SceneSurface>;
+@group(2) @binding(1) var<storage, read_write> way_groups: array<u32, 3>;
+
+// `RAY_FLAG_CULL_OPAQUE`: sheets are non-opaque in their BLAS.
+const MESH_RAY_CULL_OPAQUE: u32 = 0x40u;
 
 struct MeshRayFrame {
     // x: this frame's seed, y: this tracer's id in the stream's hits, z: how
@@ -68,6 +80,13 @@ fn count_cut() {
 // Whether row `i` lets light through (a sheet) rather than stopping it.
 fn is_sheet(i: u32) -> bool {
     return i < arrayLength(&instances) && any(instances[i].transmission > vec3<f32>(0.0));
+}
+
+// Whether row `i` is a sheet that tints a nearest-hit ray: glass. A coarse
+// volume (a far canopy's box) is passed without: it has no light of its own
+// to send back in place of what it stops, so what it dims would be lost.
+fn tints_way(i: u32) -> bool {
+    return is_sheet(i) && (instances[i].flags & (RAY_INSTANCE_VOLUME | RAY_INSTANCE_MASKED)) == 0u;
 }
 
 // Ray `index`'s seed this frame: the frame's, never the stream's, so two
@@ -88,16 +107,24 @@ fn drawn_error_of(row: SceneHit) -> f32 {
     return select(0.0, drawn_error(), scene_hit_origin(row) == SCENE_ORIGIN_SURFACE);
 }
 
+// What a nearest-hit ray met: its hit, and how far the nearest sheet it
+// passed is (candidates come in any order, those past its hit too).
+struct Nearest {
+    hit: RayIntersection,
+    sheet: f32,
+}
+
 // The nearest surface along `ray` from `start` up to `reach`. Sheets are
 // candidates, never confirmed: nearest-hit rays see through glass. Cut-outs are
 // confirmed where their surface is; a ray tested by space confirms an opaque
 // triangle of its own space and passes others.
-fn nearest_from(ray: SceneRay, cull: vec2<u32>, start: f32, reach: f32, seed: u32, drawn: f32) -> RayIntersection {
+fn nearest_from(ray: SceneRay, cull: vec2<u32>, start: f32, reach: f32, seed: u32, drawn: f32) -> Nearest {
     let by_space = cull.y != 0u;
     var q: ray_query;
     rayQueryInitialize(&q, acc_struct, RayDesc(select(0u, MESH_RAY_FORCE_NON_OPAQUE, by_space), cull.x, start, reach, ray.origin, ray.dir));
     var cut_outs = 0u;
     var candidates = 0u;
+    var sheet = reach;
     while rayQueryProceed(&q) {
         let candidate = rayQueryGetCandidateIntersection(&q);
         candidates++;
@@ -105,6 +132,7 @@ fn nearest_from(ray: SceneRay, cull: vec2<u32>, start: f32, reach: f32, seed: u3
         if by_space && mesh_ray_other_space(ray, row) { continue; }
         if mesh_ray_own_copy(ray, candidate, drawn) { continue; }
         if !is_cut_out(row) {
+            if tints_way(row) { sheet = min(sheet, candidate.t); }
             if by_space && !is_sheet(row) { rayQueryConfirmIntersection(&q); }
             continue;
         }
@@ -124,7 +152,7 @@ fn nearest_from(ray: SceneRay, cull: vec2<u32>, start: f32, reach: f32, seed: u3
         }
         if there { rayQueryConfirmIntersection(&q); }
     }
-    return rayQueryGetCommittedIntersection(&q);
+    return Nearest(rayQueryGetCommittedIntersection(&q), sheet);
 }
 
 @compute @workgroup_size(RAY_STREAM_GROUP)
@@ -140,18 +168,28 @@ fn mesh_rays_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
     // A nearest-hit row does not say what its ray leaves; most leave a pixel.
     let drawn = drawn_error();
     var start = 0.0;
+    var sheet = reach;
     for (var restart = 0u; start < reach; restart++) {
-        let c = nearest_from(ray, cull, start, reach, seed, drawn);
-        if c.kind == RAY_QUERY_INTERSECTION_NONE || ray_row(c) >= arrayLength(&instances) { return; }
+        let met = nearest_from(ray, cull, start, reach, seed, drawn);
+        let c = met.hit;
+        sheet = min(sheet, met.sheet);
+        if c.kind == RAY_QUERY_INTERSECTION_NONE || ray_row(c) >= arrayLength(&instances) { break; }
         // Opaque triangles commit without asking: past the copy of the
         // surface the ray leaves it goes on.
         if restart < MESH_RAY_RESTARTS && mesh_ray_own_copy(ray, c, drawn) {
             start = mesh_ray_past(c.t);
             continue;
         }
+        if sheet < c.t { list_sheet_row(row); }
         write_nearest(row, ray, c);
         return;
     }
+    if sheet < reach { list_sheet_row(row); }
+}
+
+// Leaves row `row` to `mesh_rays_way`: its ray passed a sheet.
+fn list_sheet_row(row: u32) {
+    atomicStore(&sheet_rows[1u + atomicAdd(&sheet_rows[0], 1u)], row);
 }
 
 // Holds hit `c` of `ray` in row `row`.
@@ -190,4 +228,41 @@ fn mesh_rays_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     // Nothing of the meshes on the way: the row stays as it is.
     if all(res.through >= vec3<f32>(1.0)) { return; }
     hits[row] = scene_occlusion_at(held, res.through, res.t);
+}
+
+// The dispatch over the rows whose ray passed a sheet.
+@compute @workgroup_size(1)
+fn mesh_rays_way_groups() {
+    let groups = ray_stream_groups(atomicLoad(&sheet_rows[0]));
+    way_groups = array<u32, 3>(groups.x, groups.y, groups.z);
+}
+
+// Once every tracer traced and every hit has its surface: what the sheets
+// between a ray's origin and its hit let through (whichever tracer's hit it
+// is; along its whole length without one), into its rows (`Tracer::way`). A
+// query of its own because a hit another kind's tracer finds later ends the
+// way sooner; only the rays that passed a sheet pay it.
+@compute @workgroup_size(RAY_STREAM_GROUP)
+fn mesh_rays_way(@builtin(global_invocation_id) id: vec3<u32>) {
+    let at = ray_stream_row(id);
+    if at >= atomicLoad(&sheet_rows[0]) { return; }
+    let row = atomicLoad(&sheet_rows[1u + at]);
+    let ray = rays[row];
+    let hit = hits[row];
+    let cull = mesh_ray_cull(ray);
+    var q: ray_query;
+    rayQueryInitialize(&q, acc_struct, RayDesc(MESH_RAY_CULL_OPAQUE, cull.x, 0.0, scene_hit_reach(ray, hit), ray.origin, ray.dir));
+    var through = vec3<f32>(1.0);
+    for (var candidates = 0u; candidates < MESH_RAY_CANDIDATES && rayQueryProceed(&q); candidates++) {
+        let sheet = rayQueryGetCandidateIntersection(&q);
+        let i = ray_row(sheet);
+        if !tints_way(i) || (cull.y != 0u && mesh_ray_other_space(ray, i)) { continue; }
+        if mesh_ray_own_copy(ray, sheet, drawn_error()) { continue; }
+        through *= instances[i].transmission;
+    }
+    if hit.t > 0.0 {
+        way_surfaces[row].way = scene_stopped(way_surfaces[row].way, through);
+    } else {
+        hits[row].b = scene_stopped(hit.b, through);
+    }
 }
