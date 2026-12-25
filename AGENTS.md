@@ -30,11 +30,12 @@ rather than copying rules here.
 | [Helio `docs/architecture/layered-rewrite.md`](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/docs/architecture/layered-rewrite.md) | Layers, rules, buffer contracts, extension points |
 | Pulsar-Native `AGENTS.md`, `.agents/PLUGIN_SYSTEM.md`, `.agents/CRATES.md` | Plugin descriptors, the installed set, submodule pins |
 
-## Key commands (from the Pulsar-Native root)
+## Checks
+
+The check and test commands are in `README.md`, "Building and testing". Before a pull request also run, from the
+Pulsar-Native root:
 
 ```
-cargo check -p helio-android-demos -p helio-mesh-api -p helio-asset-compat -p meshes_component -p meshes_plugin -p meshes-examples -p helio-pass-forward-lit -p helio-pass-gbuffer -p helio-pass-impostor -p helio-impostor-bake -p helio-impostor-format -p helio-pass-indirect-dispatch -p helio-pass-object-batch -p helio-pass-occlusion-cull -p helio-pass-mesh-rays -p helio-pass-shadow -p helio-pass-shadow-dirty -p helio-pass-transparent -p helio-pass-vg -p helio-pass-vg-bvh -p helio-pass-vg-cull -p helio-pass-vg-raster -p helio-pass-vg-shade -p helio-pass-instance-sets -p helio-mesh-host -p helio-snapshot -p helio-vg-build -p helio-vg-format -p helio-vg-stream -p helio-web-demos --tests
-cargo test -p helio-mesh-api -p meshes_component -p helio-pass-forward-lit -p helio-pass-gbuffer -p helio-pass-impostor -p helio-impostor-bake -p helio-impostor-format -p helio-pass-indirect-dispatch -p helio-pass-object-batch -p helio-pass-occlusion-cull -p helio-pass-mesh-rays -p helio-pass-shadow -p helio-pass-shadow-dirty -p helio-pass-transparent -p helio-pass-vg -p helio-pass-vg-bvh -p helio-pass-vg-cull -p helio-pass-vg-raster -p helio-pass-vg-shade -p helio-pass-instance-sets
 cargo test -p one_owner          every concept has one owner (scans this plugin)
 cargo test -p installed_plugins  the installed set and absent plugins
 ```
