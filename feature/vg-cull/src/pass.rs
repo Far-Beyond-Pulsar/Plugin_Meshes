@@ -272,8 +272,8 @@ pub struct VgCullDynamic {
     pub two_phase_occlusion: bool,
     /// See [`crate::VgCullConfig::fit_surface_bins`].
     pub fit_surface_bins: bool,
-    /// See [`crate::VgCullConfig::leaf_error`].
-    pub leaf_error: f32,
+    /// See [`crate::VgCullConfig::crowded_error`].
+    pub crowded_error: f32,
     /// See [`crate::VgCullConfig::ask_in_view`].
     pub ask_in_view: Option<f32>,
     /// See [`crate::VgCullConfig::sw_edge_px`].
@@ -384,7 +384,7 @@ impl RenderPass for VgCullEarlyPass {
             core.config.report = s.report;
             core.config.two_phase_occlusion = s.two_phase_occlusion;
             core.config.fit_surface_bins = s.fit_surface_bins;
-            core.config.leaf_error = if s.leaf_error.is_finite() { s.leaf_error.clamp(0.01, 1.0) } else { 1.0 };
+            core.config.crowded_error = if s.crowded_error.is_finite() { s.crowded_error.clamp(0.01, 1.0) } else { 1.0 };
             core.config.ask_in_view = s.ask_in_view.map(|margin| if margin.is_finite() { margin.clamp(0.0, 1.0) } else { 0.0 });
             let edge = |px: f32| if px.is_finite() { px.clamp(0.0, crate::SW_MAX_EDGE_PX) } else { 4.0 };
             core.config.sw_edge_px = edge(s.sw_edge_px);

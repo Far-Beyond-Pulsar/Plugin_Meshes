@@ -195,6 +195,20 @@ impl Resources {
     }
 }
 
+/// The scene's asset header as the production store uploads it.
+fn asset_header(s: &Scene) -> GpuAssetHeader {
+    let header = GpuAssetHeader {
+        root_node: s.dag.root_node,
+        node_count: s.dag.nodes.len() as u32,
+        group_count: s.dag.group_refs.len() as u32,
+        page_count: s.dag.page_count() as u32,
+        cluster_count: s.dag.clusters.len() as u32,
+        root_page_count: 1,
+        ..Default::default()
+    };
+    helio_vg_format::gpu_header(header, &s.dag.nodes, &s.dag.group_refs)
+}
+
 /// The synthetic DAG as real pages: pool slot == page id, each page holds
 /// a `PageHeader` and the group's `GpuCluster` records.
 fn pool_bytes(dag: &SynthDag) -> Vec<u8> {
@@ -231,19 +245,6 @@ fn upload(g: &Gpu, s: &Scene) -> Resources {
         let m = r.matrix;
         rows.extend_from_slice(&object_row(m, [m[12], m[13], m[14], 300.0 * r.scale()]));
     }
-    let header = GpuAssetHeader {
-        root_node: s.dag.root_node,
-        node_count: s.dag.nodes.len() as u32,
-        group_count: s.dag.group_refs.len() as u32,
-        page_count: s.dag.page_count() as u32,
-        cluster_count: s.dag.clusters.len() as u32,
-        root_page_count: 1,
-        triangle_count: 0,
-        flags: 0,
-        ..Default::default()
-    };
-    // As the production store uploads it: root leaves in the unread header words.
-    let header = helio_vg_format::gpu_header_with_root_leaves(header, &s.dag.nodes);
     let residency: Vec<u32> = (0..s.dag.page_count())
         .map(|p| {
             if s.resident[p] {
@@ -277,7 +278,7 @@ fn upload(g: &Gpu, s: &Scene) -> Resources {
         residency: buf(g, "residency", &residency),
         nodes: buf(g, "nodes", &s.dag.nodes),
         group_refs: buf(g, "group_refs", &s.dag.group_refs),
-        headers: buf(g, "headers", &[header]),
+        headers: buf(g, "headers", &[asset_header(s)]),
         bases: buf(g, "bases", &[[0u32, 0, 0, 1]]),
         quant: buf(
             g,
@@ -1420,26 +1421,36 @@ fn each_kind_of_surface_has_its_own_limit_for_the_software_raster() {
     }
 }
 
-/// `leaf_error`: an instance with a two-sided or cut-out section is cut as if its errors were that
-/// much smaller (the whole cut, so it stays closed), any other as before; the pages asked for are
-/// those of the coarser cut.
+/// `crowded_error`: a mesh drawn with more triangles than pixels is cut as if its errors were
+/// smaller by how many more, at most to `crowded_error` (the whole cut, so it stays closed); one
+/// with fewer triangles than pixels is cut at its own.
 #[test]
-fn leaves_are_cut_by_their_share_of_the_stored_error() {
+fn crowded_meshes_are_cut_by_a_share_of_the_stored_error() {
     let Some(g) = gpu() else {
         return;
     };
     let s = scene(false);
-    let run = |flags: u32, leaf_error: f32| {
+    let cut = |v: &_, tau: f32| -> BTreeSet<(u32, u32)> { expected(&s, v, tau, VgMode::Auto).0.into_iter().map(|i| (i.0, i.1)).collect() };
+    let r = upload(&g, &s);
+    let eye = (1..)
+        .map(|i| [31.0, 0.0, 400.0 * 1.25f32.powi(i)])
+        .find(|&eye| {
+            let v = set_camera(&g, &r, eye);
+            cut(&v, 1.0) != cut(&v, 2.0)
+        })
+        .unwrap();
+    let run = |crowding: f32, crowded_error: f32| {
         let mut r = upload(&g, &s);
-        r.materials = Some(material_table(&g, flags));
-        let v = set_camera(&g, &r, [31.0, 0.0, 400.0]);
+        let header = GpuAssetHeader { triangle_count: crowding.to_bits(), ..asset_header(&s) };
+        r.headers = buf(&g, "headers", &[header]);
+        let v = set_camera(&g, &r, eye);
         let mut core = VgCullCore::new(
             &g.device,
             VgCullConfig {
                 two_phase_occlusion: false,
                 initial_bin_capacity: 4096,
                 tau_px: 1.0,
-                leaf_error,
+                crowded_error,
                 ..Default::default()
             },
         );
@@ -1448,15 +1459,11 @@ fn leaves_are_cut_by_their_share_of_the_stored_error() {
         let (out, _) = collect(&g, &core, &r, 0);
         (out.items.iter().map(|i| (i.0, i.1)).collect::<BTreeSet<_>>(), v)
     };
-    let cut = |v: &_, tau: f32| -> BTreeSet<(u32, u32)> { expected(&s, v, tau, VgMode::Auto).0.into_iter().map(|i| (i.0, i.1)).collect() };
-    for flags in [helio_mats::FLAG_DOUBLE_SIDED, helio_mats::FLAG_ALPHA_TEST] {
-        let (got, v) = run(flags, 0.5);
-        assert_eq!(got, cut(&v, 2.0), "half the error is twice the threshold");
-        assert_ne!(got, cut(&v, 1.0), "the scene tells the two apart");
-        assert_eq!(run(flags, 1.0).0, cut(&v, 1.0));
-    }
-    let (got, v) = run(0, 0.5);
-    assert_eq!(got, cut(&v, 1.0), "no leaves");
+    let (got, v) = run(8.0, 0.5);
+    assert_eq!(got, cut(&v, 2.0), "half the error is twice the threshold");
+    assert_eq!(run(2.0, 0.25).0, got, "twice the triangles, half the error, whatever is allowed");
+    assert_eq!(run(8.0, 1.0).0, cut(&v, 1.0), "off");
+    assert_eq!(run(0.5, 0.5).0, cut(&v, 1.0), "not crowded");
 }
 
 #[test]

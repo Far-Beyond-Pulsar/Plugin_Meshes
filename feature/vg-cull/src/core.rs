@@ -279,11 +279,12 @@ pub struct VgCullConfig {
     /// The same of cut-out and two-sided surfaces, whose software kernel reads the material for
     /// every pixel it covers. Their measured share of the means above is not known.
     pub sw_edge_masked_px: f32,
-    /// What the stored errors of an instance with a two-sided or cut-out section count, 0 to 1:
-    /// 1 as stored; 0.5 draws it as if they were half as large. A plant's stored error is that of
-    /// the worst leaf of each group: 99 % of the surface is within about 0.3 of it (measured on two
-    /// plants). Needs the materials ([`VgCullInputs::materials`]); composed plants have their own.
-    pub leaf_error: f32,
+    /// The least the stored errors of a crowded mesh count, 0 to 1: one that would be drawn with
+    /// more triangles than it has pixels ([`helio_vg_format::crowding`]) counts them down to this,
+    /// until it is drawn with about one a pixel. 1: as stored. A plant's stored error is that of the
+    /// worst leaf of each group: 99 % of the surface is within about 0.3 of it (measured on two
+    /// plants). Composed plants have their own error.
+    pub crowded_error: f32,
     /// Ask for finer pages only where the asking cluster is in the view, widened on every side by
     /// this share of its size; `None`: every cluster of the cut asks, also those outside.
     pub ask_in_view: Option<f32>,
@@ -367,7 +368,7 @@ impl Default for VgCullConfig {
             tau_px: 1.0,
             sw_edge_px: 4.0,
             sw_edge_masked_px: 4.0,
-            leaf_error: 1.0,
+            crowded_error: 1.0,
             ask_in_view: None,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
             prefetch_factor: 2.0,
@@ -716,7 +717,7 @@ struct GpuParams {
     impostor_switch: f32,
     budget_scale: f32,
     min_instance_px: f32,
-    leaf_error: f32,
+    crowded_error: f32,
     ask_margin: f32,
     sw_edge_masked_px: f32,
 }
@@ -1630,7 +1631,7 @@ impl VgCullCore {
             } else {
                 0.0
             },
-            leaf_error: self.config.leaf_error,
+            crowded_error: self.config.crowded_error,
             ask_margin: self.config.ask_in_view.unwrap_or(-1.0),
             sw_edge_masked_px: self.config.sw_edge_masked_px,
         };

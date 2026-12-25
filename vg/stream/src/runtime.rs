@@ -62,8 +62,8 @@ pub struct VgRuntimeSettings {
     /// Cut-out and two-sided clusters are drawn with the vertices their triangles need
     /// (`helio_pass_vg_cull::VgCullConfig::fit_surface_bins`).
     pub fit_surface_bins: bool,
-    /// What the stored errors of a mesh with leaves count (`helio_pass_vg_cull::VgCullConfig::leaf_error`).
-    pub leaf_error: f32,
+    /// The least the stored errors of a crowded mesh count (`helio_pass_vg_cull::VgCullConfig::crowded_error`).
+    pub crowded_error: f32,
     /// Ask for finer pages only where the asking cluster is in the view, widened on every side by
     /// this share of its size; `None`: every cluster of the cut asks, also those outside. See
     /// `helio_pass_vg_cull::VgCullConfig::ask_in_view`.
@@ -95,7 +95,7 @@ impl Default for VgRuntimeSettings {
             max_visible_clusters: 4_194_304,
             two_phase_occlusion: true,
             fit_surface_bins: true,
-            leaf_error: 1.0,
+            crowded_error: 1.0,
             ask_in_view: None,
             sw_edge_px: 4.0,
             sw_edge_masked_px: 4.0,

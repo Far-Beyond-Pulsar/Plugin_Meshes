@@ -519,7 +519,7 @@ fn cull_settings(runtime: &VgRuntime, run: &VgRun, scale: f32) -> VgCullDynamic 
         mode: s.mode,
         two_phase_occlusion: s.two_phase_occlusion,
         fit_surface_bins: s.fit_surface_bins,
-        leaf_error: s.leaf_error,
+        crowded_error: s.crowded_error,
         ask_in_view: s.ask_in_view,
         sw_edge_px: s.sw_edge_px,
         sw_edge_masked_px: s.sw_edge_masked_px,

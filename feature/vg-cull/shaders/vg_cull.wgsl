@@ -62,9 +62,9 @@ struct CullParams {
     // An instance that is not composed and whose whole bound is narrower on
     // screen than this many pixels draws nothing (0 = every instance draws).
     min_instance_px: f32,
-    // What the stored errors of an instance with leaves count (`has_leaves`):
+    // The least the stored errors of a crowded mesh count (`ctx_resolve`):
     // 1 as they are, less draws it coarser.
-    leaf_error: f32,
+    crowded_error: f32,
     // A finer page is asked for only by a cluster in the view widened by this
     // share of its size on every side; below 0: by every cluster of the cut.
     ask_margin: f32,
@@ -496,11 +496,13 @@ fn ctx_resolve(inst: VgInstance, row: StaticObjectRow) -> VgInstanceContext {
     if !cone_cull_allowed(m) {
         c.flags = c.flags & ~VG_INST_CONE_CULL;
     }
-    // One factor for the whole instance, in its context: the refine decisions on
-    // both sides of a group, the pages asked for and the nodes skipped all read
-    // it, so the cut stays closed. (A composed plant has its own error, below.)
-    if params.leaf_error != 1.0 && (inst.flags & VG_INST_COMPOSED) == 0u && has_leaves(inst) {
-        c.err_scale = max(c.err_scale * params.leaf_error, 1.0e-4);
+    // A mesh that would be drawn with more triangles than it has pixels is drawn
+    // with a larger error, down to about one a pixel. One factor for the whole
+    // instance, in its context: the refine decisions on both sides of a group,
+    // the pages asked for and the nodes skipped all read it, so the cut stays
+    // closed. (A composed plant has its own error, below.)
+    if (inst.flags & VG_INST_COMPOSED) == 0u {
+        c.err_scale *= clamp(1.0 / max(vg_asset_crowding(vg_asset_headers[inst.asset_slot]), 1.0), params.crowded_error, 1.0);
     }
     // A composed plant's levels are chosen under the plant's own pixel error
     // (the `clade` group's `pixel_error`, measured against the full plant),
@@ -983,19 +985,6 @@ fn section_material_flags(ic: InstCtx, section: u32) -> u32 {
     return instance_material_flags(ctx_instance(ic), section);
 }
 
-// Whether a section of the instance is two-sided or cut out: what leaves, fronds
-// and grass are, and rocks, trunks and buildings are not.
-fn has_leaves(instance: VgInstance) -> bool {
-    if (params.flags & VGC_FLAG_MASKED) == 0u { return false; }
-    let sections = max((instance.flags >> VG_INST_SECTION_SHIFT) & VG_INST_SECTION_MASK, 1u);
-    for (var section = 0u; section < sections; section++) {
-        if (instance_material_flags(instance, section) & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED)) != 0u {
-            return true;
-        }
-    }
-    return false;
-}
-
 fn instance_material_flags(instance: VgInstance, section: u32) -> u32 {
     if !vgc_object_exists(instance, section) { return 0u; }
     let mslot = vgc_object(instance, section).material_slot;
@@ -1354,7 +1343,7 @@ fn job_gcbvh(job: vec2<u32>) {
 
 // Whole-asset early-out. The GPU view of the asset header holds up to three
 // hierarchy leaves (group ref + 1, 0 = unused) that contain every root cluster
-// (`helio_vg_format::gpu_header_with_root_leaves`; none stored = no early-out).
+// (`helio_vg_format::gpu_header`; none stored = no early-out).
 // When their pages are resident and every root cluster already projects under
 // tau, the cut is exactly the root clusters (errors and nested spheres are
 // monotone up the DAG: the property the per-node `max_parent_error` pruning
