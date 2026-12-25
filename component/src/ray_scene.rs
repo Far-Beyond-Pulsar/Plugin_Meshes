@@ -96,6 +96,13 @@
 //! a hit is shaded by its material in full (the meshes' tracer's surface
 //! passes), graphs included.
 //!
+//! - **Cut-outs' micromaps** (`cut_out_micromaps`, on by default). On a
+//!   device with opacity micromaps, a rigid mesh's BLAS is built again with
+//!   what its alpha maps decide ahead of the rays
+//!   ([`crate::cut_out_micromaps`]) once that is made, within the build
+//!   budget: a ray then asks the shader only about a leaf's edge. Its cut-outs'
+//!   textures and tests are therefore part of what the BLAS is.
+//!
 //! - **Emitters** (`helio_mesh_api::RAY_EMITTERS`): every traced section of
 //!   a rigid mesh whose material may emit (`RAY_INSTANCE_EMITS`) holds a
 //!   stable emitter slot (an `EmitterTable`), culled or not, with its
@@ -140,12 +147,13 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::components::{
     MeshGeometryKey, MeshSectionDraw, SkeletalMeshComponent, StaticMeshComponent, StaticMeshDraw,
 };
+use crate::cut_out_micromaps::{CutOut, CutOutMesh, CutOutSection, Micromaps, SectionMicromaps};
 use crate::instanced_mesh_rays::{NearInstances, RaySets, StandinInput, Structure};
 use crate::canopy_scene::{CanopyTail, TailKey, BOX_INDICES, BOX_VERTICES, VOLUME_MASK};
 use crate::mesh_materials::MeshMaterials;
 use crate::ray_standins::{Brick, MeshShade, Shades};
 use crate::ray_table::{runs, RayPrograms, RayTable};
-use crate::shared_blas::{SharedBlases, SharedKey, SharedState};
+use crate::shared_blas::{SharedBlases, SharedInner, SharedKey, SharedState};
 use crate::skin_cache::{SkinCache, SkinCacheFrame, SkinnedInstance};
 
 /// Ancestors followed from a mesh's owner (as the transform hierarchy).
@@ -195,6 +203,9 @@ enum BlasKey {
     Mesh {
         geometry: u128,
         sections: Vec<(u32, u32, bool)>,
+        /// What decides the parts of each section that is a cut-out, where
+        /// micromaps are used; empty for a mesh of none.
+        cut_outs: Vec<Option<CutOut>>,
     },
     /// A skinned instance's own deforming BLAS (its entity's bits), its
     /// mesh and traced sections as a mesh's.
@@ -224,7 +235,11 @@ impl BlasKey {
     /// (`crate::shared_blas`). A deforming, skinned or posed one is its scene's own.
     fn shared(&self) -> Option<SharedKey> {
         match self {
-            Self::Mesh { geometry, sections } => Some((*geometry, sections.clone())),
+            Self::Mesh {
+                geometry,
+                sections,
+                cut_outs,
+            } => Some((*geometry, sections.clone(), cut_outs.clone())),
             Self::Skinned { .. } | Self::Posed { .. } | Self::Deforming { .. } => None,
         }
     }
@@ -264,6 +279,8 @@ struct Blas {
     /// A deforming mesh's BLAS whose vertices changed since it was built: it
     /// stays traced as it was until its refit (or rebuild) is recorded.
     refit_due: bool,
+    /// What its micromaps are made from, when it has cut-outs.
+    cut_outs: Option<Arc<CutOutMesh>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -294,6 +311,8 @@ struct Surface {
     /// The texture a ray reads a cut-out's alpha from (its handle), if it
     /// is one.
     alpha: Option<u32>,
+    /// What decides its parts ahead of the rays, on a device that can use it.
+    cut_out: Option<CutOut>,
 }
 
 /// Why a mesh is not traced. The first four are retried every frame (they
@@ -343,6 +362,8 @@ struct Traced {
     first_row: u32,
     /// Its BLAS's triangles and their count, for the build.
     source_hint: (Source, u64),
+    /// What its BLAS's micromaps are made from, when it has cut-outs.
+    cut_outs: Option<Arc<CutOutMesh>>,
     /// Its world bounding sphere (centre, radius), for the culling.
     center: DVec3,
     radius: f64,
@@ -430,6 +451,10 @@ pub struct WorldRayScene {
     tlas: TlasManager,
     blases: HashMap<BlasKey, Blas>,
     build_queue: VecDeque<BlasKey>,
+    /// Built BLASes whose micromaps are to be asked for or are being made, and
+    /// the count of bound images at which those with cut-outs were last asked.
+    micromaps_due: Vec<BlasKey>,
+    images_bound: u32,
     /// BLASes without a near mesh, by when that began, and this frame's time.
     idle: VecDeque<(Instant, BlasKey)>,
     now: Instant,
@@ -494,9 +519,9 @@ pub struct WorldRayScene {
     programs: RayPrograms,
     /// Meshes to re-evaluate past last frame's budget.
     pending: HashSet<Entity>,
-    /// The material rows' and keys' flush sequences the surfaces were last
-    /// read at ([`Self::refresh_surfaces`]).
-    materials_seen: (u64, u64),
+    /// The material rows', keys' and texture data's flush sequences the
+    /// surfaces were last read at ([`Self::refresh_surfaces`]).
+    materials_seen: (u64, u64, u64),
     tlas_ok: bool,
     logged: Option<Stats>,
     /// Something [`Self::stats`] counts may have changed since it was last
@@ -592,6 +617,8 @@ impl WorldRayScene {
             queue,
             blases: HashMap::default(),
             build_queue: VecDeque::new(),
+            micromaps_due: Vec::new(),
+            images_bound: 0,
             idle: VecDeque::new(),
             now: Instant::now(),
             dropped: 0,
@@ -628,7 +655,7 @@ impl WorldRayScene {
             alpha_stale: false,
             programs: RayPrograms::default(),
             pending: HashSet::default(),
-            materials_seen: (0, 0),
+            materials_seen: (0, 0, 0),
             tlas_ok: false,
             logged: None,
             stats_stale: true,
@@ -690,6 +717,9 @@ impl WorldRayScene {
         self.shared.lock().blas.maintain(&self.queue);
         // A new criterion re-tests every traced instance.
         if settings != self.settings {
+            if settings.cut_out_micromaps != self.settings.cut_out_micromaps {
+                self.pending.extend(self.entries.keys().copied());
+            }
             self.settings = settings;
             self.tested_at = None;
             self.sweep.clear();
@@ -780,7 +810,7 @@ impl WorldRayScene {
         self.stats_stale |= evaluated > 0 || !self.build_queue.is_empty();
         {
             profiling::profile_scope!("ray_scene: build BLASes");
-            self.build_blases(store, encoder);
+            self.build_blases(mirror, encoder);
         }
         {
             profiling::profile_scope!("ray_scene: refit skinned");
@@ -838,6 +868,13 @@ impl WorldRayScene {
             }
         }
         shared.blas.report(stats);
+        let (mut built, mut making) = (0, 0);
+        for micromaps in shared.micromaps.values() {
+            built += u64::from(micromaps.built);
+            making += u64::from(micromaps.making.is_some());
+        }
+        stats.add_named(helio_mesh_api::stats::RAY_MICROMAPS, built);
+        stats.add_named(helio_mesh_api::stats::RAY_MICROMAPS_MAKING, making);
         drop(shared);
         self.blas.report(stats);
         self.tlas.report(stats);
@@ -1366,6 +1403,7 @@ impl WorldRayScene {
                             revision: 0,
                             waited: 0,
                             refit_due: false,
+                            cut_outs: traced.cut_outs.clone(),
                         })
                     }
                 };
@@ -1414,6 +1452,7 @@ impl WorldRayScene {
                 revision: 0,
                 waited: 0,
                 refit_due: false,
+                cut_outs: None,
             },
         );
         false
@@ -1494,7 +1533,10 @@ impl WorldRayScene {
             self.emitters.remove_owner(owner);
             return;
         };
-        let BlasKey::Mesh { geometry, sections } = &traced.key else {
+        let BlasKey::Mesh {
+            geometry, sections, ..
+        } = &traced.key
+        else {
             self.emitters.remove_owner(owner);
             return;
         };
@@ -1849,6 +1891,7 @@ impl WorldRayScene {
                     .map(|(s, _, _)| u64::from(s.index_count / 3))
                     .sum(),
             ),
+            cut_outs: None,
             center,
             radius,
             bounds_local: mesh.bounds_local,
@@ -1918,6 +1961,7 @@ impl WorldRayScene {
         // (positions, topology), taken when it changes, decide whether it is
         // refit or rebuilt, as the standalone projection does. A rigid mesh
         // shares its loaded geometry's BLAS, built once.
+        let mut cut_outs = None;
         let (key, revisions) = if deforming {
             let hash = |bytes: &[u8]| {
                 use std::hash::Hasher;
@@ -1936,10 +1980,39 @@ impl WorldRayScene {
                 ),
             )
         } else {
+            if self.settings.cut_out_micromaps
+                && sections
+                    .iter()
+                    .any(|(_, _, surface)| surface.cut_out.is_some())
+            {
+                cut_outs = Some(Arc::new(CutOutMesh {
+                    geometry: mesh.geometry_key.0,
+                    vertices: mesh.vertices.clone(),
+                    indices: mesh.indices.clone(),
+                    sections: sections
+                        .iter()
+                        .map(|(s, _, surface)| {
+                            surface
+                                .cut_out
+                                .zip(surface.alpha)
+                                .map(|(cut_out, texture)| CutOutSection {
+                                    first_index: s.first_index,
+                                    index_count: s.index_count,
+                                    cut_out,
+                                    texture,
+                                })
+                        })
+                        .collect(),
+                }));
+            }
             (
                 BlasKey::Mesh {
                     geometry: mesh.geometry_key.0,
                     sections: traced_sections,
+                    cut_outs: cut_outs.as_ref().map_or(Vec::new(), |mesh| {
+                        let sections = mesh.sections.iter();
+                        sections.map(|s| s.as_ref().map(|s| s.cut_out)).collect()
+                    }),
                 },
                 (0, 0),
             )
@@ -1985,6 +2058,7 @@ impl WorldRayScene {
             slot: None,
             first_row: 0,
             source_hint,
+            cut_outs,
             center,
             radius,
             bounds_local: mesh.bounds_local,
@@ -2064,7 +2138,8 @@ impl WorldRayScene {
     }
 
     /// Build queued BLASes, up to the frame's triangle budget.
-    fn build_blases(&mut self, store: &SceneGpuStore, encoder: &mut wgpu::CommandEncoder) {
+    fn build_blases(&mut self, mirror: &GpuMirrorHandle, encoder: &mut wgpu::CommandEncoder) {
+        let store = mirror.store();
         let vertex_pool = store.resolve_buffer_handle(helio_mesh_api::MESH_VERTICES.key());
         let index_pool = store.resolve_buffer_handle(helio_mesh_api::MESH_INDICES.key());
         let mut budget = self.settings.build_triangles;
@@ -2097,6 +2172,9 @@ impl WorldRayScene {
             if let Some(state) = done {
                 if let Some(blas) = self.blases.get_mut(key) {
                     blas.state = state;
+                    if blas.cut_outs.is_some() {
+                        self.micromaps_due.push(key.clone());
+                    }
                 }
                 self.build_queue.pop_front();
                 continue;
@@ -2118,34 +2196,15 @@ impl WorldRayScene {
             let result = match (&key, blas.source) {
                 (
                     BlasKey::Mesh { .. } | BlasKey::Deforming { .. },
-                    Source::Mesh {
-                        vertices,
-                        first_index,
-                        revisions: (positions_revision, topology_revision),
-                    },
+                    source @ Source::Mesh { .. },
                 ) => match (&vertex_pool, &index_pool) {
                     (Some(vertex_pool), Some(index_pool)) => {
-                        let segments =
-                            sections
-                                .iter()
-                                .map(|&(first, count, opaque)| BlasSegment {
-                                    geometry: BlasGeometry {
-                                        positions_revision,
-                                        topology_revision,
-                                        vertices: &vertex_pool.buffer,
-                                        first_vertex: vertices.offset,
-                                        vertex_count: vertices.count,
-                                        vertex_stride: std::mem::size_of::<
-                                            helio_mesh_api::PackedVertex,
-                                        >()
-                                            as u64,
-                                        indices: Some(&index_pool.buffer),
-                                        first_index: first_index + first,
-                                        index_count: count,
-                                    },
-                                    opaque,
-                                })
-                                .collect();
+                        let segments = mesh_segments(
+                            source,
+                            &vertex_pool.buffer,
+                            &index_pool.buffer,
+                            sections,
+                        );
                         match key.shared() {
                             // The shared builds' encoder, submitted below, before any
                             // TLAS can take it.
@@ -2172,7 +2231,12 @@ impl WorldRayScene {
             };
             let triangles = blas.triangles;
             match result {
-                Ok(_) => blas.state = BlasState::Built,
+                Ok(_) => {
+                    blas.state = BlasState::Built;
+                    if blas.cut_outs.is_some() {
+                        self.micromaps_due.push(key.clone());
+                    }
+                }
                 Err(error) => {
                     blas.state = BlasState::Failed;
                     tracing::warn!(
@@ -2211,7 +2275,104 @@ impl WorldRayScene {
             budget = budget.saturating_sub(triangles);
             built_any = true;
         }
+        if let (Some(vertex_pool), Some(index_pool)) = (&vertex_pool, &index_pool) {
+            let pools = (&vertex_pool.buffer, &index_pool.buffer);
+            self.build_micromaps(mirror, &mut shared, pools, (!built_any).then_some(budget));
+        }
         shared.submit(&self.queue);
+    }
+
+    /// Asks for the micromaps of the built BLASes with cut-outs, and builds
+    /// those whose are made again with them, within `budget` triangles (one at
+    /// least; `None`: not in this frame, which built others).
+    fn build_micromaps(
+        &mut self,
+        mirror: &GpuMirrorHandle,
+        shared: &mut SharedInner,
+        (vertices, indices): (&wgpu::Buffer, &wgpu::Buffer),
+        budget: Option<u64>,
+    ) {
+        // A texture's image changed (its full size loaded, its file was
+        // edited), perhaps one of these.
+        let bound = helio_component::texture_assets::images_bound();
+        if std::mem::replace(&mut self.images_bound, bound) != bound {
+            self.micromaps_due = self
+                .blases
+                .iter()
+                .filter(|(_, blas)| blas.cut_outs.is_some())
+                .map(|(key, _)| key.clone())
+                .collect();
+        }
+        let mut budget = budget;
+        for key in std::mem::take(&mut self.micromaps_due) {
+            let Some(blas) = self.blases.get(&key) else {
+                continue;
+            };
+            let (BlasState::Built, Some(mesh), Some(shared_key)) =
+                (blas.state, &blas.cut_outs, key.shared())
+            else {
+                continue;
+            };
+            // Not at its full size yet: asked again when it is bound.
+            let Some(images) = mesh.images(mirror) else {
+                continue;
+            };
+            let revision = images.revision();
+            let made = match shared.micromaps.get_mut(&shared_key) {
+                Some(micromaps) if micromaps.revision == revision => {
+                    let fits = budget.is_some_and(|left| left > 0);
+                    match micromaps.making.take_if(|made| fits && made.is_ready()) {
+                        Some(made) => made.wait(),
+                        None if micromaps.making.is_some() => {
+                            self.micromaps_due.push(key);
+                            continue;
+                        }
+                        // The BLAS has them, from this scene or another.
+                        None => continue,
+                    }
+                }
+                _ => {
+                    // Until they are made, it is traced as it was.
+                    let built = shared.micromaps.get(&shared_key).is_some_and(|m| m.built);
+                    let micromaps = Micromaps {
+                        revision,
+                        making: Some(mesh.bake(images)),
+                        built,
+                    };
+                    shared.micromaps.insert(shared_key, micromaps);
+                    self.micromaps_due.push(key);
+                    continue;
+                }
+            };
+            let sections: Arc<SectionMicromaps> = made.unwrap_or_else(|error| {
+                tracing::warn!(
+                    "Meshes: the opacity micromaps of a cut-out mesh could not be made ({error}); rays test every part of it"
+                );
+                Arc::default()
+            });
+            let opacity: Vec<_> = sections.iter().map(Option::as_ref).collect();
+            let segments = || mesh_segments(blas.source, vertices, indices, &shared_key.1);
+            let result = shared.record(&shared_key, &self.device, |manager, id, encoder| {
+                let fixed = helio_core::Movability::Static;
+                manager
+                    .build_with_opacity(id, encoder, segments(), &opacity, fixed)
+                    .or_else(|error| {
+                        tracing::warn!(
+                            "Meshes: a cut-out mesh could not be built with its opacity micromaps ({error}); rays test every part of it"
+                        );
+                        manager.build(id, encoder, segments(), fixed)
+                    })
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            });
+            if let Err(error) = result {
+                tracing::warn!("Meshes: a cut-out mesh could not be built again ({error})");
+            }
+            if let Some(micromaps) = shared.micromaps.get_mut(&shared_key) {
+                micromaps.built = sections.iter().any(Option::is_some);
+            }
+            budget = budget.map(|left| left.saturating_sub(blas.triangles));
+        }
     }
 
     /// Build or refit the skinned instances' BLASes whose pose the skin cache
@@ -2942,6 +3103,7 @@ impl WorldRayScene {
         let seen = (
             sequence(helio_mats::MATERIALS.name()),
             sequence(helio_mats::instance::MATERIAL_KEYS),
+            sequence(helio_mats::MATERIAL_TEXTURE_DATA.name()),
         );
         if seen == self.materials_seen {
             return;
@@ -3015,7 +3177,12 @@ impl WorldRayScene {
                 glass.shadow_transmittance([base[0], base[1], base[2]])
             });
             let masked = masked && sheet.is_none();
+            let cut_out = (masked && self.blas.is_opacity_available())
+                .then(|| helio_mats::instance::resolved_texture_data(mirror, entity))
+                .and_then(|data| helio_mats::CutOutTest::of(&row, data.as_ref()))
+                .and_then(|test| CutOut::of(mirror, &test, two_sided));
             Surface {
+                cut_out,
                 blended: sheet.is_none() && !masked && row.flags & helio_mats::FLAG_ALPHA_BLEND != 0,
                 alpha: (masked && row.tex_base_color != helio_mats::GpuMaterial::NO_TEXTURE)
                     .then_some(row.tex_base_color),
@@ -3265,6 +3432,41 @@ fn wants_built(
         || settings.traces(center.distance(eye), radius, slack)
 }
 
+/// The segments `sections` of the static mesh at `source` in the pools
+/// `vertices` and `indices`.
+fn mesh_segments<'a>(
+    source: Source,
+    vertices: &'a wgpu::Buffer,
+    indices: &'a wgpu::Buffer,
+    sections: &[(u32, u32, bool)],
+) -> Vec<BlasSegment<'a>> {
+    let Source::Mesh {
+        vertices: range,
+        first_index,
+        revisions: (positions_revision, topology_revision),
+    } = source
+    else {
+        return Vec::new();
+    };
+    sections
+        .iter()
+        .map(|&(first, count, opaque)| BlasSegment {
+            geometry: BlasGeometry {
+                positions_revision,
+                topology_revision,
+                vertices,
+                first_vertex: range.offset,
+                vertex_count: range.count,
+                vertex_stride: std::mem::size_of::<helio_mesh_api::PackedVertex>() as u64,
+                indices: Some(indices),
+                first_index: first_index + first,
+                index_count: count,
+            },
+            opaque,
+        })
+        .collect()
+}
+
 /// The segments `sections` of a mesh posed in the skin cache's `vertices` at
 /// `skin`, its indices in `indices` from `first_index`.
 fn skinned_segments<'a>(
@@ -3404,6 +3606,7 @@ mod culling_tests {
             revision: 0,
             waited: 0,
             refit_due: false,
+            cut_outs: None,
         }
     }
 
@@ -3420,6 +3623,7 @@ mod culling_tests {
             slot: None,
             first_row: 0,
             source_hint: (Source::Skinned { first_index: 0 }, 1),
+            cut_outs: None,
             center,
             radius,
             bounds_local: [0.0; 4],
@@ -3494,8 +3698,13 @@ mod culling_tests {
             let mut rays = WorldRayScene::new(device.clone(), queue.clone()).unwrap();
             let mut world = World::new();
             let holder = world.spawn();
-            let key = BlasKey::Mesh { geometry: 1, sections: vec![(0, 3, true)] };
-            rays.blases.insert(key.clone(), blas(7, 1, BlasState::Built));
+            let key = BlasKey::Mesh {
+                geometry: 1,
+                sections: vec![(0, 3, true)],
+                cut_outs: Vec::new(),
+            };
+            rays.blases
+                .insert(key.clone(), blas(7, 1, BlasState::Built));
             let mut template = traced(key, vec![RayInstance::default(); 2], DVec3::ZERO, 1.0);
             (template.template, template.culled) = (true, true);
             rays.entries.insert(holder, Entry { chain: Vec::new(), state: Ok(template) });
@@ -3562,6 +3771,7 @@ mod culling_tests {
                     // The two scenes share no structure, so each has to hold its own.
                     geometry: u128::from(i / 10) + if rays.settings.stream_structures { 1000 } else { 0 },
                     sections: vec![(0, 3, true)],
+                    cut_outs: Vec::new(),
                 };
                 let source = (Source::Skinned { first_index: 0 }, 1);
                 let mut traced = traced(key.clone(), vec![bytemuck::Zeroable::zeroed()], center, 0.5);
@@ -3672,6 +3882,7 @@ mod culling_tests {
         let key = |id: u64| BlasKey::Mesh {
             geometry: u128::from(id),
             sections: vec![(0, 3, true)],
+            cut_outs: Vec::new(),
         };
         for id in 0..48u64 {
             rays.blases.insert(

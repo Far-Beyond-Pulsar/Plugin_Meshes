@@ -95,6 +95,11 @@ play or scrub it with the animation component beside a `SkeletalMeshComponent`.
   structures' stats; the settings are `helio_pass_mesh_rays::RAY_TRACING`
   (`ray_tracing` in a project). Helio's `rendering.md`, "As built: Skinned
   meshes, foliage and culling in the TLAS", has the design.
+- **Cut-outs in the ray-traced scene**: a static mesh's leaves carry opacity
+  micromaps (`meshes_component::cut_out_micromaps`), so rays skip their holes
+  without a shader's test. They are made in the background from the material's
+  alpha and kept as derived data; `ray_tracing.cut_out_micromaps` turns them
+  off. Helio's `rendering.md`, "As built: Cut-outs in opacity micromaps".
 - **Materials at hits**: each traced row names the program its material is
   evaluated by (`RayInstance::program`, an index of the `RAY_PROGRAMS`
   payload both projections publish with the TLAS). The tracer's surface
