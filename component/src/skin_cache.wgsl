@@ -22,8 +22,8 @@ struct SkinJob {
     mesh_vertex: u32,
     // First of its skin influences in the skin pool.
     skin_vertex: u32,
-    // First matrix of its palette in the palette pool (the current joints,
-    // then the previous pose's), and the joints.
+    // First matrix of its palette among the frame's (its joints, then the
+    // previous pose's for `SKIN_POSE`), and the joints.
     palette: u32,
     joints: u32,
     // First of its vertices in the cache, and their count.

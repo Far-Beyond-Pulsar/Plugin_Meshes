@@ -15,8 +15,8 @@
 //! - [`SelectionMaskPass`], the phase's drawer: those draws, depth only and
 //!   unjittered, placed as the G-buffer places them.
 //!
-//! The selection costs one invocation per visible draw and per batch
-//! instance (one workgroup a group), and drawing it costs what is selected. Outside the editor neither pass records anything.
+//! The selection costs one invocation per visible instance and per batch
+//! instance (one workgroup a group each), and drawing it costs what is selected. Outside the editor neither pass records anything.
 
 use helio_core::frame_values::COORDINATE_SPACES;
 use helio_core::graph::ports::{Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Texture, Value};
@@ -33,7 +33,6 @@ use helio_mesh_api::{
 
 /// Bytes of one indirect draw (`DrawIndexedIndirectArgs`).
 const DRAW_BYTES: u64 = std::mem::size_of::<helio_mesh_api::DrawIndexedIndirectArgs>() as u64;
-const WORKGROUP: u32 = 64;
 /// The bindings of `selection_select.wgsl` each entry point uses (the
 /// pipelines' layouts are derived from the shader).
 const CULLED_BINDINGS: [u32; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
@@ -338,15 +337,15 @@ impl RenderPass for SelectionSelectPass {
                 timestamp_writes: None,
             });
             let groups = &self.bind.as_ref().expect("bound above").1;
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &groups[0], &[]);
-            pass.dispatch_workgroups(max_draws.div_ceil(WORKGROUP).min(65_535), 1, 1);
-            pass.set_pipeline(&self.impostors);
-            pass.set_bind_group(0, &groups[1], &[]);
-            pass.dispatch_workgroups_indirect(
-                &batch.group_dispatch.buffer,
-                batch.group_dispatch.offset,
-            );
+            for (pipeline, bind) in [&self.pipeline, &self.impostors].into_iter().zip(groups) {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, bind, &[]);
+                // There are no more culled draws than groups.
+                pass.dispatch_workgroups_indirect(
+                    &batch.group_dispatch.buffer,
+                    batch.group_dispatch.offset,
+                );
+            }
         }
         output.active = true;
         Ok(())

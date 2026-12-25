@@ -422,8 +422,11 @@ pub struct TransparentPass {
     medium_group: Option<wgpu::BindGroup>,
     medium_key: Option<([wgpu::TextureView; 4], wgpu::Buffer)>,
     medium_fallback: wgpu::TextureView,
-    /// No media in front of any pixel: 1x1 of zeros.
-    no_front: wgpu::TextureView,
+    /// No media in front of any pixel: 1x1 of zeros, as [`MediaFront`]'s light
+    /// and as its reach.
+    ///
+    /// [`MediaFront`]: helio_frame_api::media::MediaFront
+    no_front: [wgpu::TextureView; 2],
     medium_fallback_parameters: wgpu::Buffer,
     medium_sampler: wgpu::Sampler,
     sky_radiance_sampler: wgpu::Sampler,
@@ -806,19 +809,27 @@ impl TransparentPass {
                 texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
-        let no_front = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("Transparent no media in front"),
-                size: wgpu::Extent3d::default(),
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
+        let no_front = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Transparent no media in front"),
+            size: wgpu::Extent3d::default(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let no_front = [
+            wgpu::TextureViewDimension::D2Array,
+            wgpu::TextureViewDimension::D2,
+        ]
+        .map(|dimension| {
+            no_front.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(dimension),
+                ..Default::default()
             })
-            .create_view(&Default::default());
+        });
         let medium_fallback_parameters = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Transparent neutral medium parameters"),
             size: 64,
@@ -1012,7 +1023,7 @@ impl TransparentPass {
     }
 
     fn medium_layout(device: &wgpu::Device, medium: MediumDetail) -> wgpu::BindGroupLayout {
-        use wgpu::TextureViewDimension::{D2, D3};
+        use wgpu::TextureViewDimension::{D2Array, D2, D3};
         let filtered = wgpu::TextureSampleType::Float { filterable: true };
         let texel = wgpu::TextureSampleType::Float { filterable: false };
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
@@ -1039,7 +1050,7 @@ impl TransparentPass {
         if medium == MediumDetail::Front {
             entries.extend([
                 texture_entry(3, filtered, D3),
-                texture_entry(4, texel, D2),
+                texture_entry(4, texel, D2Array),
                 texture_entry(5, texel, D2),
             ]);
         }
@@ -2271,8 +2282,8 @@ impl TransparentPass {
                 front.and_then(|front| front.soft.as_ref()),
                 &self.medium_fallback,
             ),
-            view(front.map(|front| &front.light), &self.no_front),
-            view(front.map(|front| &front.reach), &self.no_front),
+            view(front.map(|front| &front.light), &self.no_front[0]),
+            view(front.map(|front| &front.reach), &self.no_front[1]),
         ];
         let medium_parameters = medium
             .as_deref()

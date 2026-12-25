@@ -34,7 +34,6 @@ use crate::mesh_cache::MeshSection;
 pub const SKELETAL_MESH_COMPONENT: &str = "SkeletalMeshComponent";
 pub const SKELETAL_MESH_ASSET_KIND: &str = SkeletalMeshAssetKind::KIND;
 pub const SKELETAL_SKIN_HANDLES_BUFFER: &str = "skeletal_skin_vertices::handles";
-pub const SKELETAL_PALETTE_HANDLES_BUFFER: &str = "skeletal_bone_palette::handles";
 
 /// Per-vertex skin data: the meshes api owns the row (`SKIN_VERTICES`).
 pub use helio_mesh_api::SkinVertex;
@@ -163,16 +162,16 @@ pub struct SkeletalMeshComponent {
     #[serde(skip)]
     pub skin_vertices: Arc<[SkinVertex]>,
     /// The joint palette the pose gives: one matrix a joint, the joint's
-    /// bone in the pose times its inverse bind.
+    /// bone in the pose times its inverse bind. The skin cache uploads it, with
+    /// those of every other mesh it poses, in the frame that shows it: a pose
+    /// nobody sees goes nowhere, and showing one is a write to memory.
     #[serde(skip)]
     pub bone_palette: Vec<[[f32; 4]; 4]>,
-    /// [`Self::bone_palette`] followed by the palette of the pose shown
-    /// before it, mirrored for the skin cache's pass: it blends both, so the
-    /// previous positions motion vectors need cost no read of the cache.
-    // `helio_mesh_api::SKELETAL_BONE_PALETTE` (pinned as above).
-    #[gpu(buffer = "skeletal_bone_palette")]
+    /// The palette of the pose shown before it, for motion vectors: the skin
+    /// cache's pass blends both, so previous positions cost no read of the
+    /// cache. Empty where the mesh did not move here from another pose.
     #[serde(skip)]
-    pub gpu_bone_palettes: Vec<[[f32; 4]; 4]>,
+    pub previous_palette: Vec<[[f32; 4]; 4]>,
 }
 
 fn yes() -> bool {
@@ -207,7 +206,7 @@ impl Default for SkeletalMeshComponent {
             indices: Default::default(),
             skin_vertices: Default::default(),
             bone_palette: Default::default(),
-            gpu_bone_palettes: Default::default(),
+            previous_palette: Default::default(),
         }
     }
 }
@@ -328,7 +327,7 @@ impl SkeletalMeshComponent {
             self.place_palette(posed.palette, posed.bounds);
         } else {
             self.bone_palette.clear();
-            self.gpu_bone_palettes.clear();
+            self.previous_palette.clear();
         }
     }
 
@@ -387,15 +386,10 @@ impl SkeletalMeshComponent {
         if let Some(bounds) = bounds {
             self.bounds_local = bounds;
         }
-        let previous = if self.bone_palette.len() == current.len() {
-            std::mem::take(&mut self.bone_palette)
-        } else {
-            current.clone()
-        };
-        self.bone_palette = current;
-        self.gpu_bone_palettes.clear();
-        self.gpu_bone_palettes.extend_from_slice(&self.bone_palette);
-        self.gpu_bone_palettes.extend_from_slice(&previous);
+        self.previous_palette = std::mem::replace(&mut self.bone_palette, current);
+        if self.previous_palette.len() != self.bone_palette.len() {
+            self.previous_palette.clear();
+        }
     }
 
     fn clear_mesh(&mut self) {
@@ -406,7 +400,7 @@ impl SkeletalMeshComponent {
         self.level = 0;
         self.joint_bones = None;
         self.bone_palette.clear();
-        self.gpu_bone_palettes.clear();
+        self.previous_palette.clear();
         self.mesh_sections.clear();
         self.slot_materials = Default::default();
         self.rest_pose = Default::default();
@@ -631,10 +625,6 @@ mod authority_tests {
             helio_mesh_api::SKELETAL_SKIN_VERTICES,
             "skeletal_skin_vertices"
         );
-        assert_eq!(
-            helio_mesh_api::SKELETAL_BONE_PALETTE,
-            "skeletal_bone_palette"
-        );
     }
 
     const MESH: &str = "11111111-1111-4111-8111-111111111111";
@@ -780,9 +770,9 @@ mod authority_tests {
         assert_eq!(mesh.bone_palette[1], translate(0.0, 2.0).to_cols_array_2d());
         assert_eq!(mesh.bone_palette.len(), 2, "one matrix a joint");
         assert_eq!(
-            mesh.gpu_bone_palettes[2..],
+            mesh.previous_palette,
             [identity, identity],
-            "then the previous pose's"
+            "beside the previous pose's"
         );
     }
 }

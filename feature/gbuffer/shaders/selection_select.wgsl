@@ -6,12 +6,13 @@
 // list:
 //
 // - `cs_select`: of this frame's culled draws (the G-buffer's,
-//   `CulledBatchFrameData::indirect`), one invocation per culled draw, the
-//   instances without a ready impostor.
+//   `CulledBatchFrameData::indirect`), the instances without a ready impostor.
 // - `cs_select_impostors`: the instances with a ready impostor, from the
 //   batch's groups: the cull leaves out whichever the impostor draws in this
-//   view, and the outline must not depend on the representation. One
-//   workgroup per group.
+//   view, and the outline must not depend on the representation.
+//
+// Both run one workgroup per group, whose lanes share its instances: a crowd
+// is one group of thousands.
 
 struct Params {
     // The most culled draws there can be (`ObjectBatchFrameData::all_draws`).
@@ -74,12 +75,12 @@ fn add_draw(instance: u32, value: u32, index_count: u32, first_index: u32, base_
 }
 
 @compute @workgroup_size(64)
-fn cs_select(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_select(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     var count = params.draw_capacity;
     if params.gpu_count != 0u && params.count_word < arrayLength(&draw_count) {
         count = min(count, draw_count[params.count_word]);
     }
-    let d = gid.x;
+    let d = wg.x;
     if d >= count || d >= arrayLength(&draws) {
         return;
     }
@@ -88,7 +89,7 @@ fn cs_select(@builtin(global_invocation_id) gid: vec3<u32>) {
     // garbage indirect count ends here.
     let slots = arrayLength(&compacted_indices);
     let drawn = min(draw.instance_count, slots - min(draw.first_instance, slots));
-    for (var i = 0u; i < drawn; i = i + 1u) {
+    for (var i = lid.x; i < drawn; i += 64u) {
         let instance = compacted_indices[draw.first_instance + i];
         if instance >= arrayLength(&instances) || has_ready_impostor(instance) {
             continue;

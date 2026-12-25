@@ -68,7 +68,7 @@ fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
 
 /// A selected instance whose mesh has a ready impostor is outlined even though the
 /// cull left it out of the culled draws; a selected one without is taken from the
-/// culled draws, and neither is taken twice.
+/// culled draws, wherever in a crowd's draw it stands, and none is taken twice.
 #[test]
 fn a_selected_instance_the_impostor_draws_is_still_selected() {
     use wgpu::util::DeviceExt;
@@ -84,35 +84,35 @@ fn a_selected_instance_the_impostor_draws_is_still_selected() {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         })
     };
-    // Three instances of one group: 0 without an impostor (visible), 1 with one
-    // (culled away), 2 with one and not selected.
-    let mut instances = [0u32; 3 * 52];
-    for (i, (flags, row)) in [(0, 0), (IMPOSTOR_READY, 1), (IMPOSTOR_READY, 2)]
-        .into_iter()
-        .enumerate()
-    {
-        instances[i * 52 + 50] = flags;
-        instances[i * 52 + 51] = row;
+    // One group: 1 and 2 have an impostor (culled away), the others none
+    // (visible). Selected are 0, 1 and 150.
+    const CROWD: u32 = 200;
+    let impostor = |i: u32| i == 1 || i == 2;
+    let mut instances = vec![0u32; CROWD as usize * 52];
+    for (i, instance) in (0..CROWD).zip(instances.chunks_exact_mut(52)) {
+        instance[50] = if impostor(i) { IMPOSTOR_READY } else { 0 };
+        instance[51] = i;
     }
+    let visible: Vec<u32> = (0..CROWD).filter(|i| !impostor(*i)).collect();
+    let is_selected = |i: u32| u32::from([0, 1, 150].contains(&i));
     let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
         // draw_capacity, out_capacity, gpu_count, count_word
         contents: bytemuck::cast_slice(&[1u32, 8, 0, 0]),
         usage: wgpu::BufferUsages::UNIFORM,
     });
-    // The culled draw holds instance 0 alone.
-    let draws = storage(&[36, 1, 0, 0, 0]);
+    let draws = storage(&[36, visible.len() as u32, 0, 0, 0]);
     let draw_count = storage(&[0]);
-    let compacted = storage(&[0, 0, 0]);
+    let compacted = storage(&visible);
     let instances = storage(&instances);
-    let owners = storage(&[1, 2, 3]);
-    let object_selected = storage(&[1, 1, 0]);
+    let owners = storage(&(1..=CROWD).collect::<Vec<_>>());
+    let object_selected = storage(&(0..CROWD).map(is_selected).collect::<Vec<_>>());
     let selected_draws = storage(&[0; 8 * 5]);
     let selected_count = storage(&[0; 4]);
-    let remote = storage(&[0, 0, 0]);
+    let remote = storage(&[0; CROWD as usize]);
     let selected = storage(&[0; 16]);
     // index_count, first_index, vertex_offset, first_instance, instance_count
-    let groups = storage(&[36, 0, 0, 0, 3]);
+    let groups = storage(&[36, 0, 0, 0, CROWD]);
     let buffers = [
         &params,
         &draws,
@@ -194,5 +194,5 @@ fn a_selected_instance_the_impostor_draws_is_still_selected() {
         .map(|k| (rows[k * 2], rows[k * 2 + 1]))
         .collect();
     drawn.sort_unstable();
-    assert_eq!(drawn, [(0, 1), (1, 1)]);
+    assert_eq!(drawn, [(0, 1), (1, 1), (150, 1)]);
 }

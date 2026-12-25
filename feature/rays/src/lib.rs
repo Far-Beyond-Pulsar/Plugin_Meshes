@@ -553,20 +553,24 @@ impl MeshRayTracer {
             binding: 4,
             resource: wgpu::BindingResource::AccelerationStructure(scene.tlas),
         });
-        let group = self.inputs.get(
-            device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("Mesh rays"),
-                layout: &self.pipelines.layout,
-                entries: &entries,
-            },
-        );
+        let group = {
+            helio_core::cpu_scope!("mesh rays: inputs");
+            self.inputs.get(
+                device,
+                &wgpu::BindGroupDescriptor {
+                    label: Some("Mesh rays"),
+                    layout: &self.pipelines.layout,
+                    entries: &entries,
+                },
+            )
+        };
         match materials {
             Some((rows, textures)) => {
                 let same = self.materials.as_ref().is_some_and(|((r, t, v), _)| {
                     r == rows && t == textures.material_textures && *v == textures.version
                 });
                 if !same {
+                    helio_core::cpu_scope!("mesh rays: materials made");
                     let group = materials_group(
                         device,
                         &self.pipelines.materials_layout,
@@ -592,6 +596,7 @@ impl MeshRayTracer {
             RayClass::Nearest => &self.pipelines.nearest,
             RayClass::Occlusion => &self.pipelines.occlusion,
         };
+        helio_core::cpu_scope!("mesh rays: pass");
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Mesh rays"),
             timestamp_writes: None,
