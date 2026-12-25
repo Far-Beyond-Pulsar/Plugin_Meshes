@@ -387,7 +387,7 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
         visible: &visible,
         vg_instances: &instances,
         objects: &objects,
-        composed: None,
+        published: None,
         contexts: None,
         hw_indirect: &hw_indirect,
         hw_indirect_offset: 0,

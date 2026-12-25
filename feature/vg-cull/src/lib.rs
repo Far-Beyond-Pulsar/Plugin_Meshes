@@ -106,14 +106,14 @@
 //!   composed and narrower than that at its nearest point draws nothing); and
 //!   the phase's occlusion policy. [`stats_ext`] counts each.
 //! * **Identity.** Hysteresis and visibility marks name an instance by its row
-//!   in a run with an instance tree, and by where it stands and what it draws
-//!   in a run that seeds its instances ([`FLAG_EXPLICIT_INSTANCES`]): those
-//!   rows are a query's result, in another order every frame.
-//! * **Seeding.** A run that seeds its instances dispatches the seeding
-//!   indirectly, sized by the rows its producer wrote this frame
-//!   ([`VgCullInputs::instance_count_words`], the run's
-//!   [`helio_vg_format::VgRun::instance_count`]), and reads no row past them.
-//!   Without a count it seeds every row of the buffer.
+//!   if the instance tree holds it, and by where it stands and what it draws if
+//!   it is seeded ([`VgCullInputs::first_seeded`]): those rows are a query's
+//!   result, in another order every frame.
+//! * **Seeding.** The traversal starts from the instance tree's root and from
+//!   each seeded row its producer wrote this frame
+//!   ([`VgCullInputs::instance_count_words`],
+//!   [`helio_vg_format::VgPublished::count`]), and reads no row past them.
+//!   Without a count it seeds every row from `first_seeded` on.
 //!
 //! # Bounded work
 //!
@@ -753,8 +753,6 @@ pub const FLAG_NO_ROOT_SHORTCUT: u32 = 32;
 /// [`crate::VgCullConfig::current_hiz`]): one exact occlusion phase against it,
 /// with this frame's view-projection; occluded work is dropped, none deferred.
 pub const FLAG_CURRENT_HIZ: u32 = 64;
-/// The run has an explicit list of instances selected by the host feature.
-pub const FLAG_EXPLICIT_INSTANCES: u32 = 128;
 /// The Clade frame report is requested ([`crate::VgCullConfig::report`]): the cull also counts a composed
 /// instance's clusters and triangles by level, its instances and its lead parts into `state[REPORT ..]`
 /// ([`helio_vg_format::report`]). Clear = none of it runs and the block stays zero.
@@ -762,6 +760,9 @@ pub const FLAG_REPORT: u32 = 256;
 /// Cut-out and two-sided clusters all take the cut-out family's largest class
 /// ([`crate::VgCullConfig::fit_surface_bins`] off): the picture to compare the families with.
 pub const FLAG_ONE_CUT_OUT_BIN: u32 = 512;
+/// Composed (Clade) instances and their pieces are not tested against depth
+/// ([`helio_vg_format::VgCullScope::Frustum`]); every other instance is.
+pub const FLAG_COMPOSED_NO_DEPTH: u32 = 128;
 
 // ── Shader assembly ────────────────────────────────────────────────────────
 
@@ -816,9 +817,9 @@ pub fn wgsl_constants() -> String {
     u("VGC_FLAG_SW_MASKED", FLAG_SW_MASKED);
     u("VGC_FLAG_NO_ROOT_SHORTCUT", FLAG_NO_ROOT_SHORTCUT);
     u("VGC_FLAG_CURRENT_HIZ", FLAG_CURRENT_HIZ);
-    u("VGC_FLAG_EXPLICIT_INSTANCES", FLAG_EXPLICIT_INSTANCES);
     u("VGC_FLAG_REPORT", FLAG_REPORT);
     u("VGC_FLAG_ONE_CUT_OUT_BIN", FLAG_ONE_CUT_OUT_BIN);
+    u("VGC_FLAG_COMPOSED_NO_DEPTH", FLAG_COMPOSED_NO_DEPTH);
     u("VGC_ST_REPORT", state::REPORT);
     u("VGC_ST_STATX", state::STATS_EXT);
     u("VGC_WAVE_MAX", WAVE_MAX);
@@ -927,8 +928,8 @@ pub fn shader_source() -> String {
         // Which instances impostors take over.
         helio_mesh_api::REPRESENTATION_SNIPPET.source,
         helio_vg_format::WGSL,
-        // Object rows of plain and composed instances (`INST_COMPOSED`).
-        helio_vg_format::object_row_wgsl("vgc_object", "StaticObjectRow", "objects", "vg_composed_objects"),
+        // Object rows of the scene's and the published instances (`INST_PUBLISHED`).
+        helio_vg_format::object_row_wgsl("vgc_object", "StaticObjectRow", "objects", "vg_published_objects"),
         // Composed instances' parts and their thinning.
         helio_vg_format::composed::wgsl(),
         helio_vg_stream::bindings_wgsl(0, 4, true),

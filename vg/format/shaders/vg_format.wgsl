@@ -17,8 +17,8 @@ const VG_INST_CONE_CULL: u32 = 16u;
 // A baked impostor of the mesh is ready: a view it takes the instance over in
 // draws no clusters of it (`mesh_impostor_takes`).
 const VG_INST_IMPOSTOR: u32 = 32u;
-// A composed instance: `object_row` indexes `vg_composed_objects`, and its
-// clusters carry their part index (`helio_vg_format::INST_COMPOSED`).
+// A composed instance: its clusters carry their part index
+// (`helio_vg_format::INST_COMPOSED`).
 const VG_INST_COMPOSED: u32 = 64u;
 // `INST_SWAYS`: the instance's matrix is leaned in the wind and changes every
 // frame, so its name must not come from where it stands (the cull's
@@ -26,6 +26,9 @@ const VG_INST_COMPOSED: u32 = 64u;
 const VG_INST_SWAYS: u32 = 1024u;
 // `INST_REVERSED_FACES`.
 const VG_INST_REVERSED_FACES: u32 = 2048u;
+// An owner published the instance: `object_row` indexes `vg_published_objects`
+// (`helio_vg_format::INST_PUBLISHED`).
+const VG_INST_PUBLISHED: u32 = 128u;
 // `GpuCluster::PART_SHIFT`: the first part row in a cluster's `flags`.
 const VG_CLUSTER_PART_SHIFT: u32 = 8u;
 // `GpuCluster::FLAG_PARTS`: the cluster holds several parts, one byte a vertex
@@ -107,8 +110,12 @@ struct VgVisibleCluster {
 
 // Whether an instance's object rows are composed rows (`object_row_wgsl`).
 fn vg_inst_composed(inst: VgInstance) -> bool { return (inst.flags & VG_INST_COMPOSED) != 0u; }
+fn vg_inst_published(inst: VgInstance) -> bool { return (inst.flags & VG_INST_PUBLISHED) != 0u; }
 // The asset-local part row a cluster's parts start at (`GpuCluster::part_index`).
 fn vg_cluster_part(c: VgCluster) -> u32 { return c.flags >> VG_CLUSTER_PART_SHIFT; }
+// About how many triangles the asset is drawn with for every pixel it covers, at an
+// error of one pixel (`helio_vg_format::crowding`).
+fn vg_asset_crowding(h: VgAssetHeader) -> f32 { return bitcast<f32>(h.triangle_count); }
 
 const VG_PAGE_CLUSTER_SHIFT: u32 = 11u;
 const VG_PAGE_CLUSTER_MASK: u32 = 2047u;
@@ -126,7 +133,7 @@ fn vg_raster_key_depth(key: vec2<u32>) -> f32 { return bitcast<f32>(key.y); }
 fn vg_raster_key_id(key: vec2<u32>) -> u32 { return key.x; }
 
 // `run::INSTANCE_COUNT_WORD`: the word of a run's instance count buffer
-// (`VgRun::instance_count`) holding the instance rows its producer wrote this
+// (`VgPublished::count`) holding the instance rows its producer wrote this
 // frame. A reader clamps it to the instance buffer's length.
 const VG_INSTANCE_COUNT_WORD: u32 = 0u;
 

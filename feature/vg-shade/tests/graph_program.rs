@@ -163,7 +163,7 @@ fn a_graph_material_shades_virtual_geometry_with_its_graph() {
         &VgShadeInputs {
             camera: &camera,
             static_objects,
-            composed: None,
+            published: None,
             coordinate_spaces: &coordinate_spaces,
             coordinate_spaces_prev: &coordinate_spaces,
             materials: &materials,

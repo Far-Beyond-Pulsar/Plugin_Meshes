@@ -557,7 +557,8 @@ $env:VG_STRESS_CAPTURE = 'out'; $env:VG_STRESS_CAPTURE_ONLY = 'raster-hw,raster-
 $env:HELIO_VG_PROFILE = '1'; cargo run -p meshes-examples --features vg-stress --bin vg_stress --release
 ```
 
-`VG_STRESS_PAGE_MB` sets the page-pool budget. `VG_STRESS_TILE_DENSITY=<n>` sets the
+`VG_STRESS_PAGE_MB` sets the page-pool budget. `VG_STRESS_PLANT_DETAIL=<0.1..1>` is the
+Plant Detail setting (1: trees at their stored error). `VG_STRESS_TILE_DENSITY=<n>` sets the
 overdraw valve's limit (triangles per covered pixel per 16x16 tile, 0 = off).
 
 There used to be a third tier for tiles many triangles deep (a depth peel, or ray

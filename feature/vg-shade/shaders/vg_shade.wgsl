@@ -61,7 +61,7 @@ struct VertexOutput {
 @group(0) @binding(13) var<storage, read> instance_remaps: array<u32>;
 @group(0) @binding(14) var<uniform> view_remaps: HelioViewRemaps;
 // Composed instances' rows (`static_objects`' layout) and part table.
-@group(0) @binding(15) var<storage, read> vg_composed_words: array<vec4<u32>>;
+@group(0) @binding(15) var<storage, read> vg_published_words: array<vec4<u32>>;
 @group(0) @binding(16) var<storage, read> vg_composed_parts: VgComposedTable;
 // The frame's G-buffer targets, written as storage.
 @group(0) @binding(17) var out_albedo: texture_storage_2d<rgba8unorm, write>;
