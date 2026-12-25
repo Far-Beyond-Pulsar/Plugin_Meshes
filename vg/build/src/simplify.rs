@@ -932,6 +932,12 @@ fn simplify_anchored(
             out.push(tri);
         }
         let pid = |v: u32| placed.pid(vs, v);
+        // Two wedges of a pole can come to lie at one place: such a triangle covers nothing,
+        // and its edge from that place to itself is one no later level could keep.
+        out.retain(|t| {
+            let [a, b, c] = t.map(pid);
+            a != b && b != c && c != a
+        });
         let actual = protected(&out, &pid);
         // Any other open edge is a hole.
         let open_edges = edge_counts(&out, &pid);
