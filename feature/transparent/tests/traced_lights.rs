@@ -412,7 +412,7 @@ fn light(
     graph.set_value(
         environment,
         RenderEnvironment {
-            tlas: Some(std::sync::Arc::new(tlas.tlas().unwrap().clone())),
+            tlas: tlas.shared(),
             ..Default::default()
         },
     );
