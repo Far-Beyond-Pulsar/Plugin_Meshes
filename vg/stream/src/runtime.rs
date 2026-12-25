@@ -62,8 +62,8 @@ pub struct VgRuntimeSettings {
     /// Cut-out and two-sided clusters are drawn with the vertices their triangles need
     /// (`helio_pass_vg_cull::VgCullConfig::fit_surface_bins`).
     pub fit_surface_bins: bool,
-    /// What the stored errors of a mesh with leaves count (`helio_pass_vg_cull::VgCullConfig::leaf_error`).
-    pub leaf_error: f32,
+    /// The least the stored errors of a crowded mesh count (`helio_pass_vg_cull::VgCullConfig::crowded_error`).
+    pub crowded_error: f32,
     /// Ask for finer pages only where the asking cluster is in the view, widened on every side by
     /// this share of its size; `None`: every cluster of the cut asks, also those outside. See
     /// `helio_pass_vg_cull::VgCullConfig::ask_in_view`.
@@ -77,8 +77,8 @@ pub struct VgRuntimeSettings {
     /// runs only for owners that draw their own instances (Clade foliage with the project's mode
     /// off): the meshes keep their classic geometry and the renderer's decision for them is no.
     pub meshes: bool,
-    /// What the foliage run's cull tests below a whole plant (`clade.cull`). Other runs always test
-    /// everything.
+    /// What the cull tests of composed (Clade) plants (`clade.cull`). Everything else is always
+    /// tested in full.
     pub foliage_cull: helio_vg_format::VgCullScope,
 }
 
@@ -95,7 +95,7 @@ impl Default for VgRuntimeSettings {
             max_visible_clusters: 4_194_304,
             two_phase_occlusion: true,
             fit_surface_bins: true,
-            leaf_error: 1.0,
+            crowded_error: helio_vg_format::DEFAULT_CROWDED_ERROR,
             ask_in_view: None,
             sw_edge_px: 4.0,
             sw_edge_masked_px: 4.0,
@@ -188,7 +188,7 @@ struct Inner {
     reported: std::sync::atomic::AtomicBool,
     /// Whether something wants the Clade frame report counted ([`VgRuntime::set_report_requested`]).
     report_requested: std::sync::atomic::AtomicBool,
-    /// The foliage run's cull asked for a narrower scope and uses the full one.
+    /// The cull was asked for a narrower scope of plants and uses the full one.
     foliage_cull_fell_back: std::sync::atomic::AtomicBool,
     /// Milliseconds (since the first report request in this process) until which a lease keeps the report counted.
     report_lease_until: AtomicU64,
@@ -617,18 +617,19 @@ impl VgRuntime {
 }
 
 impl VgRuntime {
-    /// Ask for the Clade frame report to be counted (an editor tab or the MCP is looking at it); with no one
-    /// asking, the cull counts nothing for it.
+    /// Say whether the cull replaced the asked scope ([`Self::foliage_cull_fell_back`]).
     pub fn set_foliage_cull_fell_back(&self, fell_back: bool) {
         self.0.foliage_cull_fell_back.store(fell_back, Ordering::Relaxed);
     }
 
-    /// Whether the foliage run's cull tests everything although [`VgRuntimeSettings::foliage_cull`]
+    /// Whether the cull tests plants in full although [`VgRuntimeSettings::foliage_cull`]
     /// asks for less (a bin, the queue or the overdraw valve would have changed the picture).
     pub fn foliage_cull_fell_back(&self) -> bool {
         self.0.foliage_cull_fell_back.load(Ordering::Relaxed)
     }
 
+    /// Ask for the Clade frame report to be counted (an editor tab or the MCP is looking at it); with no one
+    /// asking, the cull counts nothing for it.
     pub fn set_report_requested(&self, requested: bool) {
         self.0.report_requested.store(requested, Ordering::Relaxed);
     }
@@ -644,7 +645,7 @@ impl VgRuntime {
         self.0.report_requested.load(Ordering::Relaxed) || report_clock_ms() < self.0.report_lease_until.load(Ordering::Relaxed)
     }
 
-    /// A new report sample (the foliage run's cull, a few frames old).
+    /// A new report sample (the frame's run's cull, a few frames old).
     pub fn publish_report(&self, report: helio_vg_format::report::CladeFrameReport) {
         let mut slot = lock(&self.0.clade_report);
         *slot = (slot.0.wrapping_add(1), Some(report));

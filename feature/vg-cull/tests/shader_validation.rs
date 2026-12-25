@@ -24,7 +24,6 @@ fn cull_shader_validates() {
             &[
                 "cs_tiles",
                 "cs_seed",
-                "cs_seed_instances",
                 "cs_phase_init",
                 "cs_traverse",
                 "cs_finalize",
@@ -55,7 +54,7 @@ fn shader_struct_sizes_match_the_uploads() {
         layouter[h].size
     };
     assert_eq!(size("CullParams"), 96);
-    // The seed block: the live rows and padding.
+    // The seed block: the live rows, the first of them, and padding.
     assert_eq!(size("VgSeed"), 16);
     assert_eq!(size("VgInstanceContext"), std::mem::size_of::<helio_vg_format::GpuVgInstanceContext>() as u32);
     assert_eq!(size("VgBvhNode"), 32);
@@ -66,7 +65,7 @@ fn shader_struct_sizes_match_the_uploads() {
 }
 
 /// The bind group's storage buffers are the count the crate tells a device to allow, and the
-/// module names both pyramids.
+/// module names what the wrappers bind.
 #[test]
 fn the_cull_declares_the_storage_buffers_it_asks_a_device_for() {
     let m = module();

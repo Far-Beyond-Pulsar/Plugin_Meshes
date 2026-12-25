@@ -20,6 +20,11 @@ pub const CLUSTER_MIN_TRIS: u32 = 32;
 /// 26M in 9.6 ms, and 32 measures the same within 3%, so the valve only acts
 /// on the pathological tiles (sub-pixel foliage) it exists for.
 pub const DEFAULT_TILE_DENSITY_LIMIT: f32 = 16.0;
+
+/// The least the stored errors of a crowded mesh ([`crowding`]) count unless a project says otherwise:
+/// a plant drawn at about three pixels of its worst leaf's error, which nearly all of it is within a
+/// pixel of.
+pub const DEFAULT_CROWDED_ERROR: f32 = 0.35;
 /// Streaming page size in bytes.
 pub const PAGE_BYTES: u32 = 128 * 1024;
 /// Most clusters one simplification group may have (limited in practice by
@@ -301,32 +306,32 @@ pub fn decode_bindings_wgsl(group: u32, pool_binding: u32, quant_binding: u32) -
 
 /// The object-row accessor of a pass whose objects are typed rows: `fn
 /// {name}(inst: VgInstance, section: u32) -> {row}` reads row `object_row +
-/// section` of `{objects}` (the scene join's `static_objects`, or a registry
-/// run's objects), or of `{composed}` (`vg_composed_objects`) when the
-/// instance is composed (`vg_inst_composed`); `fn {name}_exists(inst, section)
+/// section` of `{objects}` (the scene join's `static_objects`, or a chained
+/// run's objects), or of `{published}` (`vg_published_objects`) when an owner
+/// published the instance (`vg_inst_published`); `fn {name}_exists(inst, section)
 /// -> bool` is the bounds test of the same table. The pass declares both
 /// tables with element type `{row}` before this text. One definition of the
-/// choice for every pass ([`INST_COMPOSED`]).
-pub fn object_row_wgsl(name: &str, row: &str, objects: &str, composed: &str) -> String {
+/// choice for every pass ([`INST_PUBLISHED`]).
+pub fn object_row_wgsl(name: &str, row: &str, objects: &str, published: &str) -> String {
     format!(
-        "fn {name}(inst: VgInstance, section: u32) -> {row} {{\n    if vg_inst_composed(inst) {{ return {composed}[inst.object_row + section]; }}\n    return {objects}[inst.object_row + section];\n}}\nfn {name}_exists(inst: VgInstance, section: u32) -> bool {{\n    if vg_inst_composed(inst) {{ return inst.object_row + section < arrayLength(&{composed}); }}\n    return inst.object_row + section < arrayLength(&{objects});\n}}\n"
+        "fn {name}(inst: VgInstance, section: u32) -> {row} {{\n    if vg_inst_published(inst) {{ return {published}[inst.object_row + section]; }}\n    return {objects}[inst.object_row + section];\n}}\nfn {name}_exists(inst: VgInstance, section: u32) -> bool {{\n    if vg_inst_published(inst) {{ return inst.object_row + section < arrayLength(&{published}); }}\n    return inst.object_row + section < arrayLength(&{objects});\n}}\n"
     )
 }
 
 /// The object-row accessor of a pass that reads the rows as words
 /// (`words_per_row` a row, whole `vec4<u32>`s): `fn {name}(inst: VgInstance,
 /// section: u32) -> u32` is the row's first word, tagged with bit 31 when the
-/// row is in `{composed}` (so a table needs fewer than 2^31 words);
+/// row is in `{published}` (so a table needs fewer than 2^31 words);
 /// `fn {name}_read4(word: u32) -> vec4<u32>` reads the four words around a
 /// tagged word (a row's first word plus an offset) from its table, and
 /// `fn {name}_read(word: u32) -> u32` that word alone: a reader of several
 /// words takes them by fours, one load and one choice of table each. The pass
 /// declares both tables as `array<vec4<u32>>`. Same choice as
 /// [`object_row_wgsl`].
-pub fn object_words_wgsl(name: &str, words_per_row: u32, objects: &str, composed: &str) -> String {
+pub fn object_words_wgsl(name: &str, words_per_row: u32, objects: &str, published: &str) -> String {
     assert!(words_per_row.is_multiple_of(4), "a row is whole vec4s");
     format!(
-        "fn {name}(inst: VgInstance, section: u32) -> u32 {{\n    let word = (inst.object_row + section) * {words_per_row}u;\n    return select(word, word | 0x80000000u, vg_inst_composed(inst));\n}}\nfn {name}_read4(word: u32) -> vec4<u32> {{\n    if (word & 0x80000000u) != 0u {{ return {composed}[(word & 0x7fffffffu) >> 2u]; }}\n    return {objects}[word >> 2u];\n}}\nfn {name}_read(word: u32) -> u32 {{\n    let four = {name}_read4(word);\n    return four[word & 3u];\n}}\n"
+        "fn {name}(inst: VgInstance, section: u32) -> u32 {{\n    let word = (inst.object_row + section) * {words_per_row}u;\n    return select(word, word | 0x80000000u, vg_inst_published(inst));\n}}\nfn {name}_read4(word: u32) -> vec4<u32> {{\n    if (word & 0x80000000u) != 0u {{ return {published}[(word & 0x7fffffffu) >> 2u]; }}\n    return {objects}[word >> 2u];\n}}\nfn {name}_read(word: u32) -> u32 {{\n    let four = {name}_read4(word);\n    return four[word & 3u];\n}}\n"
     )
 }
 
@@ -335,7 +340,7 @@ pub mod debug_view;
 pub mod parts;
 pub mod report;
 pub mod run;
-pub use run::{VgInstanceSource, VgRun, VgRunGate, VgRunNames, VgRunTree, INSTANCE_COUNT_WORD, INSTANCE_COUNT_WORDS, NO_REMAP};
+pub use run::{VgInstanceSource, VgPublished, VgRun, VgRunGate, VgRunNames, VgRunTree, INSTANCE_COUNT_WORD, INSTANCE_COUNT_WORDS, NO_REMAP};
 pub mod testing;
 
 /// `.vgeo` / page identification.
@@ -588,7 +593,7 @@ pub const ROOT_PARENT_ERROR: f32 = 1.0e30;
 /// through slots whose `max_parent_error` is infinite.
 ///
 /// The GPU copy of the asset header carries these leaves (see
-/// [`gpu_header_with_root_leaves`]), which lets the cull draw the roots of a distant instance
+/// [`gpu_header`]), which lets the cull draw the roots of a distant instance
 /// without walking the hierarchy (see `helio-pass-vg-cull`).
 pub fn root_leaves(nodes: &[GpuHierarchyNode], root_node: u32) -> Option<Vec<u32>> {
     let mut found: Vec<u32> = Vec::new();
@@ -618,15 +623,44 @@ pub fn root_leaves(nodes: &[GpuHierarchyNode], root_node: u32) -> Option<Vec<u32
     (!found.is_empty()).then_some(found)
 }
 
-/// GPU view of an asset header: up to [`MAX_ROOT_LEAVES`] root leaves (`leaf + 1`) are
-/// stored in the words no shader reads (`cluster_count`, `root_page_count`, `flags`),
-/// 0 = unused. More leaves than that store none (no early-out for the asset).
+/// How large a mesh is on screen, in pixels across its bounding sphere, where its
+/// [`crowding`] is told: a tree in the middle distance.
+const CROWDING_SPAN_PX: f32 = 256.0;
+
+/// About how many triangles a mesh is drawn with for every pixel of its bounding
+/// sphere's disc, cut at an error of one pixel. A solid surface takes few, because
+/// they grow with the error (statues of 100 k to 250 k triangles: 0.2 to 0.7); a
+/// plant is thousands of pieces that each keep some (trees: 5 to 16), which are
+/// far more than the pixels can show. Read off the hierarchy: the clusters whose
+/// parents are still too coarse, less the half as many they were simplified into,
+/// each counted as full.
+pub fn crowding(header: &GpuAssetHeader, nodes: &[GpuHierarchyNode], groups: &[GpuGroupRef]) -> f32 {
+    let error = 2.0 * header.bounds[3] / CROWDING_SPAN_PX;
+    let clusters: u32 = nodes
+        .iter()
+        .flat_map(|n| n.children.iter().zip(&n.max_parent_error))
+        .filter(|(child, parent_error)| **child != NODE_INVALID && **child & NODE_LEAF_BIT != 0 && **parent_error > error)
+        .filter_map(|(child, _)| groups.get((child & !NODE_LEAF_BIT) as usize))
+        .map(GpuGroupRef::cluster_count)
+        .sum();
+    let disc = std::f32::consts::PI * (CROWDING_SPAN_PX * 0.5).powi(2);
+    clusters as f32 * 0.5 * CLUSTER_MAX_TRIS as f32 / disc
+}
+
+/// Most root leaves a [`gpu_header`] holds.
 pub const MAX_ROOT_LEAVES: usize = 3;
 
-pub fn gpu_header_with_root_leaves(
+/// GPU view of an asset header, with what no shader reads replaced: up to
+/// [`MAX_ROOT_LEAVES`] root leaves (`leaf + 1`) in `cluster_count`,
+/// `root_page_count` and `flags`, 0 = unused (more leaves than that store none: no
+/// early-out for the asset), and the [`crowding`] as float bits in `triangle_count`
+/// (WGSL `vg_asset_crowding`).
+pub fn gpu_header(
     mut header: GpuAssetHeader,
     nodes: &[GpuHierarchyNode],
+    groups: &[GpuGroupRef],
 ) -> GpuAssetHeader {
+    header.triangle_count = crowding(&header, nodes, groups).to_bits();
     let leaves = root_leaves(nodes, header.root_node)
         .filter(|l| l.len() <= MAX_ROOT_LEAVES)
         .unwrap_or_default();
@@ -732,13 +766,9 @@ pub const INST_LOD_SUPPRESS: u32 = 8;
 pub const INST_CONE_CULL: u32 = 16;
 /// A baked impostor of the mesh is ready (`VG_INST_IMPOSTOR`).
 pub const INST_IMPOSTOR: u32 = 32;
-/// A composed instance (`VG_INST_COMPOSED`): `object_row` indexes the composed
-/// objects table (`vg_composed_objects`, the `StaticObjectRow` layout) instead
-/// of the scene join's `static_objects`, and its clusters carry their part
-/// index ([`GpuCluster::PART_SHIFT`]) for the composed part rows. Every read of
-/// an instance's object row goes through the accessors of [`object_row_wgsl`]
-/// and [`object_words_wgsl`]; with the flag clear they read exactly what a
-/// direct `objects[object_row]` read does.
+/// A composed instance (`VG_INST_COMPOSED`), always a published one
+/// ([`INST_PUBLISHED`]): its clusters carry their part index
+/// ([`GpuCluster::PART_SHIFT`]) for the composed part rows.
 pub const INST_COMPOSED: u32 = 64;
 /// The instance's matrix is leaned in the wind and changes every frame (`VG_INST_SWAYS`): a cull that
 /// names instances by where they stand (a run of explicit instances) names this one by what the lean
@@ -746,6 +776,13 @@ pub const INST_COMPOSED: u32 = 64;
 pub const INST_SWAYS: u32 = 1 << 10;
 /// The instance's faces are culled the other way round, as a mirror's are (`VG_INST_REVERSED_FACES`).
 pub const INST_REVERSED_FACES: u32 = 1 << 11;
+/// An instance an owner published ([`VgPublished`], `VG_INST_PUBLISHED`):
+/// `object_row` indexes the owner's objects table (`vg_published_objects`, the
+/// `StaticObjectRow` layout) instead of the scene join's `static_objects`.
+/// Every read of an instance's object row goes through the accessors of
+/// [`object_row_wgsl`] and [`object_words_wgsl`]; with the flag clear they read
+/// exactly what a direct `objects[object_row]` read does.
+pub const INST_PUBLISHED: u32 = 128;
 pub const INST_TIER_SHIFT: u32 = 8;
 /// The instance's material sections (`static_objects` rows from `object_row`,
 /// one per section), in `flags >> INST_SECTION_SHIFT & INST_SECTION_MASK`:
@@ -821,28 +858,22 @@ pub enum VgMode {
     Off,
 }
 
-/// Which visibility tests a run's cull makes of the pieces below a whole plant (the project's
-/// `clade.cull` setting; the foliage run). Every scope draws the same picture: a narrower one rejects
-/// less and so draws what is hidden or off screen, which changes no pixel. Where the buffers or the
-/// overdraw valve would change the picture under a narrower scope the cull uses [`Self::Full`] and
-/// says so (`helio_pass_vg_cull::VgCullCore::fell_back`).
+/// Which visibility tests a run's cull makes of its composed (Clade) instances and their pieces (the
+/// project's `clade.cull` setting); every other instance of the run is always tested in full. Every
+/// scope draws the same picture: a narrower one rejects less and so draws what is hidden or off
+/// screen, which changes no pixel. Where the buffers or the overdraw valve would change the picture
+/// under a narrower scope the cull uses [`Self::Full`] and says so
+/// (`helio_pass_vg_cull::VgCullCore::fell_back`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VgCullScope {
     /// Frustum and depth-pyramid tests of instances, hierarchy nodes and clusters.
     #[default]
     Full,
-    /// Frustum tests only: no depth test, and no depth pyramid is built for the run.
+    /// Frustum tests only: a composed piece is not tested against depth.
     Frustum,
-    /// A composed (Clade) piece is tested as its whole plant (frustum and depth) and its hierarchy
-    /// nodes and clusters are not tested. Everything else is as [`Self::Full`].
+    /// A composed piece is tested as its whole plant (frustum and depth) and its hierarchy nodes and
+    /// clusters are not tested.
     Plant,
-}
-
-impl VgCullScope {
-    /// Whether the run tests depth, and so builds its depth pyramids.
-    pub fn tests_depth(self) -> bool {
-        self != Self::Frustum
-    }
 }
 
 // ── Visibility buffer ──────────────────────────────────────────────────────
@@ -938,15 +969,39 @@ mod tests {
         let mut leaves = root_leaves(&nodes, 0).unwrap();
         leaves.sort();
         assert_eq!(leaves, vec![2, 9]);
-        let h = gpu_header_with_root_leaves(
+        let h = gpu_header(
             GpuAssetHeader {
                 root_node: 0,
                 ..Default::default()
             },
             &nodes,
+            &[],
         );
         assert_eq!((h.cluster_count, h.root_page_count, h.flags), (10, 3, 0)); // discovery order
         assert!(root_leaves(&[GpuHierarchyNode::default()], 0).is_none());
+    }
+
+    /// Crowding counts the clusters still to refine at an error of one pixel, and is the
+    /// same whatever the size of the mesh.
+    #[test]
+    fn crowding_is_the_triangles_a_pixel_of_the_cut_at_one_pixel() {
+        let of = |size: f32, parent_errors: [f32; 2]| {
+            let mut node = GpuHierarchyNode::default();
+            for (i, e) in parent_errors.into_iter().enumerate() {
+                node.children[i] = NODE_LEAF_BIT | i as u32;
+                node.max_parent_error[i] = e * size;
+            }
+            node.children[2] = 7; // an inner node: its leaves are counted, not it
+            node.max_parent_error[2] = f32::INFINITY;
+            let header = GpuAssetHeader { bounds: [0.0, 0.0, 0.0, size], ..Default::default() };
+            crowding(&header, &[node], &[GpuGroupRef::new(0, 0, 32), GpuGroupRef::new(0, 32, 8)])
+        };
+        let pixel = 2.0 / CROWDING_SPAN_PX;
+        let pixels = std::f32::consts::PI * CROWDING_SPAN_PX * CROWDING_SPAN_PX / 4.0;
+        let both = of(1.0, [pixel * 1.1, pixel * 4.0]);
+        assert!((both - 40.0 * 0.5 * 128.0 / pixels).abs() < 1e-6);
+        assert!((of(1.0, [pixel * 0.9, pixel * 4.0]) - both / 5.0).abs() < 1e-6);
+        assert!((of(50.0, [pixel * 1.1, pixel * 4.0]) - both).abs() < 1e-6);
     }
 
     #[test]
@@ -1162,7 +1217,7 @@ mod tests {
             "{WGSL}\n\
              struct Row {{ transform: mat4x4<f32>, words: array<u32, 44> }}\n\
              @group(0) @binding(0) var<storage, read> objects: array<Row>;\n\
-             @group(0) @binding(1) var<storage, read> vg_composed_objects: array<Row>;\n\
+             @group(0) @binding(1) var<storage, read> vg_published_objects: array<Row>;\n\
              @group(0) @binding(2) var<storage, read> vg_instances: array<VgInstance>;\n\
              @group(0) @binding(3) var<storage, read> vg_contexts: array<VgInstanceContext>;\n\
              @group(0) @binding(4) var<storage, read> vg_count: array<u32>;\n\
@@ -1174,7 +1229,7 @@ mod tests {
                  out[0] = (vg_context_matrix(c) * vec4<f32>(c.scale, c.err_scale, c.tau, 1.0)).x\n\
                      + f32(c.flags + c.asset_slot + c.object_row + c.parts_base + c.rank_base);\n\
              }}\n",
-            object_row_wgsl("obj", "Row", "objects", "vg_composed_objects"),
+            object_row_wgsl("obj", "Row", "objects", "vg_published_objects"),
             instance_context_wgsl("ctx", "vg_instances", "vg_contexts", "obj", "row.transform", "row.words[33]", "row.words[32]"),
         );
         let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
@@ -1216,6 +1271,7 @@ mod tests {
             | INST_CONE_CULL
             | INST_IMPOSTOR
             | INST_COMPOSED
+            | INST_PUBLISHED
             | (INST_TIER_MASK << INST_TIER_SHIFT)
             | (INST_SECTION_MASK << INST_SECTION_SHIFT);
         assert_eq!(used & INST_SWAYS, 0);

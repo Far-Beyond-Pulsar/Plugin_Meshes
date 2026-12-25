@@ -85,8 +85,8 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             "Plant Detail",
             PAGE,
             (0.1, 1.0, 0.05),
-            1.0,
-            "How fine meshes with leaves are drawn (any with a two-sided or cut-out material), trunk and branches included. At 1 the worst leaf of a group keeps to Shape Error; at 0.5 nearly all still do, single ones may show, and plants take fewer triangles and less memory. Shadows and reflections stay as they are",
+            helio_vg_format::DEFAULT_CROWDED_ERROR as f64,
+            "How fine plants are drawn, and any other mesh with more triangles than the pixels it covers, the more of them the coarser. At 1 even the worst leaf keeps to Shape Error; at 0.35 nearly all still do, and plants take about a quarter of the triangles and less memory. Shadows and reflections stay as they are",
         ))),
         advanced(live(number(
             "prefetch_factor",
@@ -270,7 +270,7 @@ pub struct VirtualGeometrySettings {
     pub two_phase_occlusion: bool,
     /// Cut-out and two-sided clusters are drawn with the vertices their triangles need.
     pub fit_cut_outs: bool,
-    /// What the stored errors of meshes with leaves count (`VgCullConfig::leaf_error`).
+    /// The least the stored errors of plants and other crowded meshes count (`VgCullConfig::crowded_error`).
     pub plant_detail: f32,
     /// Finer detail is asked for only in the view and `ask_margin` percent of it on every side
     /// (`VgCullConfig::ask_in_view`).
@@ -421,7 +421,8 @@ mod tests {
         assert_eq!((s.coarser_when_full, s.coarser_limit), (false, 16.0));
         assert_eq!(s.max_visible_clusters, 4_194_304);
         assert!(s.two_phase_occlusion && s.fit_cut_outs && !s.keep_thin_shapes);
-        assert_eq!((s.plant_detail, s.compute_edge, s.compute_edge_leaves), (1.0, 4.0, 4.0), "the look before the settings");
+        assert_eq!((s.compute_edge, s.compute_edge_leaves), (4.0, 4.0));
+        assert_eq!(s.plant_detail, helio_vg_format::DEFAULT_CROWDED_ERROR);
         assert_eq!((s.ask_in_view, s.ask_margin), (false, 10.0));
         assert_eq!(s.fallback_relative_error, helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR);
         assert_eq!(s.fallback_largest_error, helio_vg_stream::ProxyOptions::DEFAULT_LARGEST_ERROR);
