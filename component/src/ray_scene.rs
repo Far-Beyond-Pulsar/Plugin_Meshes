@@ -42,8 +42,9 @@
 //!   origin shift re-places every instance from its cached world matrix.
 //! - **Spread out.** New BLASes are built under a per-frame triangle budget
 //!   (a mesh joins the TLAS once its BLAS is built), and mesh evaluations
-//!   under a per-frame count, so a level loading does not stall one frame on
-//!   thousands of builds. Built BLASes are compacted a few a frame
+//!   under a per-frame count, nearest first, so a level loading does not stall
+//!   one frame on thousands of builds. What waits is still traced where it is
+//!   now. Built BLASes are compacted a few a frame
 //!   (`BlasManager::maintain`): a level's BLASes shrink to their final size
 //!   over the frames after it loads.
 //!
@@ -172,6 +173,36 @@ fn alpha_demand(
     ids.into_iter()
         .map(|id| helio_component::texture_demand::DemandEntry { id, needed_mip: 0 })
         .collect()
+}
+
+/// How far away a mesh that is not traced yet counts as, while more meshes
+/// changed than a frame takes: behind those the eye is next to.
+const NEW_AT: f64 = 10.0;
+
+/// The `budget` meshes of `dirty` to take now, and the rest with the frames
+/// each has `waited`: nearest first, a mesh that waited counting as nearer by
+/// its frames waited (none waits for ever).
+fn nearest_first(
+    dirty: HashSet<Entity>,
+    waited: &HashMap<Entity, u32>,
+    budget: usize,
+    distance: impl Fn(Entity) -> f64,
+) -> (Vec<Entity>, HashMap<Entity, u32>) {
+    if dirty.len() <= budget {
+        return (dirty.into_iter().collect(), HashMap::default());
+    }
+    let frames = |entity: &Entity| waited.get(entity).copied().unwrap_or(0);
+    let mut all: Vec<(f64, Entity)> = dirty
+        .into_iter()
+        .map(|entity| (distance(entity) / f64::from(frames(&entity).saturating_add(1)), entity))
+        .collect();
+    all.select_nth_unstable_by(budget, |a, b| a.0.total_cmp(&b.0));
+    let later = all.split_off(budget);
+    let later = later
+        .into_iter()
+        .map(|(_, entity)| (entity, frames(&entity).saturating_add(1)))
+        .collect();
+    (all.into_iter().map(|(_, entity)| entity).collect(), later)
 }
 
 /// How far past the culling thresholds a traced instance stays traced.
@@ -584,7 +615,8 @@ pub struct WorldRayScene {
     /// materials, published with the TLAS.
     programs: RayPrograms,
     /// Meshes to re-evaluate past last frame's budget.
-    pending: HashSet<Entity>,
+    /// (each with the frames it has waited).
+    pending: HashMap<Entity, u32>,
     /// The material rows', keys' and texture data's flush sequences the
     /// surfaces were last read at ([`Self::refresh_surfaces`]).
     materials_seen: (u64, u64, u64),
@@ -724,7 +756,7 @@ impl WorldRayScene {
             alpha_demand: Vec::new(),
             alpha_stale: false,
             programs: RayPrograms::default(),
-            pending: HashSet::default(),
+            pending: HashMap::default(),
             materials_seen: (0, 0, 0),
             tlas_ok: false,
             logged: None,
@@ -788,7 +820,7 @@ impl WorldRayScene {
         // A new criterion re-tests every traced instance.
         if settings != self.settings {
             if settings.cut_out_micromaps != self.settings.cut_out_micromaps {
-                self.pending.extend(self.entries.keys());
+                self.pending.extend(self.entries.keys().iter().map(|entity| (*entity, 0)));
             }
             self.settings = settings;
             self.tested_at = None;
@@ -799,7 +831,8 @@ impl WorldRayScene {
         self.eye = eye;
         self.now = Instant::now();
         self.skinned_vertices = Some(skins.buffer().clone());
-        let mut dirty = std::mem::take(&mut self.pending);
+        let waited = std::mem::take(&mut self.pending);
+        let mut dirty: HashSet<Entity> = waited.keys().copied().collect();
         let mut moved = std::mem::take(&mut self.moved);
         {
             profiling::profile_scope!("ray_scene: read changes");
@@ -833,23 +866,24 @@ impl WorldRayScene {
         }
         // A budget of meshes a frame; the rest wait for the next frames (a
         // level loading spreads over them).
-        let mut evaluated = 0;
-        {
+        let evaluated = {
             profiling::profile_scope!("ray_scene: evaluate meshes");
-            for entity in dirty {
-                if evaluated >= self.settings.mesh_updates {
-                    self.pending.insert(entity);
-                    continue;
-                }
-                evaluated += 1;
-                moved.remove(&entity);
+            let distance = |entity| match self.entries.get(&entity).map(|entry| &entry.state) {
+                Some(Ok(traced)) => traced.center.distance(eye),
+                _ => NEW_AT,
+            };
+            let (now, later) =
+                nearest_first(dirty, &waited, self.settings.mesh_updates, distance);
+            self.pending = later;
+            for &entity in &now {
                 self.evaluate(world, mirror, store, skins, entity);
             }
-        }
+            now.len()
+        };
         self.release_unused_programs();
         {
             profiling::profile_scope!("ray_scene: place moved");
-            moved.retain(|entity, _| !self.pending.contains(entity));
+            // Those that wait too: what they were is traced where they are now.
             self.place(world, moved.keys());
             moved.clear();
             self.moved = moved;
@@ -2639,7 +2673,7 @@ impl WorldRayScene {
         // The instances gathered last take over once their meshes can be traced.
         let (entries, blases, pending) = (&self.entries, &self.blases, &self.pending);
         let left = self.near.advance(self.now, |mesh| match entries.get(&mesh).map(|e| &e.state) {
-            _ if pending.contains(&mesh) => Structure::Coming,
+            _ if pending.contains_key(&mesh) => Structure::Coming,
             Some(Ok(traced)) => match blases.get(&traced.key).map(|blas| blas.state) {
                 Some(BlasState::Built) => Structure::Built,
                 Some(BlasState::Queued) => Structure::Coming,
@@ -2648,7 +2682,7 @@ impl WorldRayScene {
             Some(Err(skip)) if skip.retried() => Structure::Coming,
             _ => Structure::Never,
         });
-        self.pending.extend(left);
+        self.pending.extend(left.into_iter().map(|entity| (entity, 0)));
         if !self.near.is_stale() {
             return;
         }
@@ -3667,6 +3701,27 @@ mod tests {
         assert_eq!(chain_of(&world, owner), vec![owner, mid, root]);
         world.insert(root, Parent(owner));
         assert_eq!(chain_of(&world, owner), vec![owner, mid, root]);
+    }
+
+    /// A crowd that changes every frame, four times what a frame takes: those
+    /// next to the eye are taken every frame, and everyone's turn comes.
+    #[test]
+    fn the_nearest_changed_meshes_go_first_and_all_get_a_turn() {
+        let mut world = World::new();
+        let crowd: Vec<Entity> = (0..100).map(|_| world.spawn()).collect();
+        let places: HashMap<Entity, f64> = crowd.iter().copied().zip((1..).map(f64::from)).collect();
+        let (mut waited, mut turns) = (HashMap::default(), HashMap::<Entity, u32>::default());
+        for _ in 0..40 {
+            let dirty = crowd.iter().copied().collect();
+            let (now, later) = nearest_first(dirty, &waited, 25, |entity| places[&entity]);
+            assert_eq!((now.len(), later.len()), (25, 75));
+            for entity in now {
+                *turns.entry(entity).or_default() += 1;
+            }
+            waited = later;
+        }
+        assert!(crowd[..3].iter().all(|near| turns[near] == 40), "{turns:?}");
+        assert_eq!(turns.len(), crowd.len(), "someone never had a turn");
     }
 }
 
