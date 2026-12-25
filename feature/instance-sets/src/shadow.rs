@@ -30,7 +30,8 @@ pub const SOURCE: &str = include_str!("../shaders/sets_shadow.wgsl");
 pub const DRAW_SOURCE: &str = include_str!("../shaders/sets_shadow_draw.wgsl");
 
 /// The snippets both shaders are compiled with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
+    helio_frame_api::sampling::HASH_SNIPPET,
     helio_light_api::SHADOW_ATLAS_SNIPPET,
     helio_mesh_api::OBJECT_ROW_SNIPPET,
     helio_mesh_api::DRAW_ROWS_SNIPPET,
