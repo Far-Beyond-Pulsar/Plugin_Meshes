@@ -37,6 +37,7 @@
 //! buffer (slot 0) and index buffer before this pass executes.
 
 pub mod feature;
+pub mod feedback_draws;
 pub use feature::{GBufferDrawers, SelectionDrawers};
 pub mod selection;
 
@@ -814,11 +815,13 @@ impl RenderPass for GBufferPass {
                     let Some(culled) = self.io.culled.map(|port| ctx.value(port)) else {
                         return Ok(());
                     };
+                    // The feedback draws this run's part of the instances.
+                    let draws = self.io.feedback_draws.and_then(|port| ctx.try_value(port));
                     (
                         batch.as_ref().expect("the batch").instances.clone(),
                         culled.compacted_indices.clone(),
                         culled.indirect.clone(),
-                        culled.segments.clone(),
+                        draws.map_or_else(|| culled.segments.clone(), |draws| (*draws).clone()),
                         None,
                     )
                 };
