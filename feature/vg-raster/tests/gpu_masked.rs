@@ -921,12 +921,13 @@ fn a_cell_in_a_hole_of_its_leaf_is_not_drawn() {
     }
 }
 
-/// A one-sided surface seen from behind is not there; a two-sided one is.
+/// A cell is seen from all sides, whichever way its leaf faces and also of a one-sided surface: the
+/// leaf was picked from all sides of what is in the cube, and one of them faces the view.
 #[test]
-fn a_cell_faces_where_its_leaf_does() {
+fn a_cell_has_no_back() {
     let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let Some(g) = gpu() else { return };
-    for (double_sided, both) in [(false, false), (true, true)] {
+    for double_sided in [false, true] {
         let cells = [
             cell(16.0, 16.0, 1.0, 1.0, [0.0; 2]),
             cell(40.0, 16.0, 1.0, -1.0, [0.0; 2]),
@@ -938,10 +939,6 @@ fn a_cell_faces_where_its_leaf_does() {
             4.0,
         );
         let of = |i: u32| drawn.iter().filter(|d| **d == Some(i)).count();
-        assert_eq!(
-            [of(0), of(1)],
-            [16, if both { 16 } else { 0 }],
-            "two-sided {double_sided}"
-        );
+        assert_eq!([of(0), of(1)], [16, 16], "two-sided {double_sided}");
     }
 }

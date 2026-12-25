@@ -61,11 +61,8 @@ fn vs_masked(
         let h = vgd_pos_block(cs, cl, ctx.asset_slot);
         let v = vgd_tri(cs, cl, tri).x;
         let world = m * vec4<f32>(vgd_pos(h, v), 1.0);
-        // The least triangle with two sides along the square's, wound as the leaf faces.
-        var at = vi % 3u;
-        if (at != 0u && !vg_cell_shows_front(cs, h, v, m, world.xyz)) {
-            at = 3u - at;
-        }
+        // The least triangle with two sides along the square's, its front to the view.
+        let at = vi % 3u;
         out.square = vec2<f32>(select(-1.0, 3.0, at == 1u), select(-1.0, 3.0, at == 2u));
         out.pos = vg_placed_clip(world);
         out.pos += vec4<f32>(out.square * vg_cell_reach(cl, m), 0.0, 0.0);

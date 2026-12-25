@@ -111,9 +111,6 @@ fn sw_raster_masked_main(
             // Its three corners are the cell.
             let reach = vg_cell_reach(cl, m) / max(va.w, 1.0e-30) * 0.5 * size_f;
             s = vg_cell_setup(va, reach, size_i);
-            if (cull_back && !vg_cell_shows_front(cs, h, ix.x, m, (m * vec4<f32>(vgd_pos(h, ix.x), 1.0)).xyz)) {
-                s.kind = VG_TRI_EMPTY;
-            }
             if (cuts && vg_tri_draws(s) && vga_rejects(alpha_mat, vga_alpha_level(alpha_mat, uva, 0.0))) {
                 s.kind = VG_TRI_EMPTY;
             }

@@ -4,6 +4,9 @@
 // resolve, moving with the frame under one. A surface that cuts out shapes is asked once a cell,
 // at the place its leaf was picked, whether that is one of the holes.
 //
+// A cell has no back, also of a one-sided surface: its leaf was picked from every side of what is
+// in its cube, and what the view sees of a closed surface is always a side that faces it.
+//
 // Requires vg_format.wgsl, vg_bindings.wgsl, vg_decode.wgsl, vg_cells.wgsl.
 
 // Half the square's edge in clip space (over the clip w: in ndc), across and up.
@@ -13,13 +16,6 @@ fn vg_cell_reach(cl: VgCluster, m: mat4x4<f32>) -> vec2<f32> {
     let across = length(vec3<f32>(vp[0].x, vp[1].x, vp[2].x));
     let up = length(vec3<f32>(vp[0].y, vp[1].y, vp[2].y));
     return 0.5 * vg_cell_size(cl) * vg_cell_scale(m) * vec2<f32>(across, up);
-}
-
-// Whether the cell at vertex `v`, placed at `world`, shows its front.
-fn vg_cell_shows_front(cs: u32, h: VgdPos, v: u32, m: mat4x4<f32>, world: vec3<f32>) -> bool {
-    let camera = vg_cameras[vg_params.view_index];
-    let toward = vg_toward_eye(camera.view, camera.proj, camera.position_near.xyz, world);
-    return vg_cell_fronts(vg_cell_surface(cs, h, v).xyz, m, toward) != vg_reversed;
 }
 
 // The share of its pixels the cell at vertex `v` keeps, as `vg_part_keep` gives a part's.

@@ -1,6 +1,6 @@
 //! A volume cell (`GpuCluster::FLAG_CELLS`) shaded: every pixel of its square, which faces the view
-//! whatever the camera's roll, has the cell's one normal, turned to the eye where its two-sided
-//! surface is seen from behind, and the motion of a point that far across the view from the cell's
+//! whatever the camera's roll, has the cell's one normal, turned to the eye where its leaf
+//! is seen from behind, and the motion of a point that far across the view from the cell's
 //! middle. Skips (passes) when no adapter is available.
 
 mod common;
@@ -73,11 +73,7 @@ fn a_cell_has_one_normal_and_the_motion_of_its_place() {
         let normal = now.transform_vector3(Vec3::from_array(stored)).normalize();
         let behind = normal.dot(-world) < 0.0;
         assert_eq!(behind, z < 0.0);
-        let turned = if behind && material_flags == DOUBLE_SIDED {
-            -normal
-        } else {
-            normal
-        };
+        let turned = if behind { -normal } else { normal };
         let shaded = shade(
             &gpu,
             &Triangle {

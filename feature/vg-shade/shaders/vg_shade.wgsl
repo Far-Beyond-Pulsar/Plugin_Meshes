@@ -276,7 +276,8 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     } else {
         front = vgs_front_facing(c0, c1, c2, vgs_transform_mirrored(transform, cam.view_info.y) != reversed);
     }
-    if (material.flags & MATERIAL_FLAG_DOUBLE_SIDED) != 0u && !front {
+    // A cell has no back (`vg_cell_place.wgsl`).
+    if (cells || (material.flags & MATERIAL_FLAG_DOUBLE_SIDED) != 0u) && !front {
         input.world_normal = -input.world_normal;
         input.bitangent_sign = -input.bitangent_sign;
         material_dn_dx = -material_dn_dx;
