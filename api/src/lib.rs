@@ -61,6 +61,8 @@ mod owned_composed;
 #[cfg(feature = "gpu")]
 mod owned_geometry;
 #[cfg(feature = "gpu")]
+mod plant_objects;
+#[cfg(feature = "gpu")]
 mod portal_occurrence_frame_data;
 #[cfg(feature = "gpu")]
 pub mod quality;
@@ -162,6 +164,11 @@ pub use owned_geometry::{
     INST_SECTION_MASK, INST_SECTION_SHIFT, OWNED_GEOMETRY, OWNED_GEOMETRY_NOT_READY,
     OWNED_GEOMETRY_ROW_BYTES, OWNED_GEOMETRY_SECTIONS, OWNED_GEOMETRY_SNIPPET,
     RASTER_FLAG_HASHED_ALPHA, VG_FORMAT_SNIPPET,
+};
+#[cfg(feature = "gpu")]
+pub use plant_objects::{
+    vg_run_composed_parts, MeshPlantRow, MeshPlantRun, CLADE_FORM_SNIPPET, MESH_PLANT_COUNT,
+    MESH_PLANT_LIST, VG_PLANTS,
 };
 #[cfg(feature = "gpu")]
 pub use portal_occurrence_frame_data::{PortalOccurrenceFrameData, PORTAL_OCCURRENCES};
