@@ -316,14 +316,21 @@ pub fn crown(leaves: usize, size: f32) -> TestMesh {
 /// `triangles` hide all they cover, a square around each of `cells` (its size, its share) that
 /// share of it.
 pub fn hidden(triangles: &[[[f32; 3]; 3]], cells: &[([f32; 3], f32, f32)]) -> f32 {
-    const SIDE: usize = 384;
+    let all = pictures(triangles, cells);
+    all.iter().flatten().sum::<f32>() / (3 * SIDE * SIDE) as f32
+}
+
+/// Pixels along a side of [`pictures`].
+pub const SIDE: usize = 384;
+
+/// How much each pixel of the three views of [`hidden`] is hidden.
+pub fn pictures(triangles: &[[[f32; 3]; 3]], cells: &[([f32; 3], f32, f32)]) -> [Vec<f32>; 3] {
     let place = |x: f32| (x + 1.2) / 2.4 * SIDE as f32 - 0.5;
     let pixels = |lo: f32, hi: f32| {
         let end = (hi.floor() + 1.0).clamp(0.0, SIDE as f32) as usize;
         (lo.ceil().max(0.0) as usize).min(end)..end
     };
-    let mut sum = 0.0;
-    for axis in 0..3 {
+    [0, 1, 2].map(|axis| {
         let mut through = vec![1.0f32; SIDE * SIDE];
         let flat = |p: [f32; 3]| [place(p[(axis + 1) % 3]), place(p[(axis + 2) % 3])];
         for t in triangles {
@@ -353,7 +360,6 @@ pub fn hidden(triangles: &[[[f32; 3]; 3]], cells: &[([f32; 3], f32, f32)]) -> f3
                 }
             }
         }
-        sum += through.iter().map(|t| 1.0 - t).sum::<f32>();
-    }
-    sum / (3 * SIDE * SIDE) as f32
+        through.iter().map(|t| 1.0 - t).collect()
+    })
 }

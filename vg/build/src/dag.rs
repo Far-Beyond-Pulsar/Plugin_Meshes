@@ -362,10 +362,20 @@ fn level_of_cells(
             .map(|refs| cells::cells_of(&source, refs, size))
             .collect();
         let all: Vec<&cells::Cell> = of.iter().flatten().collect();
-        let thinning = cells::thinning(&source, &all, size);
+        let covers = cells::covers(&source, &all, size);
+        let mut left = covers.as_slice();
+        let own: Vec<&[f32]> = of
+            .iter()
+            .map(|of| {
+                let (own, rest) = left.split_at(of.len());
+                left = rest;
+                own
+            })
+            .collect();
         refs.par_iter()
             .zip(&of)
-            .map(|(refs, of)| cells::lay_out(&source, refs, of, size, thinning))
+            .zip(own)
+            .map(|((refs, of), covers)| cells::lay_out(&source, refs, of, covers, size))
             .collect()
     };
     let mut next = Vec::new();

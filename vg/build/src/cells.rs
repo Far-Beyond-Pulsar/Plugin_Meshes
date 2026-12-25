@@ -15,8 +15,9 @@
 //! their mean is the crown's; a mean of normals or colours in each cell would be neither.
 //!
 //! Leaves are not spread at random: they cover each other within a twig more than behind it.
-//! Taken as independent, cells are too dense, so all of a level's covers are thinned by the one
-//! exponent with which its cells hide as much as the leaves do, seen from all around ([`thinning`]).
+//! Taken as independent, their cells are too dense, while those of a trunk, with nothing behind
+//! them, are not. So each cell is thinned until, seen from all around, as much is hidden where it
+//! is as the mesh hides there ([`covers`]).
 
 use std::collections::HashMap;
 
@@ -54,6 +55,12 @@ pub(crate) struct Source<'a> {
 impl Source<'_> {
     fn corners(&self, t: u32) -> [V3; 3] {
         self.tris[t as usize].map(|v| self.vs.pos[v as usize])
+    }
+
+    /// The mean of a triangle's normals.
+    fn facing(&self, t: u32) -> V3 {
+        let normals = self.tris[t as usize].map(|v| (self.attr)(v).map_or([0.0; 3], |a| a.normal));
+        normalize(add(add(normals[0], normals[1]), normals[2]))
     }
 }
 
@@ -111,6 +118,8 @@ pub(crate) struct Cell {
     /// Sum and number of the points of the surface looked at.
     sum: [f64; 3],
     points: u32,
+    /// Sum of the surface's normals at them.
+    facing: V3,
     /// The one of them it stands for: triangle and place on it.
     of: (u32, [f32; 3]),
 }
@@ -121,6 +130,14 @@ impl Cell {
     fn cover(&self) -> f32 {
         let most = self.seen.iter().map(|s| s.count_ones()).max().unwrap_or(0);
         most as f32 / (POINTS * POINTS) as f32
+    }
+
+    /// Its normal, that of its leaf being `picked`. Where the surface in it faces one way, as a
+    /// trunk's does, that way; the more ways it faces, the more its leaf's: a mean of leaves would
+    /// be the normal of none.
+    fn normal(&self, picked: V3) -> V3 {
+        let mean = scale(self.facing, 1.0 / self.points as f32);
+        normalize(add(mean, scale(picked, 1.0 - length(mean).min(1.0))))
     }
 
     /// Where it is drawn: the middle of the surface in it.
@@ -143,6 +160,7 @@ pub(crate) fn cells_of(source: &Source, refs: &[u32], size: f32) -> Vec<Cell> {
     for &t in refs {
         let p = source.corners(t);
         let material = source.material[t as usize];
+        let facing = source.facing(t);
         for axis in 0..3 {
             let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
             let q = p.map(|p| [f64::from(p[u] / step), f64::from(p[v] / step)]);
@@ -180,6 +198,7 @@ pub(crate) fn cells_of(source: &Source, refs: &[u32], size: f32) -> Vec<Cell> {
                         seen: [0; 3],
                         sum: [0.0; 3],
                         points: 0,
+                        facing: [0.0; 3],
                         of: (t, w),
                     });
                     cell.seen[axis] |= 1 << (x.rem_euclid(POINTS) * POINTS + y.rem_euclid(POINTS));
@@ -187,6 +206,7 @@ pub(crate) fn cells_of(source: &Source, refs: &[u32], size: f32) -> Vec<Cell> {
                         cell.sum[k] += f64::from(on[k]);
                     }
                     cell.points += 1;
+                    cell.facing = add(cell.facing, facing);
                     // Each point so far is as likely to be the one.
                     let pick = hash([cube[0] as u32, cube[1] as u32, cube[2] as u32, cell.points]);
                     if pick % cell.points == 0 {
@@ -220,7 +240,10 @@ fn views() -> [[V3; 2]; 6] {
     })
 }
 
-/// A picture of what is hidden, `POINTS` to a cell's size.
+/// Points across a picture at the most: a mesh far larger than its cells is looked at more coarsely.
+const PICTURE: f32 = 4096.0;
+
+/// A picture of what is hidden, `POINTS` to a cell's size or as many as [`PICTURE`] allows.
 struct Picture {
     lo: [f32; 2],
     step: f32,
@@ -237,7 +260,7 @@ impl Picture {
                 hi[k] = hi[k].max(dot(c, view[k]) + cell);
             }
         }
-        let step = cell / POINTS as f32;
+        let step = (cell / POINTS as f32).max((hi[0] - lo[0]).max(hi[1] - lo[1]) / PICTURE);
         Self {
             lo,
             step,
@@ -258,15 +281,22 @@ impl Picture {
     }
 }
 
-/// The exponent `k` for the covers `c` of a level, drawn as `1 - (1 - c)^k`: with it the
-/// level's cells hide as much of the mesh's [`views`], summed, as its surface does. A cell that
-/// covers all of its face still does.
-pub(crate) fn thinning(source: &Source, level: &[&Cell], size: f32) -> f32 {
+/// The covers with which the cells of a level hide as much of the mesh's [`views`] as its surface
+/// does: each [`Cell::cover`] `c` as `1 - (1 - c)^k`, with a `k` of its own that makes it right
+/// around the cell, then one for all that makes it right in sum.
+pub(crate) fn covers(source: &Source, level: &[&Cell], size: f32) -> Vec<f32> {
     /// The logarithm of what a full cell lets through.
     const NOTHING: f32 = -64.0;
-    // Of each view, how many points the surface hides, and what the cells let through where
-    // there are some, unthinned.
-    let seen: Vec<(usize, Vec<f32>)> = views()
+    /// Each round brings a cell as near as its neighbours allow; they settle in a few.
+    const ROUNDS: usize = 4;
+    struct Seen {
+        picture: Picture,
+        view: [V3; 2],
+        /// A bit for each point the surface hides, and their number.
+        hidden: Vec<u64>,
+        all: usize,
+    }
+    let seen: Vec<Seen> = views()
         .into_par_iter()
         .map(|view| {
             let picture = Picture::of(source.vs.bounds, view, size);
@@ -290,33 +320,87 @@ pub(crate) fn thinning(source: &Source, level: &[&Cell], size: f32) -> f32 {
                     }
                 }
             }
-            let mut through = vec![0.0f32; row * picture.size[1]];
-            let reach = 0.5 * POINTS as f32;
-            for cell in level {
-                let at = picture.at(cell.place(), view);
-                let [xs, ys] = picture.between(at.map(|x| x - reach), at.map(|x| x + reach));
-                let lets = (1.0 - cell.cover()).ln().max(NOTHING);
-                for y in ys {
-                    through[y * row..][xs.clone()]
-                        .iter_mut()
-                        .for_each(|p| *p += lets);
-                }
+            Seen {
+                all: hidden.iter().map(|w| w.count_ones() as usize).sum(),
+                picture,
+                view,
+                hidden,
             }
-            through.retain(|&p| p < 0.0);
-            (
-                hidden.iter().map(|w| w.count_ones() as usize).sum(),
-                through,
-            )
         })
         .collect();
-    let hidden: usize = seen.iter().map(|s| s.0).sum();
+    let around = |s: &Seen, cell: &Cell| {
+        let at = s.picture.at(cell.place(), s.view);
+        let reach = 0.5 * size / s.picture.step;
+        s.picture
+            .between(at.map(|x| x - reach), at.map(|x| x + reach))
+    };
+    // What the cells let through at each point, as a logarithm.
+    let through = |s: &Seen, lets: &[f32]| {
+        let row = s.picture.size[0];
+        let mut through = vec![0.0f32; row * s.picture.size[1]];
+        for (cell, lets) in level.iter().zip(lets) {
+            let [xs, ys] = around(s, cell);
+            for y in ys {
+                through[y * row..][xs.clone()]
+                    .iter_mut()
+                    .for_each(|p| *p += lets);
+            }
+        }
+        through
+    };
+    let mut lets: Vec<f32> = level
+        .iter()
+        .map(|cell| (1.0 - cell.cover()).ln().max(NOTHING))
+        .collect();
+    for _ in 0..ROUNDS {
+        // Of the points each cell is before, how many there are, the surface hides and the cells do.
+        let found: Vec<Vec<[f32; 3]>> = seen
+            .par_iter()
+            .map(|s| {
+                let through = through(s, &lets);
+                let row = s.picture.size[0];
+                let of = |cell: &&Cell| {
+                    let [xs, ys] = around(s, cell);
+                    let mut sum = [0.0f32; 3];
+                    for y in ys {
+                        for i in xs.clone().map(|x| y * row + x) {
+                            sum[0] += 1.0;
+                            sum[1] += (s.hidden[i / 64] >> (i % 64) & 1) as f32;
+                            sum[2] += 1.0 - through[i].exp();
+                        }
+                    }
+                    sum
+                };
+                level.iter().map(of).collect()
+            })
+            .collect();
+        for (i, lets) in lets.iter_mut().enumerate() {
+            let [points, hidden, drawn] = found
+                .iter()
+                .fold([0.0f32; 3], |s, of| [0, 1, 2].map(|k| s[k] + of[i][k]));
+            // Known to half a point.
+            let depth = |hides: f32| -(1.0 - hides.clamp(0.5, points - 0.5) / points).ln();
+            if points > 1.0 {
+                *lets = (*lets * depth(hidden) / depth(drawn)).clamp(NOTHING, 0.0);
+            }
+        }
+    }
+    let settled: Vec<Vec<f32>> = seen
+        .par_iter()
+        .map(|s| {
+            let mut through = through(s, &lets);
+            through.retain(|&p| p < 0.0);
+            through
+        })
+        .collect();
+    let hidden: usize = seen.iter().map(|s| s.all).sum();
     let (mut lo, mut hi) = (1.0f32 / 64.0, 8.0f32);
     for _ in 0..12 {
         let k = (lo * hi).sqrt();
-        let drawn: f64 = seen
-            .iter()
+        let drawn: f64 = settled
+            .par_iter()
             .map(|s| {
-                s.1.iter()
+                s.iter()
                     .map(|&p| f64::from(1.0 - (k * p).exp()))
                     .sum::<f64>()
             })
@@ -327,7 +411,8 @@ pub(crate) fn thinning(source: &Source, level: &[&Cell], size: f32) -> f32 {
             hi = k;
         }
     }
-    (lo * hi).sqrt()
+    let k = (lo * hi).sqrt();
+    lets.iter().map(|lets| 1.0 - (k * lets).exp()).collect()
 }
 
 /// The clusters of a group's cells, and which of its triangles each stands for. The cells
@@ -354,13 +439,13 @@ pub(crate) struct Laid {
     refs: Vec<u32>,
 }
 
-/// Puts a group's `cells` into clusters.
+/// Puts a group's `cells`, which hide their `covers`, into clusters.
 pub(crate) fn lay_out(
     source: &Source,
     refs: &[u32],
     cells: &[Cell],
+    covers: &[f32],
     size: f32,
-    thinning: f32,
 ) -> Vec<Laid> {
     let mut out: Vec<Vec<u32>> = Vec::new();
     let mut waiting: Vec<Vec<u32>> = Vec::new();
@@ -445,10 +530,11 @@ pub(crate) fn lay_out(
                     let cell = &cells[c as usize];
                     let (t, w) = cell.of;
                     let corners = source.tris[t as usize];
-                    let cover = 1.0 - (1.0 - cell.cover()).powf(thinning);
+                    let mut look = between(source, corners, w);
+                    look.normal = cell.normal(look.normal);
                     Placed {
                         pos: source.vs.inside(cell.place()),
-                        record: helio_vg_format::cell_record(&between(source, corners, w), cover),
+                        record: helio_vg_format::cell_record(&look, covers[c as usize]),
                         piece: source.vs.piece[corners[0] as usize],
                     }
                 })
