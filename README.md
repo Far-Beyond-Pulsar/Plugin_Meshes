@@ -43,7 +43,7 @@ draw phases and api crates.
 | `helio-pass-instance-sets` | `feature/instance-sets/` | Mesh instance sets (`InstancedMeshComponent`, a `.meshinstances` file): culls cells, then instances, for the view and each shadow face, and lists them for the virtual-geometry run, the classic drawer and the shadow atlas |
 | `helio-mesh-host` | `host/` | The meshes' SceneDB components and ray-tracing projection for standalone Helio hosts (pulsar.meshes): the plugin's examples, tests, web and Android demos. Engines register their own components. |
 | `helio-snapshot` | `snapshot/` | Headless snapshot renderer for Helio — loads a model file, renders one frame, saves a PNG |
-| `helio-vg-build` | `vg/build/` | Virtual geometry cluster-DAG builder and .vgeo writer/reader (pure CPU, no GPU dependencies) |
+| `helio-vg-build` | `vg/build/` | Virtual geometry cluster-DAG builder (triangles, and volume cells for far leaves) and .vgeo writer/reader (pure CPU, no GPU dependencies) |
 | `helio-vg-codec` | `vg/codec/` | How a virtual geometry page is stored in a .vgeo file: lossless coding of the page the GPU reads |
 | `helio-vg-format` | `vg/format/` | Virtual geometry cluster/page/hierarchy formats shared by the offline builder, streamer and GPU passes |
 | `helio-vg-stream` | `vg/stream/` | Virtual geometry page streaming: GPU page pool, residency table, request readback, upload scheduler |
