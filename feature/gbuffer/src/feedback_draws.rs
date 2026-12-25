@@ -217,7 +217,7 @@ impl RenderPass for FeedbackDrawsPass {
             timestamp_writes: None,
         });
         self.program.record(
-            &ctx.device,
+            ctx.device,
             &mut pass,
             records,
             &culled.segments.indirect,
