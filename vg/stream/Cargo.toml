@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 helio-vg-format = { workspace = true }
+helio-vg-codec = { workspace = true }
 wgpu = { workspace = true }
 pulsar_scenedb = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }

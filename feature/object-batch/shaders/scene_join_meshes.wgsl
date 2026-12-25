@@ -1,8 +1,8 @@
 // Mesh join: one thread per mesh-instance row. A placed instance (attached,
 // enabled, owner alive and not hidden) writes one object row per section
 // whose material slot has a live material instance, at the section's slot in
-// the sections pool; every other slot stays zero (the object-batch pass skips
-// rows whose `mesh_generation` is 0). The object row indexes the materials'
+// the sections pool; every other slot stays as `cs_retire` left it, down
+// (readers skip rows whose `mesh_generation` is 0). The object row indexes the materials'
 // table by the slot's row (`meshes_component::MeshMaterialRows`).
 
 // `Section`, `MaterialKey` and `StaticObjectRow`: prepended (`helio_mesh_api::MESH_JOIN_ROWS_SNIPPET`,
@@ -34,7 +34,7 @@ struct MeshJoinUniforms {
 @group(0) @binding(12) var<storage, read> material_keys: array<MaterialKey>;
 // Per-owner heads then per-instance links of a linked list of the placed
 // instances each owner carries (`head + 1`, 0 ends the list), rebuilt by every
-// full join so a later moved-owner join can find an owner's instances.
+// full join so a later moved join can find an owner's instances.
 @group(0) @binding(13) var<storage, read_write> link: array<atomic<u32>>;
 // Per object: the space (coordinate-space slot of its nearest rigid frame) it is
 // drawn in, zero for the world. Absent (a zero-length buffer) outside a hierarchy.
@@ -76,6 +76,20 @@ fn safe_inverse(v: f32) -> f32 {
         return 0.0;
     }
     return 1.0 / v;
+}
+
+/// Where last frame had what is now placed in `slot`: the row `cs_retire` took
+/// down when it was this instance's, else `now` (a new row has not moved).
+fn kept_transform(
+    slot: u32,
+    row: u32,
+    generation: u32,
+    now: array<array<f32, 4>, 4>,
+) -> array<array<f32, 4>, 4> {
+    if objects_out[slot].mesh_slot == row && objects_out[slot].index_count == generation {
+        return objects_out[slot].prev_transform;
+    }
+    return now;
 }
 
 @compute @workgroup_size(64)
@@ -199,7 +213,7 @@ fn cs_join_meshes(@builtin(global_invocation_id) gid: vec3<u32>) {
             material_row,
             generation,
             model,
-            model,
+            kept_transform(slot, row, generation, model),
             normal_mat,
             array<f32, 4>(center.x, center.y, center.z, radius),
             section.index_count,

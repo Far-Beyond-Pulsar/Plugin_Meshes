@@ -10,10 +10,12 @@
 //! hierarchy_offset  [GpuHierarchyNode]    (16-aligned, root node = index 0)
 //! group_refs_offset [GpuGroupRef]
 //! page_dir_offset   [PageDirEntry]
-//! pages_offset      page 0 .. page N-1    (4096-aligned, PAGE_BYTES each)
+//! page_deps_offset  the page dependencies (CSR, `VgeoMeta::page_deps_offset`)
+//! pages_offset      page 0 .. page N-1    (each coded by `helio-vg-codec`, where
+//!                                          its `PageDirEntry` says)
 //! ```
 //!
-//! Page layout (offsets page-relative):
+//! Layout of a page once decoded, as the GPU reads it (offsets page-relative):
 //!
 //! ```text
 //! 0                       PageHeader (32 B)
@@ -59,18 +61,6 @@ pub struct VgeoMeta {
     /// Byte offset from the file start of the page-dependency table (0 = none).
     /// CSR: `page_count + 1` u32 offsets, then the flat list of dependency page ids.
     pub page_deps_offset: u32,
-}
-
-/// 16 bytes per page.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
-pub struct PageDirEntry {
-    /// Absolute file offset of the page.
-    pub file_offset: u32,
-    pub cluster_count: u32,
-    /// Range of DAG levels of the clusters stored in the page.
-    pub min_level: u32,
-    pub max_level: u32,
 }
 
 /// Perspective-ish projection for the CPU cut: error `e` at a sphere projects

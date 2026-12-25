@@ -76,7 +76,15 @@ struct VgHierarchyNode {
 struct VgGroupRef {
     page_id: u32,
     first_cluster_count: u32,
+    // The least error of its clusters; 0: they are tested one by one.
+    min_self_error: f32,
+    // Two pages of the asset a word (`VG_NO_FINER_PAGE` past the last): what
+    // its clusters were simplified from.
+    finer_pages: array<u32, VG_FINER_PAGE_WORDS>,
 }
+
+const VG_FINER_PAGE_WORDS: u32 = 4u;
+const VG_NO_FINER_PAGE: u32 = 0xffffu;
 
 struct VgAssetHeader {
     root_node: u32,
