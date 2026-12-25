@@ -325,7 +325,7 @@ mod tests {
             cook_revision: 3,
             source_hash: 0x0123_4567_89ab_cdef,
             options_hash: 0xfeed_beef_0000_0001,
-            tuning: crate::thinning::PlantTuning { exponents: [0.90234375, 1.0], twig_cap: 8.0, part_px: 1.5, twig_px: 0.75 },
+            tuning: crate::thinning::PlantTuning { exponents: [0.90234375, 1.0], twig_cap: 8.0, part_px: 1.5, twig_px: 0.75, max_boost: 6.0 },
             materials: vec![
                 SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: "bark.png".into(), base_color: [1.0; 3], alpha_cutoff: None, two_sided: false, opacity: None },
                 SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.4, 0.1], alpha_cutoff: Some(0.5), two_sided: true, opacity: None },
