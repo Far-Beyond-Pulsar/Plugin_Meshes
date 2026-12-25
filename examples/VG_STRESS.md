@@ -219,9 +219,10 @@ readiness changes, not every frame. The startup log prints the live counts
 
 `VG_STRESS_TAU=<px>` sets the VG error tolerance (default 1 px); `-` and `=`
 lower and raise it by 20% / 25% live (0.1-64). The title shows tau, scene
-triangles and VG selected triangles. Once the first pine (or first VG asset)
-is ready the console prints the CPU reference cut at 20/50/100 m
-(`[Museum LOD] ...`).
+triangles and VG selected triangles. With `VG_STRESS_LOD_REPORT=1`, once the
+first pine (or first VG asset) is ready the console prints the CPU reference cut
+at 20/50/100 m (`[Museum LOD] ...`); it reads every page of the asset, so the
+loading takes longer.
 
 Architectural dimensions are calibrated against the kit manifest. Each scan is
 displayed two metres tall; importer node transforms are included in the
