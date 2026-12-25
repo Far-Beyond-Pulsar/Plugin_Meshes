@@ -791,6 +791,7 @@ mod tests {
             "up_axis",
             "combine_meshes",
             "keep_instances",
+            "plant",
             "normal_map_convention",
             "specular_texture",
             "emissive_strength",
@@ -813,7 +814,7 @@ mod tests {
             let expected: Vec<&str> = scale
                 .into_iter()
                 .chain(shared.into_iter().filter(|key| match *key {
-                    "keep_instances" => usd,
+                    "keep_instances" | "plant" => usd,
                     "import_animations" => ext != "obj",
                     _ => true,
                 }))
