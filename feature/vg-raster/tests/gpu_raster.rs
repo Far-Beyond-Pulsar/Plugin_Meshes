@@ -369,6 +369,7 @@ fn run_counting(g: &Gpu, s: &Scene, force_fallback: bool, count_tiles: bool) -> 
         objects: &r.objects,
         published: None,
         contexts: None,
+        poses: None,
         hw_indirect: &r.hw_indirect,
         hw_indirect_offset: 0,
         hw_ranges: &r.hw_ranges,

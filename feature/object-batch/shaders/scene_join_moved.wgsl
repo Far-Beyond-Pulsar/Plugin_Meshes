@@ -10,10 +10,11 @@
 //   rows' transform, previous transform, normal matrix and bounds, stamps the
 //   slots and appends them to this frame's moved list.
 // - `cs_moved_finish`: one thread; records how many slots are this frame's own
-//   and sizes the carry dispatch.
+//   and sizes the carry dispatch, and the one that settles this frame's rows
+//   in the next if nothing moves then (`cs_settle_moved`).
 // - `cs_moved_carry`: one thread per slot of the previous frame's own list not
-//   moved again this frame; appended so the object batch also settles their
-//   previous-frame transform.
+//   moved again this frame: its previous transform is now its transform, and
+//   it is appended so the object batch settles its copy too.
 //
 // The moved list is `[total, fresh, slot, slot, ..]`.
 
@@ -115,8 +116,8 @@ fn cs_join_moved(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             let center = rotation * (vec3<f32>(sphere[0], sphere[1], sphere[2]) * scale) + position;
             let radius = max(sphere[3] * largest, 0.0);
+            objects_out[slot].prev_transform = objects_out[slot].transform;
             objects_out[slot].transform = model;
-            objects_out[slot].prev_transform = model;
             objects_out[slot].normal_mat = normal_mat;
             objects_out[slot].bounds = array<f32, 4>(center.x, center.y, center.z, radius);
             stamp[slot] = u.run;
@@ -131,6 +132,9 @@ fn cs_moved_finish() {
     carry_args[0] = (moved_prev[1] + 63u) / 64u;
     carry_args[1] = 1u;
     carry_args[2] = 1u;
+    carry_args[4] = (atomicLoad(&moved_new[1]) + 63u) / 64u;
+    carry_args[5] = 1u;
+    carry_args[6] = 1u;
 }
 
 @compute @workgroup_size(64)
@@ -142,5 +146,6 @@ fn cs_moved_carry(@builtin(global_invocation_id) gid: vec3<u32>) {
     if slot >= arrayLength(&stamp) || stamp[slot] == u.run {
         return;
     }
+    objects_out[slot].prev_transform = objects_out[slot].transform;
     push_slot(slot);
 }

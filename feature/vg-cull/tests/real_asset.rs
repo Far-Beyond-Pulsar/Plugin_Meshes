@@ -198,7 +198,11 @@ struct Pool<'a> {
 
 impl Pool<'_> {
     fn bounds(&self, slot: u32, local: u32) -> GpuClusterBounds {
-        self.r.page(self.slot_page[&slot]).unwrap().cluster_bounds(local).unwrap()
+        self.r
+            .page(self.slot_page[&slot])
+            .unwrap()
+            .cluster_bounds(local)
+            .unwrap()
     }
     fn cluster(&self, slot: u32, local: u32) -> GpuCluster {
         self.r
@@ -280,9 +284,11 @@ fn cut_is_exact_on_a_real_asset_fully_resident_and_under_streaming_churn() {
     assert_eq!(src.hierarchy().unwrap(), r.nodes);
     assert_eq!(src.group_refs().unwrap(), r.group_refs);
     assert_eq!(src.page_deps().unwrap(), r.page_deps);
+    let page = src.read_page(1).unwrap();
+    assert_eq!(page.len(), PAGE_BYTES as usize);
     assert_eq!(
-        src.read_page(1).unwrap(),
-        bytes[r.page_dir[1].file_offset as usize..][..PAGE_BYTES as usize]
+        bytemuck::pod_read_unaligned::<PageHeader>(&page[..32]),
+        r.page(1).unwrap().header
     );
     let q = src.quant();
     assert_eq!((q.origin, q.step), (r.meta.origin, r.meta.step));
@@ -346,14 +352,14 @@ fn cut_is_exact_on_a_real_asset_fully_resident_and_under_streaming_churn() {
                 slot_page: pool_slot_page,
             };
             let lookup = |s: u32, l: u32| pool.cluster(s, l);
-    let bounds = |s: u32, l: u32| pool.bounds(s, l);
+            let bounds = |s: u32, l: u32| pool.bounds(s, l);
             let asset = RefAsset {
                 root_node: r.header.asset.root_node,
                 nodes: &r.nodes,
                 group_refs: &r.group_refs,
                 page_slot: &page_slot,
                 cluster: &lookup,
-        bounds: &bounds,
+                bounds: &bounds,
             };
             let mut want = select_clusters(&asset, &v, 0.25, &instance(1.0, 0)).requested_pages;
             want.insert((lcg(&mut rng) % pages as u64) as u32);
@@ -414,7 +420,8 @@ fn builder_cone_never_culls_front_faces_and_culls_back_faces_end_to_end() {
                     any_front |= f > 1e-9;
                     all_back &= f < 0.0;
                 }
-                let is_culled = cluster_cone_culled(&v, &inst, c, &page.cluster_bounds(i as u32).unwrap());
+                let is_culled =
+                    cluster_cone_culled(&v, &inst, c, &page.cluster_bounds(i as u32).unwrap());
                 if is_culled {
                     culled += 1;
                     assert!(

@@ -243,8 +243,11 @@ impl RenderHostPart for MeshesHostPart {
     fn configure(&mut self, config: helio::RendererConfig) -> helio::RendererConfig {
         self.render_scale = config.render_scale;
         let config = helio_pass_vg::with_virtual_geometry(config, self.virtual_geometry.runtime());
-        let mut config =
-            helio_pass_impostor::with_impostors(config, self.impostors.runtime(), impostor_settings());
+        let mut config = helio_pass_impostor::with_impostors(
+            config,
+            self.impostors.runtime(),
+            impostor_settings(),
+        );
         config.features.insert(transparency_settings());
         config.features.insert(self.owned_geometry.link());
         config.features.insert(self.instanced.link());
@@ -378,7 +381,8 @@ impl RenderHostPart for MeshesHostPart {
         };
         {
             profiling::profile_scope!("owned_geometry.sync");
-            self.owned_geometry.sync(scene, &mirror, self.virtual_geometry.runtime(), clade);
+            self.owned_geometry
+                .sync(scene, &mirror, self.virtual_geometry.runtime(), clade);
         }
         {
             profiling::profile_scope!("plant_objects.sync");
@@ -386,7 +390,8 @@ impl RenderHostPart for MeshesHostPart {
         }
         {
             profiling::profile_scope!("instanced_meshes.sync");
-            self.instanced.sync(scene, &self.owned_geometry, self.virtual_geometry.runtime());
+            self.instanced
+                .sync(scene, &self.owned_geometry, self.virtual_geometry.runtime());
         }
         if let RayScene::Ready(rays) = &mut self.ray_scene {
             profiling::profile_scope!("ray_scene.stream");
@@ -461,6 +466,7 @@ impl RenderHostPart for MeshesHostPart {
         });
         let skin_frame = {
             profiling::profile_scope!("skin_cache.update");
+            skins.set_clusters(self.virtual_geometry.draws());
             skins.update(&scene.world, view.as_ref(), &queue, &mut encoder)
         };
         let stats = renderer.frame_stats().clone();
@@ -468,8 +474,12 @@ impl RenderHostPart for MeshesHostPart {
         self.impostors.report(&stats);
         self.instanced.report(&stats);
         #[cfg(feature = "prepare")]
-        self.loading.follow(self.virtual_geometry.loading_meshes(), std::time::Instant::now());
-        self.detail.update(self.virtual_geometry.runtime(), &device, &stats);
+        self.loading.follow(
+            self.virtual_geometry.loading_meshes(),
+            std::time::Instant::now(),
+        );
+        self.detail
+            .update(self.virtual_geometry.runtime(), &device, &stats);
         let geometry = self.virtual_geometry.geometry_bytes();
         stats.add_named(helio_mesh_api::stats::VG_FALLBACK_BYTES, geometry.fallback);
         stats.add_named(helio_mesh_api::stats::VG_CLASSIC_BYTES, geometry.classic);
@@ -477,8 +487,14 @@ impl RenderHostPart for MeshesHostPart {
         stats.add_named(helio_mesh_api::stats::VG_COPIES_FLOOR_BYTES, copies.floor);
         stats.add_named(helio_mesh_api::stats::VG_COPIES_EXTRA_BYTES, copies.extra);
         stats.add_named(helio_mesh_api::stats::VG_COPIES_LIMIT_BYTES, copies.limit);
-        stats.add_named(helio_mesh_api::stats::VG_COPIES_COARSER, u64::from(copies.coarser));
-        stats.add_named(helio_mesh_api::stats::CPU_IMPOSTORS_SYNC_US, self.sync_micros[0]);
+        stats.add_named(
+            helio_mesh_api::stats::VG_COPIES_COARSER,
+            u64::from(copies.coarser),
+        );
+        stats.add_named(
+            helio_mesh_api::stats::CPU_IMPOSTORS_SYNC_US,
+            self.sync_micros[0],
+        );
         stats.add_named(
             helio_mesh_api::stats::CPU_VIRTUAL_GEOMETRY_SYNC_US,
             self.sync_micros[1],
@@ -513,10 +529,15 @@ impl RenderHostPart for MeshesHostPart {
                 renderer
                     .set_scene_payload(&helio_frame_api::rays::SCENE_RAYS, Arc::new(scene_rays));
                 renderer.set_scene_payload(&helio_mesh_api::RAY_PROGRAMS, rays.programs());
-                renderer
-                    .set_scene_payload(&helio_mesh_api::RAY_GROUND_ROWS, Arc::new(rays.ground_rows()));
+                renderer.set_scene_payload(
+                    &helio_mesh_api::RAY_GROUND_ROWS,
+                    Arc::new(rays.ground_rows()),
+                );
                 // In display pixels: never fewer than the rendered ones a ray's footprint counts in.
-                renderer.set_scene_payload(&helio_mesh_api::RAY_DRAWN_ERROR, Arc::new(self.virtual_geometry.runtime().drawn_tau_px()));
+                renderer.set_scene_payload(
+                    &helio_mesh_api::RAY_DRAWN_ERROR,
+                    Arc::new(self.virtual_geometry.runtime().drawn_tau_px()),
+                );
             }
             match rays.emitters() {
                 Some(emitters) => {
@@ -589,14 +610,31 @@ mod tests {
         );
         assert_eq!((runtime.page_budget_mb, runtime.page_uploads), (777, 33));
         assert_eq!(runtime.coarsest_tau_px, Some(9.0));
-        let off = VirtualGeometrySettings { coarser_when_full: false, ..settings };
-        assert_eq!(virtual_geometry_runtime_settings(off, false).coarsest_tau_px, None);
+        let off = VirtualGeometrySettings {
+            coarser_when_full: false,
+            ..settings
+        };
+        assert_eq!(
+            virtual_geometry_runtime_settings(off, false).coarsest_tau_px,
+            None
+        );
         assert_eq!(runtime.max_visible_clusters, 123_456);
         assert!(!runtime.two_phase_occlusion);
         assert!(!runtime.fit_surface_bins);
-        assert_eq!((runtime.crowded_error, runtime.sw_edge_px, runtime.sw_edge_masked_px), (0.5, 7.0, 9.0));
+        assert_eq!(
+            (
+                runtime.crowded_error,
+                runtime.sw_edge_px,
+                runtime.sw_edge_masked_px
+            ),
+            (0.5, 7.0, 9.0)
+        );
         assert_eq!(runtime.ask_in_view, Some(0.25));
-        assert_eq!(virtual_geometry_runtime_settings(VirtualGeometrySettings::default(), false).ask_in_view, None);
+        assert_eq!(
+            virtual_geometry_runtime_settings(VirtualGeometrySettings::default(), false)
+                .ask_in_view,
+            None
+        );
     }
 
     /// Clade has its own switch (the user's decision, 2026-12-10): with the project's mode off and
@@ -605,21 +643,31 @@ mod tests {
     /// Clade off and the mode off nothing runs; with the mode on, Clade changes nothing.
     #[test]
     fn clade_runs_the_machinery_with_the_mode_off_and_leaves_the_meshes_classic() {
-        let off = VirtualGeometrySettings { mode: VirtualGeometryMode::Off, ..VirtualGeometrySettings::default() };
+        let off = VirtualGeometrySettings {
+            mode: VirtualGeometryMode::Off,
+            ..VirtualGeometrySettings::default()
+        };
         let clade_only = virtual_geometry_runtime_settings(off, true);
         assert_eq!(clade_only.mode, helio_vg_format::VgMode::Auto);
         assert!(!clade_only.meshes);
         let nothing = virtual_geometry_runtime_settings(off, false);
         assert_eq!(nothing.mode, helio_vg_format::VgMode::Off);
         assert!(!nothing.meshes);
-        let on = VirtualGeometrySettings { mode: VirtualGeometryMode::Auto, ..VirtualGeometrySettings::default() };
+        let on = VirtualGeometrySettings {
+            mode: VirtualGeometryMode::Auto,
+            ..VirtualGeometrySettings::default()
+        };
         for clade in [false, true] {
             let both = virtual_geometry_runtime_settings(on, clade);
             assert_eq!(both.mode, helio_vg_format::VgMode::Auto);
             assert!(both.meshes);
         }
         let runtime = helio_vg_stream::VgRuntime::new(clade_only);
-        assert_eq!(runtime.renderer_decision(), Some(false), "ordinary meshes keep their classic geometry");
+        assert_eq!(
+            runtime.renderer_decision(),
+            Some(false),
+            "ordinary meshes keep their classic geometry"
+        );
     }
 
     #[test]

@@ -500,6 +500,9 @@ pub struct VgCullInputs<'a> {
     /// instances' part rows and this frame's thinning; `None` with
     /// `published_objects` (a header-only stand-in is bound, never read).
     pub composed_parts: Option<&'a wgpu::Buffer>,
+    /// The pose table of the skinned instances (`helio_vg_format::skin`); `None` shows them at
+    /// rest (a zero row is bound).
+    pub poses: Option<&'a wgpu::Buffer>,
     /// The run holds only an owner's instances, which the owner draws classic
     /// until the run's long pipelines landed: a stage whose pipelines did not
     /// starts them and draws nothing. Otherwise nothing else would draw these
@@ -531,6 +534,7 @@ pub struct VgCullInputsData {
     pub remaps: Option<wgpu::Buffer>,
     pub published_objects: Option<wgpu::Buffer>,
     pub composed_parts: Option<wgpu::Buffer>,
+    pub poses: Option<wgpu::Buffer>,
     pub classic_while_compiling: bool,
     pub instance_count_words: Option<wgpu::Buffer>,
 }
@@ -565,6 +569,7 @@ impl VgCullInputsData {
             remaps: self.remaps.as_ref(),
             published_objects: self.published_objects.as_ref(),
             composed_parts: self.composed_parts.as_ref(),
+            poses: self.poses.as_ref(),
             classic_while_compiling: self.classic_while_compiling,
             instance_count_words: self.instance_count_words.as_ref(),
         }
@@ -1046,6 +1051,8 @@ impl CullKernels {
             },
             count: None,
         });
+        // 28 the poses of skinned instances.
+        entries0.push(storage_entry(28, true));
         // 27 the second pyramid.
         entries0.push(wgpu::BindGroupLayoutEntry {
             binding: 27,
@@ -2045,6 +2052,7 @@ impl VgCullCore {
         bufs.push(i.composed_parts.unwrap_or(&self.dummy_parts));
         bufs.push(&b.contexts);
         bufs.push(&self.seed_buf);
+        bufs.push(i.poses.unwrap_or(&self.dummy_buf));
         let key: Vec<wgpu::Buffer> = bufs.iter().map(|b| (*b).clone()).collect();
         if let Some((k, v, a, bg)) = &self.bind_cache[slot] {
             if *k == key && v.as_ref() == hiz && a.as_ref() == aux {
@@ -2055,7 +2063,7 @@ impl VgCullCore {
         let aux_view = aux.unwrap_or(&self.dummy_view);
         let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::new();
         // bufs[0..15] = bindings 0..=14, then the pyramid (16), then
-        // bufs[15..] = 18..=26.
+        // bufs[15..24] = 18..=26, the second pyramid (27) and the poses (28).
         for (n, buf) in bufs.iter().enumerate().take(15) {
             entries.push(wgpu::BindGroupEntry {
                 binding: n as u32,
@@ -2068,7 +2076,7 @@ impl VgCullCore {
         });
         for (n, buf) in bufs.iter().enumerate().skip(15) {
             entries.push(wgpu::BindGroupEntry {
-                binding: n as u32 + 3,
+                binding: n as u32 + if n < 24 { 3 } else { 4 },
                 resource: buf.as_entire_binding(),
             });
         }

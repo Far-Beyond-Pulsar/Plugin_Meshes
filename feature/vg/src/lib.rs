@@ -220,6 +220,8 @@ struct VgInputsPorts {
     /// `[nodes, header, items]` of a run with a tree.
     tree: Option<[Opt<Buffer>; 3]>,
     materials: Port<Buffer>,
+    /// The poses of skinned instances.
+    poses: Port<Buffer>,
     out: Port<Value<VgCullInputsData>>,
 }
 
@@ -265,6 +267,7 @@ impl VgInputsPorts {
             rows,
             tree,
             materials: io.scene(helio_mats::MATERIALS),
+            poses: io.scene(helio_mesh_api::SKIN_POSES),
             out: io.publish("cull_inputs_out", run_columns(run).inputs),
         }
     }
@@ -460,6 +463,10 @@ impl RenderPass for VgInputsPass {
             .ports
             .rows(self.ports.materials)
             .map(|m| m.buffer.clone());
+        let poses = ctx
+            .ports
+            .rows(self.ports.poses)
+            .map(|poses| poses.buffer.clone());
         self.raster
             .ensure_targets(ctx.device, ctx.width, ctx.height);
         let scene_rows = instances.as_ref().map_or(0, instance_rows);
@@ -504,6 +511,7 @@ impl RenderPass for VgInputsPass {
             },
             published_objects: published.as_ref().map(|p| p.objects.clone()),
             composed_parts: published.map(|p| p.composed_parts),
+            poses,
             instance_count_words: count,
             stream,
             tree: tree.filter(|_| scene_rows != 0),

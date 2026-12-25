@@ -37,6 +37,7 @@ struct DebugParams {
 // Composed instances' rows (`static_objects`' layout) and part table.
 @group(0) @binding(17) var<storage, read> vg_published_words: array<vec4<u32>>;
 @group(0) @binding(18) var<storage, read> vg_composed_parts: VgComposedTable;
+// Binding 19 (`vg_poses`) is declared by the text of `helio_vg_format::skin`.
 
 @group(1) @binding(0) var payload_tex: texture_2d<u32>;
 @group(1) @binding(1) var out_albedo: texture_storage_2d<rgba8unorm, write>;
@@ -89,6 +90,13 @@ fn dbg_plant(mode: u32, inst: VgInstance, row_word: u32, row: u32) -> vec3<f32> 
 /// `model` (`vgs_model`).
 fn dbg_clip(row_word: u32, model: mat4x4<f32>, p: vec3<f32>) -> vec4<f32> {
     return cameras[0].proj * (cameras[0].view * vec4<f32>(vgs_world_pos(row_word, model, p), 1.0));
+}
+
+/// Local vertex `v` of cluster `cluster` (slot `cs`) in its asset's space, as `pose` has it.
+fn dbg_corner(cs: u32, cluster: VgCluster, pose: VgPose, blk: VgdPos, v: u32) -> vec3<f32> {
+    let p = vgd_pos(blk, v);
+    if pose.joints == 0u { return p; }
+    return vgs_moved(vg_skin_blend(vgd_skin(cs, cluster), v, pose.now, pose.joints), p);
 }
 
 /// The barycentrics pixel `px` is shaded at (`vgs_covered_bary`) in the triangle
@@ -236,8 +244,15 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
     let model = vgs_model(inst, row_word, part_row, f32(dp.height));
     let scale = max(length(model[0].xyz), max(length(model[1].xyz), length(model[2].xyz)));
     let err_k = max(inst.lod_error_scale, 1.0e-4) * scale;
-    let cw = (model * vec4<f32>(cluster.sphere.xyz, 1.0)).xyz;
-    let rw = cluster.sphere.w * scale;
+    var cw = (model * vec4<f32>(cluster.sphere.xyz, 1.0)).xyz;
+    var rw = cluster.sphere.w * scale;
+    if (inst.flags & VG_INST_SKINNED) != 0u {
+        // Where the cull projects every error of a skinned instance (`error_sphere`).
+        let posed = vgs_obj_vec4(vgs_row(inst, 0u) + VGS_OBJ_BOUNDS);
+        cw = posed.xyz;
+        rw = posed.w;
+    }
+    let pose = vgs_pose(inst, row_word, cluster);
     let s_err = dbg_proj_err(cluster.self_error * err_k, cw, rw);
     let tau = max(dp.tau_px, 1.0e-4);
     let is_leaf = (cluster.flags & DBG_CLUSTER_FLAG_LEAF) != 0u;
@@ -275,9 +290,9 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
         case VGDBG_TRI_SIZE: {
             let blk = vgd_pos_block(cs, cluster, inst.asset_slot);
             let tri = vgd_tri(cs, cluster, tri_id);
-            let c0 = dbg_clip(row_word, model, vgd_pos(blk, tri.x));
-            let c1 = dbg_clip(row_word, model, vgd_pos(blk, tri.y));
-            let c2 = dbg_clip(row_word, model, vgd_pos(blk, tri.z));
+            let c0 = dbg_clip(row_word, model, dbg_corner(cs, cluster, pose, blk, tri.x));
+            let c1 = dbg_clip(row_word, model, dbg_corner(cs, cluster, pose, blk, tri.y));
+            let c2 = dbg_clip(row_word, model, dbg_corner(cs, cluster, pose, blk, tri.z));
             var area = 0.0;
             if c0.w > 0.0 && c1.w > 0.0 && c2.w > 0.0 {
                 let size = vec2<f32>(f32(dp.width), f32(dp.height));
@@ -357,7 +372,7 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
         case VGDBG_BARY: {
             let blk = vgd_pos_block(cs, cluster, inst.asset_slot);
             let tri = vgd_tri(cs, cluster, tri_id);
-            col = dbg_bary(px, row_word, model, vgd_pos(blk, tri.x), vgd_pos(blk, tri.y), vgd_pos(blk, tri.z));
+            col = dbg_bary(px, row_word, model, dbg_corner(cs, cluster, pose, blk, tri.x), dbg_corner(cs, cluster, pose, blk, tri.y), dbg_corner(cs, cluster, pose, blk, tri.z));
         }
         case VGDBG_NORMAL: {
             let blk = vgd_pos_block(cs, cluster, inst.asset_slot);
@@ -365,7 +380,7 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
             let a0 = vgd_attr(cs, blk, tri.x);
             let a1 = vgd_attr(cs, blk, tri.y);
             let a2 = vgd_attr(cs, blk, tri.z);
-            let b = dbg_bary(px, row_word, model, vgd_pos(blk, tri.x), vgd_pos(blk, tri.y), vgd_pos(blk, tri.z));
+            let b = dbg_bary(px, row_word, model, dbg_corner(cs, cluster, pose, blk, tri.x), dbg_corner(cs, cluster, pose, blk, tri.y), dbg_corner(cs, cluster, pose, blk, tri.z));
             let space = coordinate_spaces[vgs_space_id(row_word)];
             let space_rot = mat3x3<f32>(space[0].xyz, space[1].xyz, space[2].xyz);
             let nm0 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT);
