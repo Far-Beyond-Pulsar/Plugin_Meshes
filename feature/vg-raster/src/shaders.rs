@@ -16,6 +16,8 @@ pub const SW_BIN: &str = include_str!("../shaders/vg_sw_bin.wgsl");
 pub const TILE_RASTER: &str = include_str!("../shaders/vg_tile_raster.wgsl");
 /// Alpha-masked Tier 1 (`vs_masked`, `fs_masked`).
 pub const HW_RASTER_MASKED: &str = include_str!("../shaders/vg_hw_raster_masked.wgsl");
+/// The cut-out test of a depth map (`fs_depth_masked`), after [`HW_RASTER_MASKED`].
+pub const DEPTH_MASKED: &str = include_str!("../shaders/vg_depth_masked.wgsl");
 /// Alpha-masked Tier 2, 64-bit atomic kernel (`sw_raster_masked_main`).
 pub const SW_RASTER_MASKED: &str = include_str!("../shaders/vg_sw_raster_masked.wgsl");
 /// A composed cluster's part placements, computed once a part in workgroup memory (the kernels
@@ -129,6 +131,10 @@ pub fn hw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
         ])
     )
 }
+/// [`hw_masked_source`] with the fragment stage of a depth map ([`crate::depth`]).
+pub fn depth_masked_source(binding: helio_mats::MaterialBindingConfig) -> String {
+    hw_masked_source(binding, false) + &file("vg_depth_masked.wgsl", DEPTH_MASKED)
+}
 /// Tier 2 masked module (64-bit atomics); the alpha bindings are group 2 starting at binding 0.
 pub fn sw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) -> String {
     let db = decode_bindings();
@@ -167,6 +173,8 @@ pub fn all_sources() -> Vec<(&'static str, String)> {
     };
     let mut sources = vec![
         ("vg_sw_bin", sw_bin_source()),
+        ("vg_depth_masked (bindless)", depth_masked_source(bindless)),
+        ("vg_depth_masked (expanded)", depth_masked_source(expanded)),
     ];
     for (clip, suffix) in [(false, ""), (true, " (chain clip)")] {
         let label =

@@ -81,6 +81,8 @@ fn entry_points_exist() {
             "vg_sw_raster_masked (expanded)",
             vec!["sw_raster_masked_main"],
         ),
+        ("vg_depth_masked (bindless)", vec!["vs_masked", "fs_depth_masked"]),
+        ("vg_depth_masked (expanded)", vec!["vs_masked", "fs_depth_masked"]),
     ];
     for (label, src) in shaders::all_sources() {
         let m = validate(label, &src, Capabilities::all()).unwrap();

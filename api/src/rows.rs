@@ -239,7 +239,7 @@ pub const OBJECTS_MOVED: helio_core::BufferContract<()> =
 
 /// One `u32` per [`STATIC_OBJECTS`] row: non-zero = the row belongs to a
 /// virtual-geometry-active instance, so the main view's classic draw skips it
-/// (shadows keep the classic geometry as the proxy).
+/// and the shadow drawer casts it from its clusters.
 pub const CLASSIC_SUPPRESSED: helio_core::BufferContract<u32> =
     helio_core::BufferContract::new("classic_suppressed");
 

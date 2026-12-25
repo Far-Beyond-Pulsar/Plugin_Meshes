@@ -182,9 +182,10 @@ pub use rows::{
 };
 #[cfg(feature = "gpu")]
 pub use shadow_proxies::{
+    ClusterCasterDrawer, ClusterCasterFace, ClusterCasterFrame,
     ShadowCasterSource, ShadowProxies, ShadowProxyBuffers, ShadowProxyDrawer, ShadowProxyFace,
     ShadowProxyState, ShadowSourceFrame, ShadowSourceJob, ShadowSourceLists, TracedCasterSource,
-    TracedGather, TracedTree, MAX_SOURCE_FACES, SHADOW_PROXY_RULE_SNIPPET, TRACED_COUNT_TREES,
+    TracedGather, TracedTree, MAX_SOURCE_FACES, SHADOW_PAGES_SNIPPET, SHADOW_PROXY_RULE_SNIPPET, TRACED_COUNT_TREES,
     TRACED_DISPATCH_WORDS, TRACED_GRID_SPAN, TRACED_MAX_RADIUS, TRACED_PLACED,
     TRACED_SHADOWS_SNIPPET, TRACED_SLOTS, TRACED_TREE_BYTES,
 };

@@ -92,7 +92,7 @@ impl Default for VgRasterConfig {
 /// The hardware raster's one vertex buffer: its bin's `first` (a `u32` range word), the same
 /// for every instance of a draw (stride 0, instance rate; `@location(0)` in the shaders).
 const BIN_FIRST_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Uint32];
-const BIN_FIRST_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+pub(crate) const BIN_FIRST_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
     array_stride: 0,
     step_mode: wgpu::VertexStepMode::Instance,
     attributes: &BIN_FIRST_ATTRIBUTES,
@@ -300,7 +300,7 @@ impl VgTargets {
     }
 }
 
-fn storage_entry(
+pub(crate) fn storage_entry(
     binding: u32,
     vis: wgpu::ShaderStages,
     read_only: bool,
@@ -316,7 +316,7 @@ fn storage_entry(
         count: None,
     }
 }
-fn uniform_entry(binding: u32, vis: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn uniform_entry(binding: u32, vis: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: vis,
@@ -340,7 +340,7 @@ fn depth_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         count: None,
     }
 }
-fn bgl(
+pub(crate) fn bgl(
     device: &wgpu::Device,
     label: &str,
     entries: &[wgpu::BindGroupLayoutEntry],
@@ -359,7 +359,7 @@ fn pipeline_layout(
 }
 /// `layouts` in groups 0.., then `clip` in group 3 (a run drawn through
 /// another space, [`VgChainClip`]).
-fn pipeline_layout_with_clip(
+pub(crate) fn pipeline_layout_with_clip(
     device: &wgpu::Device,
     label: &str,
     layouts: &[&wgpu::BindGroupLayout],
@@ -406,7 +406,7 @@ fn clip_layout(
         ],
     )
 }
-fn module(device: &wgpu::Device, label: &str, src: String) -> wgpu::ShaderModule {
+pub(crate) fn module(device: &wgpu::Device, label: &str, src: String) -> wgpu::ShaderModule {
     // Expands the prelude `vg_bindings.wgsl` opts into (the frame's camera),
     // and the portals' chain tests a chain-clipped run's kernels use.
     helio_core::shader::module_with(
@@ -1289,7 +1289,7 @@ impl VgRaster {
     }
 }
 
-fn bind(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+pub(crate) fn bind(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
         resource: buffer.as_entire_binding(),

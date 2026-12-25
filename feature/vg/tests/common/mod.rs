@@ -4,21 +4,27 @@
 use std::sync::Arc;
 
 use helio::{
-    required_experimental_features, required_wgpu_features, required_wgpu_limits, RendererBuilder,
-    RendererConfig,
+    required_experimental_features_with, required_wgpu_features_with, required_wgpu_limits,
+    RendererBuilder, RendererConfig,
 };
 use helio_vg_stream::VgRuntime;
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
 
 pub fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+    device_with(true)
+}
+
+/// [`device`], with the ray queries lights are shadowed by where it has them, or without: then
+/// they are shadowed from the atlas.
+pub fn device_with(rays: bool) -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
     pollster::block_on(async {
         let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
         let adapter = instance.request_adapter(&Default::default()).await.ok()?;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
-                required_features: required_wgpu_features(adapter.features()),
+                required_features: required_wgpu_features_with(adapter.features(), rays),
                 required_limits: required_wgpu_limits(adapter.limits()),
-                experimental_features: required_experimental_features(adapter.features()),
+                experimental_features: required_experimental_features_with(adapter.features(), rays),
                 ..Default::default()
             })
             .await

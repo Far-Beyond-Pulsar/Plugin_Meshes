@@ -7,7 +7,8 @@
 //!use mesh_representation
 //!use mesh_shadow_proxy_rule
 //!use mesh_traced_shadows
-// The static casters each serviced shadow face can see, as its own indirect
+//!use mesh_shadow_pages
+// The casters of a layer each serviced shadow face can see, as its own indirect
 // list. A face draws only the casters whose bounds reach its frustum: what the
 // test rejects the rasteriser would clip whole, so the depth is the same, and
 // a near cascade no longer runs the vertices of the whole world.
@@ -20,6 +21,9 @@
 //
 // A caster the proxy owner traces against the sun itself (`mesh_traced_caster`)
 // is in no list of that sun's faces.
+//
+// A caster drawn as clusters (virtual geometry) is in neither list: its bit is
+// set in `cluster_casters`, which the clusters' owner draws the face from.
 
 /// Faces culled in one frame (`CULL_REGIONS`).
 const REGIONS: u32 = 8u;
@@ -39,7 +43,13 @@ struct Jobs {
     switch_pixels: f32,
     /// Texels of an orthographic face a caster must span to be listed; 0: all.
     min_texels: f32,
-    _pad: u32,
+    /// The word of `batch_counts` with how many casters are live.
+    live: u32,
+    /// Object rows whose instances may cast from their clusters; 0: none do.
+    clusters: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
     /// A region's face; the face-dirty bit its list is gated on (0: the face
     /// is rebuilt whatever the bits say); the slice of the casters to list; of
     /// how many (0 and 1: all).
@@ -51,7 +61,7 @@ struct Jobs {
 @group(0) @binding(2) var<storage, read> instances: array<GpuInstanceData>;
 @group(0) @binding(3) var<storage, read> coordinate_spaces: array<mat4x4<f32>>;
 @group(0) @binding(4) var<storage, read> casters: array<DrawIndexedIndirect>;
-/// Object Batch's counts; word 1 is the live static caster count.
+/// Object Batch's counts; word `jobs.live` is of the layer's casters.
 @group(0) @binding(5) var<storage, read> batch_counts: array<u32>;
 @group(0) @binding(6) var<storage, read> face_dirty: array<u32>;
 @group(0) @binding(7) var<storage, read> cameras: array<Camera, 2>;
@@ -60,17 +70,26 @@ struct Jobs {
 @group(0) @binding(9) var<storage, read> proxy_texels: array<u32>;
 /// `MeshTracedSun`; `toward.w` 0 while nothing is traced.
 @group(0) @binding(10) var<storage, read> traced_sun: MeshTracedSun;
+/// The pages of a face its dynamic layer redraws.
+@group(0) @binding(11) var<storage, read> face_pages: array<vec2u>;
 /// `capacity` records a region.
-@group(0) @binding(11) var<storage, read_write> culled: array<DrawIndexedIndirect>;
+@group(0) @binding(12) var<storage, read_write> culled: array<DrawIndexedIndirect>;
 /// A region's kept draws, then (from word `REGIONS`) the triangles (in units of
 /// `TRIANGLE_UNIT`) of the casters its frustum reaches, in every slice, drawn
 /// from their geometry, then (from word `2 * REGIONS`) the instances its
 /// slice lists as proxies.
-@group(0) @binding(12) var<storage, read_write> counts: array<atomic<u32>>;
+@group(0) @binding(13) var<storage, read_write> counts: array<atomic<u32>>;
 /// Four words (`DrawIndirectArgs`) a slot a region.
-@group(0) @binding(13) var<storage, read_write> proxy_args: array<atomic<u32>>;
+@group(0) @binding(14) var<storage, read_write> proxy_args: array<atomic<u32>>;
 /// Instance indices, `capacity` a region.
-@group(0) @binding(14) var<storage, read_write> proxy_visible: array<u32>;
+@group(0) @binding(15) var<storage, read_write> proxy_visible: array<u32>;
+/// A word an object row: bit `r` is set where the row casts into region `r`'s
+/// face from its clusters.
+@group(0) @binding(16) var<storage, read_write> cluster_casters: array<atomic<u32>>;
+
+/// The dirty bit of a face's dynamic layer (`DIRTY_DYNAMIC` of the shadow dirty
+/// pass), the layer whose dirty pages alone are redrawn.
+const GATE_DYNAMIC: u32 = 1u;
 
 /// A caster of a region: its sphere reaches the face.
 struct Caster {
@@ -81,7 +100,7 @@ struct Caster {
 fn caster(region: u32, index: u32) -> Caster {
     let job = jobs.faces[region];
     if job.y != 0u && (face_dirty[job.x] & job.y) == 0u { return Caster(false, 0.0); }
-    let live = min(batch_counts[1], min(jobs.capacity, arrayLength(&casters)));
+    let live = min(batch_counts[jobs.live], min(jobs.capacity, arrayLength(&casters)));
     if index >= live { return Caster(false, 0.0); }
     let inst = instances[casters[index].first_instance];
     let space = coordinate_spaces[instance_coordinate_space(inst.flags)];
@@ -90,6 +109,12 @@ fn caster(region: u32, index: u32) -> Caster {
     if (inst.flags & INSTANCE_FLAG_ALWAYS_VISIBLE) == 0u
         && !sphere_vs_frustum(center, radius, extract_frustum_planes(shadow_matrices[job.x].mat)) {
         return Caster(false, radius);
+    }
+    if job.y == GATE_DYNAMIC {
+        // Only the dirty pages were cleared: a caster that touches none of
+        // them has nothing to add.
+        let touched = sphere_pages(shadow_matrices[job.x].mat, center, radius) & face_pages[job.x];
+        if (touched.x | touched.y) == 0u { return Caster(false, radius); }
     }
     if traced(job.x, inst, radius) || too_small(job.x, inst, radius) { return Caster(false, radius); }
     return Caster(true, radius);
@@ -139,6 +164,13 @@ fn casts_proxy(region: u32, inst: GpuInstanceData, radius: f32) -> u32 {
     return slot;
 }
 
+/// Whether `inst`, which no proxy casts for, casts from its clusters: the view
+/// draws it as virtual geometry too.
+fn casts_clusters(inst: GpuInstanceData) -> bool {
+    return inst.object_row < jobs.clusters && (inst.flags & INSTANCE_FLAG_CLASSIC_SUPPRESSED) != 0u
+        && instance_coordinate_space(inst.flags) == 0u;
+}
+
 /// Whether the region's slice holds `inst`. A hash of what places the caster
 /// (not its index in a list, which may be rebuilt in another order), so the
 /// slices partition the casters.
@@ -166,6 +198,13 @@ fn cull(@builtin(global_invocation_id) gid: vec3u) {
     let draw = casters[gid.x];
     let inst = instances[draw.first_instance];
     let proxy = casts_proxy(region, inst, seen.radius);
+    if proxy == MESH_NO_PROXY && casts_clusters(inst) {
+        // Clusters are drawn whole, with the first slice.
+        if jobs.faces[region].z == 0u {
+            atomicOr(&cluster_casters[inst.object_row], 1u << region);
+        }
+        return;
+    }
     if proxy == MESH_NO_PROXY {
         let triangles = draw.index_count / 3u * draw.instance_count;
         atomicAdd(&counts[REGIONS + region], (triangles + TRIANGLE_UNIT - 1u) / TRIANGLE_UNIT);

@@ -52,6 +52,26 @@ impl DepthMaterialBindings {
         self.config.lower_scene_texture_table(&source)
     }
 
+    /// The material rows and textures [`Self::group`] was last made of, for a drawer that binds them
+    /// to a layout of its own. `None` before the first [`Self::update`].
+    pub fn with_materials<R>(
+        &self,
+        ctx: &PassContext,
+        ports: &DepthMaterialPorts,
+        read: impl FnOnce(&wgpu::Buffer, helio_mats::MaterialTextureBindings<'_>) -> R,
+    ) -> Option<R> {
+        let stand_in = self.stand_in.as_ref()?;
+        let rows = ctx.rows(ports.materials);
+        let materials = rows.as_ref().map_or(stand_in.rows(), |handle| &handle.buffer);
+        let table = ctx.try_value(ports.table);
+        let views = table.as_deref().map(|table| table.view_refs());
+        let textures = match (table.as_deref(), views.as_deref()) {
+            (Some(table), Some(views)) => table.bindings(views),
+            _ => stand_in.textures(),
+        };
+        Some(read(materials, textures))
+    }
+
     /// Rebuild on material-pool replacement or texture publication. The return
     /// value invalidates cached shadows after an asynchronous opacity upload.
     pub fn update(&mut self, ctx: &PassContext, ports: &DepthMaterialPorts) -> bool {

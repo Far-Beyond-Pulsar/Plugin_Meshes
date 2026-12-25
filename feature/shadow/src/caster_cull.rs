@@ -1,12 +1,13 @@
-//! The static casters each serviced face can see (`caster_cull.wgsl`): up to
+//! The casters of a layer each serviced face can see (`caster_cull.wgsl`): up to
 //! [`CULL_REGIONS`] faces a frame get their own compacted indirect list, so a
 //! face runs only the vertices of casters its frustum reaches. A face without a
-//! region (more static faces than regions, or no indirect count on the
+//! region (more faces than regions, or no indirect count on the
 //! device) draws the whole list, which gives the same depth.
 //!
 //! The same pass chooses, per face, the casters drawn from a proxy instead
 //! (`helio_mesh_api::ShadowProxies`: a mesh's impostor) and lists them by
-//! proxy slot.
+//! proxy slot, and the ones cast from their clusters
+//! (`helio_mesh_api::ClusterCasterDrawer`), which it marks by object row.
 
 use bytemuck::{Pod, Zeroable};
 use helio_mesh_api::DRAW_INDEXED_INDIRECT_STRIDE as RECORD_BYTES;
@@ -17,9 +18,11 @@ pub(crate) const CULL_REGIONS: usize = 8;
 const WORKGROUP: u64 = 64;
 /// Bytes of one slot's `DrawIndirectArgs`.
 const ARGS_BYTES: u64 = 16;
-const BINDINGS: u32 = 15;
+const BINDINGS: u32 = 17;
+/// Storage buffers a shader stage must allow for the cull.
+pub(crate) const STORAGE_BUFFERS: u32 = BINDINGS - 1;
 const UNIFORM: u32 = 0;
-const FIRST_WRITTEN: u32 = 11;
+const FIRST_WRITTEN: u32 = 12;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
@@ -31,7 +34,9 @@ struct Jobs {
     view_height: f32,
     switch_pixels: f32,
     min_texels: f32,
-    _pad: u32,
+    live: u32,
+    clusters: u32,
+    _pad: [u32; 3],
     faces: [[u32; 4]; CULL_REGIONS],
 }
 
@@ -69,15 +74,21 @@ pub(crate) struct CullInputs<'a> {
     pub casters: &'a wgpu::Buffer,
     pub batch_counts: &'a wgpu::Buffer,
     pub face_dirty: &'a wgpu::Buffer,
+    pub face_pages: &'a wgpu::Buffer,
     pub camera: &'a wgpu::Buffer,
     /// The representation rows; `None`: no caster has a proxy.
     pub representation: Option<&'a wgpu::Buffer>,
     pub view_height: u32,
     /// `ShadowBudget::min_caster_texels`.
     pub min_texels: f32,
+    /// The word of `batch_counts` with how many of `casters` are live.
+    pub live: u32,
+    /// Object rows whose virtualised instances cast from their clusters
+    /// instead; 0: none do.
+    pub cluster_rows: u32,
 }
 
-const KEY: usize = 10;
+const KEY: usize = 12;
 
 struct Lists {
     culled: wgpu::Buffer,
@@ -98,6 +109,9 @@ pub(crate) struct CasterCull {
     jobs: wgpu::Buffer,
     counts: wgpu::Buffer,
     proxy_texels: wgpu::Buffer,
+    /// A word an object row, `cluster_casters`; cleared each frame it is used.
+    cluster_casters: wgpu::Buffer,
+    cluster_rows: u32,
     /// Stands in for the representation rows when the scene has none.
     no_representation: wgpu::Buffer,
     texels: Vec<u32>,
@@ -113,6 +127,8 @@ pub(crate) struct CasterCull {
     ungated: Vec<bool>,
     /// Regions this cull is ever asked for.
     wanted: u32,
+    /// Whether its triangle counts are read back ([`Self::measured`]).
+    measures: bool,
     readbacks: helio_core::gpu_cache::ReadbackPool,
     measure: Option<Measure>,
     /// Instances drawn from a proxy into the faces of the last measured cull.
@@ -137,7 +153,8 @@ pub(crate) struct ProxyLists<'a> {
 
 impl CasterCull {
     /// A cull of at most `wanted` faces a frame (up to [`CULL_REGIONS`]).
-    pub fn new(device: &wgpu::Device, wanted: usize) -> Self {
+    /// `measures`: its faces' triangles are read back for [`Self::measured`].
+    pub fn new(device: &wgpu::Device, wanted: usize, measures: bool) -> Self {
         let shader = helio_core::shader::module_with(
             device,
             "Shadow/CasterCull",
@@ -151,6 +168,7 @@ impl CasterCull {
                 helio_mesh_api::REPRESENTATION_SNIPPET,
                 helio_mesh_api::SHADOW_PROXY_RULE_SNIPPET,
                 helio_mesh_api::TRACED_SHADOWS_SNIPPET,
+                helio_mesh_api::SHADOW_PAGES_SNIPPET,
             ],
         );
         let entries: Vec<_> = (0..BINDINGS)
@@ -218,6 +236,8 @@ impl CasterCull {
                 storage | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_SRC,
             ),
             proxy_texels: buffer("Shadow/CasterCull proxy texels", 4, storage),
+            cluster_casters: buffer("Shadow/CasterCull cluster casters", 4, storage),
+            cluster_rows: 0,
             no_representation: buffer("Shadow/CasterCull no representation", 4, storage),
             texels: Vec::new(),
             written_texels: Vec::new(),
@@ -228,6 +248,7 @@ impl CasterCull {
             faces: Vec::with_capacity(CULL_REGIONS),
             ungated: Vec::with_capacity(CULL_REGIONS),
             wanted: wanted.min(CULL_REGIONS) as u32,
+            measures,
             readbacks: helio_core::gpu_cache::ReadbackPool::new("Shadow caster triangles"),
             measure: None,
             proxy_casters: 0,
@@ -321,6 +342,8 @@ impl CasterCull {
             view_height: inputs.view_height as f32,
             switch_pixels: self.state.switch_pixels,
             min_texels: inputs.min_texels,
+            live: inputs.live,
+            clusters: inputs.cluster_rows,
             ..Default::default()
         };
         for face in faces.take(regions as usize) {
@@ -333,6 +356,16 @@ impl CasterCull {
             return;
         }
         jobs.count = self.faces.len() as u32;
+        self.cluster_rows = inputs.cluster_rows;
+        let marks = u64::from(inputs.cluster_rows) * 4;
+        if self.cluster_casters.size() < marks {
+            self.cluster_casters = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Shadow/CasterCull cluster casters"),
+                size: marks.next_power_of_two(),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
         ctx.write_buffer(&self.jobs, 0, bytemuck::bytes_of(&jobs));
         if slots > 0 {
             let bytes = u64::from(slots) * 4;
@@ -361,6 +394,9 @@ impl CasterCull {
             inputs.representation.unwrap_or(&self.no_representation),
             &self.proxy_texels,
             self.traced_sun.as_ref().unwrap_or(&self.no_traced_sun),
+            inputs.face_pages,
+            // The one written input: bound last.
+            &self.cluster_casters,
         ]
         .map(wgpu::Buffer::clone);
         if self.lists.as_ref().is_none_or(|l| {
@@ -398,8 +434,9 @@ impl CasterCull {
                 wgpu::BufferUsages::STORAGE,
             );
             let entries: Vec<_> = std::iter::once(&self.jobs)
-                .chain(&key)
+                .chain(&key[..KEY - 1])
                 .chain([&culled, &self.counts, &proxy_args, &proxy_visible])
+                .chain(&key[KEY - 1..])
                 .enumerate()
                 .map(|(binding, buffer)| wgpu::BindGroupEntry {
                     binding: binding as u32,
@@ -430,6 +467,10 @@ impl CasterCull {
             return;
         };
         cmds.clear_buffer(&self.counts, 0, None);
+        if self.cluster_rows > 0 {
+            let marks = u64::from(self.cluster_rows) * 4;
+            cmds.clear_buffer(&self.cluster_casters, 0, Some(marks));
+        }
         let proxies = !self.written_texels.is_empty() && !self.texels.is_empty();
         if proxies {
             cmds.clear_buffer(&lists.proxy_args, 0, None);
@@ -452,7 +493,7 @@ impl CasterCull {
             }
         }
         // One measurement in flight.
-        if self.measure.is_none() {
+        if self.measures && self.measure.is_none() {
             let buffer = self.readbacks.get(device, COUNT_WORDS * 4);
             cmds.copy_buffer_to_buffer(&self.counts, 0, &buffer, 0, COUNT_WORDS * 4);
             self.measure = Some(Measure {
@@ -492,6 +533,13 @@ impl CasterCull {
             face_offset,
             args_offset: region as u64 * self.texels.len() as u64 * ARGS_BYTES,
         })
+    }
+
+    /// The casters `face` draws from their clusters, as the words of the object
+    /// rows and the face's bit in them; `None`: the face's list has them all.
+    pub fn cluster_casters(&self, face: usize) -> Option<(&wgpu::Buffer, u32)> {
+        let region = self.faces.iter().position(|&f| f == face)?;
+        (self.cluster_rows > 0).then_some((&self.cluster_casters, 1 << region))
     }
 
     /// `face`'s list, if it was given a region this frame.

@@ -541,7 +541,7 @@ pub mod state {
     /// (cache-line aligned): this frame's visibility/hysteresis marks
     /// (`VgCullBuffers::history_words`), then the per-tile block
     /// ([`super::TILE_WORDS`] words per tile, `VgCullBuffers::tile_base`).
-    pub const HISTORY: u32 = 256;
+    pub const HISTORY: u32 = 272;
 }
 const _: () = assert!(state::WORDS <= state::HISTORY);
 const _: () = assert!(state::Q_AVAIL + 2 <= state::PHASE0_COUNTS);
@@ -625,7 +625,9 @@ pub mod stats_ext {
     /// Times the traversal read a tile whose overdraw valve coarsens (a scale above 1). Only used to
     /// keep a narrower [`helio_vg_format::VgCullScope`] from drawing what the full one does not.
     pub const VALVE_ACTED: u32 = 7;
-    pub const COUNT: u32 = 8;
+    /// Clusters drawn although the cut asks for finer ones, which are not in the pool.
+    pub const COARSER: u32 = 8;
+    pub const COUNT: u32 = 9;
 }
 
 /// A decoded stats sample (one to a few frames old: the async readback of
@@ -766,6 +768,8 @@ pub const FLAG_ONE_CUT_OUT_BIN: u32 = 512;
 /// Composed (Clade) instances and their pieces are not tested against depth
 /// ([`helio_vg_format::VgCullScope::Frustum`]); every other instance is.
 pub const FLAG_COMPOSED_NO_DEPTH: u32 = 128;
+/// No decision remembers last frame's ([`crate::VgCullConfig::history`] off).
+pub const FLAG_NO_HISTORY: u32 = 1024;
 
 // ── Shader assembly ────────────────────────────────────────────────────────
 
@@ -823,6 +827,7 @@ pub fn wgsl_constants() -> String {
     u("VGC_FLAG_REPORT", FLAG_REPORT);
     u("VGC_FLAG_ONE_CUT_OUT_BIN", FLAG_ONE_CUT_OUT_BIN);
     u("VGC_FLAG_COMPOSED_NO_DEPTH", FLAG_COMPOSED_NO_DEPTH);
+    u("VGC_FLAG_NO_HISTORY", FLAG_NO_HISTORY);
     u("VGC_ST_REPORT", state::REPORT);
     u("VGC_ST_STATX", state::STATS_EXT);
     u("VGC_WAVE_MAX", WAVE_MAX);
@@ -835,6 +840,7 @@ pub fn wgsl_constants() -> String {
         ("SW_TOO_LARGE", stats_ext::SW_TOO_LARGE),
         ("SPIN_CUT", stats_ext::SPIN_CUT),
         ("VALVE_ACTED", stats_ext::VALVE_ACTED),
+        ("COARSER", stats_ext::COARSER),
         ("COUNT", stats_ext::COUNT),
     ] {
         u(&format!("VGC_STATX_{name}"), v);

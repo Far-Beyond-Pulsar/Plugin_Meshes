@@ -1,7 +1,7 @@
 //! Pure mesh shadow caster drawer for `Phase::ShadowCasters`.
 //!
-//! Draws static, dynamic, proxy, source, spread-slice, and transmissive mesh
-//! casters into the shadow atlas targets published by `lights`'s
+//! Draws static, dynamic, proxy, source, cluster, spread-slice, and transmissive
+//! mesh casters into the shadow atlas targets published by `lights`'s
 //! `ShadowAtlasPass` (`helio_light_api::SHADOW_ATLAS_TARGET`) with
 //! `LoadOp::Load`. Owns no atlas textures, samplers, page clears, or retire
 //! dispatches.
@@ -28,6 +28,11 @@ use helio_mesh_api::ObjectBatchFrameData;
 use helio_pass_gbuffer::depth_material::DepthMaterialPorts;
 
 const FACE_BUF_STRIDE: u64 = 256;
+/// Bytes of a face's row of the shadow views.
+const MATRIX_ROW_BYTES: u64 = std::mem::size_of::<helio_light_api::GpuShadowMatrix>() as u64;
+/// Words of the object batch's draw counts: live static and movable casters.
+const LIVE_STATIC: u32 = 1;
+const LIVE_MOVABLE: u32 = 2;
 const FACE_REGIONS: usize = 3;
 const FACE_REGION_GATES: [u32; FACE_REGIONS] = [0, 1, 2];
 
@@ -64,6 +69,7 @@ pub fn caster_geometry() -> String {
             helio_mesh_api::DRAW_ROWS_SNIPPET,
             helio_mesh_api::SKINNING_SNIPPET,
             helio_frame_api::rays::stream::SNIPPET,
+            helio_mesh_api::SHADOW_PAGES_SNIPPET,
         ],
     )
     .into_owned()
@@ -124,6 +130,11 @@ pub struct MeshShadowPorts {
     skin_rows: Port<Buffer>,
     /// The representation rows: absent, no caster has a proxy.
     representation: Port<Buffer>,
+    /// The virtualised instances, their object rows and their poses, for the
+    /// casters drawn from clusters.
+    vg_instances: Port<Buffer>,
+    objects: Port<Buffer>,
+    poses: Port<Buffer>,
     caster_cull: Port<Value<CasterCullReport>>,
 }
 
@@ -145,6 +156,9 @@ impl Ports for MeshShadowPorts {
             skin: io.scene(helio_mesh_api::SKIN_CACHE),
             skin_rows: io.scene(helio_mesh_api::SKIN_CACHE_ROWS),
             representation: io.scene(helio_mesh_api::CLASSIC_SUPPRESSED),
+            vg_instances: io.scene(helio_mesh_api::VG_INSTANCE_ROWS),
+            objects: io.scene(helio_mesh_api::STATIC_OBJECTS),
+            poses: io.scene(helio_mesh_api::SKIN_POSES),
             caster_cull: io.offer("caster_cull_report", CASTER_CULL),
         }
     }
@@ -163,7 +177,10 @@ pub struct MeshShadowDrawer {
 
     bg_0: Option<wgpu::BindGroup>,
     bg_0_key: Option<[wgpu::Buffer; 7]>,
-    bg_published: Option<wgpu::BindGroup>,
+    /// The matrices each serviced face's moving layer is drawn with this frame,
+    /// copied from the views its mode names ([`ShadowFaceMode`]).
+    drawn_matrices: wgpu::Buffer,
+    bg_drawn: Option<wgpu::BindGroup>,
     bg_spread: Option<wgpu::BindGroup>,
 
     dirty_buffers: ShadowDirtyBuffers,
@@ -172,6 +189,7 @@ pub struct MeshShadowDrawer {
     draw_slots: helio_mesh_api::DrawSlots,
 
     caster_cull: Option<caster_cull::CasterCull>,
+    movable_cull: Option<caster_cull::CasterCull>,
     spread_cull: Option<caster_cull::CasterCull>,
     triangles: Vec<u64>,
     proxies: helio_mesh_api::ShadowProxies,
@@ -305,10 +323,21 @@ impl MeshShadowDrawer {
         let supports_multi_draw_count = device
             .features()
             .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
-        let caster_cull = supports_multi_draw_count
-            .then(|| caster_cull::CasterCull::new(device, helio_light_api::MAX_SHADOW_FACES));
-        let spread_cull =
-            supports_multi_draw_count.then(|| caster_cull::CasterCull::new(device, 1));
+        let culls = supports_multi_draw_count
+            && device.limits().max_storage_buffers_per_shader_stage >= caster_cull::STORAGE_BUFFERS;
+        let cull = |faces, measures| {
+            culls.then(|| caster_cull::CasterCull::new(device, faces, measures))
+        };
+        let caster_cull = cull(MAX_SHADOW_FACES, true);
+        // The budget schedules static layers: what moves is drawn every frame.
+        let movable_cull = cull(MAX_SHADOW_FACES, false);
+        let spread_cull = cull(1, true);
+        let drawn_matrices = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("MeshShadow/DrawnMatrices"),
+            size: MAX_SHADOW_FACES as u64 * MATRIX_ROW_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let (decls, ports) = MeshShadowPorts::declared(Vec::new());
         Self {
@@ -322,13 +351,15 @@ impl MeshShadowDrawer {
             face_idx_buf,
             bg_0: None,
             bg_0_key: None,
-            bg_published: None,
+            drawn_matrices,
+            bg_drawn: None,
             bg_spread: None,
             dirty_buffers,
             control,
             supports_multi_draw_count,
             draw_slots: helio_mesh_api::DrawSlots::default(),
             caster_cull,
+            movable_cull,
             spread_cull,
             triangles: vec![0; MAX_SHADOW_FACES],
             proxies: helio_mesh_api::ShadowProxies::default(),
@@ -412,7 +443,7 @@ impl RenderPass for MeshShadowDrawer {
             spaces.clone(),
             ctx.buffer(self.ports.skin),
             ctx.buffer(self.ports.skin_rows),
-            data.shadow_matrices.clone(),
+            self.drawn_matrices.clone(),
             spread_mat_buf.clone(),
         ];
         if self.bg_0_key.as_ref() != Some(&key) {
@@ -461,13 +492,27 @@ impl RenderPass for MeshShadowDrawer {
                 })
             };
             self.bg_0 = Some(tiles(desired));
-            self.bg_published = Some(tiles(&data.shadow_matrices));
+            self.bg_drawn = Some(tiles(&self.drawn_matrices));
             self.bg_spread = atlas.spread_matrices.as_ref().map(tiles);
             self.bg_0_key = Some(key);
         }
 
         let proxy_drawer = self.proxies.drawer();
         let representation = ctx.rows(self.ports.representation);
+        // Casters drawn from their clusters: with the rows of the virtualised
+        // instances, their owner, and a cull to choose them.
+        let clusters = self.proxies.clusters().filter(|_| self.caster_cull.is_some());
+        let cluster_rows = ctx
+            .rows(self.ports.vg_instances)
+            .zip(ctx.rows(self.ports.objects))
+            .filter(|_| clusters.as_ref().is_some_and(|clusters| clusters.ready()));
+        let cluster_object_rows = representation
+            .as_ref()
+            .filter(|_| cluster_rows.is_some())
+            .map_or(0, |rows| (rows.buffer.size() / 4) as u32);
+        if let Some(clusters) = &clusters {
+            clusters.stale_faces(&mut |face| self.control.redraw_static(face));
+        }
         if let Some(cull) = self.caster_cull.as_mut() {
             let state = cull.proxies(proxy_drawer.as_deref().filter(|_| representation.is_some()));
             self.sources_cast = state.switch_pixels > 0.0;
@@ -477,15 +522,17 @@ impl RenderPass for MeshShadowDrawer {
             } else {
                 [0; 3]
             };
-            let sources_revision = self
+            let casters_revision = self
                 .proxies
                 .sources()
                 .iter()
-                .fold(0u64, |all, source| all.rotate_left(7) ^ source.revision());
+                .fold(0u64, |all, source| all.rotate_left(7) ^ source.revision())
+                .rotate_left(7)
+                ^ clusters.as_ref().map_or(0, |clusters| clusters.revision());
             if self
                 .proxy_key
-                .replace((state, view, sources_revision))
-                .is_some_and(|held| held != (state, view, sources_revision))
+                .replace((state, view, casters_revision))
+                .is_some_and(|held| held != (state, view, casters_revision))
             {
                 self.control.invalidate_static();
             }
@@ -518,16 +565,21 @@ impl RenderPass for MeshShadowDrawer {
         )
         .clone();
         let bg = self.bg_0.as_ref().unwrap();
-        // With the static layer closed, a face the GPU has just moved keeps its
-        // published matrix (`retire.wgsl`, `STATIC_UNDRAWN`): draw with it.
-        let in_place = if atlas.static_work {
-            bg
-        } else {
-            self.bg_published.as_ref().unwrap()
-        };
+        let bg_drawn = self.bg_drawn.as_ref().unwrap();
         let static_bit = FACE_REGION_GATES[2];
 
         let mut cmds = ctx.graphics_cmds();
+        for svc in selected {
+            let matrices = match svc.mode {
+                // With the static layer closed, a face the GPU has just moved keeps its
+                // published matrix (`retire.wgsl`, `STATIC_UNDRAWN`): draw with it.
+                ShadowFaceMode::InPlace if atlas.static_work => desired,
+                ShadowFaceMode::InPlace | ShadowFaceMode::Held => &data.shadow_matrices,
+                ShadowFaceMode::Swapped => spread_mat_buf,
+            };
+            let row = svc.face as u64 * MATRIX_ROW_BYTES;
+            cmds.copy_buffer_to_buffer(matrices, row, &self.drawn_matrices, row, MATRIX_ROW_BYTES);
+        }
 
         // Source casters (e.g. stored foliage impostors)
         let sources = if self.sources_cast && proxy_drawer.is_some() {
@@ -619,10 +671,13 @@ impl RenderPass for MeshShadowDrawer {
                     casters: &batch.shadow_static_indirect,
                     batch_counts: &batch.draw_counts_gpu,
                     face_dirty: &self.dirty_buffers.face_dirty,
+                    face_pages: &self.dirty_buffers.face_pages,
                     camera: ctx.camera,
                     representation: representation.as_ref().map(|rows| &rows.buffer),
                     view_height: ctx.height,
                     min_texels: data.budget.min_caster_texels,
+                    live: LIVE_STATIC,
+                    cluster_rows: cluster_object_rows,
                 },
                 order.iter().map(|&(face, gate, _)| caster_cull::CullFace {
                     face,
@@ -638,6 +693,58 @@ impl RenderPass for MeshShadowDrawer {
             self.scratch.cull = order;
             let (faces, counts) = cull.regions();
             self.report.set(faces, counts);
+        }
+
+        // Moving casters per serviced face
+        if let Some(cull) = self.movable_cull.as_mut() {
+            let dynamic_bit = FACE_REGION_GATES[1];
+            let mut order = std::mem::take(&mut self.scratch.cull);
+            order.clear();
+            if batch.shadow_movable_draws().0 > 0 {
+                for svc in selected {
+                    let r = &residency.residents[svc.face / 6];
+                    if r.flags & 32 != 0 {
+                        continue;
+                    }
+                    let pending = atlas.pending_bits[svc.face] & dynamic_bit != 0;
+                    let rank = (u64::from(svc.static_dirty) << 41)
+                        | (u64::from(pending) << 40)
+                        | u64::from(r.tiles[svc.face % 6].size);
+                    let gate = if svc.static_dirty { 0 } else { dynamic_bit };
+                    order.push((svc.face, gate, rank));
+                }
+                order.sort_unstable_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+            }
+            cull.prepare(
+                ctx,
+                caster_cull::CullInputs {
+                    shadow_matrices: &self.drawn_matrices,
+                    instances: &batch.instances,
+                    coordinate_spaces: &spaces,
+                    casters: &batch.shadow_movable_indirect,
+                    batch_counts: &batch.draw_counts_gpu,
+                    face_dirty: &self.dirty_buffers.face_dirty,
+                    face_pages: &self.dirty_buffers.face_pages,
+                    camera: ctx.camera,
+                    // What moves casts its geometry, however small.
+                    representation: None,
+                    view_height: ctx.height,
+                    min_texels: 0.0,
+                    live: LIVE_MOVABLE,
+                    cluster_rows: cluster_object_rows,
+                },
+                order.iter().map(|&(face, gate, _)| caster_cull::CullFace {
+                    face,
+                    gate,
+                    slice: (0, 1),
+                }),
+            );
+            if !order.is_empty() {
+                ctx.begin_gpu_scope(&mut cmds, "MeshShadow: moving caster cull");
+                cull.record(ctx.device, &mut cmds);
+                ctx.end_gpu_scope(&mut cmds, "MeshShadow: moving caster cull");
+            }
+            self.scratch.cull = order;
         }
 
         // Multi-frame spread slice draw into `atlas.spread_back_view`
@@ -666,10 +773,13 @@ impl RenderPass for MeshShadowDrawer {
                     casters: &batch.shadow_static_indirect,
                     batch_counts: &batch.draw_counts_gpu,
                     face_dirty: &self.dirty_buffers.face_dirty,
+                    face_pages: &self.dirty_buffers.face_pages,
                     camera: ctx.camera,
                     representation: representation.as_ref().map(|rows| &rows.buffer),
                     view_height: ctx.height,
                     min_texels: data.budget.min_caster_texels,
+                    live: LIVE_STATIC,
+                    cluster_rows: cluster_object_rows,
                 },
                 std::iter::once(caster_cull::CullFace {
                     face,
@@ -849,11 +959,7 @@ impl RenderPass for MeshShadowDrawer {
                     {
                         continue;
                     }
-                    let face_bg = match svc.mode {
-                        ShadowFaceMode::InPlace => in_place,
-                        ShadowFaceMode::Held => self.bg_published.as_ref().unwrap(),
-                        ShadowFaceMode::Swapped => self.bg_spread.as_ref().unwrap_or(bg),
-                    };
+                    let face_bg = if is_static { bg } else { bg_drawn };
                     let tile = r.tiles[svc.face % 6];
                     pass.set_viewport(
                         tile.x as f32,
@@ -876,11 +982,12 @@ impl RenderPass for MeshShadowDrawer {
                     } else {
                         count
                     };
-                    let culled = self
-                        .caster_cull
-                        .as_ref()
-                        .filter(|_| is_static)
-                        .and_then(|cull| cull.list(svc.face));
+                    let cull = if is_static {
+                        &self.caster_cull
+                    } else {
+                        &self.movable_cull
+                    };
+                    let culled = cull.as_ref().and_then(|cull| cull.list(svc.face));
                     match culled {
                         Some(list) => helio_mesh_api::multi_draw_indexed_indirect(
                             &mut pass,
@@ -989,6 +1096,76 @@ impl RenderPass for MeshShadowDrawer {
             ctx.end_gpu_scope(&mut cmds, scope);
         }
 
+        // Casters drawn from their clusters, into every layer drawn above.
+        if let (Some(clusters), Some((instances, objects))) = (&clusters, &cluster_rows) {
+            let face = |cull: &'_ Option<caster_cull::CasterCull>, face: usize, rebuilt: bool| {
+                let (casters, bit) = cull.as_ref()?.cluster_casters(face)?;
+                Some((casters.clone(), bit, face, rebuilt))
+            };
+            let tile_of = |face: usize| {
+                let tile = residency.residents[face / 6].tiles[face % 6];
+                [tile.x, tile.y, tile.size]
+            };
+            let mut layers = Vec::new();
+            if let (Some(job), Some(view)) = (
+                atlas.spread.filter(|job| job.next == 0),
+                atlas.spread_back_view.as_ref(),
+            ) {
+                let tile = [job.tile.x, job.tile.y, job.tile.size];
+                layers.extend(
+                    face(&self.spread_cull, job.face, true).map(|f| (f, spread_mat_buf, view, tile, false)),
+                );
+            }
+            for svc in selected {
+                let tile = tile_of(svc.face);
+                layers.extend(
+                    face(&self.caster_cull, svc.face, svc.static_dirty)
+                        .map(|f| (f, desired, &atlas.static_face_view, tile, false)),
+                );
+                layers.extend(
+                    face(&self.movable_cull, svc.face, svc.static_dirty)
+                        .map(|f| (f, &self.drawn_matrices, &atlas.dynamic_face_view, tile, true)),
+                );
+            }
+            let faces: Vec<_> = layers
+                .iter()
+                .map(|((casters, bit, face, rebuilt), matrices, view, tile, moving)| {
+                    helio_mesh_api::ClusterCasterFace {
+                        face: *face as u32,
+                        matrices,
+                        casters,
+                        bit: *bit,
+                        view,
+                        tile: *tile,
+                        moving: *moving,
+                        rebuilt: *rebuilt,
+                    }
+                })
+                .collect();
+            if !faces.is_empty() {
+                helio_core::cpu_scope!("MeshShadow: clusters");
+                ctx.begin_gpu_scope(&mut cmds, "MeshShadow: clusters");
+                let poses = ctx.rows(self.ports.poses);
+                self.depth_materials.with_materials(
+                    ctx,
+                    &self.ports.materials,
+                    |materials, textures| {
+                        let frame = helio_mesh_api::ClusterCasterFrame {
+                            device: ctx.device,
+                            queue: ctx.queue,
+                            instances: &instances.buffer,
+                            objects: &objects.buffer,
+                            poses: poses.as_ref().map(|rows| &rows.buffer),
+                            materials,
+                            textures,
+                        };
+                        clusters.draw(&frame, &mut cmds, &faces);
+                    },
+                );
+                ctx.end_gpu_scope(&mut cmds, "MeshShadow: clusters");
+            }
+        }
+
         // Translucent mesh casters into the lights plugin's transmittance atlas
         if atlas.has_transmissive && serviced > 0 {
             helio_core::cpu_scope!("MeshShadow: transmittance");
@@ -998,10 +1175,6 @@ impl RenderPass for MeshShadowDrawer {
                 if svc.mode == ShadowFaceMode::Held {
                     continue;
                 }
-                let face_bg = match svc.mode {
-                    ShadowFaceMode::Swapped => self.bg_spread.as_ref().unwrap_or(bg),
-                    _ => in_place,
-                };
                 let r = &residency.residents[svc.face / 6];
                 let tile = r.tiles[svc.face % 6];
                 let face_count = helio_mesh_api::GpuDrawCount {
@@ -1016,7 +1189,7 @@ impl RenderPass for MeshShadowDrawer {
                     &atlas.transmittance_face_view,
                     atlas.transmittance_thickness_view.as_ref(),
                     materials.as_ref().map(|m| &m.buffer),
-                    face_bg,
+                    bg_drawn,
                     face_idx_offset(svc.face, svc.static_dirty, true),
                     &atlas.static_array_view,
                     &batch.shadow_transmissive_indirect,

@@ -1,25 +1,17 @@
-//! The page mask `sphere_pages` (in `shadow.wgsl`, mirrored in
-//! `shadow_dirty.wgsl`) is what lets a moved shadow caster redraw only part of
+//! The page mask `sphere_pages` (`mesh_shadow_pages`) is what lets a moved shadow caster redraw only part of
 //! a face. Its one job is to be conservative: every point of the sphere must
 //! land in a page whose bit is set, or the shadow of a moving object keeps
 //! stale depth. Run on the GPU, over random views and spheres.
 
 use glam::{Mat4, Vec3, Vec4};
 
-const SHADOW_WGSL: &str = include_str!("../shaders/shadow.wgsl");
-const SHADOW_DIRTY_WGSL: &str = include_str!("../../shadow-dirty/shaders/shadow_dirty.wgsl");
-
-/// The page-mask helpers of `source`: from `fn ratio_range` through the end of
-/// `fn sphere_pages`.
-fn page_helpers(source: &str) -> &str {
-    // `shadow_dirty.wgsl` declares the grid constants just ahead of the helpers.
-    let start = source
-        .find("const PAGE_GRID")
-        .or_else(|| source.find("fn ratio_range"))
-        .expect("ratio_range");
-    let sphere = source.find("fn sphere_pages").expect("sphere_pages");
-    let end = sphere + source[sphere..].find("\n}").expect("end of sphere_pages") + 2;
-    &source[start..end]
+/// The helpers as the passes that use them resolve them.
+fn page_helpers() -> String {
+    helio_core::shader::resolve_with(
+        "//!use mesh_shadow_pages\n",
+        &[helio_mesh_api::SHADOW_PAGES_SNIPPET],
+    )
+    .into_owned()
 }
 
 struct Rng(u64);
@@ -176,48 +168,43 @@ fn page_masks_contain_every_point_of_the_sphere() {
             sphere: [center.x, center.y, center.z, radius],
         });
     }
-    for (label, source) in [
-        ("shadow.wgsl", SHADOW_WGSL),
-        ("shadow_dirty.wgsl", SHADOW_DIRTY_WGSL),
-    ] {
-        let Some(masks) = pages_on_gpu(&cases, page_helpers(source)) else {
-            eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: page mask");
-            return;
-        };
-        let mut sample = Rng(7);
-        for (case, mask) in cases.iter().zip(masks) {
-            let matrix = Mat4::from_cols_array(&case.matrix);
-            let center = Vec3::new(case.sphere[0], case.sphere[1], case.sphere[2]);
-            for _ in 0..48 {
-                // A point in the ball.
-                let direction = loop {
-                    let d = Vec3::new(
-                        sample.range(-1.0, 1.0),
-                        sample.range(-1.0, 1.0),
-                        sample.range(-1.0, 1.0),
-                    );
-                    if d.length_squared() <= 1.0 && d.length_squared() > 1e-6 {
-                        break d;
-                    }
-                };
-                let point = center + direction * case.sphere[3];
-                let clip: Vec4 = matrix * point.extend(1.0);
-                if clip.w <= 1e-4 {
-                    continue;
-                }
-                let ndc = clip.truncate() / clip.w;
-                if ndc.x.abs() > 1.0 || ndc.y.abs() > 1.0 {
-                    continue;
-                }
-                let column = ((ndc.x * 0.5 + 0.5) * 8.0).floor().clamp(0.0, 7.0) as u32;
-                let row = ((ndc.y * 0.5 + 0.5) * 8.0).floor().clamp(0.0, 7.0) as u32;
-                assert!(
-                    bit(mask, row * 8 + column),
-                    "{label}: point {point:?} (ndc {ndc:?}) falls in page ({column}, {row}) \
-                     outside mask {mask:?} for sphere {:?}",
-                    case.sphere
+    let Some(masks) = pages_on_gpu(&cases, &page_helpers()) else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: page mask");
+        return;
+    };
+    let mut sample = Rng(7);
+    for (case, mask) in cases.iter().zip(masks) {
+        let matrix = Mat4::from_cols_array(&case.matrix);
+        let center = Vec3::new(case.sphere[0], case.sphere[1], case.sphere[2]);
+        for _ in 0..48 {
+            // A point in the ball.
+            let direction = loop {
+                let d = Vec3::new(
+                    sample.range(-1.0, 1.0),
+                    sample.range(-1.0, 1.0),
+                    sample.range(-1.0, 1.0),
                 );
+                if d.length_squared() <= 1.0 && d.length_squared() > 1e-6 {
+                    break d;
+                }
+            };
+            let point = center + direction * case.sphere[3];
+            let clip: Vec4 = matrix * point.extend(1.0);
+            if clip.w <= 1e-4 {
+                continue;
             }
+            let ndc = clip.truncate() / clip.w;
+            if ndc.x.abs() > 1.0 || ndc.y.abs() > 1.0 {
+                continue;
+            }
+            let column = ((ndc.x * 0.5 + 0.5) * 8.0).floor().clamp(0.0, 7.0) as u32;
+            let row = ((ndc.y * 0.5 + 0.5) * 8.0).floor().clamp(0.0, 7.0) as u32;
+            assert!(
+                bit(mask, row * 8 + column),
+                "point {point:?} (ndc {ndc:?}) falls in page ({column}, {row}) \
+                 outside mask {mask:?} for sphere {:?}",
+                case.sphere
+            );
         }
     }
 }
@@ -241,7 +228,7 @@ fn a_small_sphere_dirties_few_pages_and_a_huge_one_all() {
             sphere: [0.0, 0.0, 30.0, 1.0],
         },
     ];
-    let Some(masks) = pages_on_gpu(&cases, page_helpers(SHADOW_WGSL)) else {
+    let Some(masks) = pages_on_gpu(&cases, &page_helpers()) else {
         eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: page mask");
         return;
     };

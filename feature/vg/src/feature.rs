@@ -29,6 +29,14 @@ fn shade_sources(env: &mut BuildEnv<'_>) -> VgShadeSources {
         .clone()
 }
 
+/// The runtime whose clusters cast into the frame's shadow atlas: on the frame's own view, which
+/// streams them, where the device supports them.
+fn cluster_casters(env: &BuildEnv<'_>, settings: &VgSettings) -> Option<helio_vg_stream::runtime::VgRuntime> {
+    let runtime = settings.runtime.and_then(helio_vg_stream::runtime::VgRuntime::from_handle_id)?;
+    (helio_frame_api::view::view_of(env).is_primary() && crate::virtual_geometry_supported(env.device))
+        .then_some(runtime)
+}
+
 /// Virtual geometry draws after the terrain (40), so its depth hides meshes and an owner's plants, and
 /// before the impostors, which they hide.
 const RUN_ORDER: i32 = helio_mesh_api::IMPOSTOR_DRAWER_ORDER - 5;
@@ -87,6 +95,14 @@ impl Feature for VgFeature {
                         offers.as_ref(),
                         &shade,
                     );
+                    // The same clusters cast into the lights' shadow atlas.
+                    if let Some(runtime) = cluster_casters(build.env, &settings) {
+                        let casters = crate::VgShadowCasters::new(build.env.device, runtime, &shade.cull);
+                        build
+                            .env
+                            .shared(helio_mesh_api::ShadowProxies::default)
+                            .offer_clusters(std::sync::Arc::new(casters));
+                    }
                     Ok(())
                 },
             )

@@ -355,6 +355,10 @@ pub struct VgCullConfig {
     /// frame's depth, the run's own early depth included (the crate docs, "Two phases"). Off: one
     /// exact phase against the depth the drawers before the run left.
     pub two_pass_over_current_hiz: bool,
+    /// The cut's thresholds hold what last frame chose (hysteresis). Off: every record decides on
+    /// its own view alone, for a cull that sees another view each time it is recorded (the faces
+    /// of a shadow map). Needs [`Self::two_phase_occlusion`] off.
+    pub history: bool,
 }
 
 impl Default for VgCullConfig {
@@ -384,6 +388,7 @@ impl Default for VgCullConfig {
             report: false,
             min_instance_px: crate::INSTANCE_MIN_PX,
             two_pass_over_current_hiz: false,
+            history: true,
         }
     }
 }
@@ -1604,6 +1609,9 @@ impl VgCullCore {
         }
         if self.config.current_hiz {
             flags |= FLAG_CURRENT_HIZ;
+        }
+        if !self.config.history {
+            flags |= crate::FLAG_NO_HISTORY;
         }
         if self.config.report {
             flags |= crate::FLAG_REPORT;
