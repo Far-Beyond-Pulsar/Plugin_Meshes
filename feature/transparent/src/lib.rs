@@ -440,9 +440,10 @@ pub struct TransparentPass {
     /// What its lamps' full evaluation reads, on a device with room for it
     /// beside the shadows; without, each lamp lights as a point.
     lamps: Option<ForwardLamps>,
-    /// Whether the device has room for the probes beside the shadows;
-    /// without, the layers' indirect light is the open sky's.
-    probes_fit: bool,
+    /// What the probes' bindings hold while the layers' indirect light is the
+    /// open sky's: the group's layout has them whatever the settings say.
+    /// `None` where the device has no room for the probes beside the shadows.
+    no_probes: Option<[wgpu::Buffer; 2]>,
     /// The probes' light through the view, for the layers that are no glass
     /// ([`Self::with_light_grid`]).
     light_grid: Option<LightGrid>,
@@ -649,8 +650,22 @@ impl TransparentPass {
         if lamps.is_some() {
             scene_entries.extend(ForwardLamps::layout_entries(LAMPS_FIRST_BINDING));
         }
-        let probes_fit = role == helio_mats::ProgramRole::Shading && Self::probes_fit(device);
-        if probes_fit {
+        let no_probes = (role == helio_mats::ProgramRole::Shading && Self::probes_fit(device))
+            .then(|| {
+                [
+                    (helio_gi_api::FRAME_BYTES, wgpu::BufferUsages::UNIFORM),
+                    (4, wgpu::BufferUsages::STORAGE),
+                ]
+                .map(|(size, usage)| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("Transparent: no probes"),
+                        size,
+                        usage,
+                        mapped_at_creation: false,
+                    })
+                })
+            });
+        if no_probes.is_some() {
             scene_entries.extend([
                 sky_entry(PROBES_FIRST_BINDING, helio_gi_api::FRAME_BYTES),
                 wgpu::BindGroupLayoutEntry {
@@ -886,7 +901,7 @@ impl TransparentPass {
             no_glass_normals,
             shadows,
             lamps,
-            probes_fit,
+            no_probes,
             light_grid: None,
             medium_layout,
             medium_group: None,
@@ -1151,7 +1166,7 @@ impl TransparentPass {
 
     /// Where its layers' indirect light comes from.
     pub fn surrounding_light(&self) -> SurroundingLight {
-        if self.settings.bounced_light && self.probes_fit {
+        if self.settings.bounced_light && self.no_probes.is_some() {
             SurroundingLight::Probes
         } else {
             SurroundingLight::Sky
@@ -2147,7 +2162,8 @@ impl TransparentPass {
             || self.no_glass_back.clone(),
             |back| back.first_depth.clone(),
         );
-        // The probes' buffers (zeros without GI), and whether GI made them.
+        // The probes' buffers (zeros without GI), and whether GI made them,
+        // while the layers are lit by them.
         let probes = lit.and_then(|lit| lit.probes).map(|[frame, records]| {
             (
                 [ctx.buffer(frame), ctx.buffer(records)],
@@ -2169,9 +2185,9 @@ impl TransparentPass {
                 glass_normals,
             ],
             lamps,
-            probes.as_ref().map(|(buffers, _)| {
+            self.no_probes.as_ref().map(|none| {
                 (
-                    buffers.clone(),
+                    probes.as_ref().map_or(none, |(buffers, _)| buffers).clone(),
                     self.light_grid.as_ref().map_or_else(
                         // Any 3D texture: nothing reads it without a grid.
                         || sky_radiance.clone(),
