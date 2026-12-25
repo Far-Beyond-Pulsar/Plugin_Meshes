@@ -307,6 +307,7 @@ pub fn sampler() -> LightSampler {
         ),
         evaluation: light_samples::SamplerEvaluation {
             prefix: "emitters",
+            parts: true,
             source: EVAL_SNIPPET_SOURCE,
             snippets: &EVAL_SNIPPETS,
             bindings: &EVAL_BINDINGS,
