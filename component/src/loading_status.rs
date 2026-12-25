@@ -5,8 +5,8 @@
 use std::time::{Duration, Instant};
 
 use editor_task_queue::{TaskDescription, TaskDuration};
-use futures::channel::mpsc::{self, UnboundedSender};
 use futures::StreamExt as _;
+use futures::channel::mpsc::{self, UnboundedSender};
 
 /// A wait shorter than this is not worth a task in the list.
 const SHORT: Duration = Duration::from_secs(1);

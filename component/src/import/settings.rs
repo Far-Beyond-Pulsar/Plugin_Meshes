@@ -2,8 +2,8 @@
 //! and the ones the importer itself reads ([`Settings`]). The others are read
 //! where the file is converted (`helio_asset_compat::LoadConfig`).
 
-use asset_import::options::{Choice, FieldKind, ImportField};
 use asset_import::OptionValues;
+use asset_import::options::{Choice, FieldKind, ImportField};
 use serde_json::Value;
 
 /// One mesh asset for the whole source instead of one per source mesh.

@@ -230,7 +230,9 @@ const BATCH: usize = 256;
 
 /// A hash of a position's bits.
 fn hash(bits: [u32; 3]) -> u32 {
-    let h = bits.iter().fold(0u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let h = bits.iter().fold(0u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    });
     (h >> 32) as u32
 }
 
@@ -288,7 +290,13 @@ pub(crate) fn centroid(t: &[V3; 3]) -> V3 {
 /// distance to `s` (convexity, see the module docs); the corners' distances plus
 /// `t`'s covering radius; and, while those exceed `enough` and what the samples
 /// already show, the bound of [`cover`].
-fn tri_bound(set: &TriSet, t: [V3; 3], near: [Near; 4], enough: f32, scratch: &mut Scratch) -> Bound {
+fn tri_bound(
+    set: &TriSet,
+    t: [V3; 3],
+    near: [Near; 4],
+    enough: f32,
+    scratch: &mut Scratch,
+) -> Bound {
     let lower = near.iter().fold(0.0f32, |m, x| m.max(x.dist));
     // Distance is 1-Lipschitz and every point of a triangle lies within
     // longest edge / sqrt(3) of a corner, so the corners' distances bound it
@@ -299,7 +307,11 @@ fn tri_bound(set: &TriSet, t: [V3; 3], near: [Near; 4], enough: f32, scratch: &m
     let corners = near[..3].iter().fold(0.0f32, |m, x| m.max(x.dist));
     let lipschitz = (corners + longest * FRAC_1_SQRT_3).max(lower);
     if lipschitz <= enough {
-        return Bound { lower, upper: lipschitz, near };
+        return Bound {
+            lower,
+            upper: lipschitz,
+            near,
+        };
     }
     let mut cand = near.map(|x| x.tri);
     cand.sort_unstable();
@@ -314,7 +326,10 @@ fn tri_bound(set: &TriSet, t: [V3; 3], near: [Near; 4], enough: f32, scratch: &m
     let mut upper = f32::INFINITY;
     for &a in cand {
         let s = &set.tris[a as usize];
-        upper = upper.min(t.iter().fold(0.0f32, |m, &p| m.max(point_tri_dist2(p, s[0], s[1], s[2]))));
+        upper = upper.min(
+            t.iter()
+                .fold(0.0f32, |m, &p| m.max(point_tri_dist2(p, s[0], s[1], s[2]))),
+        );
     }
     let goal = (lower * (1.0 + REFINE_SLACK)).max(enough);
     if upper.sqrt().min(lipschitz) > goal {
@@ -325,10 +340,18 @@ fn tri_bound(set: &TriSet, t: [V3; 3], near: [Near; 4], enough: f32, scratch: &m
             _ => cover(set, &t, goal, scratch),
         };
         if let Some(x) = covered {
-            return Bound { lower, upper: x.max(lower), near };
+            return Bound {
+                lower,
+                upper: x.max(lower),
+                near,
+            };
         }
     }
-    Bound { lower, upper: upper.sqrt().min(lipschitz).max(lower), near }
+    Bound {
+        lower,
+        upper: upper.sqrt().min(lipschitz).max(lower),
+        near,
+    }
 }
 
 /// The normal of `t`, as long as twice its area.
@@ -411,13 +434,24 @@ fn along_edge(t: &[V3; 3], s: &[V3; 3]) -> Option<([V3; 3], f32)> {
 /// open edge. (Not at once: the two sides of a sheet thinner than `goal` count to nothing.)
 fn cover(set: &TriSet, t: &[V3; 3], goal: f32, scratch: &mut Scratch) -> Option<f32> {
     let mut away = false;
-    cover_by(set, t, goal, &mut away, scratch)
-        .or_else(|| if away { cover_by(set, t, goal, &mut away, scratch) } else { None })
+    cover_by(set, t, goal, &mut away, scratch).or_else(|| {
+        if away {
+            cover_by(set, t, goal, &mut away, scratch)
+        } else {
+            None
+        }
+    })
 }
 
 /// [`cover`] by the triangles that face as `t` does; with `away`, by those that face away
 /// too. Leaves in `away` whether there are any.
-fn cover_by(set: &TriSet, t: &[V3; 3], goal: f32, away: &mut bool, scratch: &mut Scratch) -> Option<f32> {
+fn cover_by(
+    set: &TriSet,
+    t: &[V3; 3],
+    goal: f32,
+    away: &mut bool,
+    scratch: &mut Scratch,
+) -> Option<f32> {
     let n = normalize(face(t));
     if length(n) < 0.5 {
         return None;
@@ -425,7 +459,9 @@ fn cover_by(set: &TriSet, t: &[V3; 3], goal: f32, away: &mut bool, scratch: &mut
     // Of side `k`, from corner `k` to the next: the direction into `t`.
     let sides: [V3; 3] = std::array::from_fn(|k| normalize(cross(n, sub(t[(k + 1) % 3], t[k]))));
     let inside = |k: usize, p: V3| dot(sub(p, t[k]), sides[k]);
-    let Scratch { stack, ids, edges, .. } = scratch;
+    let Scratch {
+        stack, ids, edges, ..
+    } = scratch;
     if !set.around(t, goal, COVER_MOST, stack, ids) {
         return None;
     }
@@ -447,18 +483,32 @@ fn cover_by(set: &TriSet, t: &[V3; 3], goal: f32, away: &mut bool, scratch: &mut
         let round = scale(n, up.signum());
         let mut over = clip(t, s[0], cross(round, sub(s[1], s[0])));
         for k in 1..3 {
-            over = clip(&over.0[..over.1], s[k], cross(round, sub(s[(k + 1) % 3], s[k])));
+            over = clip(
+                &over.0[..over.1],
+                s[k],
+                cross(round, sub(s[(k + 1) % 3], s[k])),
+            );
         }
         let over = &over.0[..over.1];
-        let mut d = over.iter().fold(0.0, |m: f32, &p| m.max(point_tri_dist2(p, s[0], s[1], s[2])));
+        let mut d = over.iter().fold(0.0, |m: f32, &p| {
+            m.max(point_tri_dist2(p, s[0], s[1], s[2]))
+        });
         if d > goal * goal {
             // On a sliver rounding decides where the closest point is, and by how much the
             // corners miss it. One on its edges is no nearer than the closest, nor is the one
             // each corner lies over.
-            let edges = |p: V3| (0..3).map(|k| segment_dist2(p, s[k], s[(k + 1) % 3])).fold(f32::INFINITY, f32::min);
+            let edges = |p: V3| {
+                (0..3)
+                    .map(|k| segment_dist2(p, s[k], s[(k + 1) % 3]))
+                    .fold(f32::INFINITY, f32::min)
+            };
             let below = |p: V3| dot(sub(p, s[0]), face(s)) / up;
             d = over.iter().fold(0.0, |m, &p| {
-                m.max(edges(p).min(point_tri_dist2(p, s[0], s[1], s[2])).min(below(p) * below(p)))
+                m.max(
+                    edges(p)
+                        .min(point_tri_dist2(p, s[0], s[1], s[2]))
+                        .min(below(p) * below(p)),
+                )
             });
         }
         let d = d.sqrt();
@@ -515,13 +565,20 @@ fn cover_by(set: &TriSet, t: &[V3; 3], goal: f32, away: &mut bool, scratch: &mut
     }
     // Some triangle must lie over the middle of what is left, more of them one way than the
     // other. Side `k` is opposite corner `k + 2`.
-    let middle = (0..3).fold([0.0; 3], |m, k| add(m, scale(t[(k + 2) % 3], share[k] + left / 3.0)));
+    let middle = (0..3).fold([0.0; 3], |m, k| {
+        add(m, scale(t[(k + 2) % 3], share[k] + left / 3.0))
+    });
     let over = |&i: &u32| {
         let s = &set.tris[i as usize];
         let way = dot(face(s), n).signum();
         let round = scale(n, way);
-        let over = (0..3).all(|k| dot(cross(round, sub(s[(k + 1) % 3], s[k])), sub(middle, s[k])) >= 0.0);
-        if over { way as i32 } else { 0 }
+        let over =
+            (0..3).all(|k| dot(cross(round, sub(s[(k + 1) % 3], s[k])), sub(middle, s[k])) >= 0.0);
+        if over {
+            way as i32
+        } else {
+            0
+        }
     };
     (ids.iter().map(over).sum::<i32>() != 0).then_some(bound)
 }
@@ -549,7 +606,12 @@ fn refine(set: &TriSet, t: [V3; 3], b: Bound, depth: u32, goal: f32, scratch: &m
         ([ca, bc, t[2]], [nca, nbc, nc]),
         ([ab, bc, ca], [nab, nbc, nca]),
     ] {
-        let near = [n[0], n[1], n[2], set.nearest(centroid(&c), n[0].tri, &mut scratch.stack)];
+        let near = [
+            n[0],
+            n[1],
+            n[2],
+            set.nearest(centroid(&c), n[0].tri, &mut scratch.stack),
+        ];
         let b = tri_bound(set, c, near, goal, scratch);
         let r = refine(set, c, b, depth - 1, goal, scratch);
         worst = worst.max(r);
@@ -595,7 +657,9 @@ fn prove(
 ) -> f32 {
     // A bound tighter than a small fraction of the simplified triangles' own
     // size is never worth proving (see `REFINE_FLOOR`).
-    let goal0 = (lower * (1.0 + REFINE_SLACK)).max(REFINE_FLOOR * edge).max(enough);
+    let goal0 = (lower * (1.0 + REFINE_SLACK))
+        .max(REFINE_FLOOR * edge)
+        .max(enough);
     // ... then the exact candidate bounds only where the cheap one does not
     // already stay under it.
     let exact = |tris: &[[V3; 3]], bounds: &[Bound], set: &TriSet| -> Vec<f32> {
@@ -642,8 +706,11 @@ fn prove(
     let mut done = 0;
     for batch in open.chunks(REFINE_BATCH) {
         let goal = bound;
-        let mut todo: Vec<(bool, u32)> =
-            batch.iter().take_while(|x| x.0 > goal).map(|x| (x.1, x.2)).collect();
+        let mut todo: Vec<(bool, u32)> = batch
+            .iter()
+            .take_while(|x| x.0 > goal)
+            .map(|x| (x.1, x.2))
+            .collect();
         if todo.is_empty() {
             break;
         }
@@ -789,13 +856,18 @@ pub fn measure(
     rayon::scope(|s| {
         s.spawn(|_| t_set = Some(TriSet::new(targets.iter().map(|&i| tri_of(i)).collect())));
         s_set = Some(TriSet::new(s_tris.clone()));
-        sn_set = Some(TriSet::new(s_tris.iter().chain(neighbours).copied().collect()));
+        sn_set = Some(TriSet::new(
+            s_tris.iter().chain(neighbours).copied().collect(),
+        ));
     });
     let (Some(s_set), Some(sn_set), Some(t_set)) = (s_set, sn_set, t_set) else {
         unreachable!("the scope waits for all three");
     };
     let (o_near, s_near) = rayon::join(|| sample(&o_tris, &sn_set), || sample(&s_tris, &t_set));
-    let lower = o_near.iter().chain(&s_near).fold(0.0f32, |m, x| m.max(x.lower));
+    let lower = o_near
+        .iter()
+        .chain(&s_near)
+        .fold(0.0f32, |m, x| m.max(x.lower));
     // Every owned original goes to the piece of the simplified triangle
     // nearest its centroid. Every simplified triangle also claims the
     // originals nearest its corners and centroid: a small simplified triangle
@@ -825,7 +897,10 @@ pub fn measure(
                     let [a, b, d] = s_tris[s as usize];
                     point_tri_dist2(c, a, b, d)
                 };
-                *own_tris.iter().min_by(|&&a, &&b| off(a).total_cmp(&off(b)).then(a.cmp(&b))).unwrap_or(&s)
+                *own_tris
+                    .iter()
+                    .min_by(|&&a, &&b| off(a).total_cmp(&off(b)).then(a.cmp(&b)))
+                    .unwrap_or(&s)
             }
             _ => s,
         };
@@ -852,7 +927,13 @@ pub fn measure(
         (sum / (3 * s_tris.len()) as f64) as f32
     };
     let prove = |enough: f32| {
-        prove((&o_tris, &sn_set, &o_near), (&s_tris, &t_set, &s_near), lower, mean_edge, enough)
+        prove(
+            (&o_tris, &sn_set, &o_near),
+            (&s_tris, &t_set, &s_near),
+            lower,
+            mean_edge,
+            enough,
+        )
     };
     let shade = |a: Option<VertexAttr>| a.as_ref().and_then(Shading::of);
     let samples = ShadingSamples {
@@ -872,22 +953,29 @@ pub fn measure(
         mean_edge,
         piece,
     };
-    let done = |position: f32, shading: f32| Measured { position, shading, piece_refs, piece_claimed };
+    let done = |position: f32, shading: f32| Measured {
+        position,
+        shading,
+        piece_refs,
+        piece_claimed,
+    };
     // Appearance can refine the geometric bound but cannot disable the level of
     // detail: at most SHADING_GAIN times the measured position error plus a
     // quarter of a mean edge. Where uvs jump within a triangle, what is wrong is
     // as large as the triangle.
     let cap = |position: f32| {
         let bound = SHADING_GAIN * position + 0.25 * mean_edge;
-        if crosses { bound.max(mean_edge) } else { bound }
+        if crosses {
+            bound.max(mean_edge)
+        } else {
+            bound
+        }
     };
     // When neither term can exceed `enough`, their values do not matter: the
     // position is then only proven to stay under it. Samples compared within
     // the sampled distance alone find no better matches than within the proven
     // one, so what they show to be small enough is.
-    if lower <= enough
-        && (cap(enough) <= enough || samples.stay_under(enough, lower))
-    {
+    if lower <= enough && (cap(enough) <= enough || samples.stay_under(enough, lower)) {
         let position = prove(enough);
         if position <= enough {
             return done(position, 0.0);
@@ -906,7 +994,11 @@ pub fn measure(
     let mut errors = samples.errors(enough, position, None);
     let robust = match errors.len() {
         0 => 0.0,
-        n => *errors.select_nth_unstable_by(n * SHADING_PERCENTILE_PERCENT / 100, f32::total_cmp).1,
+        n => {
+            *errors
+                .select_nth_unstable_by(n * SHADING_PERCENTILE_PERCENT / 100, f32::total_cmp)
+                .1
+        }
     };
     done(position, robust.min(cap))
 }
@@ -953,7 +1045,16 @@ impl ShadingSamples<'_> {
     /// With `above`, counts the samples above `enough` there, those without a
     /// match included, and stops once there are more than it says.
     fn errors(&self, enough: f32, within: f32, above: Option<(&AtomicUsize, usize)>) -> Vec<f32> {
-        let Self { original, owned, surf, result, result_tris, set, mean_edge, piece } = self;
+        let Self {
+            original,
+            owned,
+            surf,
+            result,
+            result_tris,
+            set,
+            mean_edge,
+            piece,
+        } = self;
         let (pos, mean_edge) = (surf.pos, *mean_edge);
         let shade = |a: Option<VertexAttr>| a.as_ref().and_then(Shading::of);
         let reach = |d: f32| d.max(within) * (1.0 + 1e-5) + 1e-5 * mean_edge;
@@ -978,7 +1079,9 @@ impl ShadingSamples<'_> {
                         _ => None,
                     };
                     let jacobian: [Option<[V3; 2]>; 2] = match &corners {
-                        [Some(a), Some(b), Some(c)] => [0, 1].map(|ch| uv_jacobian(p, [a, b, c], ch)),
+                        [Some(a), Some(b), Some(c)] => {
+                            [0, 1].map(|ch| uv_jacobian(p, [a, b, c], ch))
+                        }
                         _ => [None, None],
                     };
                     for k in 0..4 {
@@ -1007,12 +1110,18 @@ impl ShadingSamples<'_> {
                         let mut at = 0;
                         while best > enough {
                             if at == known.found.len() {
-                                let Some(&s) = known.tris.get(known.next) else { break };
+                                let Some(&s) = known.tris.get(known.next) else {
+                                    break;
+                                };
                                 known.next += 1;
-                                let Some([c0, c1, c2]) = &result[s as usize] else { continue };
+                                let Some([c0, c1, c2]) = &result[s as usize] else {
+                                    continue;
+                                };
                                 let st = &result_tris[s as usize];
                                 let (_, w) = closest_on_tri(q, st[0], st[1], st[2]);
-                                let Some(got) = Shading::blend([c0, c1, c2], w) else { continue };
+                                let Some(got) = Shading::blend([c0, c1, c2], w) else {
+                                    continue;
+                                };
                                 known.found.push(got);
                             }
                             let got = &known.found[at];
@@ -1078,12 +1187,19 @@ mod tests {
     #[test]
     fn a_fold_of_a_flat_surface_covers_it() {
         let mut pos = Vec::new();
-        let flat = field(4, 0.0, &mut pos).into_iter().map(|t| t.map(|v| pos[v as usize]));
+        let flat = field(4, 0.0, &mut pos)
+            .into_iter()
+            .map(|t| t.map(|v| pos[v as usize]));
         let flat: Vec<[V3; 3]> = flat.collect();
         let t = [[3.0, 2.0, 0.0], [17.0, 5.0, 0.0], [9.0, 21.0, 0.0]];
         let turned = [t[0], t[2], t[1]];
         let cover = |tris: &[[V3; 3]], t: &[V3; 3]| {
-            cover(&TriSet::new(tris.to_vec()), t, 0.01, &mut Scratch::default())
+            cover(
+                &TriSet::new(tris.to_vec()),
+                t,
+                0.01,
+                &mut Scratch::default(),
+            )
         };
         assert!(cover(&flat, &t).is_some_and(|x| x < 1e-5));
         assert!(cover(&flat, &turned).is_some_and(|x| x < 1e-5));
@@ -1113,7 +1229,11 @@ mod tests {
             let attr = |v: u32| {
                 let p = pos[v as usize];
                 // Uvs the coarse surface holds at other places than the fine one.
-                let slid = if (v as usize) < fine { slide * (p[0] * 0.9).sin() } else { 0.0 };
+                let slid = if (v as usize) < fine {
+                    slide * (p[0] * 0.9).sin()
+                } else {
+                    0.0
+                };
                 Some(VertexAttr {
                     normal: [0.0, 0.0, 1.0],
                     uv0: [p[0] / N as f32 + slid / N as f32, p[1] / N as f32],
@@ -1122,11 +1242,27 @@ mod tests {
                 })
             };
             let seam = vec![false; pos.len()];
-            let surface = Surface { pos: &pos, attr: &attr, seam: &seam };
+            let surface = Surface {
+                pos: &pos,
+                attr: &attr,
+                seam: &seam,
+            };
             let owned: Vec<u32> = (0..original.len() as u32).collect();
             let run = |enough: f32| {
-                let region = Region { owned: &owned, claimed: &[] };
-                measure(&original, region, &[&result], &[], &surface, &|_| None, false, enough)
+                let region = Region {
+                    owned: &owned,
+                    claimed: &[],
+                };
+                measure(
+                    &original,
+                    region,
+                    &[&result],
+                    &[],
+                    &surface,
+                    &|_| None,
+                    false,
+                    enough,
+                )
             };
             let full = run(0.0);
             let error = full.position.max(full.shading);
@@ -1151,8 +1287,14 @@ mod tests {
         for height in [0.0, 0.2] {
             let mut pos = Vec::new();
             let corners = |t: &[u32; 3], pos: &[V3]| t.map(|v| pos[v as usize]);
-            let fine: Vec<_> = field(1, height, &mut pos).iter().map(|t| corners(t, &pos)).collect();
-            let coarse: Vec<_> = field(6, height, &mut pos).iter().map(|t| corners(t, &pos)).collect();
+            let fine: Vec<_> = field(1, height, &mut pos)
+                .iter()
+                .map(|t| corners(t, &pos))
+                .collect();
+            let coarse: Vec<_> = field(6, height, &mut pos)
+                .iter()
+                .map(|t| corners(t, &pos))
+                .collect();
             let hole = 2 * (N * 7 + 9);
             let mut holed = fine.clone();
             holed.swap_remove(hole);
@@ -1162,28 +1304,43 @@ mod tests {
             let mut proven = 0;
             for t in &coarse {
                 let far = |set: &TriSet, stack: &mut Stack| {
-                    (0..=40).flat_map(|i| (0..=40 - i).map(move |j| (i, j))).fold(0.0f32, |m, (i, j)| {
-                        let (u, v) = (i as f32 / 40.0, j as f32 / 40.0);
-                        let p = add(add(scale(t[0], u), scale(t[1], v)), scale(t[2], 1.0 - u - v));
-                        m.max(set.nearest(p, u32::MAX, stack).dist)
-                    })
+                    (0..=40)
+                        .flat_map(|i| (0..=40 - i).map(move |j| (i, j)))
+                        .fold(0.0f32, |m, (i, j)| {
+                            let (u, v) = (i as f32 / 40.0, j as f32 / 40.0);
+                            let p = add(
+                                add(scale(t[0], u), scale(t[1], v)),
+                                scale(t[2], 1.0 - u - v),
+                            );
+                            m.max(set.nearest(p, u32::MAX, stack).dist)
+                        })
                 };
                 let sampled = far(&whole, &mut scratch.stack);
                 for goal in [0.5, 0.9, 1.1, 1.5].map(|x| x * sampled + 1e-3 * (x - 0.6)) {
-                    let bound = (goal > 0.0).then(|| cover(&whole, t, goal, &mut scratch)).flatten();
+                    let bound = (goal > 0.0)
+                        .then(|| cover(&whole, t, goal, &mut scratch))
+                        .flatten();
                     if let Some(bound) = bound {
-                        assert!((sampled - 1e-5..=goal).contains(&bound), "{sampled} {bound} {goal}");
+                        assert!(
+                            (sampled - 1e-5..=goal).contains(&bound),
+                            "{sampled} {bound} {goal}"
+                        );
                     }
                     proven += usize::from(bound.is_some());
                 }
                 let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
-                let over = (0..3).all(|k| dot(cross(n, sub(t[(k + 1) % 3], t[k])), sub(gap, t[k])) > 0.0);
+                let over =
+                    (0..3).all(|k| dot(cross(n, sub(t[(k + 1) % 3], t[k])), sub(gap, t[k])) > 0.0);
                 let goal = 1.5 * sampled + 1e-3;
                 let expected = cover(&whole, t, goal, &mut scratch).filter(|_| !over);
                 assert_eq!(cover(&holed, t, goal, &mut scratch), expected);
             }
             // Two or three of the four are true.
-            assert!(2 * proven >= 3 * coarse.len(), "{proven} of {}", coarse.len());
+            assert!(
+                2 * proven >= 3 * coarse.len(),
+                "{proven} of {}",
+                coarse.len()
+            );
         }
     }
 }

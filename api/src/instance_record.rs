@@ -5,8 +5,10 @@
 //! half is `shaders/instance_record.wgsl` (`//!use mesh_instance_record`).
 
 #[cfg(feature = "gpu")]
-pub const MESH_INSTANCE_RECORD_SNIPPET: helio_core::shader::ShaderSnippet =
-    helio_core::wgsl_snippet!("//!use mesh_instance_record", "shaders/instance_record.wgsl");
+pub const MESH_INSTANCE_RECORD_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
+    "//!use mesh_instance_record",
+    "shaders/instance_record.wgsl"
+);
 
 /// The largest component of an axis a record holds.
 const AXIS_ONE: f32 = 32767.0;
@@ -68,9 +70,7 @@ impl MeshInstanceRecord {
     /// Where the record puts a point of the mesh.
     pub fn place(&self, p: [f32; 3]) -> [f32; 3] {
         let m = self.columns();
-        std::array::from_fn(|r| {
-            m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + self.position[r]
-        })
+        std::array::from_fn(|r| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + self.position[r])
     }
 }
 

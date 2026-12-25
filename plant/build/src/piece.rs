@@ -30,8 +30,19 @@ pub(crate) struct Form {
 /// Every coarser form of `p` (`leafy`: it holds foliage; `sheet`: it is foliage alone).
 pub(crate) fn forms(p: &Proto, shape: &PieceShape, leafy: bool, sheet: bool) -> Vec<Form> {
     let area = area_and_middle(p).0;
-    let reach = p.verts.iter().map(|v| crate::skeleton::dist(v.p, shape.centre)).fold(0.0, f32::max);
-    let own_area = |tris: &[[u32; 3]]| area_and_middle(&Proto { verts: p.verts.clone(), tris: tris.to_vec(), tri_material: Vec::new() }).0;
+    let reach = p
+        .verts
+        .iter()
+        .map(|v| crate::skeleton::dist(v.p, shape.centre))
+        .fold(0.0, f32::max);
+    let own_area = |tris: &[[u32; 3]]| {
+        area_and_middle(&Proto {
+            verts: p.verts.clone(),
+            tris: tris.to_vec(),
+            tri_material: Vec::new(),
+        })
+        .0
+    };
     let mut out: Vec<Form> = build_levels(p)
         .into_iter()
         .skip(1)
@@ -44,8 +55,18 @@ pub(crate) fn forms(p: &Proto, shape: &PieceShape, leafy: bool, sheet: bool) -> 
                 (1.0, 1.0)
             };
             // Growth and widening move the surface too.
-            let moved = l.error.max((grow - 1.0).abs() * reach).max(shape.offset_radius * (widen - 1.0).abs());
-            Form { tris: l.tris, tri_material: l.tri_material, own: Vec::new(), grow, widen, moved }
+            let moved = l
+                .error
+                .max((grow - 1.0).abs() * reach)
+                .max(shape.offset_radius * (widen - 1.0).abs());
+            Form {
+                tris: l.tris,
+                tri_material: l.tri_material,
+                own: Vec::new(),
+                grow,
+                widen,
+                moved,
+            }
         })
         .collect();
     let first = p.verts.len() as u32;
@@ -56,8 +77,22 @@ pub(crate) fn forms(p: &Proto, shape: &PieceShape, leafy: bool, sheet: bool) -> 
         }
         // What is left of the area's difference (an outline's straight edges, a bent tube's joints).
         let grow = if sheet { (area / a).sqrt() } else { 1.0 };
-        let own = made.verts.iter().map(|v| Vertex { p: std::array::from_fn(|k| middle[k] + (v.p[k] - middle[k]) * grow), ..*v }).collect();
-        out.push(Form { tris: made.tris.iter().map(|t| t.map(|i| i + first)).collect(), tri_material: made.tri_material, own, grow: 1.0, widen: 1.0, moved: f32::INFINITY });
+        let own = made
+            .verts
+            .iter()
+            .map(|v| Vertex {
+                p: std::array::from_fn(|k| middle[k] + (v.p[k] - middle[k]) * grow),
+                ..*v
+            })
+            .collect();
+        out.push(Form {
+            tris: made.tris.iter().map(|t| t.map(|i| i + first)).collect(),
+            tri_material: made.tri_material,
+            own,
+            grow: 1.0,
+            widen: 1.0,
+            moved: f32::INFINITY,
+        });
     };
     if sheet {
         if let Some(axes) = axes(p) {
@@ -70,7 +105,15 @@ pub(crate) fn forms(p: &Proto, shape: &PieceShape, leafy: bool, sheet: bool) -> 
             while tolerance < 2.0 * reach {
                 let mut made = Proto::default();
                 for c in &curves {
-                    tube(&mut made, c, &TubeShape { tolerance, widen: 1.0, pointed: false });
+                    tube(
+                        &mut made,
+                        c,
+                        &TubeShape {
+                            tolerance,
+                            widen: 1.0,
+                            pointed: false,
+                        },
+                    );
                 }
                 if !made.tris.is_empty() && made.tris.len() < last {
                     last = made.tris.len();

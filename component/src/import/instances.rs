@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use helio_asset_compat::MeshInstance;
-use helio_mesh_api::{random_of, write_mesh_instances, MeshInstanceRecord};
+use helio_mesh_api::{MeshInstanceRecord, random_of, write_mesh_instances};
 
 use crate::mesh_cache::WrittenPart;
 
@@ -37,8 +37,12 @@ pub fn write(path: &Path, written: &[WrittenPart], placed: &[MeshInstance]) -> R
         };
         let matrix = glam::Affine3A::from_mat4(instance.transform);
         let position = matrix.translation.to_array();
-        let record = MeshInstanceRecord::new(position, matrix.matrix3.to_cols_array_2d(), random_of(position))
-            .ok_or("an instance has a transform that is not finite")?;
+        let record = MeshInstanceRecord::new(
+            position,
+            matrix.matrix3.to_cols_array_2d(),
+            random_of(position),
+        )
+        .ok_or("an instance has a transform that is not finite")?;
         sets[set].1.push(record);
     }
     let mut bytes = Vec::new();

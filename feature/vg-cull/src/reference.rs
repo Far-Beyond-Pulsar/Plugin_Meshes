@@ -10,13 +10,13 @@
 use std::collections::BTreeSet;
 
 use helio_vg_format::{
-    GpuCluster, GpuClusterBounds, GpuGroupRef, GpuHierarchyNode, GpuVgInstance, TierLock, VgMode, INST_CONE_CULL,
-    INST_FORCE_ROOT_ONLY, NODE_INVALID, NODE_LEAF_BIT,
+    GpuCluster, GpuClusterBounds, GpuGroupRef, GpuHierarchyNode, GpuVgInstance, TierLock, VgMode,
+    INST_CONE_CULL, INST_FORCE_ROOT_ONLY, NODE_INVALID, NODE_LEAF_BIT,
 };
 
 use crate::{
-    hw_class, BIN_SW, INF_ERROR, MIN_LOD_ERROR_SCALE, ROOT_ONLY_TAU,
-    SPHERE_UNION_CENTRE_SLACK, SPHERE_UNION_SLACK, SW_MAX_EDGE_PX,
+    hw_class, BIN_SW, INF_ERROR, MIN_LOD_ERROR_SCALE, ROOT_ONLY_TAU, SPHERE_UNION_CENTRE_SLACK,
+    SPHERE_UNION_SLACK, SW_MAX_EDGE_PX,
 };
 
 /// What the error projection needs from the camera.
@@ -190,8 +190,14 @@ pub fn cut_draws_held_by(
 
 /// The parent/child rule every cut shares, whatever projects the error: `exceeds(sphere, error)`
 /// says whether that finite, positive error is over the threshold.
-fn cut_rule(c: &GpuCluster, children_resident: bool, exceeds: &dyn Fn([f32; 4], f32) -> bool) -> bool {
-    let refined = |sphere: [f32; 4], err: f32| -> bool { err >= INF_ERROR || (err > 0.0 && exceeds(sphere, err)) };
+fn cut_rule(
+    c: &GpuCluster,
+    children_resident: bool,
+    exceeds: &dyn Fn([f32; 4], f32) -> bool,
+) -> bool {
+    let refined = |sphere: [f32; 4], err: f32| -> bool {
+        err >= INF_ERROR || (err > 0.0 && exceeds(sphere, err))
+    };
     let self_refined = refined(c.sphere, c.self_error);
     let parent_refined = refined(c.parent_sphere, c.parent_error);
     parent_refined && (!self_refined || !children_resident)
@@ -283,14 +289,22 @@ impl RefBox {
 
     /// `bound_reach`: how far it reaches from its centre along `n`.
     pub fn reach(&self, n: [f32; 3]) -> f32 {
-        self.axes.iter().map(|a| (a[0] * n[0] + a[1] * n[1] + a[2] * n[2]).abs()).sum()
+        self.axes
+            .iter()
+            .map(|a| (a[0] * n[0] + a[1] * n[1] + a[2] * n[2]).abs())
+            .sum()
     }
 
     /// `bound_radius`: its farthest corner's distance from its centre.
     pub fn radius(&self) -> f32 {
         let [x, y, z] = self.axes;
         [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)]
-            .map(|(b, c): (f32, f32)| (0..3).map(|k| (x[k] + b * y[k] + c * z[k]).powi(2)).sum::<f32>().sqrt())
+            .map(|(b, c): (f32, f32)| {
+                (0..3)
+                    .map(|k| (x[k] + b * y[k] + c * z[k]).powi(2))
+                    .sum::<f32>()
+                    .sqrt()
+            })
             .into_iter()
             .fold(0.0, f32::max)
     }
@@ -302,7 +316,10 @@ impl RefBox {
             return 3.0e38;
         }
         let eye = v.eye();
-        let d = (0..3).map(|k| (self.center[k] - eye[k]).powi(2)).sum::<f32>().sqrt();
+        let d = (0..3)
+            .map(|k| (self.center[k] - eye[k]).powi(2))
+            .sum::<f32>()
+            .sqrt();
         v.proj_y * 0.5 * v.screen_height / w * ((d + self.radius()) / w)
     }
 }
@@ -326,7 +343,12 @@ pub fn cone_enabled(inst: &GpuVgInstance) -> bool {
 
 /// The cull's cone test for one cluster of one instance, exactly as the
 /// shader does it (world axis = `normalize(M * axis)`).
-pub fn cluster_cone_culled(v: &RefView, inst: &RefInstance, c: &GpuCluster, bounds: &GpuClusterBounds) -> bool {
+pub fn cluster_cone_culled(
+    v: &RefView,
+    inst: &RefInstance,
+    c: &GpuCluster,
+    bounds: &GpuClusterBounds,
+) -> bool {
     if !cone_enabled(&inst.inst) {
         return false;
     }
@@ -393,7 +415,12 @@ pub fn sphere_union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     let t = (r - a[3]) / d;
     let length = |s: [f32; 4]| (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
     let centre_slack = length(a).max(length(b)) * SPHERE_UNION_CENTRE_SLACK;
-    [a[0] + delta[0] * t, a[1] + delta[1] * t, a[2] + delta[2] * t, r * SPHERE_UNION_SLACK + centre_slack]
+    [
+        a[0] + delta[0] * t,
+        a[1] + delta[1] * t,
+        a[2] + delta[2] * t,
+        r * SPHERE_UNION_SLACK + centre_slack,
+    ]
 }
 
 /// The sphere of a whole instance of `asset`, in the asset's space: it holds the spheres of its
@@ -422,8 +449,14 @@ pub fn instance_width_px(v: &RefView, inst: &RefInstance, bound: [f32; 4]) -> f3
 /// Whether the instance job drops the instance for its size: it is not composed and narrower
 /// than `min_instance_px` on screen. A composed instance is a piece of a plant whose parts are
 /// thinned and enlarged to keep the plant's coverage, so it is never dropped for its own size.
-pub fn instance_too_small(v: &RefView, inst: &RefInstance, bound: [f32; 4], min_instance_px: f32) -> bool {
-    inst.inst.flags & helio_vg_format::INST_COMPOSED == 0 && instance_width_px(v, inst, bound) < min_instance_px
+pub fn instance_too_small(
+    v: &RefView,
+    inst: &RefInstance,
+    bound: [f32; 4],
+    min_instance_px: f32,
+) -> bool {
+    inst.inst.flags & helio_vg_format::INST_COMPOSED == 0
+        && instance_width_px(v, inst, bound) < min_instance_px
 }
 
 /// [`select_clusters`] behind the instance stage's size test: nothing for an instance the
@@ -438,7 +471,9 @@ pub fn select_visible_clusters(
     min_instance_px: f32,
 ) -> RefSelection {
     match instance_bound(asset) {
-        Some(bound) if instance_too_small(v, inst, bound, min_instance_px) => RefSelection::default(),
+        Some(bound) if instance_too_small(v, inst, bound, min_instance_px) => {
+            RefSelection::default()
+        }
         _ => select_clusters(asset, v, tau, inst),
     }
 }
@@ -642,7 +677,10 @@ mod instance_tests {
     use super::*;
 
     fn contains(outer: [f32; 4], inner: [f32; 4]) -> bool {
-        let d = ((outer[0] - inner[0]).powi(2) + (outer[1] - inner[1]).powi(2) + (outer[2] - inner[2]).powi(2)).sqrt();
+        let d = ((outer[0] - inner[0]).powi(2)
+            + (outer[1] - inner[1]).powi(2)
+            + (outer[2] - inner[2]).powi(2))
+        .sqrt();
         d + inner[3] <= outer[3]
     }
 
@@ -660,24 +698,39 @@ mod instance_tests {
             ([0.0, 0.0, 0.0, 1.0], [10.0, 0.0, 0.0, 1.0]),
             ([0.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 1.0]),
             ([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0]),
-            ([4000.0, -3000.0, 2500.0, 0.25], [4003.0, -3001.0, 2500.5, 2.0]),
+            (
+                [4000.0, -3000.0, 2500.0, 0.25],
+                [4003.0, -3001.0, 2500.5, 2.0],
+            ),
             ([0.0, 0.0, 0.0, 1.0e-3], [50.0, 50.0, 50.0, 30.0]),
         ] {
             let u = sphere_union(p, q);
-            assert!(contains(u, p) && contains(u, q), "{u:?} does not hold {p:?} and {q:?}");
+            assert!(
+                contains(u, p) && contains(u, q),
+                "{u:?} does not hold {p:?} and {q:?}"
+            );
             let d = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt();
-            assert!(u[3] <= (d + p[3] + q[3]) * 0.5 * 1.001, "not the smallest: {u:?}");
+            assert!(
+                u[3] <= (d + p[3] + q[3]) * 0.5 * 1.001,
+                "not the smallest: {u:?}"
+            );
         }
     }
 
     #[test]
     fn only_an_instance_that_is_not_composed_is_dropped_for_its_size() {
-        let v = RefView::looking_down_neg_z([0.0, 0.0, 0.0], std::f32::consts::FRAC_PI_3, 0.1, 1080.0);
+        let v =
+            RefView::looking_down_neg_z([0.0, 0.0, 0.0], std::f32::consts::FRAC_PI_3, 0.1, 1080.0);
         let plain = |z: f32, flags: u32| {
             RefInstance::translated_scaled(
                 [0.0, 0.0, z],
                 1.0,
-                GpuVgInstance { asset_slot: 0, flags, lod_error_scale: 1.0, object_row: 0 },
+                GpuVgInstance {
+                    asset_slot: 0,
+                    flags,
+                    lod_error_scale: 1.0,
+                    object_row: 0,
+                },
             )
         };
         let bound = [0.0, 0.0, 0.0, 0.5];
@@ -686,15 +739,33 @@ mod instance_tests {
         let far = plain(-2000.0, helio_vg_format::INST_ENABLED);
         assert!(instance_width_px(&v, &near, bound) > 90.0);
         assert!(instance_width_px(&v, &far, bound) < 1.0);
-        assert!(!instance_too_small(&v, &near, bound, crate::INSTANCE_MIN_PX));
+        assert!(!instance_too_small(
+            &v,
+            &near,
+            bound,
+            crate::INSTANCE_MIN_PX
+        ));
         assert!(instance_too_small(&v, &far, bound, crate::INSTANCE_MIN_PX));
         // 0 turns the test off; a composed instance is never dropped.
         assert!(!instance_too_small(&v, &far, bound, 0.0));
-        let composed = plain(-2000.0, helio_vg_format::INST_ENABLED | helio_vg_format::INST_COMPOSED);
-        assert!(!instance_too_small(&v, &composed, bound, crate::INSTANCE_MIN_PX));
+        let composed = plain(
+            -2000.0,
+            helio_vg_format::INST_ENABLED | helio_vg_format::INST_COMPOSED,
+        );
+        assert!(!instance_too_small(
+            &v,
+            &composed,
+            bound,
+            crate::INSTANCE_MIN_PX
+        ));
         // The eye inside the bound: as wide as can be, never dropped.
         let around = plain(0.2, helio_vg_format::INST_ENABLED);
-        assert!(!instance_too_small(&v, &around, bound, crate::INSTANCE_MIN_PX));
+        assert!(!instance_too_small(
+            &v,
+            &around,
+            bound,
+            crate::INSTANCE_MIN_PX
+        ));
     }
 }
 
@@ -724,24 +795,44 @@ pub mod queue_model {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Reserve {
         /// Read the tail.
-        Look { n: u32 },
+        Look {
+            n: u32,
+        },
         /// Move it.
-        Move { n: u32 },
+        Move {
+            n: u32,
+        },
         /// The jobs are written; raise `avail` by what fitted, `[first, first + got)` (`queue_offer`).
-        Publish { first: u32, got: u32 },
-        Done { first: u32, got: u32 },
+        Publish {
+            first: u32,
+            got: u32,
+        },
+        Done {
+            first: u32,
+            got: u32,
+        },
     }
 
     /// A claim in flight.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Claim {
         /// Take the whole share off `avail`.
-        Take { want: u32 },
+        Take {
+            want: u32,
+        },
         /// Put back what was not there.
-        Return { want: u32, got: u32 },
+        Return {
+            want: u32,
+            got: u32,
+        },
         /// Move the head by what was granted.
-        Head { got: u32 },
-        Done { first: u32, got: u32 },
+        Head {
+            got: u32,
+        },
+        Done {
+            first: u32,
+            got: u32,
+        },
     }
 
     /// A workgroup's waves (`wave_plan`): whether it goes on, and what it has spent.
@@ -765,7 +856,8 @@ pub mod queue_model {
                 self.left = true;
             } else {
                 self.idle += 1;
-                (self.left, self.cut) = (self.idle >= crate::WAVE_MAX, self.idle >= crate::WAVE_MAX);
+                (self.left, self.cut) =
+                    (self.idle >= crate::WAVE_MAX, self.idle >= crate::WAVE_MAX);
             }
         }
     }
@@ -773,7 +865,13 @@ pub mod queue_model {
     impl Queue {
         /// The queue as `cs_seed_instances` leaves it for `seeds` live rows.
         pub fn seeded(seeds: u32, capacity: u32) -> Self {
-            Self { seeds, capacity, tail: seeds, avail: seeds as i32, head: 0 }
+            Self {
+                seeds,
+                capacity,
+                tail: seeds,
+                avail: seeds as i32,
+                head: 0,
+            }
         }
 
         /// `queue_end`.
@@ -789,7 +887,9 @@ pub mod queue_model {
         /// The next atomic of a share.
         pub fn step_reserve(&mut self, op: Reserve) -> Reserve {
             match op {
-                Reserve::Look { .. } if self.tail >= self.end() => Reserve::Done { first: 0, got: 0 },
+                Reserve::Look { .. } if self.tail >= self.end() => {
+                    Reserve::Done { first: 0, got: 0 }
+                }
                 Reserve::Look { n } => Reserve::Move { n },
                 Reserve::Move { n } => {
                     let first = self.tail;
@@ -811,7 +911,10 @@ pub mod queue_model {
                 Claim::Take { want } => {
                     let had = self.avail;
                     self.avail -= want as i32;
-                    Claim::Return { want, got: had.clamp(0, want as i32) as u32 }
+                    Claim::Return {
+                        want,
+                        got: had.clamp(0, want as i32) as u32,
+                    }
                 }
                 Claim::Return { want, got } => {
                     self.avail += (want - got) as i32;
@@ -839,7 +942,10 @@ pub mod queue_model {
                 let (has, outstanding) = work(n);
                 w.step(has, outstanding);
                 n += 1;
-                assert!(n <= 2 * crate::WAVE_MAX + 1, "a workgroup that never leaves");
+                assert!(
+                    n <= 2 * crate::WAVE_MAX + 1,
+                    "a workgroup that never leaves"
+                );
             }
             (w, n)
         }
@@ -852,8 +958,14 @@ pub mod queue_model {
             assert!(waves(|_| (false, 1)).0.cut, "a lost job");
             assert!(waves(|_| (true, 1)).0.cut, "jobs without an end");
             let (w, n) = waves(|i| (i % 1000 == 0, 1));
-            assert!(w.cut && n < crate::WAVE_MAX + crate::WAVE_MAX / 500, "{n} waves");
-            assert!(!waves(|i| (i < 100, u32::from(i < 200))).0.cut, "an ordinary frame");
+            assert!(
+                w.cut && n < crate::WAVE_MAX + crate::WAVE_MAX / 500,
+                "{n} waves"
+            );
+            assert!(
+                !waves(|i| (i < 100, u32::from(i < 200))).0.cut,
+                "an ordinary frame"
+            );
         }
 
         /// The driver resets the GPU when a dispatch holds it for two seconds. The latencies are
@@ -877,7 +989,10 @@ pub mod queue_model {
         /// queue.
         #[test]
         fn random_interleavings_hand_out_every_reserved_slot_once() {
-            for (case, (seeds, capacity)) in [(0, 64), (0, 4096), (1000, 64), (1000, 4096), (3, 1)].into_iter().enumerate() {
+            for (case, (seeds, capacity)) in [(0, 64), (0, 4096), (1000, 64), (1000, 4096), (3, 1)]
+                .into_iter()
+                .enumerate()
+            {
                 for run in 0..40u32 {
                     let mut seed = 0x9e37_79b9u32 ^ (run * 7919 + case as u32 * 104_729 + 1);
                     let mut random = |below: u32| {
@@ -898,15 +1013,24 @@ pub mod queue_model {
                         let g = random(24) as usize;
                         groups[g] = match groups[g] {
                             Op::Idle if steps >= 6000 => Op::Idle,
-                            Op::Idle if random(4) == 0 => Op::Share(Reserve::Look { n: 1 + random(480) }),
+                            Op::Idle if random(4) == 0 => {
+                                Op::Share(Reserve::Look { n: 1 + random(480) })
+                            }
                             Op::Idle if q.backlog() == 0 => Op::Idle,
-                            Op::Idle => Op::Take(Claim::Take { want: (q.backlog() / 24).clamp(1, 64) }),
-                            Op::Share(Reserve::Done { .. }) | Op::Take(Claim::Done { .. }) => Op::Idle,
+                            Op::Idle => Op::Take(Claim::Take {
+                                want: (q.backlog() / 24).clamp(1, 64),
+                            }),
+                            Op::Share(Reserve::Done { .. }) | Op::Take(Claim::Done { .. }) => {
+                                Op::Idle
+                            }
                             Op::Share(op) => {
                                 let next = q.step_reserve(op);
                                 if let Reserve::Publish { first, got } = next {
                                     for s in first..first + got {
-                                        assert!(!std::mem::replace(&mut reserved[s as usize], true), "slot {s} reserved twice");
+                                        assert!(
+                                            !std::mem::replace(&mut reserved[s as usize], true),
+                                            "slot {s} reserved twice"
+                                        );
                                     }
                                 }
                                 Op::Share(next)
@@ -915,25 +1039,44 @@ pub mod queue_model {
                                 let next = q.step_claim(op);
                                 if let Claim::Done { first, got } = next {
                                     for s in first..first + got {
-                                        assert!(reserved[s as usize], "slot {s} claimed before it was reserved");
-                                        assert!(!std::mem::replace(&mut claimed[s as usize], true), "slot {s} claimed twice");
+                                        assert!(
+                                            reserved[s as usize],
+                                            "slot {s} claimed before it was reserved"
+                                        );
+                                        assert!(
+                                            !std::mem::replace(&mut claimed[s as usize], true),
+                                            "slot {s} claimed twice"
+                                        );
                                     }
                                 }
                                 Op::Take(next)
                             }
                         };
                     }
-                    let left = reserved.iter().zip(&claimed).filter(|(r, c)| **r && !**c).count();
-                    assert_eq!(left as i32, q.avail, "jobs left and not counted, or counted and gone");
+                    let left = reserved
+                        .iter()
+                        .zip(&claimed)
+                        .filter(|(r, c)| **r && !**c)
+                        .count();
+                    assert_eq!(
+                        left as i32, q.avail,
+                        "jobs left and not counted, or counted and gone"
+                    );
                     assert_eq!(q.head as usize, claimed.iter().filter(|c| **c).count());
                     // Whoever is left takes them all.
                     while q.backlog() > 0 {
-                        let mut op = Claim::Take { want: q.backlog().min(64) };
+                        let mut op = Claim::Take {
+                            want: q.backlog().min(64),
+                        };
                         while !matches!(op, Claim::Done { .. }) {
                             op = q.step_claim(op);
                         }
                     }
-                    assert_eq!(q.head, q.tail.min(q.end()), "every reserved slot was handed out");
+                    assert_eq!(
+                        q.head,
+                        q.tail.min(q.end()),
+                        "every reserved slot was handed out"
+                    );
                 }
             }
         }

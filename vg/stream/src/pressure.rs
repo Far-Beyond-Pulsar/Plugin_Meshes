@@ -46,7 +46,13 @@ pub struct Pressure {
 
 impl Default for Pressure {
     fn default() -> Self {
-        Self { raise: 1.0, target: 1.0, settled: 0, patience: SETTLE, fell: false }
+        Self {
+            raise: 1.0,
+            target: 1.0,
+            settled: 0,
+            patience: SETTLE,
+            fell: false,
+        }
     }
 }
 
@@ -67,7 +73,11 @@ impl Pressure {
             if self.settled > SETTLE {
                 let aim = self.aim(demand, roots, limit).clamp(1.0, most);
                 if aim > self.raise {
-                    self.patience = if self.fell { (self.patience * 2).min(PATIENCE) } else { SETTLE };
+                    self.patience = if self.fell {
+                        (self.patience * 2).min(PATIENCE)
+                    } else {
+                        SETTLE
+                    };
                     self.fell = false;
                     self.target = aim;
                 } else if aim < self.raise && self.settled > self.patience {
@@ -112,11 +122,20 @@ mod tests {
     /// Pages with the error each shows without it, as a multiple of the asked-for one: a view of a
     /// deep hierarchy, `count` pages, four times fewer at twice the error.
     fn view(count: u32) -> Vec<f32> {
-        (0..count).map(|i| 1.0 / ((i as f32 + 0.5) / count as f32).sqrt()).collect()
+        (0..count)
+            .map(|i| 1.0 / ((i as f32 + 0.5) / count as f32).sqrt())
+            .collect()
     }
 
     /// Run `steps` updates with readbacks three updates late; returns every factor.
-    fn run(p: &mut Pressure, pages: &[f32], limit: u32, most: f32, prefetch: f32, steps: usize) -> Vec<f32> {
+    fn run(
+        p: &mut Pressure,
+        pages: &[f32],
+        limit: u32,
+        most: f32,
+        prefetch: f32,
+        steps: usize,
+    ) -> Vec<f32> {
         let mut late = vec![[0; CLASSES as usize]; 3];
         (0..steps)
             .map(|_| {
@@ -141,7 +160,9 @@ mod tests {
     #[test]
     fn a_view_that_fits_is_never_coarser() {
         let mut p = Pressure::default();
-        assert!(run(&mut p, &view(3000), 4096, 12.0, 2.0, 300).iter().all(|&r| r == 1.0));
+        assert!(run(&mut p, &view(3000), 4096, 12.0, 2.0, 300)
+            .iter()
+            .all(|&r| r == 1.0));
     }
 
     #[test]
@@ -151,8 +172,14 @@ mod tests {
             let raises = run(&mut p, &pages, 4096, 12.0, prefetch, 400);
             let last = p.raise();
             assert!(needed(&pages, last) + 100 <= 4096, "{last}");
-            assert!(needed(&pages, last / 2.0) > 4096, "no coarser than it has to be: {last}");
-            assert!(raises[40..].iter().all(|&r| r == last), "settled within 40 updates, prefetch {prefetch}");
+            assert!(
+                needed(&pages, last / 2.0) > 4096,
+                "no coarser than it has to be: {last}"
+            );
+            assert!(
+                raises[40..].iter().all(|&r| r == last),
+                "settled within 40 updates, prefetch {prefetch}"
+            );
         }
     }
 
@@ -165,7 +192,11 @@ mod tests {
         let raises = run(&mut p, &pages, 4096, 12.0, 1.0, 8000);
         let falls = |r: &[f32]| r.windows(2).filter(|w| w[1] < w[0]).count();
         let (early, late) = raises.split_at(4000);
-        assert!(falls(late) * 20 < 4000, "falling most of the time: {}", falls(late));
+        assert!(
+            falls(late) * 20 < 4000,
+            "falling most of the time: {}",
+            falls(late)
+        );
         assert!(falls(late) <= falls(early));
     }
 

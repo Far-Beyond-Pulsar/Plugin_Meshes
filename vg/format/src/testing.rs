@@ -69,7 +69,11 @@ impl TestPage {
     /// As [`Self::build`], with cluster `i` holding several parts when `parts[i]` is
     /// `Some((first_row, vertex_parts))` (`GpuCluster::FLAG_PARTS`: one byte a vertex after the
     /// triangle indices, its part as an offset from `first_row`). Missing entries hold no parts.
-    pub fn build_with_parts(pool_slot: u32, clusters: &[TestCluster<'_>], parts: &[Option<(u32, Vec<u8>)>]) -> Self {
+    pub fn build_with_parts(
+        pool_slot: u32,
+        clusters: &[TestCluster<'_>],
+        parts: &[Option<(u32, Vec<u8>)>],
+    ) -> Self {
         let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         for c in clusters {
             for p in c.positions {
@@ -158,7 +162,8 @@ impl TestPage {
             }
             attr_blocks.push(a);
         }
-        let pos_off = clusters_off + n * (std::mem::size_of::<GpuCluster>() + std::mem::size_of::<GpuClusterBounds>());
+        let pos_off = clusters_off
+            + n * (std::mem::size_of::<GpuCluster>() + std::mem::size_of::<GpuClusterBounds>());
         let attr_off = pos_off + pos_blocks.iter().map(|b| b.len() * 4).sum::<usize>();
         let idx_off = attr_off + attr_blocks.iter().map(|b| b.len()).sum::<usize>();
         let end = idx_off + idx_blocks.iter().map(|b| b.len()).sum::<usize>();
@@ -204,7 +209,9 @@ impl TestPage {
                 group_id: NODE_INVALID,
                 flags: GpuCluster::FLAG_LEAF
                     | GpuCluster::FLAG_ROOT
-                    | parts_of(i).map_or(0, |(first, _)| GpuCluster::FLAG_PARTS | first << GpuCluster::PART_SHIFT),
+                    | parts_of(i).map_or(0, |(first, _)| {
+                        GpuCluster::FLAG_PARTS | first << GpuCluster::PART_SHIFT
+                    }),
             };
             let at = hdr.cluster_offset(i as u32);
             page[at..at + 64].copy_from_slice(bytemuck::bytes_of(&rec));

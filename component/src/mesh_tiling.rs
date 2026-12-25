@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, RwLock};
 
 use helio_mesh_api::PackedVertex;
-use helio_settings::{integer, live, number, toggle, Group, Resolved};
+use helio_settings::{Group, Resolved, integer, live, number, toggle};
 
 use crate::mesh_cache::MeshSection;
 
@@ -116,11 +116,18 @@ static TILES: LazyLock<RwLock<HashMap<u128, Arc<TileBounds>>>> = LazyLock::new(D
 
 /// The tiles of the geometry `key`, `None` for geometry that is not tiled.
 pub fn bounds(key: u128) -> Option<Arc<TileBounds>> {
-    TILES.read().unwrap_or_else(|p| p.into_inner()).get(&key).cloned()
+    TILES
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+        .cloned()
 }
 
 pub(crate) fn register(key: u128, tiles: TileBounds) {
-    TILES.write().unwrap_or_else(|p| p.into_inner()).insert(key, Arc::new(tiles));
+    TILES
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, Arc::new(tiles));
 }
 
 /// The geometry key of the content `content_id` tiled with `settings`: what the tiles' order
@@ -137,7 +144,12 @@ pub fn tiled_key(content_id: u128, settings: &TileSettings) -> u128 {
 
 /// The bounding sphere of the vertices the index range `first..first + count` names: the middle
 /// of their box and its half diagonal. `None` for an empty or out-of-range range.
-pub fn section_sphere(vertices: &[PackedVertex], indices: &[u32], first: u32, count: u32) -> Option<[f32; 4]> {
+pub fn section_sphere(
+    vertices: &[PackedVertex],
+    indices: &[u32],
+    first: u32,
+    count: u32,
+) -> Option<[f32; 4]> {
     let first = first as usize;
     let indices = indices.get(first..first.checked_add(count as usize)?)?;
     let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
@@ -153,7 +165,12 @@ pub fn section_sphere(vertices: &[PackedVertex], indices: &[u32], first: u32, co
     }
     let center = [0, 1, 2].map(|a| (low[a] + high[a]) * 0.5);
     let half = [0, 1, 2].map(|a| (high[a] - low[a]) * 0.5);
-    Some([center[0], center[1], center[2], (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt()])
+    Some([
+        center[0],
+        center[1],
+        center[2],
+        (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt(),
+    ])
 }
 
 /// A mesh split into tiles.
@@ -186,11 +203,22 @@ pub fn tile(
     if (0..3).map(|a| high[a] - low[a]).fold(0.0f32, f32::max) < settings.min_extent {
         return None;
     }
-    if indices.iter().any(|&index| index as usize >= vertices.len()) {
+    if indices
+        .iter()
+        .any(|&index| index as usize >= vertices.len())
+    {
         return None;
     }
-    let whole = [MeshSection { first_index: 0, index_count: indices.len() as u32, material_slot: 0 }];
-    let sections = if sections.is_empty() { &whole[..] } else { sections };
+    let whole = [MeshSection {
+        first_index: 0,
+        index_count: indices.len() as u32,
+        material_slot: 0,
+    }];
+    let sections = if sections.is_empty() {
+        &whole[..]
+    } else {
+        sections
+    };
     let mut next = 0u64;
     for section in sections {
         if u64::from(section.first_index) != next || section.index_count % 3 != 0 {
@@ -216,7 +244,13 @@ pub fn tile(
         let first = section.first_index / 3;
         let mut order: Vec<u32> = (first..first + section.index_count / 3).collect();
         let mut leaves = Vec::new();
-        split(&mut order, 0, &centroids, settings.tile_triangles, &mut leaves);
+        split(
+            &mut order,
+            0,
+            &centroids,
+            settings.tile_triangles,
+            &mut leaves,
+        );
         for (start, len) in leaves {
             let tile = &mut order[start..start + len];
             // The source's order within a tile: its vertex-cache locality.
@@ -256,14 +290,28 @@ pub fn tile(
 
     let spheres = new_sections
         .iter()
-        .map(|s| section_sphere(&new_vertices, &new_indices, s.first_index, s.index_count).unwrap_or_default())
+        .map(|s| {
+            section_sphere(&new_vertices, &new_indices, s.first_index, s.index_count)
+                .unwrap_or_default()
+        })
         .collect();
-    Some(Tiled { vertices: new_vertices, indices: new_indices, sections: new_sections, spheres })
+    Some(Tiled {
+        vertices: new_vertices,
+        indices: new_indices,
+        sections: new_sections,
+        spheres,
+    })
 }
 
 /// Splits the triangles `order` (at `start` of their section) at the median of the longest axis
 /// of their centroids until a part holds at most `most`; the parts as `(start, len)`, in order.
-fn split(order: &mut [u32], start: usize, centroids: &[[f32; 3]], most: usize, out: &mut Vec<(usize, usize)>) {
+fn split(
+    order: &mut [u32],
+    start: usize,
+    centroids: &[[f32; 3]],
+    most: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
     if order.len() <= most {
         if !order.is_empty() {
             out.push((start, order.len()));
@@ -288,7 +336,9 @@ fn split(order: &mut [u32], start: usize, centroids: &[[f32; 3]], most: usize, o
     };
     let middle = order.len() / 2;
     order.select_nth_unstable_by(middle, |&a, &b| {
-        centroids[a as usize][axis].total_cmp(&centroids[b as usize][axis]).then(a.cmp(&b))
+        centroids[a as usize][axis]
+            .total_cmp(&centroids[b as usize][axis])
+            .then(a.cmp(&b))
     });
     let (left, right) = order.split_at_mut(middle);
     split(left, start, centroids, most, out);
@@ -321,7 +371,13 @@ mod tests {
     }
 
     fn settings() -> TileSettings {
-        TileSettings { enabled: true, min_triangles: 100, min_extent: 100.0, tile_triangles: 256, occlusion_test: false }
+        TileSettings {
+            enabled: true,
+            min_triangles: 100,
+            min_extent: 100.0,
+            tile_triangles: 256,
+            occlusion_test: false,
+        }
     }
 
     fn triangles(vertices: &[PackedVertex], indices: &[u32]) -> Vec<[[u32; 3]; 3]> {
@@ -338,7 +394,10 @@ mod tests {
         let (vertices, indices) = grid(32, 1000.0);
         let tiled = tile(&vertices, &indices, &[], &settings()).expect("tiled");
         assert_eq!(tiled.vertices.len(), vertices.len());
-        assert_eq!(triangles(&tiled.vertices, &tiled.indices), triangles(&vertices, &indices));
+        assert_eq!(
+            triangles(&tiled.vertices, &tiled.indices),
+            triangles(&vertices, &indices)
+        );
         let mut next = 0;
         for (section, sphere) in tiled.sections.iter().zip(&tiled.spheres) {
             assert_eq!(section.first_index, next, "contiguous");
@@ -347,10 +406,16 @@ mod tests {
             let range = section.first_index as usize..next as usize;
             for &index in &tiled.indices[range] {
                 let p = tiled.vertices[index as usize].position;
-                let d: f32 = (0..3).map(|a| (p[a] - sphere[a]).powi(2)).sum::<f32>().sqrt();
+                let d: f32 = (0..3)
+                    .map(|a| (p[a] - sphere[a]).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
                 assert!(d <= sphere[3] * 1.000_01);
             }
-            assert!(sphere[3] < 500.0, "a tile's sphere is smaller than the mesh's");
+            assert!(
+                sphere[3] < 500.0,
+                "a tile's sphere is smaller than the mesh's"
+            );
         }
         assert_eq!(next as usize, tiled.indices.len());
         let again = tile(&vertices, &indices, &[], &settings()).expect("tiled");
@@ -362,8 +427,16 @@ mod tests {
         let (vertices, indices) = grid(32, 1000.0);
         let half = indices.len() as u32 / 2;
         let sections = [
-            MeshSection { first_index: 0, index_count: half, material_slot: 3 },
-            MeshSection { first_index: half, index_count: half, material_slot: 5 },
+            MeshSection {
+                first_index: 0,
+                index_count: half,
+                material_slot: 3,
+            },
+            MeshSection {
+                first_index: half,
+                index_count: half,
+                material_slot: 5,
+            },
         ];
         let tiled = tile(&vertices, &indices, &sections, &settings()).expect("tiled");
         for section in &tiled.sections {
@@ -375,13 +448,26 @@ mod tests {
     #[test]
     fn small_meshes_and_disabled_settings_are_left_alone() {
         let (vertices, indices) = grid(32, 1000.0);
-        let off = TileSettings { enabled: false, ..settings() };
+        let off = TileSettings {
+            enabled: false,
+            ..settings()
+        };
         assert!(tile(&vertices, &indices, &[], &off).is_none());
-        let many = TileSettings { min_triangles: 1_000_000, ..settings() };
+        let many = TileSettings {
+            min_triangles: 1_000_000,
+            ..settings()
+        };
         assert!(tile(&vertices, &indices, &[], &many).is_none());
-        let wide = TileSettings { min_extent: 2000.0, ..settings() };
+        let wide = TileSettings {
+            min_extent: 2000.0,
+            ..settings()
+        };
         assert!(tile(&vertices, &indices, &[], &wide).is_none());
-        let partial = [MeshSection { first_index: 0, index_count: 3, material_slot: 0 }];
+        let partial = [MeshSection {
+            first_index: 0,
+            index_count: 3,
+            material_slot: 0,
+        }];
         assert!(tile(&vertices, &indices, &partial, &settings()).is_none());
     }
 }

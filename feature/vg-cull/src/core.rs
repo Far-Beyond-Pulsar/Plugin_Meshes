@@ -6,13 +6,13 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::CommandRecorder;
 use helio_core::compile::Compiling;
+use helio_core::CommandRecorder;
 use helio_vg_format::{VgCullScope, VgMode};
 
 use crate::{
-    mode_bits, state, stats, FLAG_CURRENT_HIZ, FLAG_MASKED, FLAG_NO_ROOT_SHORTCUT,
-    FLAG_STATS, FLAG_SW_MASKED, FLAG_TWO_PHASE, MAX_BIN_CAPACITY,
+    mode_bits, state, stats, FLAG_CURRENT_HIZ, FLAG_MASKED, FLAG_NO_ROOT_SHORTCUT, FLAG_STATS,
+    FLAG_SW_MASKED, FLAG_TWO_PHASE, MAX_BIN_CAPACITY,
 };
 
 /// Stride of the per-phase uniform blocks (dynamic-offset alignment).
@@ -90,7 +90,13 @@ struct BudgetMemory {
 /// scale returns to the one that fit and parks there ([`BudgetMemory`]), holding while the
 /// demand stays within [`BUDGET_PARK_BAND`] of what it was at the park; a content change
 /// (camera, streaming, edits) beyond that releases it.
-fn next_budget_scale(mem: &mut BudgetMemory, scale: f32, asked: u32, capacity: u32, cannot_grow: bool) -> f32 {
+fn next_budget_scale(
+    mem: &mut BudgetMemory,
+    scale: f32,
+    asked: u32,
+    capacity: u32,
+    cannot_grow: bool,
+) -> f32 {
     if cannot_grow && asked > capacity {
         let before = mem.relaxed_from.take();
         mem.parked_demand = 0;
@@ -105,7 +111,8 @@ fn next_budget_scale(mem: &mut BudgetMemory, scale: f32, asked: u32, capacity: u
     mem.relaxed_from = None;
     if mem.parked_demand != 0 {
         let parked = mem.parked_demand as f32;
-        let held = (asked as f32) <= parked * BUDGET_PARK_BAND && (asked as f32) >= parked / BUDGET_PARK_BAND;
+        let held = (asked as f32) <= parked * BUDGET_PARK_BAND
+            && (asked as f32) >= parked / BUDGET_PARK_BAND;
         if held {
             return scale;
         }
@@ -135,8 +142,16 @@ mod scope_tests {
             assert_eq!(active_scope(asked, Some(asked), 1.0, true, true), Full);
         }
         let other: VgCullScope = Plant;
-        assert_eq!(active_scope(Frustum, Some(other), 1.0, true, true), Frustum, "another scope's failure");
-        assert_eq!(active_scope(Plant, None, 1.0, true, false), Full, "its pipeline is still compiling");
+        assert_eq!(
+            active_scope(Frustum, Some(other), 1.0, true, true),
+            Frustum,
+            "another scope's failure"
+        );
+        assert_eq!(
+            active_scope(Plant, None, 1.0, true, false),
+            Full,
+            "its pipeline is still compiling"
+        );
         assert_eq!(active_scope(Frustum, None, 1.0, true, false), Frustum);
     }
 
@@ -150,10 +165,24 @@ mod scope_tests {
             w
         };
         assert!(!narrowed_scope_broke(&words(100, 0, 0), 100, 100, 64));
-        assert!(narrowed_scope_broke(&words(101, 0, 0), 100, 100, 64), "a full bin that cannot grow");
-        assert!(!narrowed_scope_broke(&words(101, 0, 0), 100, 200, 64), "it grows instead");
-        assert!(!narrowed_scope_broke(&words(0, 1, 0), 100, 100, 64), "the queue grows instead");
-        assert!(narrowed_scope_broke(&words(0, 1, 0), 100, 100, MAX_QUEUE_CAPACITY));
+        assert!(
+            narrowed_scope_broke(&words(101, 0, 0), 100, 100, 64),
+            "a full bin that cannot grow"
+        );
+        assert!(
+            !narrowed_scope_broke(&words(101, 0, 0), 100, 200, 64),
+            "it grows instead"
+        );
+        assert!(
+            !narrowed_scope_broke(&words(0, 1, 0), 100, 100, 64),
+            "the queue grows instead"
+        );
+        assert!(narrowed_scope_broke(
+            &words(0, 1, 0),
+            100,
+            100,
+            MAX_QUEUE_CAPACITY
+        ));
         assert!(narrowed_scope_broke(&words(0, 0, 1), 100, 100, 64));
     }
 }
@@ -163,7 +192,13 @@ mod budget_tests {
     use super::{next_budget_scale, BudgetMemory, MAX_BUDGET_SCALE};
 
     fn step(scale: f32, asked: u32, capacity: u32, cannot_grow: bool) -> f32 {
-        next_budget_scale(&mut BudgetMemory::default(), scale, asked, capacity, cannot_grow)
+        next_budget_scale(
+            &mut BudgetMemory::default(),
+            scale,
+            asked,
+            capacity,
+            cannot_grow,
+        )
     }
 
     #[test]
@@ -183,7 +218,11 @@ mod budget_tests {
     /// A cut whose demand falls off a cliff: `demand(scale)` is what the fullest bin is asked
     /// for at that scale. Still camera, so the same function every frame.
     fn cliff_demand(scale: f32) -> u32 {
-        if scale >= 3.0 { 300 } else { 5000 }
+        if scale >= 3.0 {
+            300
+        } else {
+            5000
+        }
     }
 
     /// The scale a still camera settles on must not cycle: after the warm-up the whole window
@@ -199,8 +238,14 @@ mod budget_tests {
             history.push(scale);
         }
         let tail = &history[200..];
-        assert!(tail.iter().all(|s| *s == tail[0]), "scale still moving: {tail:?}");
-        assert!(cliff_demand(tail[0]) <= capacity, "settled on a scale that overflows");
+        assert!(
+            tail.iter().all(|s| *s == tail[0]),
+            "scale still moving: {tail:?}"
+        );
+        assert!(
+            cliff_demand(tail[0]) <= capacity,
+            "settled on a scale that overflows"
+        );
     }
 
     /// A content change releases the park: demand far under what it held relaxes again, and
@@ -247,9 +292,19 @@ fn active_scope(
 /// Whether a read-back of a narrower scope shows its picture differing from the full scope's: a bin or
 /// the queue that cannot grow lost work, or the overdraw valve coarsened (it counts what is emitted,
 /// hidden clusters included when there is no depth test).
-fn narrowed_scope_broke(words: &[u32], bin_capacity: u32, bin_ceiling: u32, queue_capacity: u32) -> bool {
-    let most = words[..crate::BIN_COUNT as usize].iter().copied().max().unwrap_or(0);
-    let jobs_lost = words[(state::STATS + stats::JOB_OVERFLOW) as usize] > 0 && queue_capacity >= MAX_QUEUE_CAPACITY;
+fn narrowed_scope_broke(
+    words: &[u32],
+    bin_capacity: u32,
+    bin_ceiling: u32,
+    queue_capacity: u32,
+) -> bool {
+    let most = words[..crate::BIN_COUNT as usize]
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0);
+    let jobs_lost = words[(state::STATS + stats::JOB_OVERFLOW) as usize] > 0
+        && queue_capacity >= MAX_QUEUE_CAPACITY;
     let valve = words[(state::STATS_EXT + crate::stats_ext::VALVE_ACTED) as usize] > 0;
     (most > bin_capacity && bin_capacity >= bin_ceiling) || jobs_lost || valve
 }
@@ -593,7 +648,11 @@ impl VgCullBuffers {
 
     fn context_buffer(device: &wgpu::Device, rows: u32) -> wgpu::Buffer {
         let row = std::mem::size_of::<helio_vg_format::GpuVgInstanceContext>() as u64;
-        Self::entry_buffer(device, "VgCull Instance Contexts", u64::from(rows.max(1)) * row)
+        Self::entry_buffer(
+            device,
+            "VgCull Instance Contexts",
+            u64::from(rows.max(1)) * row,
+        )
     }
 
     /// These buffers with contexts for `rows` instance rows. A row is written again before it is
@@ -1017,7 +1076,8 @@ impl CullKernels {
             immediate_size: 0,
         });
         let seed_source = crate::seed_live_source();
-        let seed_module = helio_core::shader::module(device, "VgCull Seed Live", seed_source.as_str());
+        let seed_module =
+            helio_core::shader::module(device, "VgCull Seed Live", seed_source.as_str());
         let seed_live = helio_core::shader::create_compute_pipeline_deferred(
             device,
             wgpu::ComputePipelineDescriptor {
@@ -1477,7 +1537,10 @@ impl VgCullCore {
         let mut bin_cap = grown_to(b.bin_capacity, inputs.demand.clusters, bin_ceiling);
         let mut queue_cap = grown_to(b.queue_capacity, inputs.demand.jobs, QUEUE_DEMAND_CEILING);
         // Another scope asked for: it may be tried.
-        if self.fallback.is_some_and(|failed| failed != self.config.scope) {
+        if self
+            .fallback
+            .is_some_and(|failed| failed != self.config.scope)
+        {
             self.fallback = None;
         }
         // And after an earlier one, by what the GPU saw.
@@ -1564,7 +1627,10 @@ impl VgCullCore {
         // A context row for every instance row of the frame (powers of two, never smaller).
         if inputs.instance_count > self.buffers.context_rows {
             helio_core::cpu_scope!("VgCull: grow instance contexts");
-            let rows = inputs.instance_count.checked_next_power_of_two().unwrap_or(inputs.instance_count);
+            let rows = inputs
+                .instance_count
+                .checked_next_power_of_two()
+                .unwrap_or(inputs.instance_count);
             self.buffers = Arc::new(self.buffers.with_contexts(device, rows));
             self.bind_cache = [None, None];
         }
@@ -1646,7 +1712,11 @@ impl VgCullCore {
             tiles_x: b.tiles[0],
             tiles_y: b.tiles[1],
             tile_base: b.tile_base(),
-            impostor_switch: self.config.impostor_switch.size.at(self.config.render_scale),
+            impostor_switch: self
+                .config
+                .impostor_switch
+                .size
+                .at(self.config.render_scale),
             budget_scale: self.budget_scale,
             min_instance_px: if self.config.min_instance_px.is_finite() {
                 self.config.min_instance_px.max(0.0)

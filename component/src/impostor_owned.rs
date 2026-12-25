@@ -19,9 +19,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use helio_mesh_api::{ImpostorWant, ImpostorWants, MeshOutline};
-use pulsar_scenedb::{ChangeCursor, ChangeRead, ComponentChange, ComponentChangeKind, Entity, World};
+use pulsar_scenedb::{
+    ChangeCursor, ChangeRead, ComponentChange, ComponentChangeKind, Entity, World,
+};
 
-use crate::components::{mesh_asset_id, mesh_asset_residency, MeshAssetPath, StaticMeshComponent};
+use crate::components::{MeshAssetPath, StaticMeshComponent, mesh_asset_id, mesh_asset_residency};
 use crate::impostor_host::impostor_key;
 
 /// A mesh asset (project-relative) and its material slots (JSON).
@@ -40,7 +42,11 @@ pub(crate) struct LoadedSource {
 
 impl From<StaticMeshComponent> for LoadedSource {
     fn from(mesh: StaticMeshComponent) -> Self {
-        let position = |index: u32| mesh.vertices.get(index as usize).map(|vertex| vertex.position);
+        let position = |index: u32| {
+            mesh.vertices
+                .get(index as usize)
+                .map(|vertex| vertex.position)
+        };
         let outline = MeshOutline::of_triangles(position, &mesh.indices).map(Arc::new);
         Self { mesh, outline }
     }
@@ -85,7 +91,10 @@ impl Default for Owned {
 }
 
 fn source_of(want: &ImpostorWant) -> SourceKey {
-    (want.mesh_asset().trim().to_owned(), want.materials().trim().to_owned())
+    (
+        want.mesh_asset().trim().to_owned(),
+        want.materials().trim().to_owned(),
+    )
 }
 
 impl Owned {
@@ -118,7 +127,12 @@ impl Owned {
                 .query::<&ImpostorWants>()
                 .map(|(entity, wants)| (entity, wants.0.clone()))
                 .collect();
-            let gone: Vec<Entity> = self.held.keys().filter(|e| !now.contains_key(e)).copied().collect();
+            let gone: Vec<Entity> = self
+                .held
+                .keys()
+                .filter(|e| !now.contains_key(e))
+                .copied()
+                .collect();
             let mut changed = false;
             for owner in gone {
                 changed |= self.drop_owner(owner);
@@ -224,7 +238,10 @@ impl Owned {
         // Kept as a gone host's are (`retained_meshes`): an owner that lets go and asks again (a layer
         // switched off and on) has its mesh at once, and its atlas with it, instead of loading both.
         if matches!(source.resolved.get(), Some(Ok(_))) {
-            retained_meshes().insert(key.clone(), (source.resolved.clone(), std::time::Instant::now()));
+            retained_meshes().insert(
+                key.clone(),
+                (source.resolved.clone(), std::time::Instant::now()),
+            );
         }
         if !source.settled {
             self.unsettled -= 1;
@@ -268,7 +285,10 @@ impl Owned {
                     key
                 }
                 Err(reason) => {
-                    tracing::warn!("impostor: the mesh '{}' could not be loaded: {reason}", source_key.0);
+                    tracing::warn!(
+                        "impostor: the mesh '{}' could not be loaded: {reason}",
+                        source_key.0
+                    );
                     None
                 }
             };
@@ -295,13 +315,12 @@ impl Owned {
 
     /// The mesh an atlas of `key` is of, outside any world.
     pub(crate) fn mesh(&self, key: u128) -> Option<&StaticMeshComponent> {
-        self.keys
-            .get(&key)?
-            .iter()
-            .find_map(|source| match self.sources.get(source)?.resolved.get()? {
+        self.keys.get(&key)?.iter().find_map(|source| {
+            match self.sources.get(source)?.resolved.get()? {
                 Ok(loaded) => Some(&loaded.mesh),
                 Err(_) => None,
-            })
+            }
+        })
     }
 
     /// How many distinct meshes owners hold (loading or not).
@@ -424,22 +443,35 @@ mod tests {
         let b = ImpostorWant::new("assets/tree.mesh", "");
         assert!(owned.set_owner(e[0], vec![a.clone()]));
         assert!(owned.set_owner(e[1], vec![b.clone()]));
-        assert_eq!(started.lock().unwrap().len(), 1, "one load for the one mesh");
+        assert_eq!(
+            started.lock().unwrap().len(),
+            1,
+            "one load for the one mesh"
+        );
         assert_eq!(owned.sources(), 1);
 
         // The load finishes: both wants hear the key.
-        started.lock().unwrap()[0].1.set(Ok(mesh(7).into())).unwrap();
+        started.lock().unwrap()[0]
+            .1
+            .set(Ok(mesh(7).into()))
+            .unwrap();
         assert!(owned.poll());
         let key = a.key().expect("a key");
         assert_eq!(b.key(), Some(key));
-        assert!(a.outline().is_some() && a.outline() == b.outline(), "and the mesh's outline");
+        assert!(
+            a.outline().is_some() && a.outline() == b.outline(),
+            "and the mesh's outline"
+        );
         assert!(owned.contains(key) && owned.mesh(key).is_some());
         assert!(!owned.poll(), "nothing is loading: free");
 
         assert!(owned.drop_owner(e[0]));
         assert!(owned.contains(key), "the other owner still holds it");
         assert!(owned.drop_owner(e[1]));
-        assert!(!owned.contains(key) && owned.sources() == 0, "the last owner lets go");
+        assert!(
+            !owned.contains(key) && owned.sources() == 0,
+            "the last owner lets go"
+        );
         assert!(!owned.drop_owner(e[1]), "letting go twice is nothing");
     }
 
@@ -450,11 +482,17 @@ mod tests {
         let (mut owned, started) = manual();
         let path = "retained_test/tree.mesh";
         owned.set_owner(e[0], vec![ImpostorWant::new(path, "")]);
-        started.lock().unwrap()[0].1.set(Ok(mesh(11).into())).unwrap();
+        started.lock().unwrap()[0]
+            .1
+            .set(Ok(mesh(11).into()))
+            .unwrap();
         owned.poll();
         drop(owned);
         let key: SourceKey = (path.to_owned(), String::new());
-        assert!(retained_meshes().contains_key(&key), "kept for the next host");
+        assert!(
+            retained_meshes().contains_key(&key),
+            "kept for the next host"
+        );
         // The next host takes it back, loaded, without a load.
         let again = load_in_background(&key);
         assert!(matches!(again.get(), Some(Ok(_))));
@@ -477,11 +515,17 @@ mod tests {
         let (mut owned, started) = manual();
         let path = "released_test/tree.mesh";
         owned.set_owner(e[0], vec![ImpostorWant::new(path, "")]);
-        started.lock().unwrap()[0].1.set(Ok(mesh(13).into())).unwrap();
+        started.lock().unwrap()[0]
+            .1
+            .set(Ok(mesh(13).into()))
+            .unwrap();
         owned.poll();
         assert!(owned.drop_owner(e[0]));
         let key: SourceKey = (path.to_owned(), String::new());
-        assert!(retained_meshes().contains_key(&key), "kept loaded, for `load_in_background` to take back");
+        assert!(
+            retained_meshes().contains_key(&key),
+            "kept loaded, for `load_in_background` to take back"
+        );
     }
 
     #[test]
@@ -490,7 +534,10 @@ mod tests {
         let (mut owned, started) = manual();
         let first = ImpostorWant::new("a.mesh", "");
         owned.set_owner(e[0], vec![first.clone()]);
-        started.lock().unwrap()[0].1.set(Ok(mesh(3).into())).unwrap();
+        started.lock().unwrap()[0]
+            .1
+            .set(Ok(mesh(3).into()))
+            .unwrap();
         owned.poll();
         let late = ImpostorWant::new("a.mesh", "");
         owned.set_owner(e[1], vec![late.clone()]);
@@ -553,7 +600,10 @@ mod tests {
         assert!(owned.poll());
         assert_eq!((missing.key(), blended.key()), (None, None));
         assert!(missing.outline().is_none(), "nothing loaded");
-        assert!(blended.outline().is_some(), "a mesh that gets no impostor still has a shape");
+        assert!(
+            blended.outline().is_some(),
+            "a mesh that gets no impostor still has a shape"
+        );
         assert_eq!(owned.keys().count(), 0);
         assert_eq!(owned.sources(), 2, "still held: released with their owner");
         owned.drop_owner(e[0]);
@@ -605,7 +655,11 @@ mod tests {
         let owner = StaticMeshComponent::for_loaded_mesh("assets/tree.mesh", "", loaded(7));
         let key = impostor_key(&owner).expect("a key");
         assert_eq!(
-            impostor_key(&StaticMeshComponent::for_loaded_mesh("assets/tree.mesh", "", loaded(7))),
+            impostor_key(&StaticMeshComponent::for_loaded_mesh(
+                "assets/tree.mesh",
+                "",
+                loaded(7)
+            )),
             Some(key),
             "the same mesh and materials: the same key"
         );
@@ -617,18 +671,30 @@ mod tests {
         };
         assert_eq!(impostor_key(&object), Some(key));
         assert_ne!(
-            impostor_key(&StaticMeshComponent::for_loaded_mesh("assets/tree.mesh", "", loaded(8))),
+            impostor_key(&StaticMeshComponent::for_loaded_mesh(
+                "assets/tree.mesh",
+                "",
+                loaded(8)
+            )),
             Some(key),
             "other geometry"
         );
         assert_ne!(
-            impostor_key(&StaticMeshComponent::for_loaded_mesh("assets/other.mesh", "", loaded(7))),
+            impostor_key(&StaticMeshComponent::for_loaded_mesh(
+                "assets/other.mesh",
+                "",
+                loaded(7)
+            )),
             Some(key),
             "another file is another atlas file"
         );
         let slots = "{\"slots\":[{\"name\":\"bark\",\"material_asset\":\"assets/bark.material\"}]}";
         let painted = StaticMeshComponent::for_loaded_mesh("assets/tree.mesh", slots, loaded(7));
-        assert_eq!(painted.material_slots.slots.len(), 1, "the level's slots are taken");
+        assert_eq!(
+            painted.material_slots.slots.len(),
+            1,
+            "the level's slots are taken"
+        );
         assert_ne!(impostor_key(&painted), Some(key), "other materials");
     }
 }

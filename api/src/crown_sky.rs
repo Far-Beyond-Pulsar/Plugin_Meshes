@@ -46,8 +46,14 @@ pub fn crown_sky_plane(word: u32, sphere: [f32; 4], place: &[[f32; 4]; 3]) -> [f
     }
     let (centre, gradient) = unpack_crown_sky(word);
     let gradient = gradient.map(|slope| slope / sphere[3]);
-    let along = |column: usize| (0..3).map(|row| gradient[row] * place[row][column]).sum::<f32>();
-    let from_centre: f32 = (0..3).map(|row| gradient[row] * (place[row][3] - sphere[row])).sum();
+    let along = |column: usize| {
+        (0..3)
+            .map(|row| gradient[row] * place[row][column])
+            .sum::<f32>()
+    };
+    let from_centre: f32 = (0..3)
+        .map(|row| gradient[row] * (place[row][3] - sphere[row]))
+        .sum();
     [along(0), along(1), along(2), centre + from_centre]
 }
 
@@ -72,26 +78,49 @@ mod tests {
             assert!((got - want).abs() <= 0.5 / 127.0 + 1e-6, "{gradient:?}");
         }
         // Past the range: held at its ends.
-        assert_eq!(unpack_crown_sky(pack_crown_sky(7.0, [-3.0, 3.0, 0.0])), (1.0, [-1.0, 1.0, 0.0]));
-        assert_eq!(unpack_crown_sky(pack_crown_sky(-1.0, [0.0; 3])), (0.0, [0.0; 3]));
+        assert_eq!(
+            unpack_crown_sky(pack_crown_sky(7.0, [-3.0, 3.0, 0.0])),
+            (1.0, [-1.0, 1.0, 0.0])
+        );
+        assert_eq!(
+            unpack_crown_sky(pack_crown_sky(-1.0, [0.0; 3])),
+            (0.0, [0.0; 3])
+        );
     }
 
     /// The plane of a turned, scaled and moved placement, at points of the prototype, is the word's
     /// function at those points placed in the mesh.
     #[test]
     fn a_plane_reads_the_word_at_the_placed_point() {
-        let place = [[0.0, 0.0, 1.5, 1.0], [0.0, 1.5, 0.0, 0.5], [-1.5, 0.0, 0.0, 4.0]];
+        let place = [
+            [0.0, 0.0, 1.5, 1.0],
+            [0.0, 1.5, 0.0, 0.5],
+            [-1.5, 0.0, 0.0, 4.0],
+        ];
         let sphere = [1.2, 0.9, 3.7, 0.8];
         let word = pack_crown_sky(0.6, [0.5, -0.25, 0.1]);
         let (centre, gradient) = unpack_crown_sky(word);
         let plane = crown_sky_plane(word, sphere, &place);
         for p in [[0.0f32; 3], [0.3, -0.2, 0.5], [-1.0, 0.4, 0.1]] {
-            let placed: [f32; 3] = std::array::from_fn(|r| place[r][0] * p[0] + place[r][1] * p[1] + place[r][2] * p[2] + place[r][3]);
-            let want = centre + (0..3).map(|k| gradient[k] * (placed[k] - sphere[k]) / sphere[3]).sum::<f32>();
+            let placed: [f32; 3] = std::array::from_fn(|r| {
+                place[r][0] * p[0] + place[r][1] * p[1] + place[r][2] * p[2] + place[r][3]
+            });
+            let want = centre
+                + (0..3)
+                    .map(|k| gradient[k] * (placed[k] - sphere[k]) / sphere[3])
+                    .sum::<f32>();
             let got = plane[0] * p[0] + plane[1] * p[1] + plane[2] * p[2] + plane[3];
             assert!((got - want).abs() < 1e-5, "{got} at {p:?}, wants {want}");
         }
-        assert_eq!(crown_sky_plane(0, sphere, &place), [0.0; 4], "no word: open");
-        assert_eq!(crown_sky_plane(word, [1.0, 2.0, 3.0, 0.0], &place), [0.0; 4], "no sphere: open");
+        assert_eq!(
+            crown_sky_plane(0, sphere, &place),
+            [0.0; 4],
+            "no word: open"
+        );
+        assert_eq!(
+            crown_sky_plane(word, [1.0, 2.0, 3.0, 0.0], &place),
+            [0.0; 4],
+            "no sphere: open"
+        );
     }
 }

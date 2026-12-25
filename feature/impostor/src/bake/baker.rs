@@ -113,11 +113,31 @@ const KERNELS: [(Kernel, &str, bool, &[u32]); 11] = [
     (Kernel::Begin, "bake_begin", false, &[0, 4]),
     (Kernel::Primary, "bake_primary", false, &[0, 6, 9, 10]),
     (Kernel::Advance, "bake_advance", false, &[4, 12]),
-    (Kernel::Trace, "bake_trace", false, &[0, 1, 2, 3, 4, 5, 7, 9, 10]),
-    (Kernel::TraceOcclusion, "bake_trace", true, &[0, 1, 2, 3, 4, 5, 7, 9, 10]),
+    (
+        Kernel::Trace,
+        "bake_trace",
+        false,
+        &[0, 1, 2, 3, 4, 5, 7, 9, 10],
+    ),
+    (
+        Kernel::TraceOcclusion,
+        "bake_trace",
+        true,
+        &[0, 1, 2, 3, 4, 5, 7, 9, 10],
+    ),
     (Kernel::ShadeArgs, "bake_shade_args", false, &[4, 13, 14]),
-    (Kernel::Resolve, "bake_resolve", false, &[0, 2, 4, 6, 7, 8, 9, 10]),
-    (Kernel::ResolveOcclusion, "bake_resolve", true, &[0, 2, 4, 6, 7, 8, 9, 10]),
+    (
+        Kernel::Resolve,
+        "bake_resolve",
+        false,
+        &[0, 2, 4, 6, 7, 8, 9, 10],
+    ),
+    (
+        Kernel::ResolveOcclusion,
+        "bake_resolve",
+        true,
+        &[0, 2, 4, 6, 7, 8, 9, 10],
+    ),
     (Kernel::Finish, "bake_finish", false, &[4]),
     (Kernel::Occlusion, "bake_occlusion", false, &[0, 4, 6, 9]),
     (Kernel::Texels, "bake_texels", false, &[0, 2, 9, 10, 11]),
@@ -301,7 +321,12 @@ impl Slot {
 
 fn texel_readback(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
     use wgpu::BufferUsages as Use;
-    buffer(device, "Impostor bake texel read-back", size, Use::MAP_READ | Use::COPY_DST)
+    buffer(
+        device,
+        "Impostor bake texel read-back",
+        size,
+        Use::MAP_READ | Use::COPY_DST,
+    )
 }
 
 impl Work {
@@ -968,4 +993,3 @@ mod tests {
         }
     }
 }
-

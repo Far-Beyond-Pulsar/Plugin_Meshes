@@ -150,11 +150,7 @@ mod tests {
             0
         );
         assert_eq!(vg_override_flags(VgTierLock::Auto, false, false), 0);
-        for tier in [
-            VgTierLock::Auto,
-            VgTierLock::HwRaster,
-            VgTierLock::SwRaster,
-        ] {
+        for tier in [VgTierLock::Auto, VgTierLock::HwRaster, VgTierLock::SwRaster] {
             let row = vg_override_flags(tier, false, true);
             assert_eq!(
                 TierLock::from_bits(row >> INST_TIER_SHIFT),

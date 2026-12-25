@@ -163,10 +163,22 @@ mod tests {
     #[test]
     fn the_shaders_bounds_are_the_rust_constants() {
         let common = crate::shaders::RASTER_COMMON;
-        assert!(common.contains(&format!("const VG_SW_MAX_EXTENT: i32 = {SW_MAX_EXTENT_PX};")));
-        assert!(common.contains(&format!("const VG_SW_MAX_TILE_SPAN: u32 = {SW_MAX_TILE_SPAN}u;")));
-        assert!(common.contains(&format!("const VG_STAT_OVERSIZE_TRIS: u32 = {}u;", stat::OVERSIZE_TRIS)));
-        assert!(crate::shaders::TILE_RASTER.contains(&format!("const VG_TILE_BIN_CAP_MAX: u32 = {TILE_BIN_CAP_MAX}u;")));
-        assert!(crate::shaders::CLUSTER_PLACE.contains(&format!("const VG_PLACE_SLOTS: u32 = {}u;", helio_vg_format::CLUSTER_MAX_VERTS)));
+        assert!(common.contains(&format!(
+            "const VG_SW_MAX_EXTENT: i32 = {SW_MAX_EXTENT_PX};"
+        )));
+        assert!(common.contains(&format!(
+            "const VG_SW_MAX_TILE_SPAN: u32 = {SW_MAX_TILE_SPAN}u;"
+        )));
+        assert!(common.contains(&format!(
+            "const VG_STAT_OVERSIZE_TRIS: u32 = {}u;",
+            stat::OVERSIZE_TRIS
+        )));
+        assert!(crate::shaders::TILE_RASTER.contains(&format!(
+            "const VG_TILE_BIN_CAP_MAX: u32 = {TILE_BIN_CAP_MAX}u;"
+        )));
+        assert!(crate::shaders::CLUSTER_PLACE.contains(&format!(
+            "const VG_PLACE_SLOTS: u32 = {}u;",
+            helio_vg_format::CLUSTER_MAX_VERTS
+        )));
     }
 }
