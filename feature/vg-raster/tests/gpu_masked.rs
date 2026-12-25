@@ -643,6 +643,8 @@ fn a_depth_map_holds_the_cut_out_from_both_sides() {
                 objects: &objects,
                 contexts: &contexts,
                 poses: None,
+                published_objects: None,
+                composed_parts: None,
                 materials: &alpha.materials,
                 textures: MaterialTextureBindings {
                     material_textures: &alpha.material_textures,
