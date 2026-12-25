@@ -29,6 +29,11 @@ pub use helio_asset_compat::REPAIR_STRETCHED_UVS;
 /// rigged model. The model conversion reads it.
 pub use helio_asset_compat::RIG_NODE_ANIMATIONS;
 
+/// The source's up axis and whether its animations are kept. The model
+/// conversion reads both.
+const UP_AXIS: &str = "up_axis";
+const IMPORT_ANIMATIONS: &str = "import_animations";
+
 /// Turns the textures upside down.
 const FLIP_TEXTURES: &str = "flip_uv_v";
 
@@ -70,6 +75,23 @@ pub fn fields(ext: &str) -> Vec<ImportField> {
             number_from(1.0, (0.0001, 10000.0), 0.01),
         );
     }
+
+    // A USD file can declare its axis, which `Auto` follows.
+    let (axes, names): (&[&str], &[&str]) = if ext.starts_with("usd") {
+        (
+            &["Auto", "Y", "Z"],
+            &["As the file says", "Y is up", "Z is up"],
+        )
+    } else {
+        (&["Y", "Z"], &["Y is up", "Z is up"])
+    };
+    add(
+        "Size",
+        UP_AXIS,
+        "Up axis",
+        "Which way is up in the file. A model that comes in lying down is Z up.",
+        one_of(axes, names),
+    );
 
     let group = "Meshes";
     add(
@@ -136,6 +158,16 @@ pub fn fields(ext: &str) -> Vec<ImportField> {
          smear. Can leave seams, or misplace a texture that should appear once.",
         off(),
     );
+    // An OBJ file holds no animation.
+    if ext != "obj" {
+        add(
+            "Animation",
+            IMPORT_ANIMATIONS,
+            "Import animations",
+            "Off leaves every animation of the file out.",
+            (FieldKind::Bool, true.into()),
+        );
+    }
     add(
         "Animation",
         RIG_NODE_ANIMATIONS,

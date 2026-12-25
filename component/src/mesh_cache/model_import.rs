@@ -105,8 +105,8 @@ pub fn native_mesh_path(dest_dir: &Path, source: &Path) -> PathBuf {
 
 /// The import options offered for source extension `ext` (no leading dot).
 /// They are the ones an import acts on ([`crate::import::settings::fields`]):
-/// the format loaders advertise more (up axis, worker threads, texture size,
-/// ...), but nothing between the file and the native mesh reads those.
+/// the format loaders advertise more (worker threads, texture size, ...), but
+/// nothing between the file and the native mesh reads those.
 /// `None` if the format isn't importable.
 pub fn options_schema(ext: &str) -> Option<OptionsSchema> {
     let ext = ext.to_ascii_lowercase();
@@ -788,6 +788,7 @@ mod tests {
     #[test]
     fn only_options_the_import_acts_on_are_offered() {
         let shared = [
+            "up_axis",
             "combine_meshes",
             "keep_instances",
             "normal_map_convention",
@@ -795,6 +796,7 @@ mod tests {
             "emissive_strength",
             "flip_uv_v",
             "repair_stretched_uvs",
+            "import_animations",
             "rig_node_animations",
         ];
         let cases = [
@@ -810,7 +812,11 @@ mod tests {
             let usd = ext.starts_with("usd");
             let expected: Vec<&str> = scale
                 .into_iter()
-                .chain(shared.into_iter().filter(|key| usd || *key != "keep_instances"))
+                .chain(shared.into_iter().filter(|key| match *key {
+                    "keep_instances" => usd,
+                    "import_animations" => ext != "obj",
+                    _ => true,
+                }))
                 .collect();
             assert_eq!(keys, expected, ".{ext}");
             for field in &fields {
@@ -819,6 +825,11 @@ mod tests {
             // What an import uses when nobody chose.
             let defaults = resolve_options(Path::new("none.mesh"), ext);
             assert_eq!(defaults.len(), fields.len(), ".{ext}");
+        }
+        for (ext, axis) in [("fbx", "Y"), ("usda", "Auto")] {
+            let fields = options_schema(ext).expect(ext).fields;
+            let up = fields.iter().find(|field| field.key == "up_axis");
+            assert_eq!(up.expect("up_axis").default, axis, ".{ext}");
         }
         let motion = options_schema("bvh").expect("bvh");
         assert!(motion.fields.is_empty(), "a motion file has no mesh");
