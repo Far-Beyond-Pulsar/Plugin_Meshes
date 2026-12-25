@@ -14,10 +14,14 @@ use pulsar_scenedb::{Entity, World};
 
 fn spawn_cube(world: &mut World, id: &str, z: f64) {
     world
-        .spawn_object(SpawnObject::new(id).with_id(id).with_transform(TransformValue {
-            position: [0.0, 0.0, z],
-            ..Default::default()
-        }))
+        .spawn_object(
+            SpawnObject::new(id)
+                .with_id(id)
+                .with_transform(TransformValue {
+                    position: [0.0, 0.0, z],
+                    ..Default::default()
+                }),
+        )
         .unwrap();
 }
 
@@ -46,7 +50,8 @@ fn scene_pick_does_not_select_empty_aabb_space_inside_mesh_bounds() {
             vertex([-1.0, -1.0, 0.0]),
             vertex([1.0, -1.0, 0.0]),
             vertex([-1.0, 1.0, 0.0]),
-        ].into(),
+        ]
+        .into(),
         indices: vec![0, 1, 2].into(),
         geometry_key: MeshGeometryKey(0x705),
         ..Default::default()

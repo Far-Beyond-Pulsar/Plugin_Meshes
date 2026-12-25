@@ -10,8 +10,8 @@
 //!   rotation).
 
 pub mod cooked;
-pub mod thinning;
 pub mod source;
+pub mod thinning;
 
 /// FNV-1a 64 over `bytes`: the footer of every Clade file.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {

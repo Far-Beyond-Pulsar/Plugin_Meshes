@@ -12,7 +12,9 @@ mod triangle;
 
 use common::*;
 use glam::{Mat3, Mat4, Quat, Vec3};
-use helio_vg_format::composed::{part_placed, part_rank, ComposedHeader, ComposedPart, ROW_PARTS_WORD, ROW_RANK_WORD};
+use helio_vg_format::composed::{
+    part_placed, part_rank, ComposedHeader, ComposedPart, ROW_PARTS_WORD, ROW_RANK_WORD,
+};
 use helio_vg_format::{GpuVgInstance, INST_COMPOSED, INST_PUBLISHED};
 use triangle::{shade, Triangle};
 
@@ -31,8 +33,16 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
     let vp = proj * view;
     let prev_vp = proj * Mat4::from_translation(Vec3::new(0.03, -0.02, 0.0));
     let rotation = Quat::from_euler(glam::EulerRot::XYZ, 0.2, -0.3, 0.4);
-    let transform = Mat4::from_scale_rotation_translation(Vec3::splat(1.2), rotation, Vec3::new(0.1, -0.05, -3.0));
-    let prev_transform = Mat4::from_scale_rotation_translation(Vec3::splat(1.2), rotation, Vec3::new(0.17, -0.11, -3.05));
+    let transform = Mat4::from_scale_rotation_translation(
+        Vec3::splat(1.2),
+        rotation,
+        Vec3::new(0.1, -0.05, -3.0),
+    );
+    let prev_transform = Mat4::from_scale_rotation_translation(
+        Vec3::splat(1.2),
+        rotation,
+        Vec3::new(0.17, -0.11, -3.05),
+    );
 
     // ── the part: small enough on screen to be thinned, and kept by its rank ──
     let axis = Vec3::new(0.6, 0.0, 0.8);
@@ -53,8 +63,15 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
     };
     // Rank 0: drawn at any density.
     let offset = part_rank(part.piece, 0).wrapping_neg();
-    let placed = part_placed(&header, offset, &part, &transform.to_cols_array_2d(), &vp.to_cols_array_2d(), N as f32)
-        .expect("a part of rank 0 is drawn");
+    let placed = part_placed(
+        &header,
+        offset,
+        &part,
+        &transform.to_cols_array_2d(),
+        &vp.to_cols_array_2d(),
+        N as f32,
+    )
+    .expect("a part of rank 0 is drawn");
     let enlarge = Mat4::from_cols_array_2d(&[
         [placed[0][0], placed[1][0], placed[2][0], 0.0],
         [placed[0][1], placed[1][1], placed[2][1], 0.0],
@@ -63,7 +80,10 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
     ]);
     let across = enlarge.transform_vector3(Vec3::Y).length();
     let along = enlarge.transform_vector3(axis).length();
-    assert!(across > 1.2 && (along - 1.0).abs() < 1e-3, "the part must be enlarged across its axis: {across} / {along}");
+    assert!(
+        across > 1.2 && (along - 1.0).abs() < 1e-3,
+        "the part must be enlarged across its axis: {across} / {along}"
+    );
 
     // ── one cluster holding the part (its rows: the cluster's own, the part's) ──
     let positions = [[-0.45, -0.45, 0.1], [0.5, -0.4, -0.1], [0.0, 0.55, 0.05]];
@@ -78,7 +98,10 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
         }],
         &[Some((0, vec![1, 1, 1]))],
     );
-    let vertices: Vec<Vec3> = page.decoded[0].iter().map(|p| Vec3::from_array(*p)).collect();
+    let vertices: Vec<Vec3> = page.decoded[0]
+        .iter()
+        .map(|p| Vec3::from_array(*p))
+        .collect();
     let mut table = bytemuck::bytes_of(&header).to_vec();
     table.extend_from_slice(bytemuck::bytes_of(&ComposedPart::cluster(&[part])));
     table.extend_from_slice(bytemuck::bytes_of(&part));
@@ -97,7 +120,12 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
         &gpu,
         &Triangle {
             page: &page,
-            instance: GpuVgInstance { asset_slot: 0, flags: 1 | INST_COMPOSED | INST_PUBLISHED, lod_error_scale: 1.0, object_row: 0 },
+            instance: GpuVgInstance {
+                asset_slot: 0,
+                flags: 1 | INST_COMPOSED | INST_PUBLISHED,
+                lod_error_scale: 1.0,
+                object_row: 0,
+            },
             // The plain rows hold nothing: the instance's row is the composed one.
             objects: &[0; 60],
             published: Some((&row, &table)),

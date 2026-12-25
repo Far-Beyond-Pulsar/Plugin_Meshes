@@ -12,7 +12,9 @@ use glam::{Mat3, Mat4, Quat, Vec3};
 use helio::Camera;
 use helio_vg_build::{build_vgeo_observed, BuildOptions, MeshInput, Skin};
 use helio_vg_format::skin::{blend, Influences, JointRows, PoseRow};
-use helio_vg_format::{GpuVgInstance, VertexAttr, ATTR_STRIDE, INST_CONE_CULL, INST_ENABLED, INST_SKINNED};
+use helio_vg_format::{
+    GpuVgInstance, VertexAttr, ATTR_STRIDE, INST_CONE_CULL, INST_ENABLED, INST_SKINNED,
+};
 use helio_vg_stream::{VgRuntime, VgRuntimeSettings, VgeoBytes};
 use wgpu::util::DeviceExt;
 
@@ -44,30 +46,46 @@ impl Arm {
             let x = LENGTH * t;
             let end = (x.min(LENGTH - x) / RADIUS).min(1.0);
             let r = RADIUS * (1.0 - (1.0 - end).powi(2)).max(0.0).sqrt();
-            let slope = if x < RADIUS { end - 1.0 } else if LENGTH - x < RADIUS { 1.0 - end } else { 0.0 };
+            let slope = if x < RADIUS {
+                end - 1.0
+            } else if LENGTH - x < RADIUS {
+                1.0 - end
+            } else {
+                0.0
+            };
             let joint = ((x / segment) as usize).min(JOINTS - 1);
             let into = x / segment - joint as f32;
             let of = if joint > 0 && into < 0.2 {
-                Influences::of([(joint as u16, 0.5 + into * 2.5), (joint as u16 - 1, 0.5 - into * 2.5)])
+                Influences::of([
+                    (joint as u16, 0.5 + into * 2.5),
+                    (joint as u16 - 1, 0.5 - into * 2.5),
+                ])
             } else {
                 Influences::of([(joint as u16, 1.0)])
             };
             for j in 0..around {
                 let a = std::f32::consts::TAU * j as f32 / around as f32;
                 let out = Vec3::new(0.0, a.cos(), a.sin());
-                let normal = Vec3::new(slope, 0.0, 0.0) + out * (1.0 - slope * slope).max(0.0).sqrt();
+                let normal =
+                    Vec3::new(slope, 0.0, 0.0) + out * (1.0 - slope * slope).max(0.0).sqrt();
                 vertices.push((Vec3::new(x, 0.0, 0.0) + out * r, normal));
                 influences.push(of.unwrap());
             }
         }
         let at = |i: u32, j: u32| i * around + j % around;
         let indices = (0..along)
-            .flat_map(|i| (0..around).flat_map(move |j| {
-                let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j + 1));
-                [a, c, b, b, c, d]
-            }))
+            .flat_map(|i| {
+                (0..around).flat_map(move |j| {
+                    let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j + 1));
+                    [a, c, b, b, c, d]
+                })
+            })
             .collect();
-        Self { vertices, indices, influences }
+        Self {
+            vertices,
+            indices,
+            influences,
+        }
     }
 
     /// The arm with its vertices where `pose` takes them, and no joints.
@@ -87,12 +105,25 @@ impl Arm {
         let attributes: Vec<u8> = vertices
             .iter()
             .flat_map(|v| {
-                VertexAttr { normal: v.1.to_array(), tangent: [1.0, 0.0, 0.0], bitangent_sign: 1.0, uv0: [0.0; 2], uv1: [0.0; 2] }.encode()
+                VertexAttr {
+                    normal: v.1.to_array(),
+                    tangent: [1.0, 0.0, 0.0],
+                    bitangent_sign: 1.0,
+                    uv0: [0.0; 2],
+                    uv1: [0.0; 2],
+                }
+                .encode()
             })
             .collect();
-        let parents: Vec<u32> = (0..JOINTS as u32).map(|j| j.checked_sub(1).unwrap_or(Skin::NO_PARENT)).collect();
+        let parents: Vec<u32> = (0..JOINTS as u32)
+            .map(|j| j.checked_sub(1).unwrap_or(Skin::NO_PARENT))
+            .collect();
         let pivots: Vec<[f32; 3]> = (0..JOINTS).map(|j| pivot(j).to_array()).collect();
-        let skin = Skin { influences: &self.influences, parents: &parents, pivots: &pivots };
+        let skin = Skin {
+            influences: &self.influences,
+            parents: &parents,
+            pivots: &pivots,
+        };
         build_vgeo_observed(
             &MeshInput {
                 positions: &positions,
@@ -102,7 +133,10 @@ impl Arm {
                 tri_material: &[],
             },
             skinned.then_some(&skin),
-            &BuildOptions { content_id: [7, 0], ..Default::default() },
+            &BuildOptions {
+                content_id: [7, 0],
+                ..Default::default()
+            },
             false,
             &mut |_| {},
         )
@@ -126,7 +160,10 @@ fn bent(axis: Vec3, angle: f32) -> Vec<JointRows> {
         .map(|j| {
             if j > 0 {
                 let turn = Mat4::from_quat(Quat::from_axis_angle(axis.normalize(), angle));
-                to = to * Mat4::from_translation(pivot(j)) * turn * Mat4::from_translation(-pivot(j));
+                to = to
+                    * Mat4::from_translation(pivot(j))
+                    * turn
+                    * Mat4::from_translation(-pivot(j));
             }
             let m = to.transpose().to_cols_array_2d();
             [m[0], m[1], m[2]]
@@ -136,15 +173,36 @@ fn bent(axis: Vec3, angle: f32) -> Vec<JointRows> {
 
 /// One instance of the asset at `placed`, in the pose if one is given. Its bounds hold
 /// `vertices`, where the pose has them. `detail` times finer than the default cut.
-fn rows(device: &wgpu::Device, placed: Mat4, vertices: &[(Vec3, Vec3)], pose: Option<&[JointRows]>, detail: f32) -> Rows {
+fn rows(
+    device: &wgpu::Device,
+    placed: Mat4,
+    vertices: &[(Vec3, Vec3)],
+    pose: Option<&[JointRows]>,
+    detail: f32,
+) -> Rows {
     let init = |label, contents: &[u8]| {
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE })
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents,
+            usage: wgpu::BufferUsages::STORAGE,
+        })
     };
-    let points: Vec<Vec3> = vertices.iter().map(|v| placed.transform_point3(v.0)).collect();
+    let points: Vec<Vec3> = vertices
+        .iter()
+        .map(|v| placed.transform_point3(v.0))
+        .collect();
     let centre = points.iter().sum::<Vec3>() / points.len() as f32;
-    let radius = points.iter().map(|p| p.distance(centre)).fold(0.0, f32::max);
+    let radius = points
+        .iter()
+        .map(|p| p.distance(centre))
+        .fold(0.0, f32::max);
     let skinned = if pose.is_some() { INST_SKINNED } else { 0 };
-    let instance = GpuVgInstance { asset_slot: 0, flags: INST_ENABLED | INST_CONE_CULL | skinned, lod_error_scale: detail, object_row: 0 };
+    let instance = GpuVgInstance {
+        asset_slot: 0,
+        flags: INST_ENABLED | INST_CONE_CULL | skinned,
+        lod_error_scale: detail,
+        object_row: 0,
+    };
     let mut row: helio_mesh_api::StaticObjectRow = bytemuck::Zeroable::zeroed();
     row.mesh_slot = MESH_INSTANCE;
     row.mesh_generation = 1;
@@ -157,11 +215,20 @@ fn rows(device: &wgpu::Device, placed: Mat4, vertices: &[(Vec3, Vec3)], pose: Op
         // The rows of the instances before it, then its pose.
         let mut table = vec![[0u32; 4]; MESH_INSTANCE as usize + 1];
         let now = table.len() as u32;
-        table[MESH_INSTANCE as usize] = bytemuck::cast(PoseRow { now, before: now, joints: pose.len() as u32, _pad: 0 });
+        table[MESH_INSTANCE as usize] = bytemuck::cast(PoseRow {
+            now,
+            before: now,
+            joints: pose.len() as u32,
+            _pad: 0,
+        });
         table.extend(pose.iter().flatten().map(|row| row.map(f32::to_bits)));
         init("test poses", bytemuck::cast_slice(&table))
     });
-    Rows { instances: init("test instances", bytemuck::bytes_of(&instance)), objects: init("test objects", bytemuck::bytes_of(&row)), poses }
+    Rows {
+        instances: init("test instances", bytemuck::bytes_of(&instance)),
+        objects: init("test objects", bytemuck::bytes_of(&row)),
+        poses,
+    }
 }
 
 /// Pixels of `a` covered by neither or by one image alone, and how far the normals of those
@@ -177,7 +244,11 @@ struct Apart {
 fn apart(a: &[u8], b: &[u8], empty: &[u8]) -> Apart {
     let mut apart: Vec<u8> = Vec::new();
     let mut alone = 0;
-    for ((a, b), e) in a.chunks_exact(4).zip(b.chunks_exact(4)).zip(empty.chunks_exact(4)) {
+    for ((a, b), e) in a
+        .chunks_exact(4)
+        .zip(b.chunks_exact(4))
+        .zip(empty.chunks_exact(4))
+    {
         match (a != e, b != e) {
             (true, true) => apart.push(a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()),
             (false, false) => {}
@@ -190,7 +261,10 @@ fn apart(a: &[u8], b: &[u8], empty: &[u8]) -> Apart {
         covered,
         alone,
         mean: apart.iter().map(|x| f32::from(*x)).sum::<f32>() / covered.max(1) as f32,
-        most: apart.get(covered.saturating_sub(1) * 99 / 100).copied().unwrap_or(0),
+        most: apart
+            .get(covered.saturating_sub(1) * 99 / 100)
+            .copied()
+            .unwrap_or(0),
     }
 }
 
@@ -210,10 +284,25 @@ fn a_skinned_instance_is_drawn_as_the_mesh_its_pose_makes() {
         if let Some(file) = file {
             runtime.request_asset(7, Arc::new(VgeoBytes::new(file.to_vec()).unwrap()));
         }
-        let derived = rows.map(|rows| Box::new(SceneRows(rows)) as Box<dyn helio_core::SceneDerivation>);
-        let mut renderer = build_with(&device, &queue, Some(&runtime), helio_feature_api::FeatureSet::new(), derived);
+        let derived =
+            rows.map(|rows| Box::new(SceneRows(rows)) as Box<dyn helio_core::SceneDerivation>);
+        let mut renderer = build_with(
+            &device,
+            &queue,
+            Some(&runtime),
+            helio_feature_api::FeatureSet::new(),
+            derived,
+        );
         renderer.set_debug_mode(WORLD_NORMALS);
-        let camera = Camera::perspective_look_at(eye, at, Vec3::Y, std::f32::consts::FRAC_PI_4, 320.0 / 180.0, 0.05, 100.0);
+        let camera = Camera::perspective_look_at(
+            eye,
+            at,
+            Vec3::Y,
+            std::f32::consts::FRAC_PI_4,
+            320.0 / 180.0,
+            0.05,
+            100.0,
+        );
         let texture = target_texture(&device);
         let view = texture.create_view(&Default::default());
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -235,17 +324,52 @@ fn a_skinned_instance_is_drawn_as_the_mesh_its_pose_makes() {
 
     let rest = bent(Vec3::Z, 0.0);
     let curl = bent(Vec3::new(0.0, 0.3, 1.0), 1.25);
-    let placed = Mat4::from_scale_rotation_translation(Vec3::splat(1.2), Quat::from_rotation_y(0.4), Vec3::new(-0.6, -0.5, 0.0));
+    let placed = Mat4::from_scale_rotation_translation(
+        Vec3::splat(1.2),
+        Quat::from_rotation_y(0.4),
+        Vec3::new(-0.6, -0.5, 0.0),
+    );
     // Where the pose has the last joint: outside what the arm occupies at rest.
-    let hand = placed.transform_point3(matrix(&curl[JOINTS - 1]).transform_point3(pivot(JOINTS - 1)));
+    let hand =
+        placed.transform_point3(matrix(&curl[JOINTS - 1]).transform_point3(pivot(JOINTS - 1)));
     // Whether the default cut is held to, beside the finest: there both sides are simplified,
     // each its own way, so each is measured against the finest cut of the posed mesh.
     let views = [
-        ("at rest", false, &rest, Vec3::new(0.3, 0.4, 4.0), Vec3::new(0.3, 0.0, 0.0)),
-        ("curled", true, &curl, Vec3::new(0.3, 0.4, 4.0), Vec3::new(0.0, 0.2, 0.0)),
-        ("its hand alone", false, &curl, hand + Vec3::new(0.2, 0.3, 0.9), hand),
-        ("curled, from behind", false, &curl, Vec3::new(-0.5, 0.6, -3.0), Vec3::new(0.0, 0.2, 0.0)),
-        ("curled, far", true, &curl, Vec3::new(1.0, 3.0, 24.0), Vec3::new(0.0, 0.2, 0.0)),
+        (
+            "at rest",
+            false,
+            &rest,
+            Vec3::new(0.3, 0.4, 4.0),
+            Vec3::new(0.3, 0.0, 0.0),
+        ),
+        (
+            "curled",
+            true,
+            &curl,
+            Vec3::new(0.3, 0.4, 4.0),
+            Vec3::new(0.0, 0.2, 0.0),
+        ),
+        (
+            "its hand alone",
+            false,
+            &curl,
+            hand + Vec3::new(0.2, 0.3, 0.9),
+            hand,
+        ),
+        (
+            "curled, from behind",
+            false,
+            &curl,
+            Vec3::new(-0.5, 0.6, -3.0),
+            Vec3::new(0.0, 0.2, 0.0),
+        ),
+        (
+            "curled, far",
+            true,
+            &curl,
+            Vec3::new(1.0, 3.0, 24.0),
+            Vec3::new(0.0, 0.2, 0.0),
+        ),
     ];
     for (name, default_cut, pose, eye, at) in views {
         let empty = draw(None, None, eye, at);
@@ -253,9 +377,18 @@ fn a_skinned_instance_is_drawn_as_the_mesh_its_pose_makes() {
         let posed = arm.file(&vertices, false);
         let image = |kind: &str, pose: Option<&[JointRows]>, detail: f32| {
             let file = if pose.is_some() { &skinned } else { &posed };
-            let image = draw(Some(file), Some(rows(&device, placed, &vertices, pose, detail)), eye, at);
+            let image = draw(
+                Some(file),
+                Some(rows(&device, placed, &vertices, pose, detail)),
+                eye,
+                at,
+            );
             if let Some(to) = std::env::var_os("SKINNED_IMAGES") {
-                std::fs::write(std::path::Path::new(&to).join(format!("{name} {kind}.rgba")), &image).unwrap();
+                std::fs::write(
+                    std::path::Path::new(&to).join(format!("{name} {kind}.rgba")),
+                    &image,
+                )
+                .unwrap();
             }
             image
         };
@@ -264,7 +397,10 @@ fn a_skinned_instance_is_drawn_as_the_mesh_its_pose_makes() {
         eprintln!("{name}: {fine:?}");
         assert!(fine.covered > 60, "{name}: {fine:?}");
         // The rasterizer's rounding of positions computed two ways, no more.
-        assert!(fine.alone * 100 <= fine.covered && fine.mean < 1.0 && fine.most <= 16, "{name}: {fine:?}");
+        assert!(
+            fine.alone * 100 <= fine.covered && fine.mean < 1.0 && fine.most <= 16,
+            "{name}: {fine:?}"
+        );
         if default_cut {
             let still = apart(&image("want default", None, 1.0), &want, &empty);
             let moved = apart(&image("got default", Some(pose), 1.0), &want, &empty);
@@ -272,8 +408,14 @@ fn a_skinned_instance_is_drawn_as_the_mesh_its_pose_makes() {
             // Simplifying a mesh that bends costs no more than twice what simplifying the
             // bent mesh does, a fiftieth of the picture's pixels aside.
             let slack = fine.covered / 50 + 1;
-            assert!(moved.alone <= 2 * still.alone + slack, "{name}: {moved:?} against {still:?}");
-            assert!(moved.mean <= 2.0 * still.mean + 2.0, "{name}: {moved:?} against {still:?}");
+            assert!(
+                moved.alone <= 2 * still.alone + slack,
+                "{name}: {moved:?} against {still:?}"
+            );
+            assert!(
+                moved.mean <= 2.0 * still.mean + 2.0,
+                "{name}: {moved:?} against {still:?}"
+            );
         }
     }
 }

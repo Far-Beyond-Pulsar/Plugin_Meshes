@@ -66,17 +66,29 @@ fn material_indices(proto: &Proto) -> Vec<(u32, Vec<u32>)> {
 
 /// L0 (the prototype) and its simplified levels, coarsest last.
 pub fn build_levels(proto: &Proto) -> Vec<Level> {
-    let l0 = Level { tris: proto.tris.clone(), tri_material: proto.tri_material.clone(), error: 0.0, grow: 1.0, grow_error: 0.0 };
+    let l0 = Level {
+        tris: proto.tris.clone(),
+        tri_material: proto.tri_material.clone(),
+        error: 0.0,
+        grow: 1.0,
+        grow_error: 0.0,
+    };
     if proto.tris.len() < 4 {
         return vec![l0];
     }
     let positions: Vec<f32> = proto.verts.iter().flat_map(|v| v.p).collect();
     let bytes: &[u8] = bytemuck::cast_slice(&positions);
-    let Ok(adapter) = meshopt::VertexDataAdapter::new(bytes, 12, 0) else { return vec![l0] };
+    let Ok(adapter) = meshopt::VertexDataAdapter::new(bytes, 12, 0) else {
+        return vec![l0];
+    };
     let per_mat = material_indices(proto);
     let a0 = area(proto, &proto.tris);
     let (centre, _) = proto_sphere(proto);
-    let reach = proto.verts.iter().map(|v| dist(v.p, centre)).fold(0.0, f32::max);
+    let reach = proto
+        .verts
+        .iter()
+        .map(|v| dist(v.p, centre))
+        .fold(0.0, f32::max);
     // meshoptimizer's scale for relative errors: the bounding box's largest side.
     let extent = {
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
@@ -94,17 +106,31 @@ pub fn build_levels(proto: &Proto) -> Vec<Level> {
         let mut level = Level::default();
         let mut shrank = false;
         for (k, (m, idx)) in per_mat.iter().enumerate() {
-            let prev = levels.last().unwrap().tri_material.iter().filter(|&&tm| tm == *m).count();
+            let prev = levels
+                .last()
+                .unwrap()
+                .tri_material
+                .iter()
+                .filter(|&&tm| tm == *m)
+                .count();
             let target = targets[k].max(1);
             let mut err = 0.0f32;
-            let mut out = meshopt::simplify(idx, &adapter, target * 3, f32::MAX, meshopt::SimplifyOptions::ErrorAbsolute, Some(&mut err));
+            let mut out = meshopt::simplify(
+                idx,
+                &adapter,
+                target * 3,
+                f32::MAX,
+                meshopt::SimplifyOptions::ErrorAbsolute,
+                Some(&mut err),
+            );
             if out.is_empty() || out.len() / 3 >= prev {
                 // Topology stops the simplifier (thin tubes, separate pieces): cluster vertices
                 // instead. Its own error estimate misses what vanishes (a twig collapsed to nothing),
                 // so the level's error is measured: the farthest source vertex of this material from
                 // the simplified surface.
                 let mut rel = 0.0f32;
-                let sloppy = meshopt::simplify_sloppy(idx, &adapter, target * 3, f32::MAX, Some(&mut rel));
+                let sloppy =
+                    meshopt::simplify_sloppy(idx, &adapter, target * 3, f32::MAX, Some(&mut rel));
                 if !sloppy.is_empty() && sloppy.len() / 3 < prev {
                     err = (rel * extent).max(deviation(proto, idx, &sloppy));
                     out = sloppy;
@@ -114,8 +140,17 @@ pub fn build_levels(proto: &Proto) -> Vec<Level> {
             let (out, err) = if n == 0 || n >= prev {
                 // This material cannot shrink further: keep the previous level's triangles.
                 let prev_level = levels.last().unwrap();
-                let keep: Vec<[u32; 3]> = prev_level.tris.iter().zip(&prev_level.tri_material).filter(|(_, &tm)| tm == *m).map(|(t, _)| *t).collect();
-                (keep.into_iter().flatten().collect::<Vec<u32>>(), prev_level.error)
+                let keep: Vec<[u32; 3]> = prev_level
+                    .tris
+                    .iter()
+                    .zip(&prev_level.tri_material)
+                    .filter(|(_, &tm)| tm == *m)
+                    .map(|(t, _)| *t)
+                    .collect();
+                (
+                    keep.into_iter().flatten().collect::<Vec<u32>>(),
+                    prev_level.error,
+                )
             } else {
                 shrank = true;
                 (out, err)
@@ -130,7 +165,9 @@ pub fn build_levels(proto: &Proto) -> Vec<Level> {
         if !shrank {
             break;
         }
-        level.grow = (a0 / area(proto, &level.tris).max(1e-30)).sqrt().clamp(1.0, 4.0);
+        level.grow = (a0 / area(proto, &level.tris).max(1e-30))
+            .sqrt()
+            .clamp(1.0, 4.0);
         level.grow_error = (level.grow - 1.0) * reach;
         levels.push(level);
     }
@@ -141,7 +178,12 @@ pub fn build_levels(proto: &Proto) -> Vec<Level> {
 /// `simplified`: a one-sided Hausdorff distance, what a level loses (a piece that collapses to
 /// nothing is as far as the nearest surface left).
 fn deviation(proto: &Proto, source: &[u32], simplified: &[u32]) -> f32 {
-    let tris: Vec<[V3; 3]> = simplified.as_chunks::<3>().0.iter().map(|t| t.map(|i| proto.verts[i as usize].p)).collect();
+    let tris: Vec<[V3; 3]> = simplified
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|t| t.map(|i| proto.verts[i as usize].p))
+        .collect();
     let mut verts = source.to_vec();
     verts.sort_unstable();
     verts.dedup();
@@ -214,7 +256,11 @@ fn point_triangle(p: V3, t: &[V3; 3]) -> f32 {
         } else {
             let denom = 1.0 / (va + vb + vc);
             let (v, w) = (vb * denom, vc * denom);
-            [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w]
+            [
+                a[0] + ab[0] * v + ac[0] * w,
+                a[1] + ab[1] * v + ac[1] * w,
+                a[2] + ab[2] * v + ac[2] * w,
+            ]
         }
     };
     dist(p, closest)
@@ -229,8 +275,15 @@ fn area(proto: &Proto, tris: &[[u32; 3]]) -> f32 {
     tris.iter()
         .map(|t| {
             let [a, b, c] = t.map(|i| proto.verts[i as usize].p);
-            let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
-            let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let (u, v) = (
+                [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+                [c[0] - a[0], c[1] - a[1], c[2] - a[2]],
+            );
+            let n = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
             0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
         })
         .sum()
@@ -245,18 +298,31 @@ fn proto_sphere(p: &Proto) -> (V3, f32) {
             hi[i] = hi[i].max(v.p[i]);
         }
     }
-    let c = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
+    let c = [
+        (lo[0] + hi[0]) * 0.5,
+        (lo[1] + hi[1]) * 0.5,
+        (lo[2] + hi[2]) * 0.5,
+    ];
     (c, dist(lo, hi) * 0.5)
 }
 
 fn largest_scale(m: &[[f32; 4]; 3]) -> f32 {
-    (0..3).map(|c| (m[0][c] * m[0][c] + m[1][c] * m[1][c] + m[2][c] * m[2][c]).sqrt()).fold(0.0, f32::max)
+    (0..3)
+        .map(|c| (m[0][c] * m[0][c] + m[1][c] * m[1][c] + m[2][c] * m[2][c]).sqrt())
+        .fold(0.0, f32::max)
 }
 
 /// The level each placement draws: the coarsest whose `error x scale` projects under
 /// `pixel_error` pixels at the distance from the eye to the placement's bounding sphere. With
 /// `grow` the levels are drawn grown, and their error counts the growth too.
-pub fn choose(plant: &Plant, levels: &[Vec<Level>], cam: &Camera, h: u32, pixel_error: f32, grow: bool) -> Vec<usize> {
+pub fn choose(
+    plant: &Plant,
+    levels: &[Vec<Level>],
+    cam: &Camera,
+    h: u32,
+    pixel_error: f32,
+    grow: bool,
+) -> Vec<usize> {
     let spheres: Vec<(V3, f32)> = plant.protos.iter().map(proto_sphere).collect();
     let px_at_unit = cam.scale(h);
     plant
@@ -265,15 +331,27 @@ pub fn choose(plant: &Plant, levels: &[Vec<Level>], cam: &Camera, h: u32, pixel_
         .map(|pl| {
             let (c, r) = spheres[pl.proto as usize];
             let s = largest_scale(&pl.m);
-            let wc: V3 = std::array::from_fn(|k| pl.m[k][0] * c[0] + pl.m[k][1] * c[1] + pl.m[k][2] * c[2] + pl.m[k][3]);
-            let d = ((wc[0] - cam.eye[0]).powi(2) + (wc[1] - cam.eye[1]).powi(2) + (wc[2] - cam.eye[2]).powi(2)).sqrt();
+            let wc: V3 = std::array::from_fn(|k| {
+                pl.m[k][0] * c[0] + pl.m[k][1] * c[1] + pl.m[k][2] * c[2] + pl.m[k][3]
+            });
+            let d = ((wc[0] - cam.eye[0]).powi(2)
+                + (wc[1] - cam.eye[1]).powi(2)
+                + (wc[2] - cam.eye[2]).powi(2))
+            .sqrt();
             let dist = (d - r * s).max(1e-3);
             let px_per_unit = px_at_unit / dist * s;
             let chain = &levels[pl.proto as usize];
-            (0..chain.len()).rev().find(|&l| {
-                let e = if grow { chain[l].error.max(chain[l].grow_error) } else { chain[l].error };
-                e * px_per_unit <= pixel_error
-            }).unwrap_or(0)
+            (0..chain.len())
+                .rev()
+                .find(|&l| {
+                    let e = if grow {
+                        chain[l].error.max(chain[l].grow_error)
+                    } else {
+                        chain[l].error
+                    };
+                    e * px_per_unit <= pixel_error
+                })
+                .unwrap_or(0)
         })
         .collect()
 }
@@ -283,15 +361,27 @@ pub fn choose(plant: &Plant, levels: &[Vec<Level>], cam: &Camera, h: u32, pixel_
 pub fn apply(plant: &Plant, levels: &[Vec<Level>], chosen: &[usize], grow: bool) -> Plant {
     let centres: Vec<V3> = plant.protos.iter().map(|p| proto_sphere(p).0).collect();
     let mut index = std::collections::HashMap::new();
-    let mut out = Plant { protos: Vec::new(), placements: Vec::with_capacity(plant.placements.len()), materials: plant.materials.clone() };
+    let mut out = Plant {
+        protos: Vec::new(),
+        placements: Vec::with_capacity(plant.placements.len()),
+        materials: plant.materials.clone(),
+    };
     for (pl, &l) in plant.placements.iter().zip(chosen) {
         let key = (pl.proto, l);
         let id = *index.entry(key).or_insert_with(|| {
             let lv = &levels[pl.proto as usize][l];
-            out.protos.push(Proto { verts: plant.protos[pl.proto as usize].verts.clone(), tris: lv.tris.clone(), tri_material: lv.tri_material.clone() });
+            out.protos.push(Proto {
+                verts: plant.protos[pl.proto as usize].verts.clone(),
+                tris: lv.tris.clone(),
+                tri_material: lv.tri_material.clone(),
+            });
             out.protos.len() as u32 - 1
         });
-        let g = if grow { levels[pl.proto as usize][l].grow } else { 1.0 };
+        let g = if grow {
+            levels[pl.proto as usize][l].grow
+        } else {
+            1.0
+        };
         let mut m = pl.m;
         if g != 1.0 {
             // world = M (c + g (p - c)) + t = g M p + (1 - g) M c + t
@@ -319,7 +409,11 @@ mod tests {
         let mut p = Proto::default();
         for y in 0..=n {
             for x in 0..=n {
-                p.verts.push(Vertex { p: [x as f32 / n as f32, y as f32 / n as f32, 0.0], n: [0.0, 0.0, 1.0], uv: [0.0; 2] });
+                p.verts.push(Vertex {
+                    p: [x as f32 / n as f32, y as f32 / n as f32, 0.0],
+                    n: [0.0, 0.0, 1.0],
+                    uv: [0.0; 2],
+                });
             }
         }
         for y in 0..n {
@@ -347,11 +441,19 @@ mod tests {
     #[test]
     fn grow_restores_the_area() {
         let mut p = Proto::default();
-        p.verts.push(Vertex { p: [0.0; 3], n: [0.0, 0.0, 1.0], uv: [0.0; 2] });
+        p.verts.push(Vertex {
+            p: [0.0; 3],
+            n: [0.0, 0.0, 1.0],
+            uv: [0.0; 2],
+        });
         let k = 96;
         for i in 0..k {
             let a = i as f32 / k as f32 * std::f32::consts::TAU;
-            p.verts.push(Vertex { p: [a.cos(), a.sin(), 0.0], n: [0.0, 0.0, 1.0], uv: [0.0; 2] });
+            p.verts.push(Vertex {
+                p: [a.cos(), a.sin(), 0.0],
+                n: [0.0, 0.0, 1.0],
+                uv: [0.0; 2],
+            });
             p.tris.push([0, 1 + i, 1 + (i + 1) % k]);
             p.tri_material.push(0);
         }
@@ -362,9 +464,18 @@ mod tests {
             let a = area(&p, &l.tris);
             assert!(l.grow >= 1.0);
             if l.grow < 4.0 {
-                assert!((a * l.grow * l.grow / a0 - 1.0).abs() < 1e-3, "{a} {} {a0}", l.grow);
+                assert!(
+                    (a * l.grow * l.grow / a0 - 1.0).abs() < 1e-3,
+                    "{a} {} {a0}",
+                    l.grow
+                );
             }
-            assert!((l.grow_error - (l.grow - 1.0)).abs() < 1e-4, "reach 1: {} {}", l.grow_error, l.grow);
+            assert!(
+                (l.grow_error - (l.grow - 1.0)).abs() < 1e-4,
+                "reach 1: {} {}",
+                l.grow_error,
+                l.grow
+            );
         }
     }
 
@@ -374,12 +485,17 @@ mod tests {
     fn the_distance_to_a_surface_is_the_farthest_points() {
         let tri = [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
         assert!(distance_to_surface(&[[0.2, 0.2, 0.0]], &tri) < 1e-6);
-        assert!((distance_to_surface(&[[0.2, 0.2, 0.5], [0.1, 0.1, 0.25]], &tri) - 0.5).abs() < 1e-6);
+        assert!(
+            (distance_to_surface(&[[0.2, 0.2, 0.5], [0.1, 0.1, 0.25]], &tri) - 0.5).abs() < 1e-6
+        );
         assert!((distance_to_surface(&[[-2.0, 0.5, 0.0]], &tri) - 2.0).abs() < 1e-6);
         assert_eq!(distance_to_surface(&[[0.0; 3]], &[]), f32::INFINITY);
         assert_eq!(distance_to_surface(&[], &tri), 0.0);
         // A far triangle listed first does not hide a near one.
-        let two = [[[9.0, 9.0, 9.0], [10.0, 9.0, 9.0], [9.0, 10.0, 9.0]], tri[0]];
+        let two = [
+            [[9.0, 9.0, 9.0], [10.0, 9.0, 9.0], [9.0, 10.0, 9.0]],
+            tri[0],
+        ];
         assert!((distance_to_surface(&[[0.2, 0.2, 0.5]], &two) - 0.5).abs() < 1e-6);
     }
 
@@ -387,10 +503,30 @@ mod tests {
     fn far_placements_take_coarser_levels() {
         let proto = sheet(16);
         let levels = vec![build_levels(&proto)];
-        let far = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, -500.0]];
-        let near = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, -3.0]];
-        let plant = Plant { protos: vec![proto], placements: vec![Placement { proto: 0, m: near }, Placement { proto: 0, m: far }], materials: vec![] };
-        let cam = Camera { eye: [0.5, 0.5, 0.0], yaw: 0.0, pitch: 0.0, fov_y: std::f32::consts::FRAC_PI_4 };
+        let far = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, -500.0],
+        ];
+        let near = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, -3.0],
+        ];
+        let plant = Plant {
+            protos: vec![proto],
+            placements: vec![
+                Placement { proto: 0, m: near },
+                Placement { proto: 0, m: far },
+            ],
+            materials: vec![],
+        };
+        let cam = Camera {
+            eye: [0.5, 0.5, 0.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_y: std::f32::consts::FRAC_PI_4,
+        };
         let c = choose(&plant, &levels, &cam, 720, 1.0, false);
         assert!(c[1] >= c[0], "{c:?}");
         let drawn = apply(&plant, &levels, &c, false);

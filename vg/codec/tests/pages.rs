@@ -13,7 +13,10 @@ struct Rng(u64);
 
 impl Rng {
     fn next(&mut self) -> u32 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (self.0 >> 33) as u32
     }
 }
@@ -26,7 +29,10 @@ fn patch(x: f32) -> Patch {
     let surface = |i: usize, j: usize| {
         let p = [x + i as f32 / 8.0, j as f32 / 8.0];
         let height = (p[0] * 3.0).sin() * (p[1] * 2.0).cos() * 0.2;
-        let slope = [(p[0] * 3.0).cos() * (p[1] * 2.0).cos() * 0.6, -(p[0] * 3.0).sin() * (p[1] * 2.0).sin() * 0.4];
+        let slope = [
+            (p[0] * 3.0).cos() * (p[1] * 2.0).cos() * 0.6,
+            -(p[0] * 3.0).sin() * (p[1] * 2.0).sin() * 0.4,
+        ];
         let attributes = VertexAttr {
             normal: [-slope[0], -slope[1], 1.0],
             tangent: [1.0, 0.0, slope[0]],
@@ -40,7 +46,10 @@ fn patch(x: f32) -> Patch {
     let mut local = [[None; 9]; 9];
     for j in 0..8 {
         for i in 0..8 {
-            for t in [[(i, j), (i + 1, j), (i + 1, j + 1)], [(i, j), (i + 1, j + 1), (i, j + 1)]] {
+            for t in [
+                [(i, j), (i + 1, j), (i + 1, j + 1)],
+                [(i, j), (i + 1, j + 1), (i, j + 1)],
+            ] {
                 tris.push(t.map(|(i, j)| {
                     *local[j][i].get_or_insert_with(|| {
                         let (p, a) = surface(i, j);
@@ -68,13 +77,18 @@ fn page(patches: &[Patch], with_attributes: bool) -> Vec<u8> {
         })
         .collect();
     // The first cluster holds several parts, as a composed plant's does.
-    let parts = patches.first().map(|(p, ..)| (5, (0..p.len()).map(|v| v as u8 / 7).collect()));
+    let parts = patches
+        .first()
+        .map(|(p, ..)| (5, (0..p.len()).map(|v| v as u8 / 7).collect()));
     TestPage::build_with_parts(0, &clusters, &[parts]).bytes
 }
 
 fn round_trip(page: &[u8]) -> Vec<u8> {
     let stored = encode_page(page);
-    assert!(decode_page(&stored, SIZE).unwrap() == page, "the page comes back exactly");
+    assert!(
+        decode_page(&stored, SIZE).unwrap() == page,
+        "the page comes back exactly"
+    );
     stored
 }
 
@@ -99,10 +113,16 @@ fn any_page_comes_back() {
     round_trip(&(0..SIZE).map(|_| rng.next() as u8).collect::<Vec<_>>());
     // Vertices no triangle names in order.
     let (positions, attributes, tris) = patch(0.0);
-    round_trip(&page(&[(positions, attributes, tris.into_iter().rev().collect())], true));
+    round_trip(&page(
+        &[(positions, attributes, tris.into_iter().rev().collect())],
+        true,
+    ));
     // Attributes that are no tangent frame.
     let (positions, mut attributes, tris) = patch(0.0);
-    attributes.iter_mut().flatten().for_each(|b| *b = rng.next() as u8);
+    attributes
+        .iter_mut()
+        .flatten()
+        .for_each(|b| *b = rng.next() as u8);
     round_trip(&page(&[(positions, attributes, tris)], true));
     // One wrong byte anywhere the layout decides.
     let patches: Vec<Patch> = (0..3).map(|k| patch(k as f32)).collect();

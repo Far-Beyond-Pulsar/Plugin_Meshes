@@ -16,9 +16,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use helio_impostor_format::{decode, encode, Identity, Impostor, FORMAT_VERSION};
+use helio_impostor_format::{FORMAT_VERSION, Identity, Impostor, decode, encode};
 
-use helio_impostor_format::{decode_header, MAGIC_BLOCKS, MAGIC_RAW};
+use helio_impostor_format::{MAGIC_BLOCKS, MAGIC_RAW, decode_header};
 use helio_pass_impostor::AtlasTexels;
 
 use crate::components::{StaticMeshComponent, StaticMeshMaterialSlot};
@@ -49,7 +49,9 @@ pub fn atlas_files(mesh: &Path) -> Vec<PathBuf> {
         .filter(|entry| {
             !entry.is_dir
                 && entry.name.starts_with(&prefix)
-                && Path::new(&entry.name).extension().is_some_and(|e| e == EXTENSION)
+                && Path::new(&entry.name)
+                    .extension()
+                    .is_some_and(|e| e == EXTENSION)
         })
         .map(|entry| folder.join(entry.name))
         .collect();
@@ -159,7 +161,9 @@ impl Store {
 
     /// Where an unfinished bake of this atlas is kept: a folder of the cache.
     pub fn progress(&self) -> Option<PathBuf> {
-        self.cache.as_ref().map(|path| path.with_extension("partial"))
+        self.cache
+            .as_ref()
+            .map(|path| path.with_extension("partial"))
     }
 
     /// Holds the cache to [`CACHE`].
@@ -244,7 +248,11 @@ impl Store {
             let mut file = engine_fs::virtual_fs::open_read(path).ok()?;
             let mut head = vec![0u8; helio_impostor_format::HEAD_BYTES];
             file.read_exact(&mut head).ok()?;
-            let magic = if is_blocks(&head) { MAGIC_BLOCKS } else { MAGIC_RAW };
+            let magic = if is_blocks(&head) {
+                MAGIC_BLOCKS
+            } else {
+                MAGIC_RAW
+            };
             decode_header(&head, magic).ok().map(|(_, stored)| stored)
         };
         let accepts = |stored: Identity| {
@@ -254,7 +262,11 @@ impl Store {
                 stored.content == identity.content && stored.materials == identity.materials
             }
         };
-        self.beside.iter().chain(self.cache.iter()).filter_map(header).any(accepts)
+        self.beside
+            .iter()
+            .chain(self.cache.iter())
+            .filter_map(header)
+            .any(accepts)
     }
 
     /// Why no stored atlas is current for `identity`: for each stored file, which parts of its
@@ -272,7 +284,11 @@ impl Store {
                 found.push(format!("{}: shorter than a header", path.display()));
                 continue;
             }
-            let magic = if is_blocks(&head) { MAGIC_BLOCKS } else { MAGIC_RAW };
+            let magic = if is_blocks(&head) {
+                MAGIC_BLOCKS
+            } else {
+                MAGIC_RAW
+            };
             match decode_header(&head, magic) {
                 Ok((_, stored)) => {
                     let parts: Vec<String> = [
@@ -284,7 +300,11 @@ impl Store {
                     .filter(|(_, s, w)| s != w)
                     .map(|(part, s, w)| format!("{part} stored {s:032x} wanted {w:032x}"))
                     .collect();
-                    let parts = if parts.is_empty() { "nothing differs".to_string() } else { parts.join(", ") };
+                    let parts = if parts.is_empty() {
+                        "nothing differs".to_string()
+                    } else {
+                        parts.join(", ")
+                    };
                     found.push(format!("{}: {parts}", path.display()));
                 }
                 Err(error) => found.push(format!("{}: not read ({error:?})", path.display())),
@@ -315,7 +335,11 @@ impl Store {
     pub fn save_atlas(&self, impostor: &Impostor, identity: Identity, compress: bool) {
         if compress && self.beside.is_some() {
             let texels = crate::impostor_host::gpu_texels(impostor, true);
-            if texels.maps.iter().any(|map| map.format != helio_pass_impostor::TexelFormat::Rgba8) {
+            if texels
+                .maps
+                .iter()
+                .any(|map| map.format != helio_pass_impostor::TexelFormat::Rgba8)
+            {
                 self.save_blocks(&texels, identity);
                 return;
             }
@@ -398,9 +422,7 @@ mod tests {
             emissive: 0.0,
             light_through: Default::default(),
         };
-        let levels = vec![std::array::from_fn(|_| {
-            vec![[0; 4]; desc.level_texels(0)]
-        })];
+        let levels = vec![std::array::from_fn(|_| vec![[0; 4]; desc.level_texels(0)])];
         Impostor { desc, levels }
     }
 
@@ -468,7 +490,10 @@ mod tests {
         store(false).save_blocks(&texels, baked);
         assert!(std::fs::metadata(&path).unwrap().len() < raw_len);
         assert_eq!(store(false).load_blocks(baked), Some(texels.clone()));
-        assert!(store(false).load(baked).is_none(), "the raw reader leaves it alone");
+        assert!(
+            store(false).load(baked).is_none(),
+            "the raw reader leaves it alone"
+        );
         assert!(store(false).is_current(baked));
         // The same checks as the raw form: other materials rebake, a game takes the shape.
         let repainted = Identity {

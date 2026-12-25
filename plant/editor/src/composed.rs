@@ -4,12 +4,12 @@
 //! one: neither is in the cooked file's pieces, so counting those alone says a far plant costs more than it does.
 
 use helio_clade_build::cook::largest_scale;
-use helio_clade_build::fidelity::{Camera, Placement, Plant, Proto, Vertex, V3};
+use helio_clade_build::fidelity::{Camera, Placement, Plant, Proto, V3, Vertex};
 use helio_clade_format::thinning::Tuning;
-use helio_pass_vg_cull::reference::{cut_draws, RefInstance, RefView};
+use helio_pass_vg_cull::reference::{RefInstance, RefView, cut_draws};
 use helio_vg_build::{ParseError, VgeoReader};
 use helio_vg_format::composed::{self, Columns, ComposedHeader, ComposedPart};
-use helio_vg_format::{GpuCluster, GpuVgInstance, VertexAttr, ATTR_STRIDE};
+use helio_vg_format::{ATTR_STRIDE, GpuCluster, GpuVgInstance, VertexAttr};
 use meshes_component::clade_vg::{ComposedPlacement, ComposedPlant};
 use rayon::prelude::*;
 
@@ -82,8 +82,21 @@ impl Eye {
         let height = height as f32;
         let view = RefView::looking_down_neg_z(eye, fov_y, NEAR, height);
         let f = view.proj_y;
-        let vp = [[f, 0.0, 0.0, 0.0], [0.0, f, 0.0, 0.0], [0.0, 0.0, 0.0, -1.0], [-f * eye[0], -f * eye[1], NEAR, eye[2]]];
-        Self { view, vp, header: ComposedHeader { tuning: Tuning::DEFAULT.to_gpu(), ..Default::default() }, height }
+        let vp = [
+            [f, 0.0, 0.0, 0.0],
+            [0.0, f, 0.0, 0.0],
+            [0.0, 0.0, 0.0, -1.0],
+            [-f * eye[0], -f * eye[1], NEAR, eye[2]],
+        ];
+        Self {
+            view,
+            vp,
+            header: ComposedHeader {
+                tuning: Tuning::DEFAULT.to_gpu(),
+                ..Default::default()
+            },
+            height,
+        }
     }
 
     /// Pixels a metre covers `away` metres from it.
@@ -94,15 +107,45 @@ impl Eye {
 
 impl Composed {
     pub fn read(plant: &ComposedPlant, sphere: (V3, f32)) -> Result<Self, ParseError> {
-        let prototypes = plant.prototypes.par_iter().map(|p| Asset::read(&p.vgeo, p.parts.clone())).collect::<Result<_, _>>()?;
-        let whole = plant.proxy.as_ref().map(|p| Asset::read(&p.vgeo, Vec::new()).map(|asset| Whole { asset, error: p.error, pixels: p.pixels })).transpose()?;
-        Ok(Self { prototypes, placements: plant.placements.clone(), whole, sphere })
+        let prototypes = plant
+            .prototypes
+            .par_iter()
+            .map(|p| Asset::read(&p.vgeo, p.parts.clone()))
+            .collect::<Result<_, _>>()?;
+        let whole = plant
+            .proxy
+            .as_ref()
+            .map(|p| {
+                Asset::read(&p.vgeo, Vec::new()).map(|asset| Whole {
+                    asset,
+                    error: p.error,
+                    pixels: p.pixels,
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            prototypes,
+            placements: plant.placements.clone(),
+            whole,
+            sphere,
+        })
     }
 
     /// The block's levels: a copy's triangles, and the error it is drawn at.
     pub fn levels(&self, prototype: u32) -> Vec<(u64, f32)> {
-        let Some(asset) = self.prototypes.get(prototype as usize) else { return Vec::new() };
-        asset.levels.iter().map(|&error| (asset.at_error(error).map(|c| c.tris.len() as u64).sum(), error)).collect()
+        let Some(asset) = self.prototypes.get(prototype as usize) else {
+            return Vec::new();
+        };
+        asset
+            .levels
+            .iter()
+            .map(|&error| {
+                (
+                    asset.at_error(error).map(|c| c.tris.len() as u64).sum(),
+                    error,
+                )
+            })
+            .collect()
     }
 
     /// One copy of the block at one of [`Self::levels`], nothing thinned.
@@ -112,25 +155,48 @@ impl Composed {
         for c in asset.at_error(*asset.levels.get(level as usize)?) {
             c.append(&mut proto, |_| Some(Placement::IDENTITY));
         }
-        Some(Plant { protos: vec![proto], placements: vec![Placement { proto: 0, m: Placement::IDENTITY }], materials: Vec::new() })
+        Some(Plant {
+            protos: vec![proto],
+            placements: vec![Placement {
+                proto: 0,
+                m: Placement::IDENTITY,
+            }],
+            materials: Vec::new(),
+        })
     }
 
     /// Whether the plant draws as one mesh from there.
     fn whole_from(&self, eye: &Eye) -> Option<&Whole> {
-        let whole = self.whole.as_ref().filter(|w| w.pixels > 0.0 && w.error > 0.0)?;
+        let whole = self
+            .whole
+            .as_ref()
+            .filter(|w| w.pixels > 0.0 && w.error > 0.0)?;
         let ((centre, radius), from) = (self.sphere, eye.view.eye());
-        let away = (0..3).map(|k| (centre[k] - from[k]).powi(2)).sum::<f32>().sqrt();
+        let away = (0..3)
+            .map(|k| (centre[k] - from[k]).powi(2))
+            .sum::<f32>()
+            .sqrt();
         let narrow = 2.0 * radius * eye.pixels(away) < whole.pixels;
-        (narrow && whole.error * eye.pixels(away - radius) < Tuning::DEFAULT.pixel_error).then_some(whole)
+        (narrow && whole.error * eye.pixels(away - radius) < Tuning::DEFAULT.pixel_error)
+            .then_some(whole)
     }
 
     pub fn count(&self, camera: &Camera, height: u32) -> Cut {
         let eye = Eye::new(camera.eye, camera.fov_y, height);
         if let Some(whole) = self.whole_from(&eye) {
-            return Cut::Whole(whole.asset.seen(&eye, &matrix(&Placement::IDENTITY)).map(|c| c.tris.len() as u64).sum());
+            return Cut::Whole(
+                whole
+                    .asset
+                    .seen(&eye, &matrix(&Placement::IDENTITY))
+                    .map(|c| c.tris.len() as u64)
+                    .sum(),
+            );
         }
         let copy = |pl: &ComposedPlacement| {
-            let (asset, m) = (&self.prototypes[pl.prototype as usize], matrix(&pl.transform));
+            let (asset, m) = (
+                &self.prototypes[pl.prototype as usize],
+                matrix(&pl.transform),
+            );
             let (mut own, mut merged, mut leaves) = (0, 0, std::collections::HashSet::new());
             for c in asset.seen(&eye, &m) {
                 let rows = &asset.parts[c.row.part_index() as usize..];
@@ -140,10 +206,26 @@ impl Composed {
                     continue;
                 }
                 let kept = c.placed(rows, &eye, &m, pl.rank_base);
-                own += c.tris.iter().filter(|t| kept[c.parts[t[0] as usize] as usize].is_some()).count() as u64;
-                leaves.extend(rows.iter().zip(&kept).filter(|(row, kept)| kept.is_some() && !row.is_cluster() && row.kind & FOLIAGE != 0).map(|(row, _)| row.piece));
+                own += c
+                    .tris
+                    .iter()
+                    .filter(|t| kept[c.parts[t[0] as usize] as usize].is_some())
+                    .count() as u64;
+                leaves.extend(
+                    rows.iter()
+                        .zip(&kept)
+                        .filter(|(row, kept)| {
+                            kept.is_some() && !row.is_cluster() && row.kind & FOLIAGE != 0
+                        })
+                        .map(|(row, _)| row.piece),
+                );
             }
-            Copy { prototype: pl.prototype, triangles: own + merged, leaves: leaves.len() as u64, merged: merged > own }
+            Copy {
+                prototype: pl.prototype,
+                triangles: own + merged,
+                leaves: leaves.len() as u64,
+                merged: merged > own,
+            }
         };
         Cut::Copies(self.placements.par_iter().map(copy).collect())
     }
@@ -156,20 +238,47 @@ impl Composed {
             for c in whole.asset.seen(&eye, &matrix(&Placement::IDENTITY)) {
                 c.append(&mut proto, |_| Some(Placement::IDENTITY));
             }
-            return Plant { protos: vec![proto], placements: vec![Placement { proto: 0, m: Placement::IDENTITY }], materials: Vec::new() };
+            return Plant {
+                protos: vec![proto],
+                placements: vec![Placement {
+                    proto: 0,
+                    m: Placement::IDENTITY,
+                }],
+                materials: Vec::new(),
+            };
         }
         let copy = |pl: &ComposedPlacement| {
-            let (asset, m) = (&self.prototypes[pl.prototype as usize], matrix(&pl.transform));
+            let (asset, m) = (
+                &self.prototypes[pl.prototype as usize],
+                matrix(&pl.transform),
+            );
             let mut proto = Proto::default();
             for c in asset.seen(&eye, &m) {
-                let kept = c.placed(&asset.parts[c.row.part_index() as usize..], &eye, &m, pl.rank_base);
+                let kept = c.placed(
+                    &asset.parts[c.row.part_index() as usize..],
+                    &eye,
+                    &m,
+                    pl.rank_base,
+                );
                 c.append(&mut proto, |part| kept[part as usize]);
             }
             proto
         };
         let protos: Vec<Proto> = self.placements.par_iter().map(copy).collect();
-        let placements = self.placements.iter().enumerate().map(|(i, pl)| Placement { proto: i as u32, m: pl.transform }).collect();
-        Plant { protos, placements, materials: Vec::new() }
+        let placements = self
+            .placements
+            .iter()
+            .enumerate()
+            .map(|(i, pl)| Placement {
+                proto: i as u32,
+                m: pl.transform,
+            })
+            .collect();
+        Plant {
+            protos,
+            placements,
+            materials: Vec::new(),
+        }
     }
 }
 
@@ -182,18 +291,46 @@ impl Asset {
             for (i, row) in page.clusters()?.into_iter().enumerate() {
                 let decoded = page.decode_cluster(i as u32)?;
                 let records = decoded.attributes.chunks_exact(ATTR_STRIDE as usize);
-                let verts = decoded.positions.iter().zip(records).map(|(&p, r)| VertexAttr::decode(r).map_or(Vertex { p, ..Default::default() }, |a| Vertex { p, n: a.normal, uv: a.uv0 })).collect();
-                clusters.push(Cluster { row, verts, tris: decoded.tris, parts: page.vertex_parts(i as u32)? });
+                let verts = decoded
+                    .positions
+                    .iter()
+                    .zip(records)
+                    .map(|(&p, r)| {
+                        VertexAttr::decode(r).map_or(
+                            Vertex {
+                                p,
+                                ..Default::default()
+                            },
+                            |a| Vertex {
+                                p,
+                                n: a.normal,
+                                uv: a.uv0,
+                            },
+                        )
+                    })
+                    .collect();
+                clusters.push(Cluster {
+                    row,
+                    verts,
+                    tris: decoded.tris,
+                    parts: page.vertex_parts(i as u32)?,
+                });
             }
         }
-        let mut asset = Self { clusters, parts, levels: Vec::new() };
+        let mut asset = Self {
+            clusters,
+            parts,
+            levels: Vec::new(),
+        };
         asset.levels = asset.find_levels();
         Ok(asset)
     }
 
     /// The clusters that together are the asset with an error of at most `error`.
     fn at_error(&self, error: f32) -> impl Iterator<Item = &Cluster> {
-        self.clusters.iter().filter(move |c| c.row.self_error <= error && c.row.parent_error > error)
+        self.clusters
+            .iter()
+            .filter(move |c| c.row.self_error <= error && c.row.parent_error > error)
     }
 
     /// The least error at which there are half as many triangles, and half as many again, down to the coarsest.
@@ -221,16 +358,45 @@ impl Asset {
 
     /// The clusters the renderer draws of the asset placed by `m`.
     fn seen<'a>(&'a self, eye: &'a Eye, m: &'a Columns) -> impl Iterator<Item = &'a Cluster> {
-        let instance = RefInstance { matrix: std::array::from_fn(|i| m[i / 4][i % 4]), inst: GpuVgInstance { lod_error_scale: 1.0, ..Default::default() } };
-        self.clusters.iter().filter(move |c| cut_draws(&eye.view, Tuning::DEFAULT.pixel_error, &instance, &c.row, true))
+        let instance = RefInstance {
+            matrix: std::array::from_fn(|i| m[i / 4][i % 4]),
+            inst: GpuVgInstance {
+                lod_error_scale: 1.0,
+                ..Default::default()
+            },
+        };
+        self.clusters.iter().filter(move |c| {
+            cut_draws(
+                &eye.view,
+                Tuning::DEFAULT.pixel_error,
+                &instance,
+                &c.row,
+                true,
+            )
+        })
     }
 }
 
 impl Cluster {
     /// Per part of the cluster: how it is placed in the asset (`None`: thinned out).
-    fn placed(&self, rows: &[ComposedPart], eye: &Eye, m: &Columns, offset: u32) -> Vec<Option<[[f32; 4]; 3]>> {
+    fn placed(
+        &self,
+        rows: &[ComposedPart],
+        eye: &Eye,
+        m: &Columns,
+        offset: u32,
+    ) -> Vec<Option<[[f32; 4]; 3]>> {
         let count = self.parts.iter().max().map_or(0, |&p| p as usize + 1);
-        rows[..count].iter().map(|part| (!part.is_cluster()).then(|| composed::part_placed(&eye.header, offset, part, m, &eye.vp, eye.height)).flatten()).collect()
+        rows[..count]
+            .iter()
+            .map(|part| {
+                (!part.is_cluster())
+                    .then(|| {
+                        composed::part_placed(&eye.header, offset, part, m, &eye.vp, eye.height)
+                    })
+                    .flatten()
+            })
+            .collect()
     }
 
     fn append(&self, out: &mut Proto, placed: impl Fn(u8) -> Option<[[f32; 4]; 3]>) {
@@ -240,7 +406,12 @@ impl Cluster {
             let m = placed(part);
             gone.push(m.is_none());
             let m = m.unwrap_or(Placement::IDENTITY);
-            out.verts.push(Vertex { p: std::array::from_fn(|r| m[r][0] * v.p[0] + m[r][1] * v.p[1] + m[r][2] * v.p[2] + m[r][3]), ..*v });
+            out.verts.push(Vertex {
+                p: std::array::from_fn(|r| {
+                    m[r][0] * v.p[0] + m[r][1] * v.p[1] + m[r][2] * v.p[2] + m[r][3]
+                }),
+                ..*v
+            });
         }
         for t in self.tris.iter().filter(|t| !gone[t[0] as usize]) {
             out.tris.push(t.map(|i| base + u32::from(i)));
@@ -260,5 +431,8 @@ pub fn used_from(error: f32, placed_scale: f32, px_per_metre_at_one: f32) -> f32
 
 /// Whether the composed file is of the same plant as these placements.
 pub fn fits(plant: &ComposedPlant, placements: &[(u32, [[f32; 4]; 3])]) -> bool {
-    plant.placements.len() == placements.len() && plant.placements.iter().zip(placements).all(|(a, b)| a.prototype == b.0 && (largest_scale(&a.transform) - largest_scale(&b.1)).abs() < 1e-3)
+    plant.placements.len() == placements.len()
+        && plant.placements.iter().zip(placements).all(|(a, b)| {
+            a.prototype == b.0 && (largest_scale(&a.transform) - largest_scale(&b.1)).abs() < 1e-3
+        })
 }

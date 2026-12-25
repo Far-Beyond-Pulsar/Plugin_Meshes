@@ -46,7 +46,7 @@ pub use model_import::*;
 use file::Layout;
 #[cfg(feature = "prepare")]
 pub(crate) use file::is_old_file;
-pub(crate) use file::{geometry_counts, is_converted, GeometryCounts};
+pub(crate) use file::{GeometryCounts, geometry_counts, is_converted};
 pub use file::{
     MeshAssetFile, map_asset, open_asset, open_converted, read_asset_file, read_metadata,
     upgrade_asset,
@@ -185,7 +185,10 @@ impl MeshAssetSettings {
     fn for_import(asset: &MeshAssetUpload) -> Self {
         Self {
             virtual_geometry: asset.geometry.indices.len() / 3 >= VG_IMPORT_MIN_TRIANGLES
-                && asset.material_slots.iter().all(|slot| vg_can_draw(&slot.surface)),
+                && asset
+                    .material_slots
+                    .iter()
+                    .all(|slot| vg_can_draw(&slot.surface)),
             ..Self::default()
         }
     }
@@ -301,7 +304,10 @@ fn content_id_cache() -> &'static std::sync::Mutex<HashMap<PathBuf, (u128, u64, 
 pub fn content_id_for_path(abs_path: &Path) -> Option<u128> {
     if abs_path.extension().and_then(|e| e.to_str()) == Some("mesh") {
         let header = engine_fs::virtual_fs::read_file_prefix(abs_path, HEADER_V6);
-        if let Some(id) = header.ok().and_then(|bytes| Layout::parse(&bytes)?.content_id) {
+        if let Some(id) = header
+            .ok()
+            .and_then(|bytes| Layout::parse(&bytes)?.content_id)
+        {
             return Some(id);
         }
     }

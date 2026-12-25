@@ -33,13 +33,19 @@ impl CanopyVolume {
     /// The row-major 3x4 transform of the unit box (`-0.5..=0.5` on each axis) onto the volume, with
     /// the frame's origin taken off the centre (frame-relative like every traced instance).
     pub fn transform(&self, origin: [f64; 3]) -> [f32; 12] {
-        let size = [self.half_extents[0] * 2.0, self.half_extents[1] * 2.0, self.half_extents[2] * 2.0];
+        let size = [
+            self.half_extents[0] * 2.0,
+            self.half_extents[1] * 2.0,
+            self.half_extents[2] * 2.0,
+        ];
         let at = [
             (self.center[0] - origin[0]) as f32,
             (self.center[1] - origin[1]) as f32,
             (self.center[2] - origin[2]) as f32,
         ];
-        [size[0], 0.0, 0.0, at[0], 0.0, size[1], 0.0, at[1], 0.0, 0.0, size[2], at[2]]
+        [
+            size[0], 0.0, 0.0, at[0], 0.0, size[1], 0.0, at[1], 0.0, 0.0, size[2], at[2],
+        ]
     }
 }
 
@@ -85,20 +91,31 @@ mod tests {
     use super::*;
 
     fn volume(center: [f64; 3]) -> CanopyVolume {
-        CanopyVolume { center, half_extents: [10.0, 5.0, 10.0], density: 0.5, crowns: 0.5 }
+        CanopyVolume {
+            center,
+            half_extents: [10.0, 5.0, 10.0],
+            density: 0.5,
+            crowns: 0.5,
+        }
     }
 
     #[test]
     fn the_transform_scales_the_unit_box_and_takes_the_origin_off() {
         let t = volume([110.0, 20.0, -30.0]).transform([100.0, 0.0, -50.0]);
-        assert_eq!(t, [20.0, 0.0, 0.0, 10.0, 0.0, 10.0, 0.0, 20.0, 0.0, 0.0, 20.0, 20.0]);
+        assert_eq!(
+            t,
+            [20.0, 0.0, 0.0, 10.0, 0.0, 10.0, 0.0, 20.0, 0.0, 0.0, 20.0, 20.0]
+        );
     }
 
     #[test]
     fn a_volume_is_near_by_the_distance_to_its_box() {
         let v = volume([0.0, 0.0, 0.0]);
         assert!(volume_within(&v, [0.0, 0.0, 0.0], 1.0), "inside");
-        assert!(volume_within(&v, [15.0, 0.0, 0.0], 5.0), "5 m from the face");
+        assert!(
+            volume_within(&v, [15.0, 0.0, 0.0], 5.0),
+            "5 m from the face"
+        );
         assert!(!volume_within(&v, [15.0, 0.0, 0.0], 4.9));
         assert!(!volume_within(&v, [1000.0, 0.0, 0.0], 100.0));
     }

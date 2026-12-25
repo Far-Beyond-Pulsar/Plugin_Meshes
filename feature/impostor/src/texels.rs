@@ -199,7 +199,9 @@ impl AtlasTexels {
                 let [w, h] = self.desc.level_size(level);
                 let b = map.format.block();
                 if w % b != 0 || h % b != 0 {
-                    return Err(format!("map {index} level {level}: {w} x {h} is not whole blocks"));
+                    return Err(format!(
+                        "map {index} level {level}: {w} x {h} is not whole blocks"
+                    ));
                 }
                 let want = u64::from(w / b)
                     * u64::from(h / b)
@@ -207,7 +209,9 @@ impl AtlasTexels {
                     * u64::from(self.desc.map_layers(index));
                 let have = map.levels[(level - map.first_level) as usize].len() as u64;
                 if want != have {
-                    return Err(format!("map {index} level {level}: {have} bytes, {want} expected"));
+                    return Err(format!(
+                        "map {index} level {level}: {have} bytes, {want} expected"
+                    ));
                 }
             }
         }
@@ -238,7 +242,9 @@ mod tests {
         Impostor {
             desc,
             levels: (0..mips)
-                .map(|l| std::array::from_fn(|m| vec![[m as u8, l as u8, 7, 9]; desc.level_texels(l)]))
+                .map(|l| {
+                    std::array::from_fn(|m| vec![[m as u8, l as u8, 7, 9]; desc.level_texels(l)])
+                })
                 .collect(),
         }
     }

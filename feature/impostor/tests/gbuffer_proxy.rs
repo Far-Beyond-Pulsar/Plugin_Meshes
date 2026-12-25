@@ -22,13 +22,13 @@ mod common;
 
 use common::{bake, device, Paint};
 use glam::{DMat4, DVec3, DVec4, Mat3, Mat4, Vec2, Vec3, Vec4};
+use helio_core::CommandRecorder;
 use helio_core::GpuCameraUniforms;
 use helio_impostor_bake::reference::{sample, Reconstruction};
 use helio_impostor_bake::{BakeOptions, Mesh};
 use helio_impostor_format::{frame_bounds, pick_frames, Impostor, ViewMapping};
 use helio_mesh_api::GpuInstanceData;
 use helio_pass_impostor::pass::{conservative_draw_source, draw_source, snippets};
-use helio_core::CommandRecorder;
 use helio_pass_impostor::{hull_layout, views, HullBuilder, ImpostorAtlas, ImpostorMarch};
 use wgpu::util::DeviceExt;
 
@@ -468,7 +468,10 @@ impl Stage {
                 timestamp_writes: None,
             });
             assert!(builder.record(&device, &mut pass, atlas.gpu()));
-            assert!(!builder.record(&device, &mut pass, atlas.gpu()), "built once");
+            assert!(
+                !builder.record(&device, &mut pass, atlas.gpu()),
+                "built once"
+            );
         }
         queue.submit([encoder.finish()]);
 
@@ -940,17 +943,25 @@ fn the_near_hull_draws_what_the_box_draws() {
             return;
         };
         let (built, _, unusable) = polytopes(&stage);
-        assert!(built > 0 && unusable == 0, "{mapping:?} {resolution}: {built} built, {unusable} unusable");
-        let [boxes, hulls] = [BOX, HULL].map(|draw| {
-            (stage.pipeline(draw, false), stage.pipeline(draw, true))
-        });
+        assert!(
+            built > 0 && unusable == 0,
+            "{mapping:?} {resolution}: {built} built, {unusable} unusable"
+        );
+        let [boxes, hulls] =
+            [BOX, HULL].map(|draw| (stage.pipeline(draw, false), stage.pipeline(draw, true)));
         let mut cameras: Vec<(String, GpuCameraUniforms)> = NEAR
             .into_iter()
             .map(|offset| (format!("eye {offset}"), camera(TARGET + offset, TARGET)))
-            .chain(EYES.into_iter().map(|eye| (format!("eye {eye}"), camera(eye, TARGET))))
+            .chain(
+                EYES.into_iter()
+                    .map(|eye| (format!("eye {eye}"), camera(eye, TARGET))),
+            )
             .collect();
         // Off the crown's middle, so that it is seen at a slant and partly off screen.
-        cameras.push(("slanted".into(), camera(TARGET + NEAR[0], TARGET + Vec3::new(9.0, 3.0, -4.0))));
+        cameras.push((
+            "slanted".into(),
+            camera(TARGET + NEAR[0], TARGET + Vec3::new(9.0, 3.0, -4.0)),
+        ));
         let mut ortho = camera(TARGET + NEAR[0], TARGET);
         let proj = Mat4::orthographic_rh(-14.0, 14.0, -14.0, 14.0, 2000.0, 0.1);
         let view = Mat4::from_cols_array(&ortho.view);
@@ -961,7 +972,11 @@ fn the_near_hull_draws_what_the_box_draws() {
         cameras.push(("orthographic".into(), ortho));
 
         let mut fragments = [0usize; 2];
-        for (side, instance) in [(0.0f32, None), (1.0, Some(placed(1.0).1)), (-1.0, Some(placed(-1.0).1))] {
+        for (side, instance) in [
+            (0.0f32, None),
+            (1.0, Some(placed(1.0).1)),
+            (-1.0, Some(placed(-1.0).1)),
+        ] {
             if let Some(instance) = instance {
                 stage
                     .queue

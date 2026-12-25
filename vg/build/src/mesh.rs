@@ -174,7 +174,10 @@ impl VertexStore {
     }
 
     pub fn kind(&self, v: u32) -> PieceKind {
-        self.pieces.get(self.piece[v as usize] as usize).copied().unwrap_or_default()
+        self.pieces
+            .get(self.piece[v as usize] as usize)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// `p`, or the nearest point to it inside the source's bounds.
@@ -435,13 +438,21 @@ pub fn mark_pieces(vs: &mut VertexStore, tris: &[Tri], max_tris: usize) {
         .map(|(&[tris, edges, open], own)| {
             let small = tris > 0 && tris as usize <= max_tris;
             let size = if small {
-                let pos = own.iter().flatten().map(|&v| (vs.pid[v as usize], vs.pos[v as usize])).collect();
+                let pos = own
+                    .iter()
+                    .flatten()
+                    .map(|&v| (vs.pid[v as usize], vs.pos[v as usize]))
+                    .collect();
                 let own = own.iter().map(|t| t.map(|v| vs.pid[v as usize])).collect();
                 Piece::of(own, &pos, &|_| false).size()
             } else {
                 0.0
             };
-            PieceKind { small, outlined: small || open as f32 > OUTLINED * edges as f32, size }
+            PieceKind {
+                small,
+                outlined: small || open as f32 > OUTLINED * edges as f32,
+                size,
+            }
         })
         .collect();
 }

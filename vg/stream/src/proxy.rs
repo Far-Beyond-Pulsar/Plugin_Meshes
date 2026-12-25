@@ -28,7 +28,7 @@ use helio_vg_format::testing::dequantize;
 use helio_vg_format::*;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{mpsc, Arc};
 
 /// What each proxy vertex carries besides its position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

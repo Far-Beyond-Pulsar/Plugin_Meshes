@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Block, Model, Show, DISTANCES};
+use crate::model::{Block, DISTANCES, Model, Show};
 
 /// The centre's tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,7 +28,13 @@ pub enum Compare {
 }
 
 impl Compare {
-    pub const ALL: [Self; 5] = [Self::SideBySide, Self::Wipe, Self::Difference, Self::Original, Self::Clade];
+    pub const ALL: [Self; 5] = [
+        Self::SideBySide,
+        Self::Wipe,
+        Self::Difference,
+        Self::Original,
+        Self::Clade,
+    ];
 
     /// The translation key of the name; also the button's id.
     pub fn key(self) -> &'static str {
@@ -191,7 +197,10 @@ impl Look {
 
     /// A block, at the level the plant draws most of it at from the distance looked from.
     pub fn pick_block(&mut self, block: usize, model: &Model) {
-        self.selection = Selection::Block { block, level: self.drawn_level(block, model) };
+        self.selection = Selection::Block {
+            block,
+            level: self.drawn_level(block, model),
+        };
     }
 
     /// A click on a block's card: a second one lets it go.
@@ -208,7 +217,9 @@ impl Look {
 
     /// A piece; its block opens in the parts list so the piece is seen there too.
     pub fn pick_piece(&mut self, piece: usize, model: &Model) {
-        let Some(p) = model.pieces.get(piece) else { return };
+        let Some(p) = model.pieces.get(piece) else {
+            return;
+        };
         self.selection = Selection::Piece(piece);
         self.open.insert(p.block);
     }
@@ -256,15 +267,26 @@ impl Look {
 
     /// The level (an index in [`Block::levels`]) the plant draws most of `block` at from here.
     pub fn drawn_level(&self, block: usize, model: &Model) -> usize {
-        let last = model.blocks.get(block).map_or(0, |b| b.levels.len().saturating_sub(1));
-        model.at[self.distance].level.get(block).copied().unwrap_or(0).min(last)
+        let last = model
+            .blocks
+            .get(block)
+            .map_or(0, |b| b.levels.len().saturating_sub(1));
+        model.at[self.distance]
+            .level
+            .get(block)
+            .copied()
+            .unwrap_or(0)
+            .min(last)
     }
 
     /// Drops what a new model of the plant no longer has.
     pub fn fit(&mut self, model: &Model) {
         let keeps = match self.selection {
             Selection::Plant => true,
-            Selection::Block { block, level } => model.blocks.get(block).is_some_and(|b| level < b.levels.len()),
+            Selection::Block { block, level } => model
+                .blocks
+                .get(block)
+                .is_some_and(|b| level < b.levels.len()),
             Selection::Piece(piece) => piece < model.pieces.len(),
         };
         if !keeps {
@@ -275,21 +297,39 @@ impl Look {
 
     /// The compare mode in force: a plant with no original has only its Clade to show, whatever was picked.
     pub fn compared(&self, model: &Model) -> Compare {
-        if model.original.is_some() { self.compare } else { Compare::Clade }
+        if model.original.is_some() {
+            self.compare
+        } else {
+            Compare::Clade
+        }
     }
 }
 
 /// Whether `piece` (an index in [`Model::pieces`]) is one a search for `query` (lower case) names.
 fn piece_matches(query: &str, model: &Model, piece: usize) -> bool {
     let p = &model.pieces[piece];
-    p.name.to_lowercase().contains(query) || (if p.leaf { rust_i18n::t!("Clade.Search.Leaves").to_string() } else { rust_i18n::t!("Clade.Search.Bark").to_string() }).split(' ').any(|word| word.starts_with(query))
+    p.name.to_lowercase().contains(query)
+        || (if p.leaf {
+            rust_i18n::t!("Clade.Search.Leaves").to_string()
+        } else {
+            rust_i18n::t!("Clade.Search.Bark").to_string()
+        })
+        .split(' ')
+        .any(|word| word.starts_with(query))
 }
 
 /// The blocks the parts list shows for `query`, in `sort` order: those it names, and those with a piece it names.
 pub fn listed(model: &Model, query: &str, sort: Sort, distance: usize) -> Vec<usize> {
     let query = query.trim().to_lowercase();
     let mut blocks: Vec<usize> = (0..model.blocks.len())
-        .filter(|&b| query.is_empty() || named(&query, &model.blocks[b]) || model.blocks[b].pieces.iter().any(|&p| piece_matches(&query, model, p)))
+        .filter(|&b| {
+            query.is_empty()
+                || named(&query, &model.blocks[b])
+                || model.blocks[b]
+                    .pieces
+                    .iter()
+                    .any(|&p| piece_matches(&query, model, p))
+        })
         .collect();
     let cost = |b: usize| model.at[distance].triangles.get(b).copied().unwrap_or(0);
     match sort {
@@ -308,7 +348,11 @@ fn named(query: &str, block: &Block) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PartRow {
     Block(usize),
-    Heading { leaf: bool, block: usize, count: usize },
+    Heading {
+        leaf: bool,
+        block: usize,
+        count: usize,
+    },
     Tiles(Range<usize>),
 }
 
@@ -332,11 +376,15 @@ impl PartRows {
             let all = query.is_empty() || named(&query, &model.blocks[block]);
             for leaf in [true, false] {
                 let first = out.pieces.len();
-                out.pieces.extend(model.blocks[block].pieces.iter().copied().filter(|&p| model.pieces[p].leaf == leaf && (all || piece_matches(&query, model, p))));
+                out.pieces
+                    .extend(model.blocks[block].pieces.iter().copied().filter(|&p| {
+                        model.pieces[p].leaf == leaf && (all || piece_matches(&query, model, p))
+                    }));
                 let count = out.pieces.len() - first;
                 if count > 0 {
                     out.rows.push(PartRow::Heading { leaf, block, count });
-                    out.rows.extend(tile_rows(first..out.pieces.len(), columns).map(PartRow::Tiles));
+                    out.rows
+                        .extend(tile_rows(first..out.pieces.len(), columns).map(PartRow::Tiles));
                 }
             }
         }
@@ -346,11 +394,15 @@ impl PartRows {
     /// The row that holds `piece`.
     pub fn row_of(&self, piece: usize) -> Option<usize> {
         let at = self.pieces.iter().position(|&p| p == piece)?;
-        self.rows.iter().position(|row| matches!(row, PartRow::Tiles(range) if range.contains(&at)))
+        self.rows
+            .iter()
+            .position(|row| matches!(row, PartRow::Tiles(range) if range.contains(&at)))
     }
 
     pub fn row_of_block(&self, block: usize) -> Option<usize> {
-        self.rows.iter().position(|row| *row == PartRow::Block(block))
+        self.rows
+            .iter()
+            .position(|row| *row == PartRow::Block(block))
     }
 }
 
@@ -362,9 +414,15 @@ pub enum AtlasRow {
     BlocksTitle,
     /// A block at every detail level.
     Levels(usize),
-    PiecesTitle { count: usize },
+    PiecesTitle {
+        count: usize,
+    },
     /// A run of [`AtlasRows::pieces`] of one block; `first` names the block (with how many it has here).
-    Tiles { block: usize, first: Option<usize>, pieces: Range<usize> },
+    Tiles {
+        block: usize,
+        first: Option<usize>,
+        pieces: Range<usize>,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -380,13 +438,28 @@ impl AtlasRows {
         for (block, b) in model.blocks.iter().enumerate() {
             let first = out.pieces.len();
             // `Block::pieces` is leaves first, larger first.
-            out.pieces.extend(b.pieces.iter().copied().filter(|&p| shown.takes(model.pieces[p].leaf)));
+            out.pieces.extend(
+                b.pieces
+                    .iter()
+                    .copied()
+                    .filter(|&p| shown.takes(model.pieces[p].leaf)),
+            );
             let count = out.pieces.len() - first;
-            tiles.extend(tile_rows(first..out.pieces.len(), columns).map(|pieces| AtlasRow::Tiles { block, first: (pieces.start == first).then_some(count), pieces }));
+            tiles.extend(tile_rows(first..out.pieces.len(), columns).map(|pieces| {
+                AtlasRow::Tiles {
+                    block,
+                    first: (pieces.start == first).then_some(count),
+                    pieces,
+                }
+            }));
         }
-        out.rows.extend([AtlasRow::TreesTitle, AtlasRow::Trees, AtlasRow::BlocksTitle]);
-        out.rows.extend((0..model.blocks.len()).map(AtlasRow::Levels));
-        out.rows.push(AtlasRow::PiecesTitle { count: out.pieces.len() });
+        out.rows
+            .extend([AtlasRow::TreesTitle, AtlasRow::Trees, AtlasRow::BlocksTitle]);
+        out.rows
+            .extend((0..model.blocks.len()).map(AtlasRow::Levels));
+        out.rows.push(AtlasRow::PiecesTitle {
+            count: out.pieces.len(),
+        });
         out.rows.append(&mut tiles);
         out
     }
@@ -394,7 +467,10 @@ impl AtlasRows {
 
 fn tile_rows(pieces: Range<usize>, columns: usize) -> impl Iterator<Item = Range<usize>> {
     let columns = columns.max(1);
-    pieces.clone().step_by(columns).map(move |start| start..(start + columns).min(pieces.end))
+    pieces
+        .clone()
+        .step_by(columns)
+        .map(move |start| start..(start + columns).min(pieces.end))
 }
 
 /// How many tiles of at least `tile` pixels with `gap` between them fit `width`, and how wide each is then.
@@ -410,12 +486,19 @@ pub(crate) mod tests {
 
     /// A plant of two leafy branches and a trunk, as the data package would describe one.
     pub(crate) fn model() -> Model {
-        let level = |triangles, used_from| Level { triangles, used_from };
+        let level = |triangles, used_from| Level {
+            triangles,
+            used_from,
+        };
         let piece = |mesh, block, leaf, copies| Piece {
             mesh,
             block,
             leaf,
-            name: if leaf { format!("Leaf {mesh}") } else { format!("Twig {mesh}") },
+            name: if leaf {
+                format!("Leaf {mesh}")
+            } else {
+                format!("Twig {mesh}")
+            },
             copies,
             size: 0.1,
             levels: vec![level(90, 0.0), level(10, 20.0)],
@@ -430,10 +513,20 @@ pub(crate) mod tests {
             pieces,
             levels: vec![level(52_244, 0.0), level(12_845, 2.0), level(2_572, 40.0)],
         };
-        let at = |scale: u64, l: usize| AtDistance { triangles: vec![900 * scale, 1900 * scale, 30 * scale], leaves_drawn: vec![30, 40, 0], leaves: vec![46, 76, 0], level: vec![l, l, 0], ..Default::default() };
+        let at = |scale: u64, l: usize| AtDistance {
+            triangles: vec![900 * scale, 1900 * scale, 30 * scale],
+            leaves_drawn: vec![30, 40, 0],
+            leaves: vec![46, 76, 0],
+            level: vec![l, l, 0],
+            ..Default::default()
+        };
         Model {
             name: "bush".into(),
-            blocks: vec![block(0, "Leafy branch A", 255, vec![0, 1, 2], 30), block(1, "Leafy branch B", 253, vec![3, 4, 5, 6, 7], 20), block(2, "Trunk and limbs", 1, vec![8, 9], 0)],
+            blocks: vec![
+                block(0, "Leafy branch A", 255, vec![0, 1, 2], 30),
+                block(1, "Leafy branch B", 253, vec![3, 4, 5, 6, 7], 20),
+                block(2, "Trunk and limbs", 1, vec![8, 9], 0),
+            ],
             pieces: vec![
                 piece(0, 0, true, 100),
                 piece(1, 0, true, 90),
@@ -447,11 +540,27 @@ pub(crate) mod tests {
                 piece(9, 2, false, 1),
             ],
             at: [at(3, 0), at(2, 1), at(1, 2), at(1, 2)],
-            original: Some(Original { path: "bush.mesh".into(), triangles: 2830 }),
-            matches: [Some(Match { outline: 0.86, area: 1.05 }); 4],
+            original: Some(Original {
+                path: "bush.mesh".into(),
+                triangles: 2830,
+            }),
+            matches: [Some(Match {
+                outline: 0.86,
+                area: 1.05,
+            }); 4],
             concerns: vec![
-                Concern { serious: true, title: "Heavier than the original".into(), detail: "Up to 3 times the triangles.".into(), show: Show::Distance(0) },
-                Concern { serious: false, title: "Trunk stops simplifying early".into(), detail: "Its simplest form still has 6,654 triangles.".into(), show: Show::Block(2) },
+                Concern {
+                    serious: true,
+                    title: "Heavier than the original".into(),
+                    detail: "Up to 3 times the triangles.".into(),
+                    show: Show::Distance(0),
+                },
+                Concern {
+                    serious: false,
+                    title: "Trunk stops simplifying early".into(),
+                    detail: "Its simplest form still has 6,654 triangles.".into(),
+                    show: Show::Block(2),
+                },
             ],
         }
     }
@@ -466,7 +575,11 @@ pub(crate) mod tests {
         assert_eq!(look.selection, Selection::Block { block: 1, level: 2 });
         look.pick_level(1, 0);
         look.click_block(1, &m);
-        assert_eq!(look.selection, Selection::Plant, "a second click lets it go");
+        assert_eq!(
+            look.selection,
+            Selection::Plant,
+            "a second click lets it go"
+        );
     }
 
     #[test]
@@ -474,7 +587,10 @@ pub(crate) mod tests {
         let m = model();
         let mut look = Look::default();
         look.pick_piece(6, &m);
-        assert_eq!((look.selection, look.block(&m)), (Selection::Piece(6), Some(1)));
+        assert_eq!(
+            (look.selection, look.block(&m)),
+            (Selection::Piece(6), Some(1))
+        );
         assert!(look.open.contains(&1));
         look.pick_piece(99, &m);
         assert_eq!(look.selection, Selection::Piece(6), "no such piece");
@@ -518,8 +634,15 @@ pub(crate) mod tests {
         m.blocks.truncate(1);
         m.original = None;
         look.fit(&m);
-        assert_eq!((look.selection, look.compared(&m)), (Selection::Plant, Compare::Clade));
-        assert_eq!(look.compare, Compare::SideBySide, "the choice stands for the next plant");
+        assert_eq!(
+            (look.selection, look.compared(&m)),
+            (Selection::Plant, Compare::Clade)
+        );
+        assert_eq!(
+            look.compare,
+            Compare::SideBySide,
+            "the choice stands for the next plant"
+        );
         assert!(look.open.is_empty());
     }
 
@@ -539,7 +662,10 @@ pub(crate) mod tests {
     fn the_parts_list_holds_every_piece_of_an_open_block_once() {
         let m = model();
         let mut look = Look::default();
-        assert_eq!(PartRows::of(&m, &look, 2).rows, [PartRow::Block(1), PartRow::Block(0), PartRow::Block(2)]);
+        assert_eq!(
+            PartRows::of(&m, &look, 2).rows,
+            [PartRow::Block(1), PartRow::Block(0), PartRow::Block(2)]
+        );
         look.open.insert(1);
         let list = PartRows::of(&m, &look, 2);
         assert_eq!(list.pieces, [3, 4, 5, 6, 7]);
@@ -547,20 +673,39 @@ pub(crate) mod tests {
             list.rows,
             [
                 PartRow::Block(1),
-                PartRow::Heading { leaf: true, block: 1, count: 3 },
+                PartRow::Heading {
+                    leaf: true,
+                    block: 1,
+                    count: 3
+                },
                 PartRow::Tiles(0..2),
                 PartRow::Tiles(2..3),
-                PartRow::Heading { leaf: false, block: 1, count: 2 },
+                PartRow::Heading {
+                    leaf: false,
+                    block: 1,
+                    count: 2
+                },
                 PartRow::Tiles(3..5),
                 PartRow::Block(0),
                 PartRow::Block(2)
             ]
         );
-        assert_eq!((list.row_of(5), list.row_of(0), list.row_of_block(2)), (Some(3), None, Some(7)));
+        assert_eq!(
+            (list.row_of(5), list.row_of(0), list.row_of_block(2)),
+            (Some(3), None, Some(7))
+        );
         look.query = "leaf 4".into();
-        assert_eq!(PartRows::of(&m, &look, 2).pieces, [4], "a search for a piece keeps only it");
+        assert_eq!(
+            PartRows::of(&m, &look, 2).pieces,
+            [4],
+            "a search for a piece keeps only it"
+        );
         look.query = "branch b".into();
-        assert_eq!(PartRows::of(&m, &look, 2).pieces.len(), 5, "a search for the block keeps its pieces");
+        assert_eq!(
+            PartRows::of(&m, &look, 2).pieces.len(),
+            5,
+            "a search for the block keeps its pieces"
+        );
     }
 
     #[test]
@@ -568,11 +713,51 @@ pub(crate) mod tests {
         let m = model();
         let all = AtlasRows::of(&m, Pieces::All, 4);
         assert_eq!(all.pieces.len(), m.pieces.len());
-        assert_eq!(all.rows[..6], [AtlasRow::TreesTitle, AtlasRow::Trees, AtlasRow::BlocksTitle, AtlasRow::Levels(0), AtlasRow::Levels(1), AtlasRow::Levels(2)]);
-        assert_eq!(all.rows[7..], [AtlasRow::Tiles { block: 0, first: Some(3), pieces: 0..3 }, AtlasRow::Tiles { block: 1, first: Some(5), pieces: 3..7 }, AtlasRow::Tiles { block: 1, first: None, pieces: 7..8 }, AtlasRow::Tiles { block: 2, first: Some(2), pieces: 8..10 }]);
+        assert_eq!(
+            all.rows[..6],
+            [
+                AtlasRow::TreesTitle,
+                AtlasRow::Trees,
+                AtlasRow::BlocksTitle,
+                AtlasRow::Levels(0),
+                AtlasRow::Levels(1),
+                AtlasRow::Levels(2)
+            ]
+        );
+        assert_eq!(
+            all.rows[7..],
+            [
+                AtlasRow::Tiles {
+                    block: 0,
+                    first: Some(3),
+                    pieces: 0..3
+                },
+                AtlasRow::Tiles {
+                    block: 1,
+                    first: Some(5),
+                    pieces: 3..7
+                },
+                AtlasRow::Tiles {
+                    block: 1,
+                    first: None,
+                    pieces: 7..8
+                },
+                AtlasRow::Tiles {
+                    block: 2,
+                    first: Some(2),
+                    pieces: 8..10
+                }
+            ]
+        );
         let leaves = AtlasRows::of(&m, Pieces::Leaves, 4);
         assert_eq!(leaves.pieces, [0, 1, 3, 4, 5]);
-        assert!(!leaves.rows.iter().any(|r| matches!(r, AtlasRow::Tiles { block: 2, .. })), "a block with none is left out");
+        assert!(
+            !leaves
+                .rows
+                .iter()
+                .any(|r| matches!(r, AtlasRow::Tiles { block: 2, .. })),
+            "a block with none is left out"
+        );
         assert_eq!(AtlasRows::of(&m, Pieces::Bark, 4).pieces, [2, 6, 7, 8, 9]);
     }
 

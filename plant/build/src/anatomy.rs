@@ -48,7 +48,13 @@ pub struct Recipe {
 }
 
 impl Recipe {
-    pub const DEFAULT: Self = Self { bend: 0.15, leaf: 0.1, group: 0.1, twig: 3.0, thick: 0.15 };
+    pub const DEFAULT: Self = Self {
+        bend: 0.15,
+        leaf: 0.1,
+        group: 0.1,
+        twig: 3.0,
+        thick: 0.15,
+    };
 }
 
 /// What the covered area asks of a level: foliage scaled about each piece's middle, bark widened,
@@ -64,10 +70,20 @@ pub struct Balance {
 }
 
 impl Balance {
-    pub const NONE: Self = Self { foliage: 1.0, bark: 1.0, facing: [0.0; 6] };
+    pub const NONE: Self = Self {
+        foliage: 1.0,
+        bark: 1.0,
+        facing: [0.0; 6],
+    };
 
     fn by_facing(&self, facing: [f32; 6]) -> f32 {
-        (1.0 + self.facing.iter().zip(facing).map(|(s, f)| s * f).sum::<f32>()).clamp(0.6, 1.6)
+        (1.0 + self
+            .facing
+            .iter()
+            .zip(facing)
+            .map(|(s, f)| s * f)
+            .sum::<f32>())
+        .clamp(0.6, 1.6)
     }
 
     /// Corrects [`Self::facing`] for `foliage` (a level's, as it is now) covering `ratios[d]` of
@@ -130,7 +146,14 @@ impl Balance {
 /// side; off the diagonal counted twice, as the tensor's length does.
 fn facing_of([x, y, z]: V3) -> [f32; 6] {
     let twice = std::f32::consts::SQRT_2;
-    [x * x, y * y, z * z, twice * x * y, twice * y * z, twice * z * x]
+    [
+        x * x,
+        y * y,
+        z * z,
+        twice * x * y,
+        twice * y * z,
+        twice * z * x,
+    ]
 }
 
 /// One foliage piece or lump of bark, placed.
@@ -165,17 +188,34 @@ impl Part {
         let (area, middle) = area_and_middle(piece);
         let normal = facing(piece)?;
         let levels = Arc::new(levels(piece, sheet));
-        (area > 0.0 && !levels.is_empty()).then_some(Self { levels, m: helio_clade_format::source::IDENTITY, scale: 1.0, middle, area, normal })
+        (area > 0.0 && !levels.is_empty()).then_some(Self {
+            levels,
+            m: helio_clade_format::source::IDENTITY,
+            scale: 1.0,
+            middle,
+            area,
+            normal,
+        })
     }
 
     /// Appends the coarsest level within `error`, its area made `area`, its middle put at `to`.
     fn put(&self, out: &mut Proto, error: f32, area: f32, to: V3) {
-        let Some(level) = self.levels.iter().rfind(|l| l.error * self.scale <= error).or(self.levels.first()) else { return };
+        let Some(level) = self
+            .levels
+            .iter()
+            .rfind(|l| l.error * self.scale <= error)
+            .or(self.levels.first())
+        else {
+            return;
+        };
         let proto = &level.proto;
         let grow = (area / (level.area * self.scale * self.scale)).sqrt();
         let from = out.verts.len();
         crate::coarse::append_placed(out, proto, &self.m);
-        let mut placed = Proto { verts: out.verts[from..].to_vec(), ..Proto::default() };
+        let mut placed = Proto {
+            verts: out.verts[from..].to_vec(),
+            ..Proto::default()
+        };
         placed.tris = proto.tris.clone();
         let about = area_and_middle(&placed).1;
         for v in &mut out.verts[from..] {
@@ -187,7 +227,10 @@ impl Part {
 /// A normal under a placement (a rotation and one scale; a mirror image turns its sign, which a
 /// facing does not have).
 fn turned(m: &[[f32; 4]; 3], n: V3) -> V3 {
-    unit(std::array::from_fn(|r| m[r][0] * n[0] + m[r][1] * n[1] + m[r][2] * n[2])).unwrap_or(n)
+    unit(std::array::from_fn(|r| {
+        m[r][0] * n[0] + m[r][1] * n[1] + m[r][2] * n[2]
+    }))
+    .unwrap_or(n)
 }
 
 /// The indices of `points` in groups whose picture moves by at most `most` when each becomes one
@@ -205,15 +248,21 @@ fn grouped(points: &[V3], covers: impl Fn(u32) -> f32, most: f32) -> Vec<Vec<u32
                 hi[k] = hi[k].max(points[i as usize][k]);
             }
         }
-        let axis = (0..3).max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b]))).unwrap_or(0);
-        if group.len() < 2 || (hi[axis] - lo[axis]) * group.iter().map(|&i| covers(i)).sum::<f32>() <= most {
+        let axis = (0..3)
+            .max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b])))
+            .unwrap_or(0);
+        if group.len() < 2
+            || (hi[axis] - lo[axis]) * group.iter().map(|&i| covers(i)).sum::<f32>() <= most
+        {
             if !group.is_empty() {
                 done.push(group);
             }
             continue;
         }
         let middle = 0.5 * (lo[axis] + hi[axis]);
-        let (a, b): (Vec<u32>, Vec<u32>) = group.iter().partition(|&&i| points[i as usize][axis] <= middle);
+        let (a, b): (Vec<u32>, Vec<u32>) = group
+            .iter()
+            .partition(|&&i| points[i as usize][axis] <= middle);
         stack.push(b);
         stack.push(a);
     }
@@ -236,15 +285,33 @@ fn gathered(group: &[u32], of: impl Fn(u32) -> (f32, V3)) -> (f32, V3) {
 impl Anatomy {
     /// The parts of `proto`: `foliage[m]` says whether material `m` is foliage.
     pub fn of(proto: &Proto, foliage: &[bool]) -> Self {
-        let leaf = |ti: usize| foliage.get(proto.tri_material[ti] as usize).copied().unwrap_or(false);
-        let (leafy, bark): (Vec<usize>, Vec<usize>) = (0..proto.tris.len()).partition(|&ti| leaf(ti));
+        let leaf = |ti: usize| {
+            foliage
+                .get(proto.tri_material[ti] as usize)
+                .copied()
+                .unwrap_or(false)
+        };
+        let (leafy, bark): (Vec<usize>, Vec<usize>) =
+            (0..proto.tris.len()).partition(|&ti| leaf(ti));
         let split = |tris: &[usize]| -> Vec<Proto> {
             let sub = sub_proto(proto, tris);
-            components(&sub).iter().map(|c| sub_proto(&sub, c)).collect()
+            components(&sub)
+                .iter()
+                .map(|c| sub_proto(&sub, c))
+                .collect()
         };
-        let leaves = split(&leafy).into_par_iter().filter_map(|p| Part::new(&p, true)).collect();
-        let read: Vec<Result<Vec<Curve>, Proto>> = split(&bark).into_par_iter().map(|piece| curves(&piece).ok_or(piece)).collect();
-        let mut out = Self { leaves, ..Self::default() };
+        let leaves = split(&leafy)
+            .into_par_iter()
+            .filter_map(|p| Part::new(&p, true))
+            .collect();
+        let read: Vec<Result<Vec<Curve>, Proto>> = split(&bark)
+            .into_par_iter()
+            .map(|piece| curves(&piece).ok_or(piece))
+            .collect();
+        let mut out = Self {
+            leaves,
+            ..Self::default()
+        };
         for piece in read {
             match piece {
                 Ok(c) => out.curves.extend(c),
@@ -258,10 +325,20 @@ impl Anatomy {
     pub fn placed(prototypes: &[Self], placements: &[Placement]) -> Self {
         let mut out = Self::default();
         for pl in placements {
-            let Some(from) = prototypes.get(pl.proto as usize) else { continue };
+            let Some(from) = prototypes.get(pl.proto as usize) else {
+                continue;
+            };
             let scale = mean_scale(&pl.m);
-            let part = |p: &Part| Part { levels: p.levels.clone(), m: crate::source::compose(&pl.m, &p.m), scale: p.scale * scale, middle: apply(&pl.m, p.middle), area: p.area * scale * scale, normal: turned(&pl.m, p.normal) };
-            out.curves.extend(from.curves.iter().map(|c| c.placed(&pl.m)));
+            let part = |p: &Part| Part {
+                levels: p.levels.clone(),
+                m: crate::source::compose(&pl.m, &p.m),
+                scale: p.scale * scale,
+                middle: apply(&pl.m, p.middle),
+                area: p.area * scale * scale,
+                normal: turned(&pl.m, p.normal),
+            };
+            out.curves
+                .extend(from.curves.iter().map(|c| c.placed(&pl.m)));
             out.leaves.extend(from.leaves.iter().map(part));
             out.lumps.extend(from.lumps.iter().map(part));
         }
@@ -285,7 +362,15 @@ impl Anatomy {
         }
         for c in &self.curves {
             let mut one = Proto::default();
-            tube(&mut one, c, &TubeShape { tolerance: 0.05 * c.length(), widen: 1.0, pointed: true });
+            tube(
+                &mut one,
+                c,
+                &TubeShape {
+                    tolerance: 0.05 * c.length(),
+                    widen: 1.0,
+                    pointed: true,
+                },
+            );
             parts.push(one);
         }
         let shows = shown(&parts, along);
@@ -304,46 +389,99 @@ impl Anatomy {
             // How the foliage faces, over what was placed for it: what one group's piece gets wrong the
             // next ones make up for, so the whole keeps the full plant's distribution.
             let mut owed = [0.0f32; 6];
-            for group in grouped(&points, |i| 0.5 * parts[i as usize].area * show(shown, i), most) {
-                let (area, middle) = gathered(&group, |i| (parts[i as usize].area, parts[i as usize].middle));
+            for group in grouped(
+                &points,
+                |i| 0.5 * parts[i as usize].area * show(shown, i),
+                most,
+            ) {
+                let (area, middle) = gathered(&group, |i| {
+                    (parts[i as usize].area, parts[i as usize].middle)
+                });
                 for &i in &group {
                     let p = &parts[i as usize];
                     for (o, f) in owed.iter_mut().zip(p.facing()) {
                         *o += p.area * f;
                     }
                 }
-                let left = |i: u32| owed.iter().zip(parts[i as usize].facing()).map(|(o, f)| (o - area * f).powi(2)).sum::<f32>();
+                let left = |i: u32| {
+                    owed.iter()
+                        .zip(parts[i as usize].facing())
+                        .map(|(o, f)| (o - area * f).powi(2))
+                        .sum::<f32>()
+                };
                 // The piece that leaves the least owed stands for the group (the first of equals).
-                if let Some(stands) = group.iter().copied().min_by(|&a, &b| left(a).total_cmp(&left(b)).then(a.cmp(&b))) {
+                if let Some(stands) = group
+                    .iter()
+                    .copied()
+                    .min_by(|&a, &b| left(a).total_cmp(&left(b)).then(a.cmp(&b)))
+                {
                     let part = &parts[stands as usize];
                     for (o, f) in owed.iter_mut().zip(part.facing()) {
                         *o -= area * f;
                     }
-                    part.put(&mut out, recipe.leaf * cell, area * balance.foliage * balance.foliage * balance.by_facing(part.facing()), if stay { part.middle } else { middle });
+                    part.put(
+                        &mut out,
+                        recipe.leaf * cell,
+                        area * balance.foliage * balance.foliage * balance.by_facing(part.facing()),
+                        if stay { part.middle } else { middle },
+                    );
                 }
             }
             out
         };
         let foliage = gather(&self.leaves, &self.leaves_show, balance, false);
         let mut bark = gather(&self.lumps, &[], &Balance::NONE, true);
-        let shape = TubeShape { tolerance: recipe.bend * cell, widen: balance.bark, pointed: true };
-        let (short, long): (Vec<usize>, Vec<usize>) = (0..self.curves.len()).partition(|&i| self.curves[i].length() < recipe.twig * cell);
-        let shown: Vec<f32> = short.iter().map(|&i| show(&self.curves_show, i as u32)).collect();
+        let shape = TubeShape {
+            tolerance: recipe.bend * cell,
+            widen: balance.bark,
+            pointed: true,
+        };
+        let (short, long): (Vec<usize>, Vec<usize>) =
+            (0..self.curves.len()).partition(|&i| self.curves[i].length() < recipe.twig * cell);
+        let shown: Vec<f32> = short
+            .iter()
+            .map(|&i| show(&self.curves_show, i as u32))
+            .collect();
         let short: Vec<&Curve> = short.into_iter().map(|i| &self.curves[i]).collect();
         for curve in long.into_iter().map(|i| &self.curves[i]) {
             tube(&mut bark, curve, &shape);
         }
-        let middles: Vec<V3> = short.iter().map(|c| gathered(&(0..c.nodes.len() as u32).collect::<Vec<_>>(), |i| (c.nodes[i as usize].r, c.nodes[i as usize].p)).1).collect();
-        for group in grouped(&middles, |i| 0.25 * short[i as usize].area * show(&shown, i), most) {
+        let middles: Vec<V3> = short
+            .iter()
+            .map(|c| {
+                gathered(&(0..c.nodes.len() as u32).collect::<Vec<_>>(), |i| {
+                    (c.nodes[i as usize].r, c.nodes[i as usize].p)
+                })
+                .1
+            })
+            .collect();
+        for group in grouped(
+            &middles,
+            |i| 0.25 * short[i as usize].area * show(&shown, i),
+            most,
+        ) {
             let area: f32 = group.iter().map(|&i| short[i as usize].area).sum();
-            let longest = group.iter().copied().max_by(|&a, &b| short[a as usize].length().total_cmp(&short[b as usize].length()).then(b.cmp(&a)));
+            let longest = group.iter().copied().max_by(|&a, &b| {
+                short[a as usize]
+                    .length()
+                    .total_cmp(&short[b as usize].length())
+                    .then(b.cmp(&a))
+            });
             if let Some(i) = longest {
                 // The longest stays where it grows, with its own bends: moved to the group's middle it
                 // was a branch in the air. It takes the others' area as width, up to `thick`.
                 let c = short[i as usize];
                 let own = c.area / (std::f32::consts::TAU * c.length()).max(1e-30);
                 let most = (recipe.thick * cell / own.max(1e-30)).max(1.0);
-                tube(&mut bark, &Curve { nodes: c.nodes.clone(), area: area.min(c.area * most), material: c.material }, &shape);
+                tube(
+                    &mut bark,
+                    &Curve {
+                        nodes: c.nodes.clone(),
+                        area: area.min(c.area * most),
+                        material: c.material,
+                    },
+                    &shape,
+                );
             }
         }
         [bark, foliage]
@@ -374,19 +512,43 @@ mod tests {
         let mut p = Proto::default();
         for i in 0..200u32 {
             let t = i as f32;
-            let c = [(t * 0.618).fract(), (t * 0.381).fract() + 0.2, (t * 0.237).fract()];
+            let c = [
+                (t * 0.618).fract(),
+                (t * 0.381).fract() + 0.2,
+                (t * 0.237).fract(),
+            ];
             let base = p.verts.len() as u32;
             for (a, b) in [(-1.0f32, 0.0f32), (0.0, -0.5), (1.0, 0.0), (0.0, 0.5)] {
                 let at = if i % 4 == 0 { [0.0, a, b] } else { [a, 0.0, b] };
-                p.verts.push(Vertex { p: std::array::from_fn(|k| c[k] + 0.03 * at[k]), ..Vertex::default() });
+                p.verts.push(Vertex {
+                    p: std::array::from_fn(|k| c[k] + 0.03 * at[k]),
+                    ..Vertex::default()
+                });
             }
-            p.tris.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+            p.tris
+                .extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
         }
         p.tri_material = vec![1; p.tris.len()];
-        let node = |y: f32| Node { p: [0.5, y, 0.5], r: 0.01, uv: [0.0; 2] };
-        let curve = Curve { nodes: (0..20).map(|i| node(i as f32 * 0.05)).collect(), area: std::f32::consts::TAU * 0.01 * 0.95, material: 0 };
+        let node = |y: f32| Node {
+            p: [0.5, y, 0.5],
+            r: 0.01,
+            uv: [0.0; 2],
+        };
+        let curve = Curve {
+            nodes: (0..20).map(|i| node(i as f32 * 0.05)).collect(),
+            area: std::f32::consts::TAU * 0.01 * 0.95,
+            material: 0,
+        };
         let mut bark = Proto::default();
-        tube(&mut bark, &curve, &TubeShape { tolerance: 1e-5, widen: 1.0, pointed: false });
+        tube(
+            &mut bark,
+            &curve,
+            &TubeShape {
+                tolerance: 1e-5,
+                widen: 1.0,
+                pointed: false,
+            },
+        );
         joined(&[bark, p])
     }
 
@@ -405,12 +567,30 @@ mod tests {
         for cell in [0.02f32, 0.1, 0.2, 0.4, 0.8] {
             let [bark, foliage] = a.level(cell, &Recipe::DEFAULT, &Balance::NONE);
             let n = bark.tris.len() + foliage.tris.len();
-            assert!(n <= last && !foliage.tris.is_empty() && !bark.tris.is_empty(), "{cell}: {n} after {last}");
+            assert!(
+                n <= last && !foliage.tris.is_empty() && !bark.tris.is_empty(),
+                "{cell}: {n} after {last}"
+            );
             last = n;
-            assert!((area(&foliage) / (200.0 * 0.0009) - 1.0).abs() < 1e-2, "{cell}: {}", area(&foliage));
+            assert!(
+                (area(&foliage) / (200.0 * 0.0009) - 1.0).abs() < 1e-2,
+                "{cell}: {}",
+                area(&foliage)
+            );
             if foliage.tris.len() >= 40 {
-                let up: f32 = foliage.tris.iter().map(|t| { let [a, b, c] = t.map(|i| foliage.verts[i as usize].p); 0.5 * cross(sub(b, a), sub(c, a))[1].abs() }).sum();
-                assert!((up / area(&foliage) - 0.75).abs() < 0.08, "{cell}: {}", up / area(&foliage));
+                let up: f32 = foliage
+                    .tris
+                    .iter()
+                    .map(|t| {
+                        let [a, b, c] = t.map(|i| foliage.verts[i as usize].p);
+                        0.5 * cross(sub(b, a), sub(c, a))[1].abs()
+                    })
+                    .sum();
+                assert!(
+                    (up / area(&foliage) - 0.75).abs() < 0.08,
+                    "{cell}: {}",
+                    up / area(&foliage)
+                );
             }
         }
         assert!(last < 40, "{last}");
@@ -422,10 +602,18 @@ mod tests {
         let a = Anatomy::of(&plant(), &[false, true]);
         let [_, foliage] = a.level(0.05, &Recipe::DEFAULT, &Balance::NONE);
         let along = directions();
-        let ratios: Vec<f64> = along.iter().map(|d| 1.0 - 0.1 * f64::from(d[1].powi(2))).collect();
+        let ratios: Vec<f64> = along
+            .iter()
+            .map(|d| 1.0 - 0.1 * f64::from(d[1].powi(2)))
+            .collect();
         let mut b = Balance::NONE;
         b.face(&foliage, &along, &ratios);
-        assert!(b.by_facing(facing_of([0.0, 1.0, 0.0])) > 1.03 && b.by_facing(facing_of([0.0, 1.0, 0.0])) > b.by_facing(facing_of([1.0, 0.0, 0.0])), "{b:?}");
+        assert!(
+            b.by_facing(facing_of([0.0, 1.0, 0.0])) > 1.03
+                && b.by_facing(facing_of([0.0, 1.0, 0.0]))
+                    > b.by_facing(facing_of([1.0, 0.0, 0.0])),
+            "{b:?}"
+        );
         assert!(b.facing.iter().all(|s| s.abs() <= 0.5));
     }
 
@@ -437,15 +625,25 @@ mod tests {
             let base = p.verts.len() as u32;
             let half = if z == 3 { 0.2 } else { 1.0 };
             for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                p.verts.push(Vertex { p: [x * half, y * half, z as f32 * 0.05], ..Vertex::default() });
+                p.verts.push(Vertex {
+                    p: [x * half, y * half, z as f32 * 0.05],
+                    ..Vertex::default()
+                });
             }
-            p.tris.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+            p.tris
+                .extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
         }
         p.tri_material = vec![0; p.tris.len()];
         let mut a = Anatomy::of(&p, &[true]);
         a.weigh(&directions());
-        let small = (0..a.leaves.len()).min_by(|&i, &j| a.leaves[i].area.total_cmp(&a.leaves[j].area)).unwrap();
+        let small = (0..a.leaves.len())
+            .min_by(|&i, &j| a.leaves[i].area.total_cmp(&a.leaves[j].area))
+            .unwrap();
         let most = a.leaves_show.iter().copied().fold(0.0, f32::max);
-        assert!(a.leaves_show[small] < 0.3 && most > 0.4, "{:?}", a.leaves_show);
+        assert!(
+            a.leaves_show[small] < 0.3 && most > 0.4,
+            "{:?}",
+            a.leaves_show
+        );
     }
 }

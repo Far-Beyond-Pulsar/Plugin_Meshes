@@ -11,7 +11,9 @@ use helio_pass_vg_raster::abi::*;
 use helio_pass_vg_raster::stream::PagePool;
 use helio_pass_vg_raster::*;
 use helio_vg_format::composed::{ComposedHeader, ComposedPart, ROW_PARTS_WORD, ROW_RANK_WORD};
-use helio_vg_format::{GpuVgInstance, GpuVgInstanceContext, INST_COMPOSED, INST_ENABLED, INST_PUBLISHED};
+use helio_vg_format::{
+    GpuVgInstance, GpuVgInstanceContext, INST_COMPOSED, INST_ENABLED, INST_PUBLISHED,
+};
 use wgpu::util::DeviceExt;
 
 const W: u32 = 64;
@@ -40,7 +42,12 @@ fn gpu() -> Option<Gpu> {
         return None;
     }
     let opt = optional_features() & adapter.features();
-    let features = want | if supports_int64_atomics(opt) { opt } else { wgpu::Features::empty() };
+    let features = want
+        | if supports_int64_atomics(opt) {
+            opt
+        } else {
+            wgpu::Features::empty()
+        };
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("vg-raster composed test"),
         required_features: features,
@@ -49,7 +56,11 @@ fn gpu() -> Option<Gpu> {
     }))
     .ok()?;
     device.on_uncaptured_error(std::sync::Arc::new(|e| panic!("wgpu error: {e:?}")));
-    Some(Gpu { device, queue, int64: supports_int64_atomics(features) })
+    Some(Gpu {
+        device,
+        queue,
+        int64: supports_int64_atomics(features),
+    })
 }
 
 /// A flat n x n grid of CCW triangles on plane z, from vertex `base`.
@@ -57,7 +68,11 @@ fn grid(x0: f32, y0: f32, size: f32, z: f32, n: usize, base: u8) -> (Vec<[f32; 3
     let mut pos = Vec::new();
     for j in 0..=n {
         for i in 0..=n {
-            pos.push([x0 + size * i as f32 / n as f32, y0 + size * j as f32 / n as f32, z]);
+            pos.push([
+                x0 + size * i as f32 / n as f32,
+                y0 + size * j as f32 / n as f32,
+                z,
+            ]);
         }
     }
     let at = |i: usize, j: usize| base + (j * (n + 1) + i) as u8;
@@ -78,12 +93,24 @@ fn two_parts(y0: f32, n: usize, right: u8) -> (Vec<[f32; 3]>, Vec<[u8; 3]>, Vec<
     let (p1, t1) = grid(0.2, y0, 0.7, -2.0, n, first as u8);
     pos.extend(p1);
     tris.extend(t1);
-    let parts = (0..pos.len()).map(|v| if v >= first { right } else { 0 }).collect();
+    let parts = (0..pos.len())
+        .map(|v| if v >= first { right } else { 0 })
+        .collect();
     (pos, tris, parts)
 }
 
-fn buffer_init<T: bytemuck::Pod>(g: &Gpu, label: &str, data: &[T], usage: wgpu::BufferUsages) -> wgpu::Buffer {
-    g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(data), usage })
+fn buffer_init<T: bytemuck::Pod>(
+    g: &Gpu,
+    label: &str,
+    data: &[T],
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    g.device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(data),
+            usage,
+        })
 }
 
 fn read_vis(g: &Gpu, tex: &wgpu::Texture) -> Vec<u32> {
@@ -96,13 +123,30 @@ fn read_vis(g: &Gpu, tex: &wgpu::Texture) -> Vec<u32> {
     });
     let mut enc = g.device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        wgpu::TexelCopyBufferInfo { buffer: &rb, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(H) } },
-        wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bpr),
+                rows_per_image: Some(H),
+            },
+        },
+        wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
     );
     g.queue.submit([enc.finish()]);
     let (tx, rx) = std::sync::mpsc::channel();
-    rb.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+    rb.slice(..)
+        .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
     g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     rx.recv().unwrap().unwrap();
     let v = rb.slice(..).get_mapped_range().unwrap().to_vec();
@@ -124,7 +168,8 @@ fn read_keys(g: &Gpu, keys: &wgpu::Buffer) -> Vec<u64> {
     enc.copy_buffer_to_buffer(keys, 0, &rb, 0, size);
     g.queue.submit([enc.finish()]);
     let (tx, rx) = std::sync::mpsc::channel();
-    rb.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+    rb.slice(..)
+        .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
     g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     rx.recv().unwrap().unwrap();
     let v = rb.slice(..).get_mapped_range().unwrap().to_vec();
@@ -152,7 +197,13 @@ struct Setup {
 
 impl Setup {
     fn new(kind1: u32) -> Self {
-        Self { kind1, right: 1, fallback: false, row_x: 0.0, context_x: None }
+        Self {
+            kind1,
+            right: 1,
+            fallback: false,
+            row_x: 0.0,
+            context_x: None,
+        }
     }
 }
 
@@ -170,7 +221,11 @@ impl Drawn {
         let mut out = [0u32; 4];
         for (i, (&hw, &key)) in self.vis.iter().zip(&self.keys).enumerate() {
             // The hardware raster's id, else the software raster's (the clusters do not overlap).
-            let v = if hw != VIS_EMPTY || key == 0 { hw } else { key as u32 };
+            let v = if hw != VIS_EMPTY || key == 0 {
+                hw
+            } else {
+                key as u32
+            };
             if v == VIS_EMPTY {
                 continue;
             }
@@ -194,21 +249,41 @@ fn draw(g: &Gpu, setup: Setup) -> Drawn {
 
     let view = Mat4::IDENTITY;
     let proj = helio_core::depth::perspective(std::f32::consts::FRAC_PI_2, 1.0, 0.1);
-    let camera = GpuCameraUniforms::new(view, proj, Vec3::ZERO, 0.1, 1000.0, 0, [0.0, 0.0], proj * view);
+    let camera = GpuCameraUniforms::new(
+        view,
+        proj,
+        Vec3::ZERO,
+        0.1,
+        1000.0,
+        0,
+        [0.0, 0.0],
+        proj * view,
+    );
     let st = wgpu::BufferUsages::STORAGE;
     let mut pages = built.bytes.clone();
     pages.extend_from_slice(&[0u8; 16]);
-    let inst = GpuVgInstance { asset_slot: 0, flags: INST_ENABLED | INST_COMPOSED | INST_PUBLISHED, lod_error_scale: 1.0, object_row: 0 };
+    let inst = GpuVgInstance {
+        asset_slot: 0,
+        flags: INST_ENABLED | INST_COMPOSED | INST_PUBLISHED,
+        lod_error_scale: 1.0,
+        object_row: 0,
+    };
     // A composed object row: its transform, part rows from 0, ranks from 0.
     let mut row = [0u32; 60];
-    for (k, v) in Mat4::from_translation(Vec3::new(setup.row_x, 0.0, 0.0)).to_cols_array().iter().enumerate() {
+    for (k, v) in Mat4::from_translation(Vec3::new(setup.row_x, 0.0, 0.0))
+        .to_cols_array()
+        .iter()
+        .enumerate()
+    {
         row[4 + k] = v.to_bits();
     }
     row[ROW_PARTS_WORD as usize] = 0;
     row[ROW_RANK_WORD as usize] = 0;
     // The context the run's cull writes for the instance (helio_vg_format::GpuVgInstanceContext).
     let context = setup.context_x.map(|x| {
-        let m = Mat4::from_translation(Vec3::new(x, 0.0, 0.0)).transpose().to_cols_array_2d();
+        let m = Mat4::from_translation(Vec3::new(x, 0.0, 0.0))
+            .transpose()
+            .to_cols_array_2d();
         GpuVgInstanceContext {
             model: [m[0], m[1], m[2]],
             scale: 1.0,
@@ -222,7 +297,13 @@ fn draw(g: &Gpu, setup: Setup) -> Drawn {
         }
     });
     // The part rules: parts under 4 px thin to one in a million (max_boost 1000), no rotation.
-    let header = ComposedHeader { tuning: [1.0, 1.0, 4.0, 1000.0, 0.0, 0.0, 1.0, 0.0], frame: 0, flags: 0, forced_level: 0, highlight: 0 };
+    let header = ComposedHeader {
+        tuning: [1.0, 1.0, 4.0, 1000.0, 0.0, 0.0, 1.0, 0.0],
+        frame: 0,
+        flags: 0,
+        forced_level: 0,
+        highlight: 0,
+    };
     let part = |centre: [f32; 3], piece: u32, kind: u32| ComposedPart {
         centre,
         radius: if kind == KIND_FOLIAGE { 1.0e-4 } else { 0.35 },
@@ -242,7 +323,12 @@ fn draw(g: &Gpu, setup: Setup) -> Drawn {
     table.extend_from_slice(bytemuck::bytes_of(&part([0.55, 0.0, -2.0], 1, setup.kind1)));
     let hw_tris = 64;
     let mut hw = [DrawIndirectArgs::default(); HW_DRAWS];
-    hw[hw_bin_for_tris(hw_tris)] = DrawIndirectArgs { vertex_count: 3 * HW_BIN_CAPS[hw_bin_for_tris(hw_tris)], instance_count: 1, first_vertex: 0, first_instance: 0 };
+    hw[hw_bin_for_tris(hw_tris)] = DrawIndirectArgs {
+        vertex_count: 3 * HW_BIN_CAPS[hw_bin_for_tris(hw_tris)],
+        instance_count: 1,
+        first_vertex: 0,
+        first_instance: 0,
+    };
     let buffers = (
         buffer_init(g, "camera", &[camera], st),
         buffer_init(g, "pages", &pages, st),
@@ -253,12 +339,37 @@ fn draw(g: &Gpu, setup: Setup) -> Drawn {
         buffer_init(g, "composed objects", &row, st),
         buffer_init(g, "composed parts", &table, st),
         buffer_init(g, "hw indirect", &hw, wgpu::BufferUsages::INDIRECT),
-        buffer_init(g, "sw meta", &[SwMeta { first: 1, count: 1, _pad: [0; 2] }], st),
-        buffer_init(g, "sw dispatch", &sw_dispatch_args(1), wgpu::BufferUsages::INDIRECT),
+        buffer_init(
+            g,
+            "sw meta",
+            &[SwMeta {
+                first: 1,
+                count: 1,
+                _pad: [0; 2],
+            }],
+            st,
+        ),
+        buffer_init(
+            g,
+            "sw dispatch",
+            &sw_dispatch_args(1),
+            wgpu::BufferUsages::INDIRECT,
+        ),
     );
     let contexts = context.map(|c| buffer_init(g, "contexts", &[c], st));
-    let hw_ranges = buffer_init(g, "hw ranges", &[0u32; 2 * HW_DRAWS], wgpu::BufferUsages::VERTEX);
-    let raster = VgRaster::new(&g.device, VgRasterConfig { force_tile_fallback: setup.fallback, ..Default::default() });
+    let hw_ranges = buffer_init(
+        g,
+        "hw ranges",
+        &[0u32; 2 * HW_DRAWS],
+        wgpu::BufferUsages::VERTEX,
+    );
+    let raster = VgRaster::new(
+        &g.device,
+        VgRasterConfig {
+            force_tile_fallback: setup.fallback,
+            ..Default::default()
+        },
+    );
     assert_eq!(raster.uses_tile_fallback(), setup.fallback || !g.int64);
     let mut targets = VgTargets::new(&g.device, W, H, &raster);
     let inputs = VgRasterInputs {
@@ -289,7 +400,11 @@ fn draw(g: &Gpu, setup: Setup) -> Drawn {
     let mut enc = g.device.create_command_encoder(&Default::default());
     raster.encode(&g.device, &g.queue, &mut enc, &mut targets, &inputs);
     g.queue.submit([enc.finish()]);
-    Drawn { vis: read_vis(g, &targets.vis), keys: read_keys(g, &targets.sw_keys), stats: read_stats(g, &targets.stats) }
+    Drawn {
+        vis: read_vis(g, &targets.vis),
+        keys: read_keys(g, &targets.sw_keys),
+        stats: read_stats(g, &targets.stats),
+    }
 }
 
 fn read_stats(g: &Gpu, stats: &wgpu::Buffer) -> Vec<u32> {
@@ -304,7 +419,8 @@ fn read_stats(g: &Gpu, stats: &wgpu::Buffer) -> Vec<u32> {
     enc.copy_buffer_to_buffer(stats, 0, &rb, 0, size);
     g.queue.submit([enc.finish()]);
     let (tx, rx) = std::sync::mpsc::channel();
-    rb.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+    rb.slice(..)
+        .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
     g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     rx.recv().unwrap().unwrap();
     let v = rb.slice(..).get_mapped_range().unwrap().to_vec();
@@ -318,11 +434,24 @@ fn read_stats(g: &Gpu, stats: &wgpu::Buffer) -> Vec<u32> {
 fn a_thinned_part_draws_nothing_and_its_cluster_neighbour_still_draws() {
     let Some(g) = gpu() else { return };
     let kept = draw(&g, Setup::new(0)).covered();
-    assert!(kept.iter().all(|&n| n > 20), "every part of both clusters draws: {kept:?}");
+    assert!(
+        kept.iter().all(|&n| n > 20),
+        "every part of both clusters draws: {kept:?}"
+    );
     let thinned = draw(&g, Setup::new(KIND_FOLIAGE)).covered();
-    assert_eq!(thinned[1], 0, "the thinned part draws nothing in the hardware raster: {thinned:?}");
-    assert_eq!(thinned[3], 0, "the thinned part draws nothing in the software raster: {thinned:?}");
-    assert_eq!((thinned[0], thinned[2]), (kept[0], kept[2]), "its neighbour in the cluster is unchanged");
+    assert_eq!(
+        thinned[1], 0,
+        "the thinned part draws nothing in the hardware raster: {thinned:?}"
+    );
+    assert_eq!(
+        thinned[3], 0,
+        "the thinned part draws nothing in the software raster: {thinned:?}"
+    );
+    assert_eq!(
+        (thinned[0], thinned[2]),
+        (kept[0], kept[2]),
+        "its neighbour in the cluster is unchanged"
+    );
 }
 
 /// The software kernel that holds a cluster places each part once, in workgroup memory; the tiled
@@ -337,15 +466,47 @@ fn parts_placed_once_draw_what_parts_placed_per_vertex_draw() {
     }
     for kind1 in [0, KIND_FOLIAGE] {
         let once = draw(&g, Setup::new(kind1));
-        let per_vertex = draw(&g, Setup { fallback: true, ..Setup::new(kind1) });
-        assert!(once.keys.iter().any(|&k| k != 0), "the software cluster draws (kind {kind1})");
-        let differ = once.keys.iter().zip(&per_vertex.keys).filter(|(a, b)| a != b).count();
-        assert_eq!(differ, 0, "kind {kind1}: {differ} pixels differ between the two kernels");
-        assert_eq!(once.vis, per_vertex.vis, "kind {kind1}: the hardware raster is the same in both");
+        let per_vertex = draw(
+            &g,
+            Setup {
+                fallback: true,
+                ..Setup::new(kind1)
+            },
+        );
+        assert!(
+            once.keys.iter().any(|&k| k != 0),
+            "the software cluster draws (kind {kind1})"
+        );
+        let differ = once
+            .keys
+            .iter()
+            .zip(&per_vertex.keys)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            differ, 0,
+            "kind {kind1}: {differ} pixels differ between the two kernels"
+        );
+        assert_eq!(
+            once.vis, per_vertex.vis,
+            "kind {kind1}: the hardware raster is the same in both"
+        );
         // A byte past the slots: its vertices place themselves, to the same pixels.
-        let no_slot = draw(&g, Setup { right: 200, ..Setup::new(kind1) });
-        assert_eq!(no_slot.keys, once.keys, "kind {kind1}: a part with no slot draws the same");
-        assert_eq!(no_slot.vis, once.vis, "kind {kind1}: and in the hardware raster");
+        let no_slot = draw(
+            &g,
+            Setup {
+                right: 200,
+                ..Setup::new(kind1)
+            },
+        );
+        assert_eq!(
+            no_slot.keys, once.keys,
+            "kind {kind1}: a part with no slot draws the same"
+        );
+        assert_eq!(
+            no_slot.vis, once.vis,
+            "kind {kind1}: and in the hardware raster"
+        );
         assert_eq!(once.stats[stat::OVERSIZE_TRIS], 0);
         assert_eq!(once.stats[stat::CLIPPED_TRIS], 0);
     }
@@ -362,18 +523,51 @@ fn an_instance_context_draws_what_its_object_row_draws() {
             continue;
         }
         for kind1 in [0, KIND_FOLIAGE] {
-            let base = Setup { fallback, ..Setup::new(kind1) };
+            let base = Setup {
+                fallback,
+                ..Setup::new(kind1)
+            };
             let from_row = draw(&g, base);
-            let from_context = draw(&g, Setup { context_x: Some(0.0), ..base });
-            assert_eq!(from_context.vis, from_row.vis, "hardware raster (fallback {fallback}, kind {kind1})");
-            assert_eq!(from_context.keys, from_row.keys, "software raster (fallback {fallback}, kind {kind1})");
+            let from_context = draw(
+                &g,
+                Setup {
+                    context_x: Some(0.0),
+                    ..base
+                },
+            );
+            assert_eq!(
+                from_context.vis, from_row.vis,
+                "hardware raster (fallback {fallback}, kind {kind1})"
+            );
+            assert_eq!(
+                from_context.keys, from_row.keys,
+                "software raster (fallback {fallback}, kind {kind1})"
+            );
 
             // The row says x = 0, the context x = 0.25: the context wins.
-            let moved_context = draw(&g, Setup { context_x: Some(0.25), ..base });
-            let moved_row = draw(&g, Setup { row_x: 0.25, ..base });
+            let moved_context = draw(
+                &g,
+                Setup {
+                    context_x: Some(0.25),
+                    ..base
+                },
+            );
+            let moved_row = draw(
+                &g,
+                Setup {
+                    row_x: 0.25,
+                    ..base
+                },
+            );
             assert_ne!(moved_row.vis, from_row.vis, "the move shows");
-            assert_eq!(moved_context.vis, moved_row.vis, "hardware raster reads the context");
-            assert_eq!(moved_context.keys, moved_row.keys, "software raster reads the context");
+            assert_eq!(
+                moved_context.vis, moved_row.vis,
+                "hardware raster reads the context"
+            );
+            assert_eq!(
+                moved_context.keys, moved_row.keys,
+                "software raster reads the context"
+            );
         }
     }
 }

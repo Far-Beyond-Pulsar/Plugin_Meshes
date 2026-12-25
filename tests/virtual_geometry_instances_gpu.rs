@@ -168,7 +168,9 @@ fn scene(device: &wgpu::Device, queue: &wgpu::Queue, asset_generation: u64) -> S
         // Component rows never carry `INST_ENABLED`; the derivation adds it. What the object
         // row says (here: not skinned) is not the component's to say.
         VgOverrideGpu {
-            flags: INST_FORCE_ROOT_ONLY | INST_SKINNED | ((TierLock::SwRaster as u32) << INST_TIER_SHIFT),
+            flags: INST_FORCE_ROOT_ONLY
+                | INST_SKINNED
+                | ((TierLock::SwRaster as u32) << INST_TIER_SHIFT),
             lod_error_scale: 2.0,
         },
     ];

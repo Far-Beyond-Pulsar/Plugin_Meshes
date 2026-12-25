@@ -546,10 +546,18 @@ impl VgAssetStore {
             u64::from(self.core.slot_capacity()) * u64::from(PAGE_BYTES),
             true,
         );
-        self.nodes
-            .ensure(d, c, u64::from(self.core.node_alloc.capacity()) * NODE_BYTES, true);
-        self.group_refs
-            .ensure(d, c, u64::from(self.core.ref_alloc.capacity()) * GROUP_REF_BYTES, true);
+        self.nodes.ensure(
+            d,
+            c,
+            u64::from(self.core.node_alloc.capacity()) * NODE_BYTES,
+            true,
+        );
+        self.group_refs.ensure(
+            d,
+            c,
+            u64::from(self.core.ref_alloc.capacity()) * GROUP_REF_BYTES,
+            true,
+        );
         self.headers.ensure(
             d,
             c,

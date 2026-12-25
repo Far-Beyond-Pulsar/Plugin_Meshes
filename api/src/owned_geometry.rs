@@ -29,7 +29,8 @@
 use std::sync::{Arc, Mutex};
 
 pub use helio_vg_format::{
-    GpuVgInstance, VgPublished, VgRun, VgRunGate, INST_COMPOSED, INST_CONE_CULL, INST_ENABLED, INST_IMPOSTOR, INST_PUBLISHED, INST_SECTION_MASK, INST_SECTION_SHIFT,
+    GpuVgInstance, VgPublished, VgRun, VgRunGate, INST_COMPOSED, INST_CONE_CULL, INST_ENABLED,
+    INST_IMPOSTOR, INST_PUBLISHED, INST_SECTION_MASK, INST_SECTION_SHIFT,
 };
 
 use crate::StaticObjectRow;
@@ -69,9 +70,20 @@ impl OwnedGeometryRow {
     };
 
     /// The row of `key`.
-    pub fn new(key: u128, asset_slot: u32, section_first: u32, section_count: u32, lod_error_scale: f32) -> Self {
+    pub fn new(
+        key: u128,
+        asset_slot: u32,
+        section_first: u32,
+        section_count: u32,
+        lod_error_scale: f32,
+    ) -> Self {
         Self {
-            key: [key as u32, (key >> 32) as u32, (key >> 64) as u32, (key >> 96) as u32],
+            key: [
+                key as u32,
+                (key >> 32) as u32,
+                (key >> 64) as u32,
+                (key >> 96) as u32,
+            ],
             asset_slot,
             section_first,
             section_count,
@@ -142,7 +154,11 @@ impl VgRunOffers {
     /// instances.
     pub fn offer(&self, name: &'static str, gate: VgRunGate) {
         let mut offers = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        match offers.gates.iter_mut().find(|(offered, _)| *offered == name) {
+        match offers
+            .gates
+            .iter_mut()
+            .find(|(offered, _)| *offered == name)
+        {
             Some(held) => held.1 = gate,
             None => offers.gates.push((name, gate)),
         }
@@ -160,7 +176,12 @@ impl VgRunOffers {
     /// Every cluster of the run may land in one bin, so an owner whose instances cannot be drawn with
     /// more than this many clusters at their coarsest never overflows one.
     pub fn cluster_capacity(&self) -> u32 {
-        let capacity = self.0.lock().unwrap_or_else(|p| p.into_inner()).capacity.clone();
+        let capacity = self
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .capacity
+            .clone();
         capacity.map_or(0, |capacity| capacity())
     }
 
@@ -175,7 +196,6 @@ impl VgRunOffers {
             .collect()
     }
 }
-
 
 /// Raster flag (in [`crate::DrawSegment::raster_flags`]) of a segment whose cut-out is tested
 /// against a threshold hashed from the surface's position (hashed alpha) instead of the
@@ -275,7 +295,8 @@ impl OwnedGeometryWant {
 
     /// The content id the mesh's clusters are streamed under, once it is loaded.
     pub fn content(&self) -> Option<u128> {
-        Some(*self.0.content.lock().unwrap_or_else(|p| p.into_inner())).filter(|content| *content != 0)
+        Some(*self.0.content.lock().unwrap_or_else(|p| p.into_inner()))
+            .filter(|content| *content != 0)
     }
 
     /// The host's side: records [`Self::content`].
@@ -283,7 +304,9 @@ impl OwnedGeometryWant {
         let mut held = self.0.content.lock().unwrap_or_else(|p| p.into_inner());
         if *held != content {
             *held = content;
-            self.0.revision.fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.0
+                .revision
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -312,12 +335,20 @@ impl OwnedGeometryWant {
     pub fn key(&self) -> u128 {
         let key = owned_geometry_key(self.0.mesh_asset.trim(), self.0.materials.trim());
         // One bit apart from the plain want's.
-        if self.0.virtual_geometry { (key ^ 1).max(1) } else { key }
+        if self.0.virtual_geometry {
+            (key ^ 1).max(1)
+        } else {
+            key
+        }
     }
 
     /// What the host resolved, once the mesh and its materials are resident; `None` before.
     pub fn info(&self) -> Option<Arc<OwnedGeometryInfo>> {
-        self.0.info.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.0
+            .info
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Moves whenever [`Self::info`] or [`Self::content`] changes.
@@ -330,19 +361,25 @@ impl OwnedGeometryWant {
         let mut held = self.0.info.lock().unwrap_or_else(|p| p.into_inner());
         if *held != info {
             *held = info;
-            self.0.revision.fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.0
+                .revision
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 
     /// Whether the host has this mesh's composed plant resident and in its rows: an owner that
     /// switches to drawing Clades keeps drawing what it drew before until then.
     pub fn plant_ready(&self) -> bool {
-        self.0.plant_ready.load(std::sync::atomic::Ordering::Acquire)
+        self.0
+            .plant_ready
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The host's side: records whether the plant is drawn from its rows.
     pub fn set_plant_ready(&self, ready: bool) {
-        self.0.plant_ready.store(ready, std::sync::atomic::Ordering::Release);
+        self.0
+            .plant_ready
+            .store(ready, std::sync::atomic::Ordering::Release);
     }
 
     /// Whether `other` is this very want.
@@ -353,7 +390,9 @@ impl OwnedGeometryWant {
 
 impl std::fmt::Debug for OwnedGeometryWant {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OwnedGeometryWant").field("mesh_asset", &self.0.mesh_asset).finish()
+        f.debug_struct("OwnedGeometryWant")
+            .field("mesh_asset", &self.0.mesh_asset)
+            .finish()
     }
 }
 
@@ -398,11 +437,17 @@ mod tests {
         let plain = OwnedGeometryWant::new("rock.mesh", "");
         let clusters = OwnedGeometryWant::virtual_geometry("rock.mesh", "");
         assert_ne!(plain.key(), clusters.key());
-        assert_eq!(clusters.key(), OwnedGeometryWant::virtual_geometry(" rock.mesh ", "").key());
+        assert_eq!(
+            clusters.key(),
+            OwnedGeometryWant::virtual_geometry(" rock.mesh ", "").key()
+        );
         let before = clusters.revision();
         assert_eq!(clusters.content(), None);
         clusters.set_content(7);
-        assert_eq!((clusters.content(), clusters.revision()), (Some(7), before + 1));
+        assert_eq!(
+            (clusters.content(), clusters.revision()),
+            (Some(7), before + 1)
+        );
     }
 
     #[test]
@@ -410,7 +455,10 @@ mod tests {
         let low = OwnedGeometryRow::new(5, 0, 0, 1, 1.0);
         let high = OwnedGeometryRow::new(1u128 << 96, 0, 0, 1, 1.0);
         let word = |row: &OwnedGeometryRow| {
-            (u128::from(row.key[3]) << 96) | (u128::from(row.key[2]) << 64) | (u128::from(row.key[1]) << 32) | u128::from(row.key[0])
+            (u128::from(row.key[3]) << 96)
+                | (u128::from(row.key[2]) << 64)
+                | (u128::from(row.key[1]) << 32)
+                | u128::from(row.key[0])
         };
         assert!(word(&low) < word(&high));
         assert!(word(&high) < word(&OwnedGeometryRow::PADDING));
@@ -424,7 +472,10 @@ mod tests {
         offers.offer("owner", VgRunGate::default());
         assert_eq!(offers.gates().len(), 1);
         first.set(false);
-        assert!(offers.gates()[0].is_open(), "the replaced gate is not the held one");
+        assert!(
+            offers.gates()[0].is_open(),
+            "the replaced gate is not the held one"
+        );
     }
 
     /// The capacity is asked of the run each time (its settings are live), through any clone of the
@@ -433,12 +484,20 @@ mod tests {
     fn the_run_answers_with_its_capacity_as_it_is_now() {
         let offers = VgRunOffers::default();
         let owners = offers.clone();
-        assert_eq!(owners.cluster_capacity(), 0, "no run: nothing draws an owner's instances");
+        assert_eq!(
+            owners.cluster_capacity(),
+            0,
+            "no run: nothing draws an owner's instances"
+        );
         let holds = Arc::new(std::sync::atomic::AtomicU32::new(1 << 20));
         let probe = Arc::clone(&holds);
         offers.set_cluster_capacity(move || probe.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(owners.cluster_capacity(), 1 << 20);
         holds.store(4096, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(owners.cluster_capacity(), 4096, "a setting changed: no rebuild needed to see it");
+        assert_eq!(
+            owners.cluster_capacity(),
+            4096,
+            "a setting changed: no rebuild needed to see it"
+        );
     }
 }

@@ -38,8 +38,10 @@
 //! instance can read it then).
 
 use bytemuck::{Pod, Zeroable};
-use helio_clade_format::thinning::{rank_of, span_density, survives_at, thin, thin_density, PieceKind, PlantTuning, Tuning};
 pub use helio_clade_format::thinning::{part_rank, placement_offset, span_survives_at};
+use helio_clade_format::thinning::{
+    rank_of, span_density, survives_at, thin, thin_density, PieceKind, PlantTuning, Tuning,
+};
 
 /// [`ComposedHeader::flags`]: survivors rotate every frame.
 pub const TEMPORAL: u32 = 1;
@@ -157,7 +159,9 @@ impl ComposedPart {
     /// Parts of different plants' tunings share no rule: such a cluster is never dropped (no cook
     /// makes one).
     pub fn cluster(parts: &[Self]) -> Self {
-        let Some(first) = parts.first() else { return Self::default() };
+        let Some(first) = parts.first() else {
+            return Self::default();
+        };
         let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         for p in parts {
             for k in 0..3 {
@@ -168,24 +172,59 @@ impl ComposedPart {
         let centre: [f32; 3] = std::array::from_fn(|k| (lo[k] + hi[k]) * 0.5);
         let reach = parts
             .iter()
-            .map(|p| (0..3).map(|k| (f64::from(p.centre[k]) - f64::from(centre[k])).powi(2)).sum::<f64>().sqrt() + f64::from(p.radius))
+            .map(|p| {
+                (0..3)
+                    .map(|k| (f64::from(p.centre[k]) - f64::from(centre[k])).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+                    + f64::from(p.radius)
+            })
             .fold(0.0, f64::max);
         let alike = parts.iter().all(|p| p.exponents == first.exponents);
-        let every = |flag: u32| if alike && parts.iter().all(|p| p.kind & flag != 0) { flag } else { 0 };
-        let needle = if parts.iter().any(|p| p.kind & NEEDLE != 0) { NEEDLE } else { 0 };
+        let every = |flag: u32| {
+            if alike && parts.iter().all(|p| p.kind & flag != 0) {
+                flag
+            } else {
+                0
+            }
+        };
+        let needle = if parts.iter().any(|p| p.kind & NEEDLE != 0) {
+            NEEDLE
+        } else {
+            0
+        };
         let tubes = alike && parts.iter().all(|p| p.tube_radius > 0.0);
-        let level = parts.iter().map(|p| (p.kind >> KIND_LEVEL_SHIFT) & 0xff).max().unwrap_or(0);
+        let level = parts
+            .iter()
+            .map(|p| (p.kind >> KIND_LEVEL_SHIFT) & 0xff)
+            .max()
+            .unwrap_or(0);
         let ranks = || parts.iter().map(|p| rank_of(p.piece));
-        let (from, to) = (ranks().min().unwrap_or(0), ranks().max().unwrap_or(u32::MAX));
+        let (from, to) = (
+            ranks().min().unwrap_or(0),
+            ranks().max().unwrap_or(u32::MAX),
+        );
         // Rounded up; an extent too long for its bits is the whole circle.
         let extent = (to - from).div_ceil(1 << 16).min(EXTENT_ALL);
         Self {
             centre,
             radius: parts.iter().map(|p| p.radius).fold(0.0, f32::max),
             axis: [(reach * 1.00001) as f32, 0.0, 0.0],
-            tube_radius: if tubes { parts.iter().map(|p| p.tube_radius * p.level_widen).fold(0.0, f32::max) } else { 0.0 },
+            tube_radius: if tubes {
+                parts
+                    .iter()
+                    .map(|p| p.tube_radius * p.level_widen)
+                    .fold(0.0, f32::max)
+            } else {
+                0.0
+            },
             piece: from,
-            kind: every(FOLIAGE) | every(SOLID) | needle | KIND_CLUSTER | level << KIND_LEVEL_SHIFT | extent << KIND_EXTENT_SHIFT,
+            kind: every(FOLIAGE)
+                | every(SOLID)
+                | needle
+                | KIND_CLUSTER
+                | level << KIND_LEVEL_SHIFT
+                | extent << KIND_EXTENT_SHIFT,
             level_widen: 1.0,
             exponents: first.exponents,
         }
@@ -199,7 +238,14 @@ impl ComposedPart {
     /// A cluster row's span of ranks before any rotation: the lowest, and how far they reach from it.
     pub fn rank_span(&self) -> (u32, u32) {
         let code = self.kind >> KIND_EXTENT_SHIFT;
-        (self.piece, if code == EXTENT_ALL { u32::MAX } else { code << 16 })
+        (
+            self.piece,
+            if code == EXTENT_ALL {
+                u32::MAX
+            } else {
+                code << 16
+            },
+        )
     }
 
     /// The row as the part rules read it (WGSL `vg_composed_kind`).
@@ -232,27 +278,45 @@ fn row3(m: &Columns, r: usize) -> [f32; 3] {
 
 /// The view depth (clip w through `vp`) of the asset point `p` placed by `m`.
 fn depth_of(m: &Columns, vp: &Columns, p: [f32; 3]) -> f32 {
-    let c: [f32; 3] = std::array::from_fn(|r| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r]);
+    let c: [f32; 3] =
+        std::array::from_fn(|r| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r]);
     vp[0][3] * c[0] + vp[1][3] * c[1] + vp[2][3] * c[2] + vp[3][3]
 }
 
 /// Pixels one asset unit covers at the nearest point of `part`: the CPU twin of
 /// `vg_composed_px_per_unit`.
 pub fn px_per_unit(m: &Columns, part: &ComposedPart, vp: &Columns, screen_height: f32) -> f32 {
-    let scale = (0..3).map(|c| length3([m[c][0], m[c][1], m[c][2]])).fold(0.0, f32::max);
+    let scale = (0..3)
+        .map(|c| length3([m[c][0], m[c][1], m[c][2]]))
+        .fold(0.0, f32::max);
     let d = (depth_of(m, vp, part.centre) - part.radius * scale).max(MIN_DEPTH);
     scale * length3(row3(vp, 1)) * 0.5 * screen_height / d
 }
 
 /// At least [`px_per_unit`] of every part of the cluster row `row`: the CPU twin of
 /// `vg_composed_cluster_px_per_unit` (its comment says why it is a bound).
-pub fn cluster_px_per_unit(m: &Columns, row: &ComposedPart, vp: &Columns, screen_height: f32) -> f32 {
-    let (xx, yy, zz) = (dot_columns(m, 0, 0), dot_columns(m, 1, 1), dot_columns(m, 2, 2));
-    let (xy, yz, zx) = (dot_columns(m, 0, 1).abs(), dot_columns(m, 1, 2).abs(), dot_columns(m, 2, 0).abs());
+pub fn cluster_px_per_unit(
+    m: &Columns,
+    row: &ComposedPart,
+    vp: &Columns,
+    screen_height: f32,
+) -> f32 {
+    let (xx, yy, zz) = (
+        dot_columns(m, 0, 0),
+        dot_columns(m, 1, 1),
+        dot_columns(m, 2, 2),
+    );
+    let (xy, yz, zx) = (
+        dot_columns(m, 0, 1).abs(),
+        dot_columns(m, 1, 2).abs(),
+        dot_columns(m, 2, 0).abs(),
+    );
     let scale = xx.max(yy).max(zz).sqrt();
     let stretch = (xx + xy + zx).max(yy + xy + yz).max(zz + yz + zx).sqrt();
     let reach = row.axis[0] * stretch;
-    let terms = length3(row3(vp, 3)) * (length3([m[3][0], m[3][1], m[3][2]]) + length3(row.centre) * stretch + reach) + vp[3][3].abs();
+    let terms = length3(row3(vp, 3))
+        * (length3([m[3][0], m[3][1], m[3][2]]) + length3(row.centre) * stretch + reach)
+        + vp[3][3].abs();
     let d = (depth_of(m, vp, row.centre) - reach - terms * DEPTH_ROUNDING).max(MIN_DEPTH);
     scale * length3(row3(vp, 1)) * 0.5 * screen_height / d
 }
@@ -264,30 +328,77 @@ fn rotation_frame(header: &ComposedHeader) -> Option<u32> {
 
 /// Whether `part` is drawn this frame in a placement of rank offset `offset` when `dither` times
 /// its density of the pieces are: the CPU twin of `vg_composed_drawn`.
-fn drawn_at(header: &ComposedHeader, offset: u32, part: &ComposedPart, m: &Columns, vp: &Columns, screen_height: f32, dither: f32) -> bool {
+fn drawn_at(
+    header: &ComposedHeader,
+    offset: u32,
+    part: &ComposedPart,
+    m: &Columns,
+    vp: &Columns,
+    screen_height: f32,
+    dither: f32,
+) -> bool {
     let tuning = Tuning::from_gpu(&header.tuning);
     let ppu = px_per_unit(m, part, vp, screen_height);
     let (kind, rank) = (part.piece_kind(), part_rank(part.piece, offset));
     if dither <= 1.0 {
-        return thin(&kind, part.level_widen, ppu, rank, rotation_frame(header), &tuning).0 > 0.0;
+        return thin(
+            &kind,
+            part.level_widen,
+            ppu,
+            rank,
+            rotation_frame(header),
+            &tuning,
+        )
+        .0 > 0.0;
     }
-    survives_at(rank, (thin_density(&kind, part.level_widen, ppu, &tuning) * dither).min(1.0), rotation_frame(header))
+    survives_at(
+        rank,
+        (thin_density(&kind, part.level_widen, ppu, &tuning) * dither).min(1.0),
+        rotation_frame(header),
+    )
 }
 
 /// Whether some drawer draws `part` this frame: the CPU twin of `vg_composed_survives`.
-pub fn part_survives(header: &ComposedHeader, offset: u32, part: &ComposedPart, m: &Columns, vp: &Columns, screen_height: f32) -> bool {
-    drawn_at(header, offset, part, m, vp, screen_height, dither_factor(header.flags))
+pub fn part_survives(
+    header: &ComposedHeader,
+    offset: u32,
+    part: &ComposedPart,
+    m: &Columns,
+    vp: &Columns,
+    screen_height: f32,
+) -> bool {
+    drawn_at(
+        header,
+        offset,
+        part,
+        m,
+        vp,
+        screen_height,
+        dither_factor(header.flags),
+    )
 }
 
 /// What a raster keeps of `part`'s pixels: the CPU twin of `vg_composed_keep` (the share in the low
 /// 16 bits of [`KEEP_ONE`], the dither key above; [`KEEP_ALL`] for every pixel).
-pub fn part_keep(header: &ComposedHeader, offset: u32, part: &ComposedPart, m: &Columns, vp: &Columns, screen_height: f32) -> u32 {
+pub fn part_keep(
+    header: &ComposedHeader,
+    offset: u32,
+    part: &ComposedPart,
+    m: &Columns,
+    vp: &Columns,
+    screen_height: f32,
+) -> u32 {
     let dither = dither_factor(header.flags);
     if dither <= 1.0 {
         return KEEP_ALL;
     }
     let ppu = px_per_unit(m, part, vp, screen_height);
-    let density = thin_density(&part.piece_kind(), part.level_widen, ppu, &Tuning::from_gpu(&header.tuning));
+    let density = thin_density(
+        &part.piece_kind(),
+        part.level_widen,
+        ppu,
+        &Tuning::from_gpu(&header.tuning),
+    );
     let drawn = (density * dither).min(1.0);
     if density >= drawn {
         return KEEP_ALL;
@@ -302,31 +413,72 @@ pub fn part_keep(header: &ComposedHeader, offset: u32, part: &ComposedPart, m: &
 /// Where `part` puts its vertices this frame in a placement of rank offset `offset`: the enlargement about its
 /// centre, in the asset's space (rows of a 3x4), or `None` when it is thinned out. The CPU twin of
 /// `vg_composed_place` (the undithered set).
-pub fn part_placed(header: &ComposedHeader, offset: u32, part: &ComposedPart, m: &Columns, vp: &Columns, screen_height: f32) -> Option<[[f32; 4]; 3]> {
+pub fn part_placed(
+    header: &ComposedHeader,
+    offset: u32,
+    part: &ComposedPart,
+    m: &Columns,
+    vp: &Columns,
+    screen_height: f32,
+) -> Option<[[f32; 4]; 3]> {
     if !drawn_at(header, offset, part, m, vp, screen_height, 1.0) {
         return None;
     }
     let tuning = Tuning::from_gpu(&header.tuning);
-    let (scale, widen, only_across) = thin(&part.piece_kind(), part.level_widen, px_per_unit(m, part, vp, screen_height), 0, None, &tuning);
+    let (scale, widen, only_across) = thin(
+        &part.piece_kind(),
+        part.level_widen,
+        px_per_unit(m, part, vp, screen_height),
+        0,
+        None,
+        &tuning,
+    );
     let along = if only_across { 1.0 } else { scale };
-    let across = if part.axis == [0.0; 3] { along } else { scale * widen / part.level_widen.max(1.0e-6) };
+    let across = if part.axis == [0.0; 3] {
+        along
+    } else {
+        scale * widen / part.level_widen.max(1.0e-6)
+    };
     let (a, c) = (part.axis, part.centre);
     Some(std::array::from_fn(|r| {
-        let l: [f32; 3] = std::array::from_fn(|q| if r == q { across } else { 0.0 } + (along - across) * a[r] * a[q]);
-        [l[0], l[1], l[2], c[r] - (l[0] * c[0] + l[1] * c[1] + l[2] * c[2])]
+        let l: [f32; 3] = std::array::from_fn(
+            |q| if r == q { across } else { 0.0 } + (along - across) * a[r] * a[q],
+        );
+        [
+            l[0],
+            l[1],
+            l[2],
+            c[r] - (l[0] * c[0] + l[1] * c[1] + l[2] * c[2]),
+        ]
     }))
 }
 
 /// Whether any part of the cluster row `row` may be drawn this frame: the CPU twin of
 /// `vg_composed_cluster_survives`. Never false while [`part_survives`] holds for a part of it.
-pub fn cluster_survives(header: &ComposedHeader, offset: u32, row: &ComposedPart, m: &Columns, vp: &Columns, screen_height: f32) -> bool {
-    let mut density = span_density(&row.piece_kind(), cluster_px_per_unit(m, row, vp, screen_height), &Tuning::from_gpu(&header.tuning));
+pub fn cluster_survives(
+    header: &ComposedHeader,
+    offset: u32,
+    row: &ComposedPart,
+    m: &Columns,
+    vp: &Columns,
+    screen_height: f32,
+) -> bool {
+    let mut density = span_density(
+        &row.piece_kind(),
+        cluster_px_per_unit(m, row, vp, screen_height),
+        &Tuning::from_gpu(&header.tuning),
+    );
     let dither = dither_factor(header.flags);
     if dither > 1.0 {
         density = (density * dither).min(1.0);
     }
     let (from, extent) = row.rank_span();
-    span_survives_at(from.wrapping_add(offset), extent, density, rotation_frame(header))
+    span_survives_at(
+        from.wrapping_add(offset),
+        extent,
+        density,
+        rotation_frame(header),
+    )
 }
 
 /// The composed instances' WGSL (the part rules' twin, then `vg_composed_*`). Needs
@@ -339,7 +491,8 @@ pub fn wgsl() -> String {
 pub const WGSL: &str = include_str!("../shaders/vg_composed.wgsl");
 
 /// A table holding only a header, all zero: what a pass binds while no owner publishes one.
-pub fn stand_in() -> [u8; std::mem::size_of::<ComposedHeader>() + std::mem::size_of::<ComposedPart>()] {
+pub fn stand_in(
+) -> [u8; std::mem::size_of::<ComposedHeader>() + std::mem::size_of::<ComposedPart>()] {
     [0; std::mem::size_of::<ComposedHeader>() + std::mem::size_of::<ComposedPart>()]
 }
 
@@ -381,47 +534,85 @@ mod tests {
             crate::object_words_wgsl("obj_words", 60, "words", "composed_words"),
             "",
         );
-        let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{e:?}"));
+        let module = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}"));
         let mut layouter = naga::proc::Layouter::default();
         layouter.update(module.to_ctx()).expect("layout");
         let size = |name: &str| {
-            let (h, _) = module.types.iter().find(|(_, t)| t.name.as_deref() == Some(name)).expect(name);
+            let (h, _) = module
+                .types
+                .iter()
+                .find(|(_, t)| t.name.as_deref() == Some(name))
+                .expect(name);
             layouter[h].size as usize
         };
         assert_eq!(size("VgComposedHeader"), 48);
         assert_eq!(size("VgComposedPart"), 48);
         // The WGSL constants are the Rust ones.
         let constant = |name: &str| -> u32 {
-            let (_, c) = module.constants.iter().find(|(_, c)| c.name.as_deref() == Some(name)).expect(name);
+            let (_, c) = module
+                .constants
+                .iter()
+                .find(|(_, c)| c.name.as_deref() == Some(name))
+                .expect(name);
             match module.global_expressions[c.init] {
                 naga::Expression::Literal(naga::Literal::U32(v)) => v,
                 ref e => panic!("{name}: {e:?}"),
             }
         };
-        assert_eq!(constant("VG_CLUSTER_FLAG_PARTS"), crate::GpuCluster::FLAG_PARTS);
-        assert_eq!(constant("VG_CLUSTER_PART_SHIFT"), crate::GpuCluster::PART_SHIFT);
+        assert_eq!(
+            constant("VG_CLUSTER_FLAG_PARTS"),
+            crate::GpuCluster::FLAG_PARTS
+        );
+        assert_eq!(
+            constant("VG_CLUSTER_PART_SHIFT"),
+            crate::GpuCluster::PART_SHIFT
+        );
         assert_eq!(constant("VG_COMPOSED_KIND_LEVEL_SHIFT"), KIND_LEVEL_SHIFT);
         assert_eq!(constant("VG_COMPOSED_KIND_CLUSTER"), KIND_CLUSTER);
         assert_eq!(constant("VG_COMPOSED_KIND_EXTENT_SHIFT"), KIND_EXTENT_SHIFT);
         assert_eq!(constant("VG_COMPOSED_EXTENT_ALL"), EXTENT_ALL);
-        assert_eq!((constant("MP_KIND_NEEDLE"), constant("MP_KIND_SOLID"), constant("MP_KIND_FOLIAGE")), (NEEDLE, SOLID, FOLIAGE));
+        assert_eq!(
+            (
+                constant("MP_KIND_NEEDLE"),
+                constant("MP_KIND_SOLID"),
+                constant("MP_KIND_FOLIAGE")
+            ),
+            (NEEDLE, SOLID, FOLIAGE)
+        );
         // The bits of a kind word do not overlap.
         assert_eq!((NEEDLE | SOLID | FOLIAGE) & KIND_CLUSTER, 0);
         for kind in [NEEDLE, SOLID, FOLIAGE, KIND_CLUSTER] {
             assert!(kind < 1 << KIND_LEVEL_SHIFT);
         }
         let real = |name: &str| -> f32 {
-            let (_, c) = module.constants.iter().find(|(_, c)| c.name.as_deref() == Some(name)).expect(name);
+            let (_, c) = module
+                .constants
+                .iter()
+                .find(|(_, c)| c.name.as_deref() == Some(name))
+                .expect(name);
             match module.global_expressions[c.init] {
                 naga::Expression::Literal(naga::Literal::F32(v)) => v,
                 ref e => panic!("{name}: {e:?}"),
             }
         };
-        assert_eq!((real("VG_COMPOSED_MIN_DEPTH"), real("VG_COMPOSED_DEPTH_ROUNDING")), (MIN_DEPTH, DEPTH_ROUNDING));
-        assert_eq!(real("MP_SPAN_SLACK"), helio_clade_format::thinning::SPAN_SLACK);
+        assert_eq!(
+            (
+                real("VG_COMPOSED_MIN_DEPTH"),
+                real("VG_COMPOSED_DEPTH_ROUNDING")
+            ),
+            (MIN_DEPTH, DEPTH_ROUNDING)
+        );
+        assert_eq!(
+            real("MP_SPAN_SLACK"),
+            helio_clade_format::thinning::SPAN_SLACK
+        );
     }
 
     /// A stream of numbers in 0..1 for the randomised tests.
@@ -429,7 +620,10 @@ mod tests {
 
     impl Rng {
         fn bits(&mut self) -> u32 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             rank_of((self.0 >> 32) as u32)
         }
 
@@ -448,7 +642,15 @@ mod tests {
             let b = [self.signed(), self.signed() + 0.02, self.signed()];
             let k = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
             let b = unit(std::array::from_fn(|i| b[i] - k * a[i]));
-            [a, b, [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]]
+            [
+                a,
+                b,
+                [
+                    a[1] * b[2] - a[2] * b[1],
+                    a[2] * b[0] - a[0] * b[2],
+                    a[0] * b[1] - a[1] * b[0],
+                ],
+            ]
         }
     }
 
@@ -464,7 +666,14 @@ mod tests {
         for case in 0..60_000u32 {
             let kind = [FOLIAGE, FOLIAGE | NEEDLE, SOLID, FOLIAGE][case as usize % 4];
             let tubes = case % 4 >= 2;
-            let exponents = PlantTuning { exponents: [1.0; 2], twig_cap: [0.0, 4.0, 16.0][case as usize % 3], part_px: [0.0, 1.5][case as usize / 4 % 2], twig_px: [0.0, 0.75, 0.5][case as usize / 8 % 3], max_boost: [0.0, 4.0, 8.0][case as usize / 2 % 3] }.word();
+            let exponents = PlantTuning {
+                exponents: [1.0; 2],
+                twig_cap: [0.0, 4.0, 16.0][case as usize % 3],
+                part_px: [0.0, 1.5][case as usize / 4 % 2],
+                twig_px: [0.0, 0.75, 0.5][case as usize / 8 % 3],
+                max_boost: [0.0, 4.0, 8.0][case as usize / 2 % 3],
+            }
+            .word();
             // Neighbours of the rank order of a bundle of 256 pieces.
             let bundle = rng.bits() % 1000;
             let mut order: Vec<u32> = (0..256).map(|p| bundle * 256 + p).collect();
@@ -479,7 +688,11 @@ mod tests {
                     centre: std::array::from_fn(|_| rng.signed() * spread),
                     radius: size * (0.3 + rng.unit()),
                     axis: [0.0, 1.0, 0.0],
-                    tube_radius: if tubes { size * (0.02 + rng.unit() * 0.1) } else { 0.0 },
+                    tube_radius: if tubes {
+                        size * (0.02 + rng.unit() * 0.1)
+                    } else {
+                        0.0
+                    },
                     piece,
                     kind: kind | 2 << KIND_LEVEL_SHIFT,
                     level_widen: 1.0 + rng.unit(),
@@ -490,13 +703,20 @@ mod tests {
             // The placement: a turn, a stretch an axis, sometimes a shear, somewhere.
             let axes = rng.axes();
             let far = [1.0f32, 100.0, 4000.0][rng.bits() as usize % 3];
-            let stretch: [f32; 3] = std::array::from_fn(|_| (0.4 + rng.unit()) * if rng.unit() < 0.2 { -1.0 } else { 1.0 });
-            let shear = if rng.unit() < 0.3 { rng.signed() * 0.6 } else { 0.0 };
+            let stretch: [f32; 3] = std::array::from_fn(|_| {
+                (0.4 + rng.unit()) * if rng.unit() < 0.2 { -1.0 } else { 1.0 }
+            });
+            let shear = if rng.unit() < 0.3 {
+                rng.signed() * 0.6
+            } else {
+                0.0
+            };
             let position: [f32; 3] = std::array::from_fn(|_| rng.signed() * far);
             let mut m: Columns = [[0.0; 4]; 4];
             for c in 0..3 {
                 for r in 0..3 {
-                    m[c][r] = axes[c][r] * stretch[c] + if c == 1 { shear * axes[0][r] } else { 0.0 };
+                    m[c][r] =
+                        axes[c][r] * stretch[c] + if c == 1 { shear * axes[0][r] } else { 0.0 };
                 }
                 m[3][c] = position[c];
             }
@@ -511,28 +731,61 @@ mod tests {
             for c in 0..3 {
                 vp[c] = [cot * 0.6 * view[0][c], cot * view[1][c], 0.0, view[2][c]];
             }
-            vp[3] = [cot * 0.6 * along(view[0]), cot * along(view[1]), 0.1, along(view[2])];
+            vp[3] = [
+                cot * 0.6 * along(view[0]),
+                cot * along(view[1]),
+                0.1,
+                along(view[2]),
+            ];
             let header = ComposedHeader {
-                tuning: Tuning { max_boost: 1.0 + rng.unit() * 4.0, min_part_px: 1.0 + rng.unit() * 3.0, ..Tuning::DEFAULT }.to_gpu(),
+                tuning: Tuning {
+                    max_boost: 1.0 + rng.unit() * 4.0,
+                    min_part_px: 1.0 + rng.unit() * 3.0,
+                    ..Tuning::DEFAULT
+                }
+                .to_gpu(),
                 frame: case,
                 flags: if case % 5 == 0 { 0 } else { TEMPORAL },
                 ..Default::default()
             };
             let offset = placement_offset(rng.bits());
-            let any = parts.iter().any(|p| part_survives(&header, offset, p, &m, &vp, 1440.0));
+            let any = parts
+                .iter()
+                .any(|p| part_survives(&header, offset, p, &m, &vp, 1440.0));
             let kept = cluster_survives(&header, offset, &row, &m, &vp, 1440.0);
-            assert!(kept || !any, "case {case}: a drawn part's cluster was dropped ({row:?})");
-            let worst = parts.iter().map(|p| px_per_unit(&m, p, &vp, 1440.0)).fold(0.0, f32::max);
-            assert!(cluster_px_per_unit(&m, &row, &vp, 1440.0) * helio_clade_format::thinning::SPAN_SLACK >= worst, "case {case}");
+            assert!(
+                kept || !any,
+                "case {case}: a drawn part's cluster was dropped ({row:?})"
+            );
+            let worst = parts
+                .iter()
+                .map(|p| px_per_unit(&m, p, &vp, 1440.0))
+                .fold(0.0, f32::max);
+            assert!(
+                cluster_px_per_unit(&m, &row, &vp, 1440.0)
+                    * helio_clade_format::thinning::SPAN_SLACK
+                    >= worst,
+                "case {case}"
+            );
             survivors += u32::from(any);
             empty += u32::from(!any);
             dropped += u32::from(!kept);
             let (from, extent) = row.rank_span();
-            let rotated = from.wrapping_add(offset).wrapping_add(rotation_frame(&header).map_or(0, |f| f.wrapping_mul(helio_clade_format::thinning::GOLDEN_STEP)));
+            let rotated =
+                from.wrapping_add(offset)
+                    .wrapping_add(rotation_frame(&header).map_or(0, |f| {
+                        f.wrapping_mul(helio_clade_format::thinning::GOLDEN_STEP)
+                    }));
             wrapped += u32::from(any && rotated.checked_add(extent).is_none());
         }
-        assert!(survivors > 5_000 && empty > 5_000 && wrapped > 200, "{survivors} with a drawn part ({wrapped} past 2^32), {empty} without");
-        assert!(dropped * 2 > empty, "{dropped} dropped of {empty} without a drawn part");
+        assert!(
+            survivors > 5_000 && empty > 5_000 && wrapped > 200,
+            "{survivors} with a drawn part ({wrapped} past 2^32), {empty} without"
+        );
+        assert!(
+            dropped * 2 > empty,
+            "{dropped} dropped of {empty} without a drawn part"
+        );
     }
 
     /// The dither draws more pieces at a lower coverage each: the pieces drawn times the share of
@@ -540,50 +793,111 @@ mod tests {
     /// cull's cluster test keeps it, and off it is exactly the rule without a dither.
     #[test]
     fn the_dither_keeps_the_expected_coverage() {
-        let m: Columns = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let m: Columns = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
         // Looking down +z from 40 m: a leaf of 2 cm is under a pixel.
-        let vp: Columns = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.7, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.1, 40.0]];
+        let vp: Columns = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.7, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.1, 40.0],
+        ];
         let parts: Vec<ComposedPart> = (0..4000)
-            .map(|piece| ComposedPart { centre: [0.0; 3], radius: 0.02, axis: [0.0, 1.0, 0.0], tube_radius: 0.0, piece, kind: FOLIAGE, level_widen: 1.0, exponents: 0 })
+            .map(|piece| ComposedPart {
+                centre: [0.0; 3],
+                radius: 0.02,
+                axis: [0.0, 1.0, 0.0],
+                tube_radius: 0.0,
+                piece,
+                kind: FOLIAGE,
+                level_widen: 1.0,
+                exponents: 0,
+            })
             .collect();
         let row = ComposedPart::cluster(&parts);
-        let plain = ComposedHeader { tuning: Tuning::DEFAULT.to_gpu(), ..Default::default() };
+        let plain = ComposedHeader {
+            tuning: Tuning::DEFAULT.to_gpu(),
+            ..Default::default()
+        };
         let offset = placement_offset(7);
         let ppu = px_per_unit(&m, &parts[0], &vp, 1080.0);
         let density = thin_density(&parts[0].piece_kind(), 1.0, ppu, &Tuning::DEFAULT);
         assert!(density > 0.05 && density < 0.3, "{density}");
         for factor in [1.0f32, 2.0, 4.0, 15.0] {
-            let header = ComposedHeader { flags: dither_flags(factor), ..plain };
+            let header = ComposedHeader {
+                flags: dither_flags(factor),
+                ..plain
+            };
             assert_eq!(dither_factor(header.flags), factor);
             let (mut covered, mut drawn) = (0.0f64, 0u32);
             for p in &parts {
                 let survives = part_survives(&header, offset, p, &m, &vp, 1080.0);
-                assert!(survives || part_placed(&header, offset, p, &m, &vp, 1080.0).is_none(), "the wider set holds the undithered one");
+                assert!(
+                    survives || part_placed(&header, offset, p, &m, &vp, 1080.0).is_none(),
+                    "the wider set holds the undithered one"
+                );
                 if survives {
                     assert!(cluster_survives(&header, offset, &row, &m, &vp, 1080.0));
                     let keep = part_keep(&header, offset, p, &m, &vp, 1080.0);
-                    covered += if keep == KEEP_ALL { 1.0 } else { f64::from(keep & 0xffff) / f64::from(KEEP_ONE) };
+                    covered += if keep == KEEP_ALL {
+                        1.0
+                    } else {
+                        f64::from(keep & 0xffff) / f64::from(KEEP_ONE)
+                    };
                     drawn += 1;
                 }
                 if factor == 1.0 {
-                    assert_eq!(survives, part_placed(&header, offset, p, &m, &vp, 1080.0).is_some());
+                    assert_eq!(
+                        survives,
+                        part_placed(&header, offset, p, &m, &vp, 1080.0).is_some()
+                    );
                     assert_eq!(part_keep(&header, offset, p, &m, &vp, 1080.0), KEEP_ALL);
                 }
             }
             let share = covered / parts.len() as f64;
-            assert!((share - f64::from(density)).abs() < 0.02, "factor {factor}: {share} covered for {density}");
+            assert!(
+                (share - f64::from(density)).abs() < 0.02,
+                "factor {factor}: {share} covered for {density}"
+            );
             let want = f64::from((density * factor).min(1.0));
-            assert!((f64::from(drawn) / parts.len() as f64 - want).abs() < 0.02, "factor {factor}: {drawn} drawn");
+            assert!(
+                (f64::from(drawn) / parts.len() as f64 - want).abs() < 0.02,
+                "factor {factor}: {drawn} drawn"
+            );
         }
-        assert_eq!((dither_flags(0.0), dither_flags(1.0), dither_factor(TEMPORAL)), (0, 0, 1.0));
+        assert_eq!(
+            (
+                dither_flags(0.0),
+                dither_flags(1.0),
+                dither_factor(TEMPORAL)
+            ),
+            (0, 0, 1.0)
+        );
     }
 
     /// A cluster row: the span holds every part's rank, the sphere every part's sphere, the sizes
     /// are the largest, and what only holds for some parts is not claimed for all.
     #[test]
     fn a_cluster_row_bounds_its_parts() {
-        let part = |piece: u32, x: f32, radius: f32, tube_radius: f32, kind: u32| ComposedPart { centre: [x, 0.0, 0.0], radius, axis: [0.0; 3], tube_radius, piece, kind, level_widen: 2.0, exponents: 0 };
-        let parts = [part(3, 0.0, 0.1, 0.01, SOLID | 1 << KIND_LEVEL_SHIFT), part(9, 4.0, 0.3, 0.02, SOLID | 2 << KIND_LEVEL_SHIFT), part(70, 1.0, 0.2, 0.005, SOLID)];
+        let part = |piece: u32, x: f32, radius: f32, tube_radius: f32, kind: u32| ComposedPart {
+            centre: [x, 0.0, 0.0],
+            radius,
+            axis: [0.0; 3],
+            tube_radius,
+            piece,
+            kind,
+            level_widen: 2.0,
+            exponents: 0,
+        };
+        let parts = [
+            part(3, 0.0, 0.1, 0.01, SOLID | 1 << KIND_LEVEL_SHIFT),
+            part(9, 4.0, 0.3, 0.02, SOLID | 2 << KIND_LEVEL_SHIFT),
+            part(70, 1.0, 0.2, 0.005, SOLID),
+        ];
         let row = ComposedPart::cluster(&parts);
         assert!(row.is_cluster() && parts.iter().all(|p| !p.is_cluster()));
         let (from, extent) = row.rank_span();
@@ -592,15 +906,29 @@ mod tests {
             assert!((p.centre[0] - row.centre[0]).abs() + p.radius <= row.axis[0]);
         }
         assert!(row.axis[0] < 2.3, "no larger than it must be: {row:?}");
-        assert_eq!((row.radius, row.tube_radius, row.level_widen), (0.3, 0.04, 1.0));
-        assert_eq!(row.kind & 0xffff, SOLID | KIND_CLUSTER | 2 << KIND_LEVEL_SHIFT);
+        assert_eq!(
+            (row.radius, row.tube_radius, row.level_widen),
+            (0.3, 0.04, 1.0)
+        );
+        assert_eq!(
+            row.kind & 0xffff,
+            SOLID | KIND_CLUSTER | 2 << KIND_LEVEL_SHIFT
+        );
         // One part: a span no longer than the rounding of the extent.
-        assert_eq!(ComposedPart::cluster(&parts[..1]).rank_span(), (rank_of(3), 0));
+        assert_eq!(
+            ComposedPart::cluster(&parts[..1]).rank_span(),
+            (rank_of(3), 0)
+        );
         // A leaf among tubes: neither rule thins them all.
         let mixed = ComposedPart::cluster(&[parts[0], part(5, 0.0, 0.1, 0.0, FOLIAGE | NEEDLE)]);
-        assert_eq!((mixed.kind & (SOLID | FOLIAGE | NEEDLE), mixed.tube_radius), (NEEDLE, 0.0));
+        assert_eq!(
+            (mixed.kind & (SOLID | FOLIAGE | NEEDLE), mixed.tube_radius),
+            (NEEDLE, 0.0)
+        );
         // Ranks across the whole circle: the extent that says so.
-        let mut all: Vec<ComposedPart> = (0..200_000).map(|p| part(p, 0.0, 0.1, 0.0, FOLIAGE)).collect();
+        let mut all: Vec<ComposedPart> = (0..200_000)
+            .map(|p| part(p, 0.0, 0.1, 0.0, FOLIAGE))
+            .collect();
         assert_eq!(ComposedPart::cluster(&all).rank_span().1, u32::MAX);
         all.truncate(1);
         assert_eq!(ComposedPart::cluster(&all).rank_span().1, 0);

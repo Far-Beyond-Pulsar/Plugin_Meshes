@@ -14,21 +14,22 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use helio_core::graph::ports::{
-    Access, Buffer, Contract, Io, Opt, Port, PortDecl, Texture, Value,
-};
+use helio_core::graph::ports::{Access, Buffer, Contract, Io, Opt, Port, PortDecl, Texture, Value};
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
 use helio_pass_vg_cull::{
-    range_offset, run_columns, state, sw_dispatch_args_offset,
-    sw_masked_dispatch_args_offset, VgCullFrameData, VgCullInputsData, ARGS_BYTE_OFFSET,
-    ARGS_PHASE_BYTES, BIN_COUNT, BIN_SW, BIN_SW_MASKED,
+    range_offset, run_columns, state, sw_dispatch_args_offset, sw_masked_dispatch_args_offset,
+    VgCullFrameData, VgCullInputsData, ARGS_BYTE_OFFSET, ARGS_PHASE_BYTES, BIN_COUNT, BIN_SW,
+    BIN_SW_MASKED,
 };
 use helio_vg_format::VgRun;
 use wgpu::util::DeviceExt;
 
-use crate::{VgChainClip, VgMaskedInputs, VgMaskedShare, VgRaster, VgRasterConfig, VgRasterInputs, VgRasterStage, VgTargets};
+use crate::{
+    VgChainClip, VgMaskedInputs, VgMaskedShare, VgRaster, VgRasterConfig, VgRasterInputs,
+    VgRasterStage, VgTargets,
+};
 
 /// One run's raster columns.
 #[derive(Clone, Copy)]
@@ -278,7 +279,14 @@ fn stage_name(run: &VgRun, phase: u32, stage: VgRasterStage) -> &'static str {
             }
         };
     }
-    match (if phase == 0 { run.names.raster_early } else { run.names.raster_late }, phase) {
+    match (
+        if phase == 0 {
+            run.names.raster_early
+        } else {
+            run.names.raster_late
+        },
+        phase,
+    ) {
         ("VgRasterEarly", _) => stages!("VgRasterEarly"),
         ("VgRasterLate", _) => stages!("VgRasterLate"),
         ("VgRasterEarlySecondary", _) => stages!("VgRasterEarlySecondary"),
@@ -353,16 +361,19 @@ fn record_phase(
             ctx.try_buffer(chain.view_remaps)?,
         ))
     });
-    let clip = inputs
-        .remaps
-        .zip(chain.as_ref())
-        .map(|(remaps, (chains, stages, mask, view_remaps))| VgChainClip {
-            remaps,
-            chains,
-            stages,
-            mask,
-            view_remaps,
-        });
+    let clip =
+        inputs
+            .remaps
+            .zip(chain.as_ref())
+            .map(
+                |(remaps, (chains, stages, mask, view_remaps))| VgChainClip {
+                    remaps,
+                    chains,
+                    stages,
+                    mask,
+                    view_remaps,
+                },
+            );
     let contexts = ctx.try_buffer(ports.instance_context);
     let raster_inputs = VgRasterInputs {
         frame: ctx.frame_num as u32,
@@ -393,18 +404,37 @@ fn record_phase(
     let (device, queue) = (ctx.device, ctx.queue);
     // While the renderer times its passes, each stage apart (`stage_name`).
     let timed = ctx.gpu_scopes_enabled();
-    let mut time = |cmds: &mut helio_core::CommandRecorder<'_>, stage: VgRasterStage, begins: bool| {
-        let name = stage_name(run, phase, stage);
-        if begins {
-            ctx.begin_gpu_scope(cmds, name);
-        } else {
-            ctx.end_gpu_scope(cmds, name);
-        }
-    };
+    let mut time =
+        |cmds: &mut helio_core::CommandRecorder<'_>, stage: VgRasterStage, begins: bool| {
+            let name = stage_name(run, phase, stage);
+            if begins {
+                ctx.begin_gpu_scope(cmds, name);
+            } else {
+                ctx.end_gpu_scope(cmds, name);
+            }
+        };
     let timer: Option<crate::VgRasterTimer<'_>> = if timed { Some(&mut time) } else { None };
-    raster.encode_phase(device, queue, &mut rec, targets, &raster_inputs, phase, timer);
+    raster.encode_phase(
+        device,
+        queue,
+        &mut rec,
+        targets,
+        &raster_inputs,
+        phase,
+        timer,
+    );
     if phase == 1 && crate::probe::enabled(run.names.raster_early) {
-        crate::probe::record(ctx.device, &mut rec, run.names.raster_early, &cull.state, &cull.visible_clusters, inputs.instances, inputs.published_objects.zip(inputs.composed_parts), inputs.stream.asset_quant, cull.bin_capacity);
+        crate::probe::record(
+            ctx.device,
+            &mut rec,
+            run.names.raster_early,
+            &cull.state,
+            &cull.visible_clusters,
+            inputs.instances,
+            inputs.published_objects.zip(inputs.composed_parts),
+            inputs.stream.asset_quant,
+            cull.bin_capacity,
+        );
     }
     Some(VgRasterFrameData::of(targets))
 }
@@ -722,7 +752,11 @@ impl VgHizPass {
             })
         };
         let with_run = source == VgHizSource::PhaseZero;
-        let mut mip0_entries = vec![uniform(0), sampled(1, wgpu::TextureSampleType::Depth), storage_tex];
+        let mut mip0_entries = vec![
+            uniform(0),
+            sampled(1, wgpu::TextureSampleType::Depth),
+            storage_tex,
+        ];
         if with_run {
             mip0_entries.push(sampled(3, wgpu::TextureSampleType::Depth));
             mip0_entries.push(wgpu::BindGroupLayoutEntry {
@@ -752,14 +786,17 @@ impl VgHizPass {
                 bind_group_layouts: &[Some(bgl)],
                 immediate_size: 0,
             });
-            helio_core::shader::create_compute_pipeline_deferred(device, wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
+            helio_core::shader::create_compute_pipeline_deferred(
+                device,
+                wgpu::ComputePipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&layout),
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                },
+            )
         };
         let (decls, ports) = declared(|io| VgHizPorts::declare(io, run, source));
         Self {
@@ -775,7 +812,12 @@ impl VgHizPass {
                 if with_run { "mip0_with_run" } else { "mip0" },
                 &mip0_bgl,
             ),
-            mipn: pipeline("VG Hiz mipN", helio_pass_hiz::HIZ_REDUCE, "main_farthest", &mipn_bgl),
+            mipn: pipeline(
+                "VG Hiz mipN",
+                helio_pass_hiz::HIZ_REDUCE,
+                "main_farthest",
+                &mipn_bgl,
+            ),
             mip0_bgl,
             mipn_bgl,
             levels: Vec::new(),
@@ -917,7 +959,10 @@ impl RenderPass for VgHizPass {
     /// A gated run's pass is a member only while its gate is open and its pyramid is wanted.
     fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
         self.gate.as_ref().is_none_or(|gate| gate.is_open())
-            && self.wanted.as_ref().is_none_or(|wanted| wanted.load(std::sync::atomic::Ordering::Relaxed))
+            && self
+                .wanted
+                .as_ref()
+                .is_none_or(|wanted| wanted.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The pyramid's texture is given back while the pass is out, so its views are stale on the way in.
