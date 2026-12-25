@@ -696,12 +696,27 @@ impl ApplicationHandler for App {
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .unwrap_or_else(|| runtime.settings().crowded_error);
+        // The longest triangle edges the compute raster draws, of solid surfaces and of leaves.
+        let edge = |name: &str, set: f32| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(set)
+        };
+        let sw_edge_px = edge("VG_STRESS_COMPUTE_EDGE", runtime.settings().sw_edge_px);
+        let sw_edge_masked_px = edge(
+            "VG_STRESS_COMPUTE_EDGE_LEAVES",
+            runtime.settings().sw_edge_masked_px,
+        );
         runtime.set_settings(VgRuntimeSettings {
             tau_px: tau,
             mode,
             page_budget_mb,
             tile_density_limit,
             crowded_error,
+            sw_edge_px,
+            sw_edge_masked_px,
             ..runtime.settings()
         });
         println!("[Museum] VG mode {mode:?} (VG_STRESS_MODE=auto|hw|off)");

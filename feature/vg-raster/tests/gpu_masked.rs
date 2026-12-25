@@ -286,8 +286,26 @@ struct Scene {
 }
 
 fn scene(flip: bool) -> Scene {
+    scene_of(grid(-1.013, -0.987, 2.0, -2.0, 4, flip))
+}
+
+/// `mesh` with every triangle's vertices its own.
+fn apart(
+    (pos, uv, tris): (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>),
+) -> (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>) {
+    let corners = || tris.iter().flatten().map(|&v| v as usize);
+    let own = (0..tris.len() as u8)
+        .map(|t| [3 * t, 3 * t + 1, 3 * t + 2])
+        .collect();
+    (
+        corners().map(|v| pos[v]).collect(),
+        corners().map(|v| uv[v]).collect(),
+        own,
+    )
+}
+
+fn scene_of((p, uv, t): (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>)) -> Scene {
     let mut pool = PagePool::default();
-    let (p, uv, t) = grid(-1.013, -0.987, 2.0, -2.0, 4, flip);
     pool.push_with_uvs(&p, &t, 0, 0, &uv);
     let view = Mat4::IDENTITY;
     let proj = helio_core::depth::perspective(std::f32::consts::FRAC_PI_2, 1.0, 0.1);
@@ -396,6 +414,7 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
         objects: &objects,
         published: None,
         contexts: None,
+        poses: None,
         hw_indirect: &hw_indirect,
         hw_indirect_offset: 0,
         hw_ranges: &hw_ranges,
@@ -552,6 +571,123 @@ fn hardware_masked_two_sided_keeps_back_faces_and_single_sided_drops_them() {
     );
 }
 
+/// A shadow face: the holes of a leaf let light through, and the leaf shades whichever side of it
+/// the light is on, its material two-sided or not.
+#[test]
+fn a_depth_map_holds_the_cut_out_from_both_sides() {
+    use helio_pass_vg_raster::depth::{VgDepthInputs, VgDepthRaster, SHADOW_DEPTH_FORMAT};
+    let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(g) = gpu() else { return };
+    let raster = VgDepthRaster::new(&g.device);
+    let depth = g.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("depth map"),
+        size: wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: SHADOW_DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = depth.create_view(&Default::default());
+    for (flip, double_sided) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (s, alpha) = (scene(flip), alpha_resources(&g, double_sided));
+        let st = wgpu::BufferUsages::STORAGE;
+        let mut pages = s.built.bytes.clone();
+        pages.resize(pages.len().next_multiple_of(16) + 16, 0);
+        let inst = GpuVgInstance {
+            asset_slot: 0,
+            flags: INST_ENABLED,
+            lod_error_scale: 1.0,
+            object_row: 0,
+        };
+        let mut object = [0f32; 60];
+        object[4..20].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
+        // The cull's state with every hardware draw empty but the last class of the cut-outs.
+        let bin = HW_DRAWS as u32 - 1;
+        let at = helio_pass_vg_cull::hw_draw_args_offset(0, bin) as usize / 4;
+        let mut state = vec![0u32; at + 4 + 64];
+        state[at..at + 4].copy_from_slice(&[384, 1, 0, 0]);
+        let camera = buffer_init(&g, "camera", &[s.camera], st);
+        let pages = buffer_init(&g, "pages", &pages, st);
+        let quant = buffer_init(&g, "quant", &[s.built.quant], st);
+        let visible = buffer_init(&g, "visible", &s.built.visible, st);
+        let instances = buffer_init(&g, "instances", &[inst], st);
+        let objects = buffer_init(&g, "objects", &object, st);
+        let contexts = buffer_init(
+            &g,
+            "contexts",
+            &helio_vg_format::instance_context_stand_in(),
+            st,
+        );
+        let state = buffer_init(
+            &g,
+            "state",
+            &state,
+            wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::VERTEX,
+        );
+        let view_refs: Vec<&wgpu::TextureView> = alpha.views.iter().collect();
+        let groups = raster.groups(
+            &g.device,
+            &VgDepthInputs {
+                camera: &camera,
+                pages: &pages,
+                asset_quant: &quant,
+                visible: &visible,
+                vg_instances: &instances,
+                objects: &objects,
+                contexts: &contexts,
+                poses: None,
+                materials: &alpha.materials,
+                textures: MaterialTextureBindings {
+                    material_textures: &alpha.material_textures,
+                    texture_views: &view_refs,
+                    sampler: &alpha.sampler,
+                    entries: &alpha.entries,
+                    graph_textures: &alpha.graph_textures,
+                    demand: &alpha.demand,
+                    feedback: &alpha.feedback,
+                    feedback_origin: [0, 0],
+                    version: 0,
+                },
+            },
+        );
+        let mut enc = g.device.create_command_encoder(&Default::default());
+        {
+            let mut commands = helio_core::CommandRecorder::from_encoder(&mut enc);
+            let mut pass = commands.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("depth map"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            raster.draw(&mut pass, &groups, &state);
+        }
+        g.queue.submit([enc.finish()]);
+        let depths = read_vis(&g, &depth);
+        check(
+            &format!("depth map, flipped {flip}, two-sided {double_sided}"),
+            |x, y| depths[(y * W + x) as usize] != 1.0f32.to_bits(),
+            false,
+            false,
+        );
+    }
+}
+
 #[test]
 fn software_masked_discards_checker_holes() {
     let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
@@ -563,19 +699,22 @@ fn software_masked_discards_checker_holes() {
         return;
     }
     let alpha = alpha_resources(&g, true);
-    let s = scene(false);
-    let r = run(&g, &s, &alpha, true);
-    check(
-        "sw masked",
-        |x, y| r.sw_keys[(y * W + x) as usize][1] != 0,
-        false,
-        false,
-    );
-    // Nothing from Tier 1.
-    assert!(r.vis.iter().all(|v| *v == VIS_EMPTY));
-    // The surviving key carries the masked cluster's id (visible index 0).
-    let some = r.sw_keys.iter().find(|k| k[1] != 0).unwrap();
-    assert_eq!(some[0] >> 7, 0);
+    // Loose triangles: 216 vertices, more than the kernel has threads.
+    let loose = scene_of(apart(grid(-1.013, -0.987, 2.0, -2.0, 6, false)));
+    for s in [scene(false), loose] {
+        let r = run(&g, &s, &alpha, true);
+        check(
+            "sw masked",
+            |x, y| r.sw_keys[(y * W + x) as usize][1] != 0,
+            false,
+            false,
+        );
+        // Nothing from Tier 1.
+        assert!(r.vis.iter().all(|v| *v == VIS_EMPTY));
+        // The surviving key carries the masked cluster's id (visible index 0).
+        let some = r.sw_keys.iter().find(|k| k[1] != 0).unwrap();
+        assert_eq!(some[0] >> 7, 0);
+    }
 
     // Back face: single-sided drops it, two-sided keeps it.
     let back = scene(true);

@@ -31,7 +31,7 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 | `helio-pass-object-batch` | `feature/object-batch/` | GPU-driven sort/group/batch pipeline: turns SceneDB's StaticObjectComponent rows into instances/draw_calls/material_class_ranges with zero per-frame CPU involvement |
 | `helio-pass-occlusion-cull` | `feature/occlusion-cull/` | Hi-Z occlusion culling of the mesh instances |
 | `helio-pass-mesh-rays` | `feature/rays/` | The meshes' tracer of ray streams (`helio_frame_api::rays::stream`): ray queries against the frame's TLAS culled by the ray's coordinate space (`RAY_SPACE_GROUPS`), nearest hits and occlusion, and the surface passes: each hit's material evaluated by its program (the drawers' template and graph composed into the meshes' hit program, textures at the ray cone's footprint) over the hits binned by program |
-| `helio-pass-shadow` | `feature/shadow/` | The meshes' shadow-caster drawer (opens the shadow-caster phase) |
+| `helio-pass-shadow` | `feature/shadow/` | The meshes' shadow-caster drawer (opens the shadow-caster phase): each face takes a caster as geometry, as an impostor or as virtual geometry's clusters |
 | `helio-pass-shadow-dirty` | `feature/shadow-dirty/` | Which shadow views need redrawing |
 | `helio-pass-transparent` | `feature/transparent/` | The meshes' transparent drawer |
 | `helio-pass-vg` | `feature/vg/` | Virtual geometry's graph glue as a Helio feature: the pass chain, its order, and the passes that tie the streaming store to the graph. |
@@ -126,7 +126,7 @@ counts as movable whatever it says, because the frame moves it.
 | Scene join, object batch | Rows are written when they change. Casters go to the static shadow list; one that moves makes that list's cached results stale. | The same rows; casters go to the movable shadow list. | As movable. |
 | Main view culling and drawers | Do not ask: what a pixel costs is the same. | Motion vectors from last frame's transform. | As movable; a deforming mesh draws its changed vertices. |
 | Shadow maps (`shadow-dirty`, `shadow`) | Drawn into the cached static layer, again only when a caster or the light's view changes. | Drawn into the dynamic layer, in the faces its old and new bounds touch. | As movable. |
-| Virtual geometry | Cooked once. The instance tree stands while nothing moves; a frame where any instance moved refits all of it. | As static. | Never: its clusters would move on. It keeps its classic mesh. |
+| Virtual geometry | Cooked once. The instance tree stands while nothing moves; a frame where any instance moved refits all of it. Casts into the cached static layer from its clusters. | As static; casts into the dynamic layer from its clusters. | Never: its clusters would move on. It keeps its classic mesh. |
 | Impostors | Drawn far away; the sun's traced shadow reads the atlas. | Drawn far away; casts its geometry into the dynamic layer. | Never. |
 | Ray-traced scene | One acceleration structure a mesh, shared by its instances, in the static caster class. | The same structure in the movable class; only its instance is rewritten. | A structure of its own, refit when its vertices change. |
 | Skinned meshes | | | Always this: posed by the skin cache when the pose changes, refit under a budget. |

@@ -1,5 +1,5 @@
 //! Triangle clustering: split a triangle set into clusters of at most 128
-//! triangles / 128 vertices.
+//! triangles / 255 vertices.
 //!
 //! Greedy growth in the style of meshopt's `buildMeshlets`: seed at the next
 //! unassigned triangle in Morton order, then repeatedly absorb the adjacent

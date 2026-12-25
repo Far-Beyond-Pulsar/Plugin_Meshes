@@ -35,15 +35,16 @@ use meshopt::SimplifyVertex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::dag::ACCEPT;
-use crate::nearest::{Stack, TriSet};
+use crate::nearest::{bounds, Stack, TriSet};
+use crate::skin::{self, Skin};
 use crate::thin::{regain, thin, Candidate};
 use crate::widen::Piece;
 
 /// A connected piece of the source with at most this many triangles is small:
-/// the triangles of the smallest group the partitioner typically forms (a third
-/// under its target), so it usually lies inside one group.
+/// the triangles of the smallest group the partitioner typically forms of loose
+/// pieces (a third under its target), so it usually lies inside one group.
 pub const SMALL_MAX_TRIS: usize =
-    crate::partition::TARGET_GROUP * 3 / 4 * helio_vg_format::CLUSTER_MAX_TRIS as usize;
+    crate::partition::SMALLEST_GROUP * 3 / 4 * helio_vg_format::CLUSTER_MAX_TRIS as usize;
 /// Attribute record of a [`NewVertex`].
 #[derive(Clone, Copy, Debug)]
 pub enum NewAttr {
@@ -179,6 +180,8 @@ struct AttrWeights([f32; ATTR_FLOATS]);
 
 /// Floats per vertex handed to the simplifier: normal xyz, uv0, uv1.
 const ATTR_FLOATS: usize = 7;
+/// The most floats a vertex the simplifier takes.
+const MAX_FLOATS: usize = 32;
 
 impl AttrWeights {
     fn of(vs: &VertexStore, section: &[[u32; 3]], surf: &Shaded) -> Self {
@@ -347,6 +350,9 @@ fn segment_distance(p: V3, a: V3, b: V3) -> f32 {
 /// `attr` decodes a vertex's record when the mesh uses the format's attribute
 /// layout (`None` for opaque layouts: positions are then placed optimally and
 /// the record of the surviving vertex is kept).
+///
+/// With a `skin`, what the joints would do to a collapse counts as error too
+/// (`skin::Region::attributes`); the influences of placed vertices are `skin::of_placed`'s.
 pub fn simplify_group(
     vs: &VertexStore,
     tris: &[Tri],
@@ -357,6 +363,7 @@ pub fn simplify_group(
     keep_cover: bool,
     global: Option<&GlobalEdges>,
     attr: Option<&(dyn Fn(u32) -> Option<VertexAttr> + Sync)>,
+    skin: Option<&Skin>,
 ) -> SimplifyResult {
     let mut edges = Vec::with_capacity(tris.len() * 3);
     for t in tris {
@@ -433,6 +440,7 @@ pub fn simplify_group(
             &rim,
             limit,
             attr,
+            skin,
             &mut placed,
         );
         n_locked += locked;
@@ -772,6 +780,7 @@ fn simplify_anchored(
     rim: &dyn Fn(u64) -> bool,
     limit: f32,
     attr: Option<&(dyn Fn(u32) -> Option<VertexAttr> + Sync)>,
+    skin: Option<&Skin>,
     placed: &mut Placed,
 ) -> (Vec<[u32; 3]>, usize, usize) {
     let mut ids: Vec<u32> = section.iter().flatten().copied().collect();
@@ -781,7 +790,7 @@ fn simplify_anchored(
     let positions: Vec<V3> = ids.iter().map(|&g| vs.pos[g as usize]).collect();
     let records: Option<Vec<VertexAttr>> =
         attr.and_then(|attr| ids.iter().map(|&g| attr(g)).collect());
-    let (floats, weights): (Vec<f32>, Vec<f32>) = match (&records, attr) {
+    let (mut floats, mut weights): (Vec<f32>, Vec<f32>) = match (&records, attr) {
         (Some(r), Some(attr)) => (
             r.iter().flat_map(attr_floats).collect(),
             AttrWeights::of(
@@ -798,6 +807,33 @@ fn simplify_anchored(
         ),
         _ => (Vec::new(), Vec::new()),
     };
+    let shaded = weights.len();
+    if let Some(skin) = skin {
+        let joints = skin::Region::of(skin, ids.iter().map(|&g| vs.skin[g as usize]));
+        let vertices: Vec<(V3, _)> = positions
+            .iter()
+            .zip(&ids)
+            .map(|(&p, &g)| (p, vs.skin[g as usize]))
+            .collect();
+        let (bends, width) = joints.attributes(&vertices, (MAX_FLOATS - shaded) / 3);
+        if width > 0 {
+            let both = floats
+                .chunks(shaded.max(1))
+                .map(Some)
+                .chain(std::iter::repeat(None));
+            floats = bends
+                .chunks(width)
+                .zip(both)
+                .flat_map(|(b, a)| a.unwrap_or_default().iter().chain(b).copied())
+                .collect();
+            // A length, which the simplifier compares with positions scaled to the unit box.
+            let (lo, hi) = bounds(&positions);
+            let extent = (0..3)
+                .map(|k| hi[k] - lo[k])
+                .fold(f32::MIN_POSITIVE, f32::max);
+            weights.resize(shaded + width, 1.0 / extent);
+        }
+    }
     let stride = weights.len() * 4;
     // Locked position ids: the group's boundary plus edges shared with other
     // material sections of the group (simplified independently, they must
@@ -918,7 +954,11 @@ fn simplify_anchored(
                     let a = &att[li * weights.len()..(li + 1) * weights.len()];
                     let a0 = &floats[li * weights.len()..(li + 1) * weights.len()];
                     let moved = pos[li].map(f32::to_bits) != positions[li].map(f32::to_bits);
-                    let reshaded = a.iter().zip(a0).any(|(x, y)| x.to_bits() != y.to_bits());
+                    let reshaded = a
+                        .iter()
+                        .zip(a0)
+                        .take(shaded)
+                        .any(|(x, y)| x.to_bits() != y.to_bits());
                     if locks[li].contains(SimplifyVertex::Lock) || (!moved && !reshaded) {
                         return g;
                     }

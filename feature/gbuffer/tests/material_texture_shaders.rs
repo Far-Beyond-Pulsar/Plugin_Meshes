@@ -100,6 +100,7 @@ fn depth_cutouts_validate_for_native_and_expanded_texture_bindings() {
                 helio_mesh_api::DRAW_ROWS_SNIPPET,
                 helio_mesh_api::SKINNING_SNIPPET,
                 helio_frame_api::rays::stream::SNIPPET,
+                helio_mesh_api::SHADOW_PAGES_SNIPPET,
             ],
         );
         let program = helio_mats::without_texture_demand(&format!("{material}\n{geometry}"));

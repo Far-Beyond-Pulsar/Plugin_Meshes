@@ -17,6 +17,8 @@
 //!   across that shared edge; normals, of the edge's; a normal's z of its x
 //!   and y; a tangent is its turn from a neighbour's in the plane of the
 //!   normal, one number.
+//! - The **joints** that move a skinned vertex are those that move the vertex
+//!   it is predicted from, its weights the change from that one's.
 //! - The rest goes in **byte planes**, one stream a byte of a field, so the
 //!   entropy coder sees like values together.
 //!
@@ -38,6 +40,8 @@ mod page;
 /// A stored page: the coding, then the coded bytes.
 const PLAIN: u8 = 0;
 const STREAMS: u8 = 1;
+/// The streams of a skinned page, which has a few more.
+const SKINNED_STREAMS: u8 = 2;
 
 /// zstd's level for a stored page. The planes are nearly free of repeats, so
 /// levels above it find nothing more and cost a cook's time.
@@ -61,9 +65,9 @@ pub fn encode_page(page: &[u8]) -> Vec<u8> {
         out.extend(zstd::bulk::compress(bytes, LEVEL).expect("compressing a page in memory"));
         out
     };
-    if let Some(streams) = page::split(page) {
-        if page::join(&streams, page.len()).as_deref() == Ok(page) {
-            return coded(STREAMS, &streams);
+    if let Some((streams, skinned)) = page::split(page) {
+        if page::join(&streams, skinned, page.len()).as_deref() == Ok(page) {
+            return coded(if skinned { SKINNED_STREAMS } else { STREAMS }, &streams);
         }
     }
     let used = page.len() - page.iter().rev().take_while(|b| **b == 0).count();
@@ -93,7 +97,7 @@ pub fn decode_page(stored: &[u8], page_bytes: usize) -> Result<Vec<u8>, String> 
             page.resize(page_bytes, 0);
             Ok(page)
         }
-        STREAMS => page::join(&bytes, page_bytes),
+        STREAMS | SKINNED_STREAMS => page::join(&bytes, kind == SKINNED_STREAMS, page_bytes),
         _ => Err("vgeo: stored page of an unknown coding".into()),
     }
 }

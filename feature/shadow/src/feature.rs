@@ -30,6 +30,9 @@ impl Feature for ShadowDrawers {
         registrar.consumes(helio_mesh_api::SKIN_CACHE_ROWS);
         registrar.consumes(helio_mesh_api::SKIN_CACHE);
         registrar.consumes(helio_mesh_api::MESH_POOL_VERTICES);
+        registrar.consumes(helio_mesh_api::VG_INSTANCE_ROWS);
+        registrar.consumes(helio_mesh_api::STATIC_OBJECTS);
+        registrar.consumes(helio_mesh_api::SKIN_POSES);
         registrar.swap_shares::<LightDirtyFlags, ShadowDirtyPass>();
         registrar.swap_shares::<LightDirtyFlags, MeshShadowDrawer>();
 

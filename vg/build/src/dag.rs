@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 
 use rayon::prelude::*;
 
-use helio_vg_format::{VertexAttr, PAGE_BYTES};
+use helio_vg_format::{skin::Influences, VertexAttr};
 
 use crate::cluster::cluster_tris;
 use crate::deviation::{measure, Measured, Region, Surface};
@@ -55,7 +55,9 @@ use crate::math::*;
 use crate::mesh::{mark_pieces, weld, BuildError, MeshInput, Tri, VertexStore};
 use crate::pack::{write_vgeo, BuildOptions};
 use crate::partition::partition;
+use crate::room::{Footprint, Load};
 use crate::simplify::{simplify_group, GlobalEdges, NewAttr, NewPid, SimplifyResult};
+use crate::skin::{self, Poses, Skin};
 
 /// A stage of a build, as [`crate::build_vgeo_observed`] reports its end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -101,8 +103,6 @@ const SAMPLING_FRACTION: f32 = 0.5;
 const KEEPS_COVER: f64 = 0.98;
 /// Roots are chunked into hierarchy leaves of at most this many clusters.
 const ROOT_CHUNK: usize = 8;
-/// Upper bound on clusters per simplification group (also bounded by the page).
-const MAX_GROUP_CLUSTERS: usize = helio_vg_format::GROUP_MAX_CLUSTERS_LARGE as usize;
 
 pub struct ClusterNode {
     /// Triangles as global unified vertex ids.
@@ -218,7 +218,7 @@ fn split_into_clusters(vs: &VertexStore, tris: &[MatTri]) -> Vec<Piece> {
 
 /// The DAG [`crate::build_vgeo`] writes.
 pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
-    build_dag_observed(mesh, false, &mut |_| {}, &mut |dag| {
+    build_dag_observed(mesh, None, false, &mut |_| {}, &mut |dag| {
         let file = write_vgeo(
             dag,
             mesh.attributes,
@@ -232,15 +232,21 @@ pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
 /// [`build_dag`], telling `done` each stage as it ends. `fits` is asked whether
 /// the DAG's roots are few enough; when not, simplification goes on with more
 /// freedom (see the module docs), and it is asked once more. `keep_cover` keeps
-/// thin things from fading out also in a mesh that needs none (`widen`).
+/// thin things from fading out also in a mesh that needs none (`widen`). With a `skin`
+/// the errors count what its poses add (`skin`).
 pub(crate) fn build_dag_observed(
     mesh: &MeshInput,
+    skin: Option<&Skin>,
     keep_cover: bool,
     done: &mut dyn FnMut(Stage),
     fits: &mut dyn FnMut(&Dag) -> bool,
 ) -> Result<Dag, BuildError> {
     mesh.validate()?;
-    let (mut vs, tris) = weld(mesh);
+    if let Some(skin) = skin {
+        skin.validate(mesh.positions.len())?;
+    }
+    let poses = skin.map(Poses::new);
+    let (mut vs, tris) = weld(mesh, skin);
     vs.release_lookup();
     mark_pieces(&mut vs, &tris, crate::simplify::SMALL_MAX_TRIS);
     if tris.is_empty() {
@@ -313,12 +319,7 @@ pub(crate) fn build_dag_observed(
     done(Stage::Cluster);
 
     // ── levels ─────────────────────────────────────────────────────────────
-    // Largest group whose streams are guaranteed to fit one page (worst case:
-    // 128 verts/cluster, 12 B position, 3x u16 indices per triangle).
-    let group_cap = {
-        let per_cluster = 64 + 128 * 12 + 128 * mesh.attribute_stride + 128 * 6;
-        ((PAGE_BYTES as usize - 1024) * 9 / 10 / per_cluster).clamp(8, MAX_GROUP_CLUSTERS)
-    };
+    let footprint = Footprint::new(mesh.attribute_stride, skin.is_some(), false);
     let mut level = 0u32;
     // The first level a group did not get through.
     let mut stalled: Option<u32> = None;
@@ -330,7 +331,11 @@ pub(crate) fn build_dag_observed(
     let mut again: Option<u32> = None;
     loop {
         while cur.len() > 1 {
-            let groups = partition(&dag.vs, &cur, &dag.clusters, group_cap);
+            let loads: Vec<Load> = cur
+                .iter()
+                .map(|&c| footprint.load_of(&dag.clusters[c as usize].tris))
+                .collect();
+            let groups = partition(&dag.vs, &cur, &dag.clusters, &loads);
             // A group that covers everything left has no interior boundary to
             // protect.
             let whole = groups.len() == 1;
@@ -394,6 +399,7 @@ pub(crate) fn build_dag_observed(
                             keep_cover || again.is_some(),
                             global.as_ref(),
                             attr_dyn,
+                            skin,
                         )
                     })
                     .collect();
@@ -466,13 +472,40 @@ pub(crate) fn build_dag_observed(
 
             done(Stage::Simplify);
 
+            // What moves the vertices the simplifier placed: what moves the original surface
+            // the group stands for, where they are.
+            let moved: Vec<Vec<Influences>> = if skin.is_some() {
+                let of = |(i, result): (usize, &SimplifyResult)| {
+                    if !accepted[i] || result.new_verts.is_empty() {
+                        return Vec::new();
+                    }
+                    let clusters = groups[i].iter().map(|&c| &dag.clusters[c as usize]);
+                    let mut region: Vec<u32> = clusters
+                        .flat_map(|c| c.refs.iter().chain(&c.claimed).copied())
+                        .collect();
+                    region.sort_unstable();
+                    region.dedup();
+                    let region = region.iter().map(|&t| original[t as usize]).collect();
+                    skin::of_placed(
+                        &dag.vs,
+                        &inputs[i],
+                        result,
+                        region,
+                        GROWTH * reference[i].0 * relax,
+                    )
+                };
+                results.par_iter().enumerate().map(of).collect()
+            } else {
+                vec![Vec::new(); results.len()]
+            };
+
             // Serial: allocate the placed vertices (ids must not depend on thread
             // scheduling) and translate output corners to global ids.
             let base0 = dag.vs.len() as u32;
             let mut staged: Vec<Option<Vec<MatTri>>> = Vec::with_capacity(results.len());
             // Of each group, the error of leaving pieces out and which.
             let mut thinned: Vec<(f32, Vec<u32>)> = Vec::with_capacity(results.len());
-            for (res, &ok) in results.iter().zip(&accepted) {
+            for ((res, &ok), moved) in results.iter().zip(&accepted).zip(&moved) {
                 thinned.push((res.thinned, res.left_out.clone()));
                 if !ok {
                     staged.push(None);
@@ -500,13 +533,20 @@ pub(crate) fn build_dag_observed(
                     .new_verts
                     .iter()
                     .zip(&pids)
-                    .map(|(nv, &pid)| {
+                    .enumerate()
+                    .map(|(i, (nv, &pid))| {
                         let record = match nv.attr {
                             NewAttr::Record(r) => r,
                             NewAttr::Bytes(b) => dag.vs.add_record(&b),
                         };
-                        dag.vs
-                            .push_placed(nv.pos, record, pid, per_pid[&pid] > 1, nv.piece)
+                        dag.vs.push_placed(
+                            nv.pos,
+                            record,
+                            pid,
+                            per_pid[&pid] > 1,
+                            nv.piece,
+                            moved.get(i).copied(),
+                        )
                     })
                     .collect();
                 staged.push(Some(
@@ -563,8 +603,9 @@ pub(crate) fn build_dag_observed(
                             let vs = &mut dag.vs;
                             vs.seam[i] = true;
                             let (pos, pid, piece) = (vs.pos[i], vs.pid[i], vs.piece[i]);
+                            let moved = vs.skin.get(i).copied();
                             let record = vs.add_record(&record);
-                            *v = vs.push_placed(pos, record, pid, true, piece);
+                            *v = vs.push_placed(pos, record, pid, true, piece, moved);
                         }
                     }
                 }
@@ -696,7 +737,7 @@ pub(crate) fn build_dag_observed(
                     let enough = spheres[group]
                         .map_or(0.0, |(sphere, child)| child.max(floor_of(sphere)))
                         .max(*error);
-                    Some(measure(
+                    let mut measured = measure(
                         &original,
                         Region {
                             owned: &owned,
@@ -711,7 +752,26 @@ pub(crate) fn build_dag_observed(
                         },
                         free,
                         enough,
-                    ))
+                    );
+                    if let Some(poses) = &poses {
+                        // Joints that turn can take the surfaces farther apart than they are at rest.
+                        let owned: Vec<[u32; 3]> =
+                            owned.iter().map(|&t| original[t as usize]).collect();
+                        let around = near
+                            .iter()
+                            .map(|&(c, t)| dag.clusters[c as usize].tris[t as usize]);
+                        let result: Vec<[u32; 3]> = pieces
+                            .iter()
+                            .flat_map(|p| p.0.iter().copied())
+                            .chain(around)
+                            .collect();
+                        let v = skin::Vertices {
+                            pos: &dag.vs.pos,
+                            moved: &dag.vs.skin,
+                        };
+                        measured.position = measured.position.max(poses.apart(v, &owned, &result));
+                    }
+                    Some(measured)
                 })
                 .collect();
 

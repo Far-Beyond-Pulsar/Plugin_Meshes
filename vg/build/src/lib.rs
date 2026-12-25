@@ -34,7 +34,9 @@ mod part_chains;
 mod partition;
 mod parts;
 mod reader;
+mod room;
 mod simplify;
+mod skin;
 mod thin;
 mod widen;
 // meshopt's C++ allocator on wasm32 (no C++ standard library there).
@@ -47,6 +49,7 @@ pub use file::{
     DecodedCluster, Projection, SelectedCluster, VgeoMeta, LATTICE_BITS, LATTICE_MAX,
     POS_BLOCK_HEADER_WORDS,
 };
+pub use helio_vg_format::skin::Influences;
 pub use math::sphere_contains;
 pub use mesh::{BuildError, MeshInput, VertexStore};
 pub use pack::{write_vgeo, BuildOptions, MAX_ROOT_PAGES};
@@ -56,6 +59,7 @@ pub use part_chains::{
 };
 pub use parts::{group_parts, Grouping, Instance, PartsOptions, PartsStats};
 pub use reader::{PageView, ParseError, VgeoReader};
+pub use skin::Skin;
 
 /// Builder revision stored in the upper 16 bits of asset flags. The binary
 /// format stays readable, but derived caches from older algorithms must cook
@@ -75,7 +79,8 @@ pub use reader::{PageView, ParseError, VgeoReader};
 /// Revision 19 is that with plants' middle levels (`thin`) and the cover of thin shapes kept.
 /// Revision 20 leaves out triangles that fell onto an edge, which kept what is around them
 /// from being simplified.
-pub const COOK_REVISION: u32 = 20;
+/// Revision 21 fills the clusters of loose pieces and sizes groups by what clusters share.
+pub const COOK_REVISION: u32 = 21;
 
 pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {
     header.asset.flags >> 16 == COOK_REVISION
@@ -93,7 +98,7 @@ pub fn keeps_cover(header: &helio_vg_format::VgeoHeader) -> bool {
 /// Build a `.vgeo` from a mesh. Same input and options give the same bytes
 /// regardless of thread count.
 pub fn build_vgeo(mesh: &MeshInput, opts: &BuildOptions) -> Result<Vec<u8>, BuildError> {
-    build_vgeo_observed(mesh, opts, false, &mut |_| {})
+    build_vgeo_observed(mesh, None, opts, false, &mut |_| {})
 }
 
 /// [`build_vgeo`], telling `done` each stage as it ends (a level's stages once a level).
@@ -102,14 +107,18 @@ pub fn build_vgeo(mesh: &MeshInput, opts: &BuildOptions) -> Result<Vec<u8>, Buil
 /// they did and do not fade out with distance, at the cost of a slightly
 /// different shape. A mesh that only becomes virtual geometry with more freedom
 /// (see `dag`) gets this either way.
+///
+/// With a `skin` the file also says which joints move each vertex, and its errors are bounds
+/// for every pose of a skeleton whose joints turn about their pivots (see [`Skin`]).
 pub fn build_vgeo_observed(
     mesh: &MeshInput,
+    skin: Option<&Skin>,
     opts: &BuildOptions,
     keep_cover: bool,
     done: &mut dyn FnMut(Stage),
 ) -> Result<Vec<u8>, BuildError> {
     let mut file = Err(BuildError::EmptyMesh);
-    dag::build_dag_observed(mesh, keep_cover, done, &mut |dag| {
+    dag::build_dag_observed(mesh, skin, keep_cover, done, &mut |dag| {
         file = write_vgeo(dag, mesh.attributes, mesh.attribute_stride, opts);
         !matches!(file, Err(BuildError::RootTooLarge { .. }))
     })?;

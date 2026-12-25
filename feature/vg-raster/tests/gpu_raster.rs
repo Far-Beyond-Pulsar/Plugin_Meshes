@@ -97,6 +97,33 @@ fn grid(x0: f32, y0: f32, size: f32, z: f32, n: usize) -> (Vec<[f32; 3]>, Vec<[u
     (pos, tris)
 }
 
+/// The mesh with its quads apart, as loose leaves are, until a cluster can name no more vertices.
+fn loose(pos: &[[f32; 3]], tris: &[[u8; 3]]) -> (Vec<[f32; 3]>, Vec<[u8; 3]>) {
+    let (mut out, mut loose) = (Vec::new(), Vec::new());
+    for quad in tris.chunks(2) {
+        let corners: std::collections::BTreeSet<u8> = quad.iter().flatten().copied().collect();
+        let apart = out.len() + corners.len() <= helio_vg_format::CLUSTER_MAX_VERTS as usize;
+        let of: std::collections::BTreeMap<u8, u8> = corners
+            .into_iter()
+            .map(|v| {
+                let p = pos[v as usize];
+                let known = if apart {
+                    None
+                } else {
+                    out.iter().position(|q| *q == p)
+                };
+                let at = known.unwrap_or_else(|| {
+                    out.push(p);
+                    out.len() - 1
+                });
+                (v, at as u8)
+            })
+            .collect();
+        loose.extend(quad.iter().map(|t| t.map(|v| of[&v])));
+    }
+    (out, loose)
+}
+
 fn buffer_init<T: bytemuck::Pod>(
     g: &Gpu,
     label: &str,
@@ -198,8 +225,11 @@ fn scene_of(hw_family: usize, behind: bool) -> Scene {
     // B: SW cluster, 8x8 grid (128 tris) of ~1.5 px triangles at z = -1.
     let (p, t) = grid(-0.4017, -0.3983, 0.8, -1.0, 8);
     pool.push(&p, &t, 0, 0);
-    // C: SW cluster overlapping B, farther (z = -1.5): loses where B covers.
+    // C: SW cluster overlapping B, farther (z = -1.5): loses where B covers. Its
+    // quads are apart: twice as many vertices as the kernels have threads.
     let (p, t) = grid(-0.3011, -0.2989, 1.0, -1.5, 8);
+    let (p, t) = loose(&p, &t);
+    assert!(p.len() > 250);
     pool.push(&p, &t, 0, 0);
 
     let view = Mat4::IDENTITY;
@@ -369,6 +399,7 @@ fn run_counting(g: &Gpu, s: &Scene, force_fallback: bool, count_tiles: bool) -> 
         objects: &r.objects,
         published: None,
         contexts: None,
+        poses: None,
         hw_indirect: &r.hw_indirect,
         hw_indirect_offset: 0,
         hw_ranges: &r.hw_ranges,
@@ -648,6 +679,66 @@ fn raster_matches_reference() {
         );
     } else {
         eprintln!("64-bit atomics unavailable on this adapter: atomic kernel not exercised");
+    }
+}
+
+/// Triangles of every shape up to the box the integer walk takes, slivers and level edges among
+/// them: the kernel that walks each row's span draws the pixels of the one that tests each pixel.
+#[test]
+fn walking_spans_draws_what_testing_every_pixel_draws() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(g) = gpu() else {
+        eprintln!("skipping: no GPU adapter");
+        return;
+    };
+    if !g.int64 {
+        eprintln!("64-bit atomics unavailable on this adapter: atomic kernel not exercised");
+        return;
+    }
+    let mut seed = 0x2545_f491u32;
+    let mut rnd = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        (seed >> 8) as f32 / (1u32 << 24) as f32
+    };
+    let mut s = scene();
+    let mut pool = PagePool::default();
+    let (p, t) = grid(-1.013, -0.987, 2.0, -2.0, 4);
+    pool.push(&p, &t, 0, 0);
+    // Two clusters of 85 loose triangles, 1 to 60 pixels across (z = -1: ndc = x).
+    for _ in 0..2 {
+        let (mut p, mut t) = (Vec::new(), Vec::new());
+        for k in 0..85u8 {
+            let size = (1.0 + 59.0 * rnd() * rnd()) * 2.0 / W as f32;
+            let o = [
+                rnd() * 2.0 - 1.0 - 0.5 * size,
+                rnd() * 2.0 - 1.0 - 0.5 * size,
+            ];
+            let mut v: [[f32; 3]; 3] = std::array::from_fn(|_| {
+                [o[0] + rnd() * size, o[1] + rnd() * size, -1.0 - 0.5 * rnd()]
+            });
+            match k % 5 {
+                0 => v[1][1] = v[0][1],
+                1 => v[2][0] = v[0][0],
+                2 => v[2] = [v[0][0] + 0.03 * size, v[0][1] + 0.01 * size, v[0][2]],
+                _ => {}
+            }
+            p.extend(v);
+            t.push([3 * k, 3 * k + 1, 3 * k + 2]);
+        }
+        pool.push(&p, &t, 0, 0);
+    }
+    s.built = pool.build();
+    s.pool = pool;
+    let (spans, every) = (run(&g, &s, false), run(&g, &s, true));
+    assert!(!spans.fallback && every.fallback);
+    assert!(spans.keys.iter().filter(|k| **k != 0).count() > 500);
+    for (i, (a, b)) in spans.keys.iter().zip(&every.keys).enumerate() {
+        assert!(
+            *a as u32 == *b as u32 && (*a >> 32).abs_diff(*b >> 32) <= 4,
+            "pixel {i}: {a:#x} and {b:#x}"
+        );
     }
 }
 
