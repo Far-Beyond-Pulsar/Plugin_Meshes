@@ -78,15 +78,27 @@ pub struct At {
 
 /// Every triangle of `forms` projected on (`u`, `v`) and filled (a cell is hit when its middle is
 /// inside a triangle, on what its cut-out leaves of it).
-pub(crate) fn fill(form: &dyn Triangles, d: (V3, V3, [f32; 2]), cell: f32, columns: usize, rows: usize) -> Cells {
+pub(crate) fn fill(
+    form: &dyn Triangles,
+    d: (V3, V3, [f32; 2]),
+    cell: f32,
+    columns: usize,
+    rows: usize,
+) -> Cells {
     let mut hit = vec![0u8; columns * rows];
     let (u, v, origin) = d;
     form.each_cut(&mut |t: [V3; 3], cut: Option<([[f32; 2]; 3], &Cutout)>| {
         let p: [[f32; 2]; 3] = t.map(|q| {
             let on = |a: V3| q[0] * a[0] + q[1] * a[1] + q[2] * a[2];
-            [(on(u) - origin[0]) / cell - 0.5, (on(v) - origin[1]) / cell - 0.5]
+            [
+                (on(u) - origin[0]) / cell - 0.5,
+                (on(v) - origin[1]) / cell - 0.5,
+            ]
         });
-        let (lo, hi) = (p[0][1].min(p[1][1]).min(p[2][1]), p[0][1].max(p[1][1]).max(p[2][1]));
+        let (lo, hi) = (
+            p[0][1].min(p[1][1]).min(p[2][1]),
+            p[0][1].max(p[1][1]).max(p[2][1]),
+        );
         let (y0, y1) = (lo.ceil().max(0.0), hi.floor().min(rows as f32 - 1.0));
         let mut y = y0;
         while y <= y1 {
@@ -95,7 +107,12 @@ pub(crate) fn fill(form: &dyn Triangles, d: (V3, V3, [f32; 2]), cell: f32, colum
                 let (a, b) = (p[k], p[(k + 1) % 3]);
                 if (a[1] <= y && b[1] >= y) || (b[1] <= y && a[1] >= y) {
                     let span = b[1] - a[1];
-                    let (x0, x1) = if span.abs() < 1e-12 { (a[0], b[0]) } else { let x = a[0] + (b[0] - a[0]) * (y - a[1]) / span; (x, x) };
+                    let (x0, x1) = if span.abs() < 1e-12 {
+                        (a[0], b[0])
+                    } else {
+                        let x = a[0] + (b[0] - a[0]) * (y - a[1]) / span;
+                        (x, x)
+                    };
                     from = from.min(x0).min(x1);
                     to = to.max(x0).max(x1);
                 }
@@ -107,14 +124,17 @@ pub(crate) fn fill(form: &dyn Triangles, d: (V3, V3, [f32; 2]), cell: f32, colum
                 match cut {
                     None => cells.fill(1),
                     Some((uv, mask)) => {
-                        let det = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+                        let det = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1])
+                            - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
                         // On edge it covers nothing a cell wide.
                         let by = if det.abs() < 1e-12 { 0.0 } else { 1.0 / det };
                         for (x, cell) in (x0 as usize..).zip(cells) {
                             let (dx, dy) = (x as f32 - p[0][0], y - p[0][1]);
                             let b = (dx * (p[2][1] - p[0][1]) - dy * (p[2][0] - p[0][0])) * by;
                             let c = (dy * (p[1][0] - p[0][0]) - dx * (p[1][1] - p[0][1])) * by;
-                            *cell |= u8::from(mask.keeps(std::array::from_fn(|k| uv[0][k] + b * (uv[1][k] - uv[0][k]) + c * (uv[2][k] - uv[0][k]))));
+                            *cell |= u8::from(mask.keeps(std::array::from_fn(|k| {
+                                uv[0][k] + b * (uv[1][k] - uv[0][k]) + c * (uv[2][k] - uv[0][k])
+                            })));
                         }
                     }
                 }
@@ -131,7 +151,11 @@ pub(crate) fn fill(form: &dyn Triangles, d: (V3, V3, [f32; 2]), cell: f32, colum
             sums.push(n);
         }
     }
-    Cells { columns, rows, sums }
+    Cells {
+        columns,
+        rows,
+        sums,
+    }
 }
 
 impl Cells {
@@ -140,7 +164,9 @@ impl Cells {
         // Two more than the image holds: room for any shift under two pixels.
         let (nx, ny) = (self.columns.div_ceil(k) + 2, self.rows.div_ceil(k) + 2);
         let mut out = vec![0u32; nx * ny];
-        let edges: Vec<usize> = (0..=nx).map(|x| (x * k).saturating_sub(shift[0]).min(self.columns)).collect();
+        let edges: Vec<usize> = (0..=nx)
+            .map(|x| (x * k).saturating_sub(shift[0]).min(self.columns))
+            .collect();
         for y in 0..self.rows {
             let row = &self.sums[y * (self.columns + 1)..(y + 1) * (self.columns + 1)];
             if row[self.columns] == 0 {
@@ -156,20 +182,33 @@ impl Cells {
 
     /// Cells only one of the two hits (images of one size), and cells on this one's rim.
     pub(crate) fn differ(&self, other: &Self) -> (u64, u64) {
-        let hit = |c: &Self, x: usize, y: usize| c.sums[y * (c.columns + 1) + x + 1] != c.sums[y * (c.columns + 1) + x];
+        let hit = |c: &Self, x: usize, y: usize| {
+            c.sums[y * (c.columns + 1) + x + 1] != c.sums[y * (c.columns + 1) + x]
+        };
         let (mut differ, mut rim) = (0, 0);
         for y in 0..self.rows {
             for x in 0..self.columns {
                 let own = hit(self, x, y);
                 differ += u64::from(own != hit(other, x, y));
-                rim += u64::from(own && (x == 0 || y == 0 || x + 1 == self.columns || y + 1 == self.rows || !hit(self, x - 1, y) || !hit(self, x + 1, y) || !hit(self, x, y - 1) || !hit(self, x, y + 1)));
+                rim += u64::from(
+                    own && (x == 0
+                        || y == 0
+                        || x + 1 == self.columns
+                        || y + 1 == self.rows
+                        || !hit(self, x - 1, y)
+                        || !hit(self, x + 1, y)
+                        || !hit(self, x, y - 1)
+                        || !hit(self, x, y + 1)),
+                );
             }
         }
         (differ, rim)
     }
 
     fn covered(&self) -> u64 {
-        (0..self.rows).map(|y| u64::from(self.sums[y * (self.columns + 1) + self.columns])).sum()
+        (0..self.rows)
+            .map(|y| u64::from(self.sums[y * (self.columns + 1) + self.columns]))
+            .sum()
     }
 }
 
@@ -212,7 +251,12 @@ impl Cutout {
             .iter()
             .map(|m| {
                 let (t, cutoff) = (m.albedo.as_ref()?, m.alpha_cutoff?);
-                Some(Self { w: t.w as usize, h: t.h as usize, alpha: t.texels.iter().map(|x| x[3]).collect(), cutoff })
+                Some(Self {
+                    w: t.w as usize,
+                    h: t.h as usize,
+                    alpha: t.texels.iter().map(|x| x[3]).collect(),
+                    cutoff,
+                })
             })
             .collect()
     }
@@ -221,7 +265,10 @@ impl Cutout {
     pub fn keeps(&self, uv: [f32; 2]) -> bool {
         let (x, y) = (uv[0] * self.w as f32 - 0.5, uv[1] * self.h as f32 - 0.5);
         let (fx, fy) = (x - x.floor(), y - y.floor());
-        let at = |i: i64, j: i64| self.alpha[(y.floor() as i64 + j).rem_euclid(self.h as i64) as usize * self.w + (x.floor() as i64 + i).rem_euclid(self.w as i64) as usize];
+        let at = |i: i64, j: i64| {
+            self.alpha[(y.floor() as i64 + j).rem_euclid(self.h as i64) as usize * self.w
+                + (x.floor() as i64 + i).rem_euclid(self.w as i64) as usize]
+        };
         let row = |j| at(0, j) + (at(1, j) - at(0, j)) * fx;
         row(0) + (row(1) - row(0)) * fy >= self.cutoff
     }
@@ -235,7 +282,9 @@ pub struct Cut<'a> {
 
 impl Cut<'_> {
     fn mask(&self, triangle: usize) -> Option<&Cutout> {
-        self.masks.get(*self.form.tri_material.get(triangle)? as usize)?.as_ref()
+        self.masks
+            .get(*self.form.tri_material.get(triangle)? as usize)?
+            .as_ref()
     }
 
     /// The share of the form's area its cut-outs leave (1 for a form without any).
@@ -245,7 +294,10 @@ impl Cut<'_> {
         let (mut all, mut kept) = (0.0f64, 0.0f64);
         for (i, t) in self.form.tris.iter().enumerate() {
             let [a, b, c] = t.map(|i| &self.form.verts[i as usize]);
-            let (ab, ac) = (crate::skeleton::sub(b.p, a.p), crate::skeleton::sub(c.p, a.p));
+            let (ab, ac) = (
+                crate::skeleton::sub(b.p, a.p),
+                crate::skeleton::sub(c.p, a.p),
+            );
             let area = f64::from(crate::skeleton::length(crate::skeleton::cross(ab, ac)));
             all += area;
             let Some(mask) = self.mask(i) else {
@@ -255,14 +307,23 @@ impl Cut<'_> {
             let (mut hit, mut of) = (0u32, 0u32);
             for y in 0..N {
                 for x in 0..N - y {
-                    let (s, r) = ((x as f32 + 1.0 / 3.0) / N as f32, (y as f32 + 1.0 / 3.0) / N as f32);
-                    hit += u32::from(mask.keeps(std::array::from_fn(|k| a.uv[k] + s * (b.uv[k] - a.uv[k]) + r * (c.uv[k] - a.uv[k]))));
+                    let (s, r) = (
+                        (x as f32 + 1.0 / 3.0) / N as f32,
+                        (y as f32 + 1.0 / 3.0) / N as f32,
+                    );
+                    hit += u32::from(mask.keeps(std::array::from_fn(|k| {
+                        a.uv[k] + s * (b.uv[k] - a.uv[k]) + r * (c.uv[k] - a.uv[k])
+                    })));
                     of += 1;
                 }
             }
             kept += area * f64::from(hit) / f64::from(of);
         }
-        if all > 0.0 { (kept / all) as f32 } else { 1.0 }
+        if all > 0.0 {
+            (kept / all) as f32
+        } else {
+            1.0
+        }
     }
 }
 
@@ -273,7 +334,11 @@ impl Triangles for Cut<'_> {
 
     fn each_cut<'a>(&'a self, to: &mut dyn FnMut([V3; 3], Option<([[f32; 2]; 3], &'a Cutout)>)) {
         for (i, t) in self.form.tris.iter().enumerate() {
-            to(t.map(|i| self.form.verts[i as usize].p), self.mask(i).map(|m| (t.map(|i| self.form.verts[i as usize].uv), m)));
+            to(
+                t.map(|i| self.form.verts[i as usize].p),
+                self.mask(i)
+                    .map(|m| (t.map(|i| self.form.verts[i as usize].uv), m)),
+            );
         }
     }
 }
@@ -299,9 +364,23 @@ impl Reference {
     /// The reference of one piece whose thinnest part is `thin`: no finer than that part needs (a
     /// plant has hundreds of pieces, most of them a leaf). `masks`: its materials' cut-outs.
     pub fn of_piece(full: &Proto, thin: f32, masks: &[Option<Cutout>]) -> Option<Self> {
-        let across = full.verts.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), v| (std::array::from_fn(|k| lo[k].min(v.p[k])), std::array::from_fn(|k| hi[k].max(v.p[k]))));
-        let extent = (0..3).map(|k| across.1[k] - across.0[k]).fold(0.0f32, f32::max);
-        Self::sampled(&Cut { form: full, masks }, &directions(), (CELLS_IN_THIN * extent / thin.max(1e-9)).clamp(MIN_SIDE, MAX_PIECE_SIDE))
+        let across = full
+            .verts
+            .iter()
+            .fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), v| {
+                (
+                    std::array::from_fn(|k| lo[k].min(v.p[k])),
+                    std::array::from_fn(|k| hi[k].max(v.p[k])),
+                )
+            });
+        let extent = (0..3)
+            .map(|k| across.1[k] - across.0[k])
+            .fold(0.0f32, f32::max);
+        Self::sampled(
+            &Cut { form: full, masks },
+            &directions(),
+            (CELLS_IN_THIN * extent / thin.max(1e-9)).clamp(MIN_SIDE, MAX_PIECE_SIDE),
+        )
     }
 
     fn sampled(full: &dyn Triangles, along: &[V3], side: f32) -> Option<Self> {
@@ -322,12 +401,16 @@ impl Reference {
                 (lo, hi)
             })
             .collect();
-        let size = |b: &([f32; 2], [f32; 2])| [(b.1[0] - b.0[0]).max(0.0), (b.1[1] - b.0[1]).max(0.0)];
+        let size =
+            |b: &([f32; 2], [f32; 2])| [(b.1[0] - b.0[0]).max(0.0), (b.1[1] - b.0[1]).max(0.0)];
         let extent = bounds.iter().flat_map(size).fold(0.0f32, f32::max);
         if !extent.is_finite() || extent <= 0.0 {
             return None;
         }
-        let largest = bounds.iter().map(|b| size(b)[0] * size(b)[1]).fold(0.0f32, f32::max);
+        let largest = bounds
+            .iter()
+            .map(|b| size(b)[0] * size(b)[1])
+            .fold(0.0f32, f32::max);
         // A tenth more on every side: a form's rim may lie past the full one's.
         let cell = (1.2 * extent / side).max((1.44 * largest / MAX_CELLS).sqrt());
         let mut ladder: Vec<usize> = Vec::new();
@@ -346,14 +429,43 @@ impl Reference {
                 let margin = 0.05 * extent;
                 let origin = [b.0[0] - margin, b.0[1] - margin];
                 let [w, h] = size(b);
-                let (columns, rows) = (((w + 2.0 * margin) / cell).ceil() as usize, ((h + 2.0 * margin) / cell).ceil() as usize);
+                let (columns, rows) = (
+                    ((w + 2.0 * margin) / cell).ceil() as usize,
+                    ((h + 2.0 * margin) / cell).ceil() as usize,
+                );
                 let cells = fill(full, (u, v, origin), cell, columns, rows);
-                let full: Vec<[Vec<u32>; 4]> = ladder.iter().map(|&k| grids(k).map(|at| cells.pixels(k, at))).collect();
-                let floor = ladder.iter().zip(&full).map(|(&k, full)| summed(grids(k).iter().zip(full).map(|(at, full)| soft(full, &cells.pixels(k, at.map(|x| x + k / 4)))))).collect();
-                Direction { u, v, origin, columns, rows, full, floor, covered: cells.covered() }
+                let full: Vec<[Vec<u32>; 4]> = ladder
+                    .iter()
+                    .map(|&k| grids(k).map(|at| cells.pixels(k, at)))
+                    .collect();
+                let floor =
+                    ladder
+                        .iter()
+                        .zip(&full)
+                        .map(|(&k, full)| {
+                            summed(grids(k).iter().zip(full).map(|(at, full)| {
+                                soft(full, &cells.pixels(k, at.map(|x| x + k / 4)))
+                            }))
+                        })
+                        .collect();
+                Direction {
+                    u,
+                    v,
+                    origin,
+                    columns,
+                    rows,
+                    full,
+                    floor,
+                    covered: cells.covered(),
+                }
             })
             .collect();
-        Some(Self { cell, extent, ladder, directions })
+        Some(Self {
+            cell,
+            extent,
+            ladder,
+            directions,
+        })
     }
 
     /// The smallest pixel anything is measured at; `None` when the form is too small for any.
@@ -369,14 +481,29 @@ impl Reference {
     /// The covered area of `form` over the full prototype's, over the directions, and from each of
     /// them alone ([`Self::along`]).
     pub fn areas(&self, form: &dyn Triangles) -> (f64, Vec<f64>) {
-        let covered: Vec<u64> = self.directions.par_iter().map(|d| fill(form, (d.u, d.v, d.origin), self.cell, d.columns, d.rows).covered()).collect();
-        let all = covered.iter().sum::<u64>() as f64 / (self.directions.iter().map(|d| d.covered).sum::<u64>() as f64).max(1.0);
-        (all, covered.iter().zip(&self.directions).map(|(&c, d)| c as f64 / (d.covered as f64).max(1.0)).collect())
+        let covered: Vec<u64> = self
+            .directions
+            .par_iter()
+            .map(|d| fill(form, (d.u, d.v, d.origin), self.cell, d.columns, d.rows).covered())
+            .collect();
+        let all = covered.iter().sum::<u64>() as f64
+            / (self.directions.iter().map(|d| d.covered).sum::<u64>() as f64).max(1.0);
+        (
+            all,
+            covered
+                .iter()
+                .zip(&self.directions)
+                .map(|(&c, d)| c as f64 / (d.covered as f64).max(1.0))
+                .collect(),
+        )
     }
 
     /// The directions it is seen along.
     pub fn along(&self) -> Vec<V3> {
-        self.directions.iter().map(|d| crate::skeleton::cross(d.u, d.v)).collect()
+        self.directions
+            .iter()
+            .map(|d| crate::skeleton::cross(d.u, d.v))
+            .collect()
     }
 
     /// How `form` covers at each size of the ladder, finest first.
@@ -389,7 +516,11 @@ impl Reference {
     /// The smallest size from which `accepted` holds at every larger one (`None` when it fails at the
     /// largest), and how `form` covers at the largest: [`from_size`] of [`Self::curve`], measured
     /// no finer than the first failure.
-    pub fn nearest(&self, form: &dyn Triangles, accepted: impl Fn(&Coverage) -> bool) -> (Option<At>, Option<At>) {
+    pub fn nearest(
+        &self,
+        form: &dyn Triangles,
+        accepted: impl Fn(&Coverage) -> bool,
+    ) -> (Option<At>, Option<At>) {
         let (mut nearest, mut largest) = (None, None);
         for at in self.coarsest_first(form, &accepted) {
             largest = largest.or(Some(at));
@@ -401,19 +532,47 @@ impl Reference {
     }
 
     /// `form` at each size, coarsest first, until one is not worth going `on` from.
-    fn coarsest_first<'a>(&'a self, form: &dyn Triangles, on: impl Fn(&Coverage) -> bool + 'a) -> impl Iterator<Item = At> + 'a {
-        let cells: Vec<Cells> = self.directions.par_iter().map(|d| fill(form, (d.u, d.v, d.origin), self.cell, d.columns, d.rows)).collect();
-        let area = cells.iter().map(Cells::covered).sum::<u64>() as f64 / (self.directions.iter().map(|d| d.covered).sum::<u64>() as f64).max(1.0);
+    fn coarsest_first<'a>(
+        &'a self,
+        form: &dyn Triangles,
+        on: impl Fn(&Coverage) -> bool + 'a,
+    ) -> impl Iterator<Item = At> + 'a {
+        let cells: Vec<Cells> = self
+            .directions
+            .par_iter()
+            .map(|d| fill(form, (d.u, d.v, d.origin), self.cell, d.columns, d.rows))
+            .collect();
+        let area = cells.iter().map(Cells::covered).sum::<u64>() as f64
+            / (self.directions.iter().map(|d| d.covered).sum::<u64>() as f64).max(1.0);
         let mut going = true;
         (0..self.ladder.len()).rev().map_while(move |i| {
             if !going {
                 return None;
             }
             let k = self.ladder[i];
-            let per: Vec<(f64, f64)> = self.directions.par_iter().zip(&cells).map(|(d, cells)| summed(grids(k).iter().zip(&d.full[i]).map(|(&at, full)| soft(&cells.pixels(k, at), full)))).collect();
+            let per: Vec<(f64, f64)> = self
+                .directions
+                .par_iter()
+                .zip(&cells)
+                .map(|(d, cells)| {
+                    summed(
+                        grids(k)
+                            .iter()
+                            .zip(&d.full[i])
+                            .map(|(&at, full)| soft(&cells.pixels(k, at), full)),
+                    )
+                })
+                .collect();
             let (inter, union) = summed(per.into_iter());
             let (f_inter, f_union) = summed(self.directions.iter().map(|d| d.floor[i]));
-            let at = At { pixel: k as f32 * self.cell, coverage: Coverage { iou: inter / union.max(1.0), floor: f_inter / f_union.max(1.0), area } };
+            let at = At {
+                pixel: k as f32 * self.cell,
+                coverage: Coverage {
+                    iou: inter / union.max(1.0),
+                    floor: f_inter / f_union.max(1.0),
+                    area,
+                },
+            };
             going = on(&at.coverage);
             Some(at)
         })
@@ -451,18 +610,43 @@ pub fn shown(parts: &[Proto], along: &[V3]) -> Vec<f32> {
             let mut count = vec![(0u32, 0u32); parts.len()];
             for (i, part) in parts.iter().enumerate() {
                 for t in &part.tris {
-                    let p = t.map(|k| { let q = part.verts[k as usize].p; [on(q, u) / cell + 0.5 * side as f32, on(q, v) / cell + 0.5 * side as f32, on(q, d)] });
-                    let twice = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
+                    let p = t.map(|k| {
+                        let q = part.verts[k as usize].p;
+                        [
+                            on(q, u) / cell + 0.5 * side as f32,
+                            on(q, v) / cell + 0.5 * side as f32,
+                            on(q, d),
+                        ]
+                    });
+                    let twice = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1])
+                        - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
                     if twice.abs() < 1e-9 {
                         continue;
                     }
-                    let range = |k: usize| (p.iter().map(|q| q[k]).fold(f32::MAX, f32::min).ceil().max(0.0) as usize, p.iter().map(|q| q[k]).fold(f32::MIN, f32::max).floor().max(-1.0) as i64);
+                    let range = |k: usize| {
+                        (
+                            p.iter()
+                                .map(|q| q[k])
+                                .fold(f32::MAX, f32::min)
+                                .ceil()
+                                .max(0.0) as usize,
+                            p.iter()
+                                .map(|q| q[k])
+                                .fold(f32::MIN, f32::max)
+                                .floor()
+                                .max(-1.0) as i64,
+                        )
+                    };
                     let ((x0, x1), (y0, y1)) = (range(0), range(1));
                     for y in y0 as i64..=y1.min(side as i64 - 1) {
                         for x in x0 as i64..=x1.min(side as i64 - 1) {
                             let (fx, fy) = (x as f32, y as f32);
-                            let w0 = ((p[1][0] - fx) * (p[2][1] - fy) - (p[1][1] - fy) * (p[2][0] - fx)) / twice;
-                            let w1 = ((p[2][0] - fx) * (p[0][1] - fy) - (p[2][1] - fy) * (p[0][0] - fx)) / twice;
+                            let w0 = ((p[1][0] - fx) * (p[2][1] - fy)
+                                - (p[1][1] - fy) * (p[2][0] - fx))
+                                / twice;
+                            let w1 = ((p[2][0] - fx) * (p[0][1] - fy)
+                                - (p[2][1] - fy) * (p[0][0] - fx))
+                                / twice;
                             let w2 = 1.0 - w0 - w1;
                             if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
                                 continue;
@@ -485,8 +669,14 @@ pub fn shown(parts: &[Proto], along: &[V3]) -> Vec<f32> {
         .collect();
     (0..parts.len())
         .map(|i| {
-            let (all, front) = counts.iter().fold((0u64, 0u64), |s, c| (s.0 + u64::from(c[i].0), s.1 + u64::from(c[i].1)));
-            if all == 0 { 1.0 } else { (front as f32 / all as f32).clamp(LEAST_SHOWN, 1.0) }
+            let (all, front) = counts.iter().fold((0u64, 0u64), |s, c| {
+                (s.0 + u64::from(c[i].0), s.1 + u64::from(c[i].1))
+            });
+            if all == 0 {
+                1.0
+            } else {
+                (front as f32 / all as f32).clamp(LEAST_SHOWN, 1.0)
+            }
         })
         .collect()
 }
@@ -508,16 +698,34 @@ mod tests {
         for &(c, half) in at {
             let base = p.verts.len() as u32;
             for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                p.verts.push(Vertex { p: [c[0] + x * half, c[1] + y * half, c[2] + 0.3 * x * half], ..Vertex::default() });
+                p.verts.push(Vertex {
+                    p: [c[0] + x * half, c[1] + y * half, c[2] + 0.3 * x * half],
+                    ..Vertex::default()
+                });
             }
-            p.tris.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+            p.tris
+                .extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
         }
         p.tri_material = vec![0; p.tris.len()];
         p
     }
 
     fn cloud(n: usize, half: f32, shift: f32) -> Proto {
-        quads(&(0..n).map(|i| { let t = i as f32; ([(t * 0.618).fract() + shift, (t * 0.381).fract(), (t * 0.237).fract()], half) }).collect::<Vec<_>>())
+        quads(
+            &(0..n)
+                .map(|i| {
+                    let t = i as f32;
+                    (
+                        [
+                            (t * 0.618).fract() + shift,
+                            (t * 0.381).fract(),
+                            (t * 0.237).fract(),
+                        ],
+                        half,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
     }
 
     /// The form itself passes from the finest pixel on; one moved by some distance passes only
@@ -528,16 +736,23 @@ mod tests {
         let r = Reference::of(&full).unwrap();
         let ok = |c: &Coverage| c.accepted(&Acceptance::DEFAULT) && c.area_within(0.03);
         let same = r.curve(&full);
-        assert!(same.iter().all(|a| (a.coverage.iou - 1.0).abs() < 1e-9 && (a.coverage.area - 1.0).abs() < 1e-9 && a.coverage.floor < 1.0));
+        assert!(same.iter().all(|a| (a.coverage.iou - 1.0).abs() < 1e-9
+            && (a.coverage.area - 1.0).abs() < 1e-9
+            && a.coverage.floor < 1.0));
         assert_eq!(from_size(&same, ok).unwrap().pixel, r.finest().unwrap());
         for form in [cloud(60, 0.04, 0.01), cloud(60, 0.05, 0.0), full.clone()] {
             let (curve, (nearest, largest)) = (r.curve(&form), r.nearest(&form, ok));
-            assert_eq!(nearest.map(|a| a.pixel), from_size(&curve, ok).map(|a| a.pixel));
+            assert_eq!(
+                nearest.map(|a| a.pixel),
+                from_size(&curve, ok).map(|a| a.pixel)
+            );
             assert_eq!(largest.map(|a| a.pixel), curve.last().map(|a| a.pixel));
         }
         assert!(same.windows(2).all(|w| w[1].pixel > w[0].pixel));
         for by in [0.005f32, 0.01, 0.02] {
-            let at = from_size(&r.curve(&cloud(60, 0.04, by)), ok).expect("passes somewhere").pixel;
+            let at = from_size(&r.curve(&cloud(60, 0.04, by)), ok)
+                .expect("passes somewhere")
+                .pixel;
             assert!(at > 1.5 * by && at < 8.0 * by, "moved {by}: from {at}");
         }
         assert!(from_size(&r.curve(&cloud(60, 0.05, 0.0)), ok).is_none());
@@ -548,9 +763,21 @@ mod tests {
     /// Below the ladder's end a failure at a coarse size hides every finer pass.
     #[test]
     fn it_must_hold_at_every_larger_size() {
-        let at = |iou: f64, pixel: f32| At { pixel, coverage: Coverage { iou, floor: 0.5, area: 1.0 } };
+        let at = |iou: f64, pixel: f32| At {
+            pixel,
+            coverage: Coverage {
+                iou,
+                floor: 0.5,
+                area: 1.0,
+            },
+        };
         let ok = |c: &Coverage| c.iou >= c.floor;
-        assert_eq!(from_size(&[at(0.6, 1.0), at(0.4, 2.0), at(0.6, 3.0)], ok).unwrap().pixel, 3.0);
+        assert_eq!(
+            from_size(&[at(0.6, 1.0), at(0.4, 2.0), at(0.6, 3.0)], ok)
+                .unwrap()
+                .pixel,
+            3.0
+        );
         assert!(from_size(&[at(0.6, 1.0), at(0.4, 2.0)], ok).is_none());
         assert!(from_size(&[], ok).is_none());
     }

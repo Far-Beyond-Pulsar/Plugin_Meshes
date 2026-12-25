@@ -62,7 +62,9 @@ impl DepthMaterialBindings {
     ) -> Option<R> {
         let stand_in = self.stand_in.as_ref()?;
         let rows = ctx.rows(ports.materials);
-        let materials = rows.as_ref().map_or(stand_in.rows(), |handle| &handle.buffer);
+        let materials = rows
+            .as_ref()
+            .map_or(stand_in.rows(), |handle| &handle.buffer);
         let table = ctx.try_value(ports.table);
         let views = table.as_deref().map(|table| table.view_refs());
         let textures = match (table.as_deref(), views.as_deref()) {

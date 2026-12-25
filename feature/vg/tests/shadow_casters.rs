@@ -20,7 +20,9 @@ use helio_light_host::LightComponent;
 use helio_mats::host_rows::MaterialComponent;
 use helio_mesh_host::{MeshComponent, StaticObjectComponent};
 use helio_vg_build::{build_vgeo_observed, BuildOptions, MeshInput};
-use helio_vg_format::{GpuVgInstance, VertexAttr, ATTR_STRIDE, INST_CONE_CULL, INST_ENABLED, INST_SHADOW_CASTER};
+use helio_vg_format::{
+    GpuVgInstance, VertexAttr, ATTR_STRIDE, INST_CONE_CULL, INST_ENABLED, INST_SHADOW_CASTER,
+};
 use helio_vg_stream::{VgRuntime, VgRuntimeSettings, VgeoBytes};
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
 use wgpu::util::DeviceExt;
@@ -40,11 +42,18 @@ struct Ball {
 impl Ball {
     fn new(rings: u32, sides: u32) -> Self {
         let at = |i: u32, j: u32| {
-            let (a, b) = (std::f32::consts::PI * i as f32 / rings as f32, std::f32::consts::TAU * j as f32 / sides as f32);
+            let (a, b) = (
+                std::f32::consts::PI * i as f32 / rings as f32,
+                std::f32::consts::TAU * j as f32 / sides as f32,
+            );
             let out = Vec3::new(a.sin() * b.cos(), a.cos(), a.sin() * b.sin());
             out * (1.0 + 0.09 * a.sin() * (9.0 * b).sin() * (7.0 * a).sin())
         };
-        let mut ball = Self { positions: Vec::new(), normals: Vec::new(), indices: Vec::new() };
+        let mut ball = Self {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            indices: Vec::new(),
+        };
         for i in 0..=rings {
             for j in 0..sides {
                 let p = at(i, j);
@@ -55,7 +64,12 @@ impl Ball {
         let index = |i: u32, j: u32| i * sides + j % sides;
         for i in 0..rings {
             for j in 0..sides {
-                let (a, b, c, d) = (index(i, j), index(i + 1, j), index(i, j + 1), index(i + 1, j + 1));
+                let (a, b, c, d) = (
+                    index(i, j),
+                    index(i + 1, j),
+                    index(i, j + 1),
+                    index(i + 1, j + 1),
+                );
                 if i > 0 {
                     ball.indices.extend([a, c, b]);
                 }
@@ -71,7 +85,9 @@ impl Ball {
         self.positions
             .iter()
             .zip(&self.normals)
-            .map(|(&p, &n)| helio_mesh_api::PackedVertex::from_components(p, n, [0.0; 2], [1.0, 0.0, 0.0], 1.0))
+            .map(|(&p, &n)| {
+                helio_mesh_api::PackedVertex::from_components(p, n, [0.0; 2], [1.0, 0.0, 0.0], 1.0)
+            })
             .collect()
     }
 
@@ -80,7 +96,14 @@ impl Ball {
             .normals
             .iter()
             .flat_map(|&normal| {
-                VertexAttr { normal, tangent: [1.0, 0.0, 0.0], bitangent_sign: 1.0, uv0: [0.0; 2], uv1: [0.0; 2] }.encode()
+                VertexAttr {
+                    normal,
+                    tangent: [1.0, 0.0, 0.0],
+                    bitangent_sign: 1.0,
+                    uv0: [0.0; 2],
+                    uv1: [0.0; 2],
+                }
+                .encode()
             })
             .collect();
         build_vgeo_observed(
@@ -92,7 +115,10 @@ impl Ball {
                 tri_material: &[],
             },
             None,
-            &BuildOptions { content_id: [7, 0], ..Default::default() },
+            &BuildOptions {
+                content_id: [7, 0],
+                ..Default::default()
+            },
             false,
             &mut |_| {},
         )
@@ -111,7 +137,13 @@ fn cube() -> (Vec<helio_mesh_api::PackedVertex>, Vec<u32>) {
             let base = vertices.len() as u32;
             for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
                 let p = n + u * a + v * b;
-                vertices.push(helio_mesh_api::PackedVertex::from_components(p.to_array(), n.to_array(), [0.0; 2], u.to_array(), 1.0));
+                vertices.push(helio_mesh_api::PackedVertex::from_components(
+                    p.to_array(),
+                    n.to_array(),
+                    [0.0; 2],
+                    u.to_array(),
+                    1.0,
+                ));
             }
             indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
@@ -129,7 +161,12 @@ fn placed(ball: usize, step: u32) -> Mat4 {
         (Vec3::new(0.0, 10.5, 6.0), 0.5),
         (Vec3::new(-3.0 + 0.7 * step as f32, 10.0, 4.0), 0.9),
     ][ball];
-    let turn = Quat::from_euler(glam::EulerRot::XYZ, 0.3 * ball as f32, 1.1 * ball as f32 + 0.2 * step as f32, 0.2);
+    let turn = Quat::from_euler(
+        glam::EulerRot::XYZ,
+        0.3 * ball as f32,
+        1.1 * ball as f32 + 0.2 * step as f32,
+        0.2,
+    );
     Mat4::from_scale_rotation_translation(Vec3::new(size, size * 1.2, size), turn, at)
 }
 
@@ -157,8 +194,14 @@ impl helio_core::SceneDerivation for Virtualised {
         };
         helio_core::SceneDerivationOutput {
             buffers: vec![
-                (helio_mesh_api::VG_INSTANCE_ROWS.key(), handle(&self.instances, 16)),
-                (helio_mesh_api::CLASSIC_SUPPRESSED.key(), handle(&self.suppressed, 4)),
+                (
+                    helio_mesh_api::VG_INSTANCE_ROWS.key(),
+                    handle(&self.instances, 16),
+                ),
+                (
+                    helio_mesh_api::CLASSIC_SUPPRESSED.key(),
+                    handle(&self.suppressed, 4),
+                ),
             ],
             ..Default::default()
         }
@@ -173,9 +216,15 @@ enum Draw<'a> {
     Whole,
     /// Their file, the detail its clusters are drawn at, and the triangles a frame may redraw of
     /// the static layer.
-    Clusters { file: &'a [u8], detail: f32, triangles: Option<u32> },
+    Clusters {
+        file: &'a [u8],
+        detail: f32,
+        triangles: Option<u32>,
+    },
     /// Clusters told to cast no shadow.
-    Unshadowed { file: &'a [u8] },
+    Unshadowed {
+        file: &'a [u8],
+    },
 }
 
 struct Side {
@@ -189,7 +238,12 @@ struct Side {
 }
 
 impl Side {
-    fn new(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>, ball: &Ball, draw: Draw<'_>) -> Self {
+    fn new(
+        device: &Arc<wgpu::Device>,
+        queue: &Arc<wgpu::Queue>,
+        ball: &Ball,
+        draw: Draw<'_>,
+    ) -> Self {
         let clusters = match draw {
             Draw::Clusters { file, detail, .. } => Some((file, detail)),
             Draw::Unshadowed { file } => Some((file, 1.0)),
@@ -198,32 +252,53 @@ impl Side {
         let mut scene = pulsar_scenedb::SceneDb::new();
         let store = SceneGpuStore::new(
             &EngineGpuContext::new(device.clone(), queue.clone()),
-            SceneGpuConfig { classes: Vec::new(), tombstone_headroom: 0, max_cells_metadata: 0 },
+            SceneGpuConfig {
+                classes: Vec::new(),
+                tombstone_headroom: 0,
+                max_cells_metadata: 0,
+            },
         );
         MeshComponent::register_gpu_columns_growable(&store, 16, device);
         MaterialComponent::register_gpu_columns_growable(&store, 16, device);
         StaticObjectComponent::register_gpu_columns_growable(&store, ROWS, device);
         LightComponent::register_gpu_columns_growable(&store, 16, device);
-        scene.world.attach_gpu_mirror(GpuMirrorHandle::new(Arc::new(store), queue.clone()));
+        scene
+            .world
+            .attach_gpu_mirror(GpuMirrorHandle::new(Arc::new(store), queue.clone()));
         let world = &mut scene.world;
 
         let material = world.spawn();
-        let row = MaterialComponent::from(helio_mats::MaterialRow::new([0.7, 0.7, 0.7, 1.0], 0.8, 0.0, [0.0; 3], 0.0));
+        let row = MaterialComponent::from(helio_mats::MaterialRow::new(
+            [0.7, 0.7, 0.7, 1.0],
+            0.8,
+            0.0,
+            [0.0; 3],
+            0.0,
+        ));
         world.insert(material, row);
         let mut mesh = |vertices, indices| {
             let entity = world.spawn();
             world.insert(entity, MeshComponent { vertices, indices });
             let mirror = world.gpu_mirror().cloned().unwrap();
-            let vertices = MeshComponent::vertices_gpu_handle(mirror.store(), entity.index()).unwrap();
-            let indices = MeshComponent::indices_gpu_handle(mirror.store(), entity.index()).unwrap();
+            let vertices =
+                MeshComponent::vertices_gpu_handle(mirror.store(), entity.index()).unwrap();
+            let indices =
+                MeshComponent::indices_gpu_handle(mirror.store(), entity.index()).unwrap();
             (entity, vertices.offset, indices.offset, indices.count)
         };
         let (vertices, indices) = cube();
         let ground = mesh(vertices, indices);
         let balls = mesh(ball.vertices(), ball.indices.clone());
-        let object = |(mesh, vertex, first, count): (pulsar_scenedb::Entity, u32, u32, u32), at: Mat4, radius: f32, flags| {
+        let object = |(mesh, vertex, first, count): (pulsar_scenedb::Entity, u32, u32, u32),
+                      at: Mat4,
+                      radius: f32,
+                      flags| {
             let centre = at.w_axis.truncate();
-            let radius = radius * at.x_axis.length().max(at.y_axis.length()).max(at.z_axis.length());
+            let radius = radius
+                * at.x_axis
+                    .length()
+                    .max(at.y_axis.length())
+                    .max(at.z_axis.length());
             StaticObjectComponent::from(helio_mesh_api::StaticObjectRow::new(
                 mesh.index(),
                 mesh.generation().wrapping_add(1),
@@ -240,11 +315,19 @@ impl Side {
             ))
         };
         let floor = world.spawn();
-        let at = Mat4::from_scale_rotation_translation(Vec3::new(60.0, 0.5, 60.0), Quat::IDENTITY, Vec3::NEG_Y * 0.5);
+        let at = Mat4::from_scale_rotation_translation(
+            Vec3::new(60.0, 0.5, 60.0),
+            Quat::IDENTITY,
+            Vec3::NEG_Y * 0.5,
+        );
         world.insert(floor, object(ground, at, 3.0f32.sqrt(), 0));
         let mut movers = Vec::new();
         let mut rows = Vec::new();
-        for ball in 0..if matches!(draw, Draw::Ground) { 0 } else { BALLS } {
+        for ball in 0..if matches!(draw, Draw::Ground) {
+            0
+        } else {
+            BALLS
+        } {
             let moves = ball + 1 == BALLS;
             let flags = if moves {
                 helio_mesh_api::INSTANCE_FLAG_MOVABLE | helio_mesh_api::INSTANCE_FLAG_CASTS_SHADOW
@@ -262,7 +345,10 @@ impl Side {
         let sun = Vec3::new(0.35, -0.85, 0.2).normalize();
         let mut light = |row: helio_light_api::GpuLight| {
             let entity = world.spawn();
-            world.insert(entity, LightComponent::from(helio_light_api::LightRow::from(row)));
+            world.insert(
+                entity,
+                LightComponent::from(helio_light_api::LightRow::from(row)),
+            );
         };
         light(helio_light_api::GpuLight {
             direction_outer: [sun.x, sun.y, sun.z, 0.0],
@@ -280,7 +366,11 @@ impl Side {
         world.flush_gpu_mirror(queue);
 
         let mut config = RendererConfig::new(320, 180, wgpu::TextureFormat::Rgba8Unorm);
-        if let Draw::Clusters { triangles: Some(triangles), .. } = draw {
+        if let Draw::Clusters {
+            triangles: Some(triangles),
+            ..
+        } = draw
+        {
             let mut shadows = helio_light_api::ShadowSettings::default();
             shadows.budget.static_triangles_per_frame = triangles;
             config.features.insert(shadows);
@@ -293,16 +383,32 @@ impl Side {
         if let Some(runtime) = &runtime {
             config = helio_pass_vg::with_virtual_geometry(config, runtime);
         }
-        let mut builder = RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().expect("mirror"));
+        let mut builder = RendererBuilder::new(
+            config.clone(),
+            scene.world.gpu_mirror().cloned().expect("mirror"),
+        );
         if let Some((_, detail)) = clusters {
             let init = |label, contents: &[u8]| {
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE })
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(label),
+                    contents,
+                    usage: wgpu::BufferUsages::STORAGE,
+                })
             };
-            let casts = if matches!(draw, Draw::Clusters { .. }) { INST_SHADOW_CASTER } else { 0 };
+            let casts = if matches!(draw, Draw::Clusters { .. }) {
+                INST_SHADOW_CASTER
+            } else {
+                0
+            };
             let flags = INST_ENABLED | INST_CONE_CULL | casts;
             let instances: Vec<_> = rows
                 .iter()
-                .map(|&object_row| GpuVgInstance { asset_slot: 0, flags, lod_error_scale: detail, object_row })
+                .map(|&object_row| GpuVgInstance {
+                    asset_slot: 0,
+                    flags,
+                    lod_error_scale: detail,
+                    object_row,
+                })
                 .collect();
             let mut suppressed = [0u32; ROWS as usize];
             for &row in &rows {
@@ -316,7 +422,13 @@ impl Side {
         let renderer = builder
             .with_external_device()
             .with_pass_build_context(Box::new(helio_mesh_host::presets::deferred))
-            .build(Arc::clone(device), Arc::clone(queue), 320, 180, config.surface_format);
+            .build(
+                Arc::clone(device),
+                Arc::clone(queue),
+                320,
+                180,
+                config.surface_format,
+            );
         Self {
             device: Arc::clone(device),
             queue: Arc::clone(queue),
@@ -330,15 +442,29 @@ impl Side {
 
     fn frame(&mut self) {
         let eye = Vec3::new(0.0, 5.0, 16.0);
-        let camera = Camera::perspective_look_at(eye, Vec3::new(0.0, -1.0, 0.0), Vec3::Y, 0.9, 320.0 / 180.0, 0.1, 100.0);
+        let camera = Camera::perspective_look_at(
+            eye,
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::Y,
+            0.9,
+            320.0 / 180.0,
+            0.1,
+            100.0,
+        );
         self.renderer.render(&camera, &self.target).expect("frame");
-        self.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
     }
 
     /// Draws until the balls' asset is there, then `frames` more.
     fn settle(&mut self, frames: usize) {
         let start = std::time::Instant::now();
-        while self.runtime.as_ref().is_some_and(|runtime| !runtime.any_ready()) {
+        while self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| !runtime.any_ready())
+        {
             assert!(start.elapsed().as_secs() < 120, "the asset never landed");
             self.frame();
         }
@@ -352,7 +478,10 @@ impl Side {
             let at = placed(BALLS - 1, step);
             component.prev_transform = component.transform;
             component.transform = at.to_cols_array_2d();
-            let normal = glam::Mat3::from_mat4(at).inverse().transpose().to_cols_array_2d();
+            let normal = glam::Mat3::from_mat4(at)
+                .inverse()
+                .transpose()
+                .to_cols_array_2d();
             component.normal_mat = normal.map(|c| [c[0], c[1], c[2], 0.0]);
             let centre = at.w_axis.truncate();
             component.bounds = centre.extend(component.bounds[3]).to_array();
@@ -371,14 +500,20 @@ impl Side {
             .enumerate()
             .filter(|(_, r)| r.owner != 0)
             .flat_map(|(slot, r)| {
-                (0..r.tiles.len()).filter(|&f| r.tiles[f].size > 0).map(move |f| (slot * 6 + f, [r.tiles[f].x, r.tiles[f].y, r.tiles[f].size]))
+                (0..r.tiles.len())
+                    .filter(|&f| r.tiles[f].size > 0)
+                    .map(move |f| (slot * 6 + f, [r.tiles[f].x, r.tiles[f].y, r.tiles[f].size]))
             })
             .collect()
     }
 
     /// The depths of a tile of the static atlas, or of the one with what moves.
     fn depths(&mut self, [x, y, size]: [u32; 3], moving: bool) -> Vec<f32> {
-        let atlas = if moving { helio_light_api::SHADOW_ATLAS } else { helio_light_api::STATIC_SHADOW_ATLAS };
+        let atlas = if moving {
+            helio_light_api::SHADOW_ATLAS
+        } else {
+            helio_light_api::STATIC_SHADOW_ATLAS
+        };
         let atlas = self.renderer.view_of(atlas).expect("atlas");
         let device = &self.device;
         let source = format!(
@@ -390,7 +525,10 @@ impl Side {
                  out[g.y * {size}u + g.x] = textureLoad(atlas, vec2u({x}u, {y}u) + g.xy, 0, 0);\n\
              }}\n"
         );
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(source.into()) });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: None,
             layout: None,
@@ -409,8 +547,14 @@ impl Side {
             label: None,
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(atlas) },
-                wgpu::BindGroupEntry { binding: 1, resource: out.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(atlas),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: out.as_entire_binding(),
+                },
             ],
         });
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -434,8 +578,12 @@ impl Side {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, buffer.size());
         self.queue.submit([encoder.finish()]);
-        staging.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
-        self.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
         let mapped = staging.slice(..).get_mapped_range().expect("range");
         bytemuck::cast_slice(&mapped).to_vec()
     }
@@ -456,7 +604,11 @@ struct Apart {
 fn compare(got: &mut Side, want: &mut Side, ground: &mut Side, moving: bool, when: &str) -> Apart {
     let faces = want.tiles();
     for side in [&mut *got, &mut *ground] {
-        assert_eq!(side.tiles(), faces, "{when}: the runs placed faces differently");
+        assert_eq!(
+            side.tiles(),
+            faces,
+            "{when}: the runs placed faces differently"
+        );
     }
     // The sun's cascades and a lamp's faces.
     assert!(faces.len() >= 8, "{when}: {faces:?}");
@@ -493,7 +645,10 @@ fn compare(got: &mut Side, want: &mut Side, ground: &mut Side, moving: bool, whe
         }
     }
     depths.sort_by(f32::total_cmp);
-    apart.depth = depths.get(depths.len().saturating_sub(1) * 99 / 100).copied().unwrap_or(0.0);
+    apart.depth = depths
+        .get(depths.len().saturating_sub(1) * 99 / 100)
+        .copied()
+        .unwrap_or(0.0);
     eprintln!("{when}: {apart:?}");
     apart
 }
@@ -505,7 +660,9 @@ fn clusters_cast_the_shadow_of_the_mesh_they_are_cut_from() {
         return;
     };
     if !helio_pass_vg::virtual_geometry_supported(&device)
-        || !device.features().contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+        || !device
+            .features()
+            .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
     {
         return;
     }
@@ -517,8 +674,21 @@ fn clusters_cast_the_shadow_of_the_mesh_they_are_cut_from() {
     // Frames for the views to be placed, the detail to stream and what waited for it to be drawn again.
     ground.settle(48);
     whole.settle(48);
-    for (name, detail, triangles) in [("finest", FINEST, None), ("spread", FINEST, Some(32)), ("default", 1.0, None)] {
-        let mut clusters = Side::new(&device, &queue, &ball, Draw::Clusters { file: &file, detail, triangles });
+    for (name, detail, triangles) in [
+        ("finest", FINEST, None),
+        ("spread", FINEST, Some(32)),
+        ("default", 1.0, None),
+    ] {
+        let mut clusters = Side::new(
+            &device,
+            &queue,
+            &ball,
+            Draw::Clusters {
+                file: &file,
+                detail,
+                triangles,
+            },
+        );
         clusters.settle(if triangles.is_some() { 96 } else { 48 });
         let mut check = |clusters: &mut Side, whole: &mut Side, moving: bool, when: String| {
             let apart = compare(clusters, whole, &mut ground, moving, &when);
@@ -526,13 +696,24 @@ fn clusters_cast_the_shadow_of_the_mesh_they_are_cut_from() {
             assert_eq!(apart.outside, 0, "{when}: {apart:?}");
             if detail == FINEST {
                 // The rounding of positions computed two ways.
-                assert!(apart.alone * 200 <= apart.held && apart.depth < 4.0, "{when}: {apart:?}");
+                assert!(
+                    apart.alone * 200 <= apart.held && apart.depth < 4.0,
+                    "{when}: {apart:?}"
+                );
             } else {
-                assert!(apart.alone * 12 <= apart.held && apart.depth < 160.0, "{when}: {apart:?}");
+                assert!(
+                    apart.alone * 12 <= apart.held && apart.depth < 160.0,
+                    "{when}: {apart:?}"
+                );
             }
         };
         check(&mut clusters, &mut whole, false, format!("{name}, still"));
-        check(&mut clusters, &mut whole, true, format!("{name}, with what moves"));
+        check(
+            &mut clusters,
+            &mut whole,
+            true,
+            format!("{name}, with what moves"),
+        );
         // Only the ground is left in the classic lists.
         let (faces, kept) = clusters
             .renderer
@@ -541,7 +722,10 @@ fn clusters_cast_the_shadow_of_the_mesh_they_are_cut_from() {
             .expect("a caster cull");
         assert!(!faces.is_empty() || triangles.is_some());
         let kept = clusters.words(&kept);
-        assert!(kept[..faces.len()].iter().all(|&draws| draws <= 1), "drawn whole as well: {kept:?}");
+        assert!(
+            kept[..faces.len()].iter().all(|&draws| draws <= 1),
+            "drawn whole as well: {kept:?}"
+        );
         for step in 1..4 {
             for side in [&mut clusters, &mut whole] {
                 side.move_to(step);
@@ -559,7 +743,13 @@ fn clusters_cast_the_shadow_of_the_mesh_they_are_cut_from() {
     }
     let mut unshadowed = Side::new(&device, &queue, &ball, Draw::Unshadowed { file: &file });
     unshadowed.settle(24);
-    let apart = compare(&mut unshadowed, &mut ground, &mut whole, false, "told to cast none");
+    let apart = compare(
+        &mut unshadowed,
+        &mut ground,
+        &mut whole,
+        false,
+        "told to cast none",
+    );
     assert_eq!((apart.held, apart.depth), (0, 0.0), "{apart:?}");
     let error = pollster::block_on(scope.pop());
     assert!(error.is_none(), "GPU validation: {error:?}");

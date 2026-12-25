@@ -70,20 +70,29 @@ impl TestPage {
     /// As [`Self::build`], with cluster `i` holding several parts when `parts[i]` is
     /// `Some((first_row, vertex_parts))` (`GpuCluster::FLAG_PARTS`: one byte a vertex after the
     /// triangle indices, its part as an offset from `first_row`). Missing entries hold no parts.
-    pub fn build_with_parts(pool_slot: u32, clusters: &[TestCluster<'_>], parts: &[Option<(u32, Vec<u8>)>]) -> Self {
+    pub fn build_with_parts(
+        pool_slot: u32,
+        clusters: &[TestCluster<'_>],
+        parts: &[Option<(u32, Vec<u8>)>],
+    ) -> Self {
         Self::build_with(pool_slot, clusters, parts, &[])
     }
 
     /// As [`Self::build`], with cluster `i`'s vertices moved by `skins[i]`
     /// (`GpuCluster::FLAG_SKINNED`), which needs its attribute rows. Missing entries are rigid.
-    pub fn build_skinned(pool_slot: u32, clusters: &[TestCluster<'_>], skins: &[Vec<Influences>]) -> Self {
+    pub fn build_skinned(
+        pool_slot: u32,
+        clusters: &[TestCluster<'_>],
+        skins: &[Vec<Influences>],
+    ) -> Self {
         Self::build_with(pool_slot, clusters, &[], skins)
     }
 
     /// Makes cluster `i` one of volume cells of `size` (`GpuCluster::FLAG_CELLS`): each of its
     /// triangles has one vertex three times, whose attribute row is a `cell_record`.
     pub fn make_cells(&mut self, i: usize, size: f32, uv_density: f32) {
-        let header: PageHeader = bytemuck::pod_read_unaligned(&self.bytes[..std::mem::size_of::<PageHeader>()]);
+        let header: PageHeader =
+            bytemuck::pod_read_unaligned(&self.bytes[..std::mem::size_of::<PageHeader>()]);
         let at = header.cluster_offset(i as u32);
         let mut cluster: GpuCluster = bytemuck::pod_read_unaligned(&self.bytes[at..at + 64]);
         cluster.flags |= GpuCluster::cell_flags(size, uv_density);
@@ -183,12 +192,17 @@ impl TestPage {
                 }
             }
             if let Some(skin) = skins.get(ci) {
-                assert_eq!(a.len(), skin.len() * ATTR_STRIDE as usize, "a skinned cluster has an attribute row a vertex");
+                assert_eq!(
+                    a.len(),
+                    skin.len() * ATTR_STRIDE as usize,
+                    "a skinned cluster has an attribute row a vertex"
+                );
                 a.extend_from_slice(&skin::encode(skin).expect("a cluster of too many joints"));
             }
             attr_blocks.push(a);
         }
-        let pos_off = clusters_off + n * (std::mem::size_of::<GpuCluster>() + std::mem::size_of::<GpuClusterBounds>());
+        let pos_off = clusters_off
+            + n * (std::mem::size_of::<GpuCluster>() + std::mem::size_of::<GpuClusterBounds>());
         let attr_off = pos_off + pos_blocks.iter().map(|b| b.len() * 4).sum::<usize>();
         let idx_off = attr_off + attr_blocks.iter().map(|b| b.len()).sum::<usize>();
         let end = idx_off + idx_blocks.iter().map(|b| b.len()).sum::<usize>();
@@ -234,7 +248,9 @@ impl TestPage {
                 group_id: NODE_INVALID,
                 flags: GpuCluster::FLAG_LEAF
                     | GpuCluster::FLAG_ROOT
-                    | parts_of(i).map_or(0, |(first, _)| GpuCluster::FLAG_PARTS | first << GpuCluster::PART_SHIFT)
+                    | parts_of(i).map_or(0, |(first, _)| {
+                        GpuCluster::FLAG_PARTS | first << GpuCluster::PART_SHIFT
+                    })
                     | skins.get(i).map_or(0, |_| GpuCluster::FLAG_SKINNED),
             };
             let at = hdr.cluster_offset(i as u32);

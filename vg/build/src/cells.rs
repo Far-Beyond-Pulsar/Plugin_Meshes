@@ -89,7 +89,9 @@ pub(crate) fn start(source: &Source, triangles: usize, error: f32, limit: f32) -
     }
     // The smallest, in steps finer than a level.
     let mut size = limit;
-    while size * std::f32::consts::FRAC_1_SQRT_2 >= error && cells(size * std::f32::consts::FRAC_1_SQRT_2) * 2 <= triangles {
+    while size * std::f32::consts::FRAC_1_SQRT_2 >= error
+        && cells(size * std::f32::consts::FRAC_1_SQRT_2) * 2 <= triangles
+    {
         size *= std::f32::consts::FRAC_1_SQRT_2;
     }
     Some(size)
@@ -144,7 +146,9 @@ pub(crate) fn cells_of(source: &Source, refs: &[u32], size: f32) -> Vec<Cell> {
         for axis in 0..3 {
             let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
             let q = p.map(|p| [f64::from(p[u] / step), f64::from(p[v] / step)]);
-            let side = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            let side = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+                (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            };
             let area = side(q[0], q[1], q[2]);
             if area.abs() < 1e-9 {
                 continue;
@@ -155,12 +159,17 @@ pub(crate) fn cells_of(source: &Source, refs: &[u32], size: f32) -> Vec<Cell> {
             for y in first(1)..=last(1) {
                 for x in first(0)..=last(0) {
                     let at = [f64::from(x) + 0.5, f64::from(y) + 0.5];
-                    let w = [side(q[1], q[2], at) / area, side(q[2], q[0], at) / area, side(q[0], q[1], at) / area];
+                    let w = [
+                        side(q[1], q[2], at) / area,
+                        side(q[2], q[0], at) / area,
+                        side(q[0], q[1], at) / area,
+                    ];
                     if w.iter().any(|&w| w < 0.0) {
                         continue;
                     }
                     let w = w.map(|w| w as f32);
-                    let on: V3 = std::array::from_fn(|k| w[0] * p[0][k] + w[1] * p[1][k] + w[2] * p[2][k]);
+                    let on: V3 =
+                        std::array::from_fn(|k| w[0] * p[0][k] + w[1] * p[1][k] + w[2] * p[2][k]);
                     let mut cube = [0i32; 3];
                     cube[axis] = (on[axis] / size).floor() as i32;
                     cube[u] = x.div_euclid(POINTS);
@@ -196,7 +205,15 @@ pub(crate) fn cells_of(source: &Source, refs: &[u32], size: f32) -> Vec<Cell> {
 /// icosahedron, so evenly from all around.
 fn views() -> [[V3; 2]; 6] {
     let g = 0.5 * (1.0 + 5.0f32.sqrt());
-    [[0.0, 1.0, g], [0.0, 1.0, -g], [1.0, g, 0.0], [1.0, -g, 0.0], [g, 0.0, 1.0], [g, 0.0, -1.0]].map(|along| {
+    [
+        [0.0, 1.0, g],
+        [0.0, 1.0, -g],
+        [1.0, g, 0.0],
+        [1.0, -g, 0.0],
+        [g, 0.0, 1.0],
+        [g, 0.0, -1.0],
+    ]
+    .map(|along| {
         let along = normalize(along);
         let right = normalize(cross(along, [along[1], along[2], along[0]]));
         [right, cross(along, right)]
@@ -221,7 +238,11 @@ impl Picture {
             }
         }
         let step = cell / POINTS as f32;
-        Self { lo, step, size: [0, 1].map(|k| ((hi[k] - lo[k]) / step).ceil() as usize + 1) }
+        Self {
+            lo,
+            step,
+            size: [0, 1].map(|k| ((hi[k] - lo[k]) / step).ceil() as usize + 1),
+        }
     }
 
     fn at(&self, p: V3, view: [V3; 2]) -> [f32; 2] {
@@ -253,7 +274,9 @@ pub(crate) fn thinning(source: &Source, level: &[&Cell], size: f32) -> f32 {
             let mut hidden = vec![0u64; (row * picture.size[1]).div_ceil(64)];
             for t in 0..source.tris.len() as u32 {
                 let q = source.corners(t).map(|p| picture.at(p, view));
-                let side = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                let side = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
+                    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+                };
                 let turned = side(q[0], q[1], q[2]).signum();
                 let least = |k: usize| q[0][k].min(q[1][k]).min(q[2][k]);
                 let most = |k: usize| q[0][k].max(q[1][k]).max(q[2][k]);
@@ -274,18 +297,30 @@ pub(crate) fn thinning(source: &Source, level: &[&Cell], size: f32) -> f32 {
                 let [xs, ys] = picture.between(at.map(|x| x - reach), at.map(|x| x + reach));
                 let lets = (1.0 - cell.cover()).ln().max(NOTHING);
                 for y in ys {
-                    through[y * row..][xs.clone()].iter_mut().for_each(|p| *p += lets);
+                    through[y * row..][xs.clone()]
+                        .iter_mut()
+                        .for_each(|p| *p += lets);
                 }
             }
             through.retain(|&p| p < 0.0);
-            (hidden.iter().map(|w| w.count_ones() as usize).sum(), through)
+            (
+                hidden.iter().map(|w| w.count_ones() as usize).sum(),
+                through,
+            )
         })
         .collect();
     let hidden: usize = seen.iter().map(|s| s.0).sum();
     let (mut lo, mut hi) = (1.0f32 / 64.0, 8.0f32);
     for _ in 0..12 {
         let k = (lo * hi).sqrt();
-        let drawn: f64 = seen.iter().map(|s| s.1.iter().map(|&p| f64::from(1.0 - (k * p).exp())).sum::<f64>()).sum();
+        let drawn: f64 = seen
+            .iter()
+            .map(|s| {
+                s.1.iter()
+                    .map(|&p| f64::from(1.0 - (k * p).exp()))
+                    .sum::<f64>()
+            })
+            .sum();
         if drawn < hidden as f64 {
             lo = k;
         } else {
@@ -320,10 +355,19 @@ pub(crate) struct Laid {
 }
 
 /// Puts a group's `cells` into clusters.
-pub(crate) fn lay_out(source: &Source, refs: &[u32], cells: &[Cell], size: f32, thinning: f32) -> Vec<Laid> {
+pub(crate) fn lay_out(
+    source: &Source,
+    refs: &[u32],
+    cells: &[Cell],
+    size: f32,
+    thinning: f32,
+) -> Vec<Laid> {
     let mut out: Vec<Vec<u32>> = Vec::new();
     let mut waiting: Vec<Vec<u32>> = Vec::new();
-    for of_one in (0..cells.len() as u32).collect::<Vec<_>>().chunk_by(|&a, &b| cells[a as usize].material == cells[b as usize].material) {
+    for of_one in (0..cells.len() as u32)
+        .collect::<Vec<_>>()
+        .chunk_by(|&a, &b| cells[a as usize].material == cells[b as usize].material)
+    {
         waiting.push(of_one.to_vec());
     }
     waiting.reverse();
@@ -354,7 +398,13 @@ pub(crate) fn lay_out(source: &Source, refs: &[u32], cells: &[Cell], size: f32, 
     }
     let middles: Vec<V3> = out
         .iter()
-        .map(|own| scale(own.iter().fold([0.0; 3], |s, &c| add(s, cells[c as usize].place())), 1.0 / own.len() as f32))
+        .map(|own| {
+            scale(
+                own.iter()
+                    .fold([0.0; 3], |s, &c| add(s, cells[c as usize].place())),
+                1.0 / own.len() as f32,
+            )
+        })
         .collect();
     let mut stands_for: Vec<Vec<u32>> = vec![Vec::new(); out.len()];
     let mut areas = vec![[0.0f64; 2]; out.len()];
@@ -365,10 +415,16 @@ pub(crate) fn lay_out(source: &Source, refs: &[u32], cells: &[Cell], size: f32, 
         let nearest = || {
             (0..out.len() as u32)
                 .filter(|&i| cells[out[i as usize][0] as usize].material == material)
-                .min_by(|&a, &b| dist(middles[a as usize], middle).total_cmp(&dist(middles[b as usize], middle)))
+                .min_by(|&a, &b| {
+                    dist(middles[a as usize], middle).total_cmp(&dist(middles[b as usize], middle))
+                })
         };
         // A group whose only cell of a material was missed has no cluster of it: any will do.
-        let i = cluster_of.get(&(material, cube_of(middle, size))).copied().or_else(nearest).unwrap_or(0) as usize;
+        let i = cluster_of
+            .get(&(material, cube_of(middle, size)))
+            .copied()
+            .or_else(nearest)
+            .unwrap_or(0) as usize;
         if let Some(own) = stands_for.get_mut(i) {
             own.push(t);
             let uv = source.tris[t as usize].map(|v| (source.attr)(v).map_or([0.0; 2], |a| a.uv0));
@@ -405,14 +461,20 @@ pub(crate) fn lay_out(source: &Source, refs: &[u32], cells: &[Cell], size: f32, 
 
 /// The attributes at a place on a triangle.
 fn between(source: &Source, corners: [u32; 3], w: [f32; 3]) -> VertexAttr {
-    let of = corners.map(|v| (source.attr)(v).unwrap_or(VertexAttr {
-        normal: [0.0, 0.0, 1.0],
-        tangent: [1.0, 0.0, 0.0],
-        bitangent_sign: 1.0,
-        uv0: [0.0; 2],
-        uv1: [0.0; 2],
-    }));
-    fn mix<const N: usize>(of: &[VertexAttr; 3], w: [f32; 3], get: impl Fn(&VertexAttr) -> [f32; N]) -> [f32; N] {
+    let of = corners.map(|v| {
+        (source.attr)(v).unwrap_or(VertexAttr {
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0],
+            bitangent_sign: 1.0,
+            uv0: [0.0; 2],
+            uv1: [0.0; 2],
+        })
+    });
+    fn mix<const N: usize>(
+        of: &[VertexAttr; 3],
+        w: [f32; 3],
+        get: impl Fn(&VertexAttr) -> [f32; N],
+    ) -> [f32; N] {
         std::array::from_fn(|k| (0..3).map(|i| w[i] * get(&of[i])[k]).sum())
     }
     VertexAttr {
@@ -437,7 +499,10 @@ pub(crate) fn place(vs: &mut VertexStore, laid: Vec<Laid>, size: f32) -> Vec<Pie
                     [vs.push_placed(c.pos, record, pid, false, c.piece, None); 3]
                 })
                 .collect(),
-            cells: Cells { size, uv_density: l.uv_density },
+            cells: Cells {
+                size,
+                uv_density: l.uv_density,
+            },
             refs: l.refs,
         })
         .collect()
@@ -445,7 +510,15 @@ pub(crate) fn place(vs: &mut VertexStore, laid: Vec<Laid>, size: f32) -> Vec<Pie
 
 /// The error of the middle triangle of a level.
 pub(crate) fn middle_error(level: &[u32], clusters: &[ClusterNode]) -> f32 {
-    let mut all: Vec<(f32, usize)> = level.iter().map(|&c| (clusters[c as usize].self_error, clusters[c as usize].tris.len())).collect();
+    let mut all: Vec<(f32, usize)> = level
+        .iter()
+        .map(|&c| {
+            (
+                clusters[c as usize].self_error,
+                clusters[c as usize].tris.len(),
+            )
+        })
+        .collect();
     all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let half = all.iter().map(|x| x.1).sum::<usize>() / 2;
     let mut so_far = 0;

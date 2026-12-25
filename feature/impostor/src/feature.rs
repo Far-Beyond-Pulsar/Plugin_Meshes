@@ -8,13 +8,15 @@ use helio_frame_api::{FrameNode, Phase, Slot};
 use crate::pass::{
     ImpostorCullPass, ImpostorCullPorts, ImpostorGBufferPass, ImpostorGBufferPorts, SharedDraws,
 };
+use crate::settings::{
+    ImpostorDrawDistance, ImpostorFarHexagon, ImpostorFarQuads, ImpostorNearHull,
+};
 use crate::shadow::ImpostorShadowCaster;
 use crate::traced::{
     CoarseSunPass, CoarseSunPorts, SharedTraced, TraceDebugPass, TraceDebugPorts, TraceGridPass,
     TraceGridPorts, TracePass, TracePorts,
 };
 use crate::views::{ImpostorDebugPass, ImpostorDebugPorts};
-use crate::settings::{ImpostorDrawDistance, ImpostorFarHexagon, ImpostorFarQuads, ImpostorNearHull};
 use crate::{ImpostorCompute, ImpostorMarch, ImpostorRuntime, ImpostorSettings};
 use helio_frame_api::history;
 
@@ -32,7 +34,9 @@ fn march_of(env: &helio_feature_api::BuildEnv<'_>) -> ImpostorMarch {
 
 /// The graph's compute march setting (the raster path without one).
 fn compute_of(env: &helio_feature_api::BuildEnv<'_>) -> ImpostorCompute {
-    env.setting::<ImpostorCompute>().copied().unwrap_or_default()
+    env.setting::<ImpostorCompute>()
+        .copied()
+        .unwrap_or_default()
 }
 
 /// Whether the graph's far proxies are hexagons.
@@ -142,7 +146,9 @@ impl Feature for ImpostorFeature {
                         .env
                         .shared(helio_mesh_api::ImpostorSources::default)
                         .clone();
-                    sources.set_far_quad_distance(build.env.setting::<ImpostorFarQuads>().map_or(0.0, |d| d.0));
+                    sources.set_far_quad_distance(
+                        build.env.setting::<ImpostorFarQuads>().map_or(0.0, |d| d.0),
+                    );
                     sources.set_far_hexagon(far_hexagon_of(build.env));
                     build.graph.add_pass(Box::new(
                         ImpostorGBufferPass::new(
@@ -285,7 +291,10 @@ fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
                 }
                 let traced = build.env.shared(TracedShared::default).0.clone();
                 // Casters with no instance row are offered here (`TracedCasterSource`), read every frame.
-                let proxies = build.env.shared(helio_mesh_api::ShadowProxies::default).clone();
+                let proxies = build
+                    .env
+                    .shared(helio_mesh_api::ShadowProxies::default)
+                    .clone();
                 build.graph.add_pass(Box::new(TraceGridPass::new(
                     build.env.device,
                     traced,
@@ -414,11 +423,21 @@ pub fn with_impostors(
     runtime.set_traced_cell_metres(settings.traced_cell_metres);
     config.features.insert(settings.switch());
     config.features.insert(settings.march);
-    config.features.insert(ImpostorDrawDistance(settings.draw_distance));
-    config.features.insert(ImpostorFarQuads(settings.far_quad_distance));
-    config.features.insert(ImpostorFarHexagon(settings.far_hexagon));
+    config
+        .features
+        .insert(ImpostorDrawDistance(settings.draw_distance));
+    config
+        .features
+        .insert(ImpostorFarQuads(settings.far_quad_distance));
+    config
+        .features
+        .insert(ImpostorFarHexagon(settings.far_hexagon));
     config.features.insert(ImpostorNearHull(settings.near_hull));
-    config.features.insert(crate::settings::ImpostorShadowEarlyDepth(settings.shadow_early_depth));
+    config
+        .features
+        .insert(crate::settings::ImpostorShadowEarlyDepth(
+            settings.shadow_early_depth,
+        ));
     config.features.insert(settings.compute);
     config.features.insert(runtime.clone());
     config

@@ -95,7 +95,9 @@ pub fn partition(
         .expect("packed float3 positions");
     // The partitioner may exceed its target by a third.
     let in_a_page = ROOM * cur.len() / level.bytes;
-    let target = group_size(shared_share(&indices, &counts, positions.len())).min(in_a_page * 3 / 4).max(1);
+    let target = group_size(shared_share(&indices, &counts, positions.len()))
+        .min(in_a_page * 3 / 4)
+        .max(1);
     let mut part = vec![0u32; cur.len()];
     let n =
         meshopt::partition_clusters_with_positions(&mut part, &indices, &counts, &vertices, target);

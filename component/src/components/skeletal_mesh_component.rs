@@ -44,9 +44,9 @@ mod pose_holder;
 pub use pose_holder::{drive_held_bones, held_pose, release_held_bones, set_animated_meshes};
 mod bounds;
 mod clusters;
-pub use skeletal_assets::skmesh::CLUSTERS_EXTENSION;
 #[cfg(feature = "gpu")]
 pub(crate) use clusters::Clusters;
+pub use skeletal_assets::skmesh::CLUSTERS_EXTENSION;
 mod geometry;
 pub use geometry::{SkinnedLevels, choose_skinned_levels};
 mod rest_pose;

@@ -63,7 +63,12 @@ pub fn encode_header(desc: &ImpostorDesc, identity: Identity, magic: &[u8; 4]) -
     words[3] = d.frame[0];
     words[4] = d.frame[1];
     words[5] = d.square;
-    words[6] = d.mips | if d.light_through == LightThrough::default() { 0 } else { HAS_LIGHT_THROUGH };
+    words[6] = d.mips
+        | if d.light_through == LightThrough::default() {
+            0
+        } else {
+            HAS_LIGHT_THROUGH
+        };
     let floats = [
         d.center.x,
         d.center.y,
@@ -96,7 +101,10 @@ pub fn has_magic(bytes: &[u8], magic: &[u8; 4]) -> bool {
 }
 
 /// What a header says: the atlas's shape and what it was baked for.
-pub fn decode_header(bytes: &[u8], magic: &[u8; 4]) -> Result<(ImpostorDesc, Identity), DecodeError> {
+pub fn decode_header(
+    bytes: &[u8],
+    magic: &[u8; 4],
+) -> Result<(ImpostorDesc, Identity), DecodeError> {
     if !has_magic(bytes, magic) {
         return Err(DecodeError::NotAnImpostor);
     }
@@ -106,8 +114,13 @@ pub fn decode_header(bytes: &[u8], magic: &[u8; 4]) -> Result<(ImpostorDesc, Ide
         shape: id(20),
         materials: id(36),
     };
-    let word =
-        |i: usize| u32::from_le_bytes(bytes[4 + IDENTITY + i * 4..8 + IDENTITY + i * 4].try_into().expect("4 bytes"));
+    let word = |i: usize| {
+        u32::from_le_bytes(
+            bytes[4 + IDENTITY + i * 4..8 + IDENTITY + i * 4]
+                .try_into()
+                .expect("4 bytes"),
+        )
+    };
     if word(0) != FORMAT_VERSION {
         return Err(DecodeError::Version(word(0)));
     }
@@ -214,7 +227,10 @@ mod tests {
         assert_eq!(decode(b"nothing"), Err(DecodeError::NotAnImpostor));
 
         // A glowing mesh's atlas: a second colour layer, and nothing else grows.
-        let glowing = filled(ImpostorDesc { emissive: 6.5, ..desc });
+        let glowing = filled(ImpostorDesc {
+            emissive: 6.5,
+            ..desc
+        });
         let glow_bytes = encode(&glowing, identity);
         let colour: usize = (0..desc.mips).map(|l| desc.level_texels(l) * 4).sum();
         assert_eq!(glow_bytes.len(), bytes.len() + colour);
@@ -222,13 +238,20 @@ mod tests {
 
         // A leaf with its own light through: the same bytes, that light in the header.
         let through = LightThrough::new([1.0, 1.6, 0.3], 1.0);
-        let leaf = filled(ImpostorDesc { light_through: through, ..desc });
+        let leaf = filled(ImpostorDesc {
+            light_through: through,
+            ..desc
+        });
         let leaf_bytes = encode(&leaf, identity);
         assert_eq!(leaf_bytes.len(), bytes.len());
         assert_eq!(decode(&leaf_bytes), Ok((leaf, identity)));
         assert_eq!(through.tint()[0], 1.0);
         assert!((through.tint()[1] - 1.6).abs() < 0.02 && (through.tint()[2] - 0.3).abs() < 0.01);
         assert_eq!(LightThrough::default().tint(), [1.0; 3]);
-        assert_ne!(LightThrough::new([0.0; 3], 0.0), LightThrough::default(), "no light is not the plain light");
+        assert_ne!(
+            LightThrough::new([0.0; 3], 0.0),
+            LightThrough::default(),
+            "no light is not the plain light"
+        );
     }
 }

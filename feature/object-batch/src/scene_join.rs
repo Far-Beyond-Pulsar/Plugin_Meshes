@@ -566,7 +566,9 @@ impl SceneJoin {
         kernel: &helio_core::shader::DeferredCompute,
         beside: Option<wgpu::BindGroupEntry<'_>>,
     ) {
-        let entries: Vec<_> = std::iter::once(entry(0, &self.objects.buffer)).chain(beside).collect();
+        let entries: Vec<_> = std::iter::once(entry(0, &self.objects.buffer))
+            .chain(beside)
+            .collect();
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Scene Join Motion"),
             layout: &kernel.get_bind_group_layout(0),
@@ -938,9 +940,14 @@ impl SceneDerivation for SceneJoin {
                     let bytes = outgrown.size();
                     encoder.copy_buffer_to_buffer(&outgrown, 0, &self.objects.buffer, 0, bytes);
                 }
-                let origin_from = std::mem::replace(&mut self.origin, ctx.world_origin) - ctx.world_origin;
+                let origin_from =
+                    std::mem::replace(&mut self.origin, ctx.world_origin) - ctx.world_origin;
                 let origin_from = origin_from.as_vec3().extend(0.0).to_array();
-                ctx.queue.write_buffer(&self.motion.origin_from, 0, bytemuck::cast_slice(&origin_from));
+                ctx.queue.write_buffer(
+                    &self.motion.origin_from,
+                    0,
+                    bytemuck::cast_slice(&origin_from),
+                );
                 let origin_from = entry(2, &self.motion.origin_from);
                 self.over_every_row(ctx.device, encoder, &self.motion.retire, Some(origin_from));
                 self.unsettled = Unsettled::All;

@@ -17,7 +17,7 @@ use pulsar_scenedb::gpu::GpuMirrorHandle;
 use pulsar_scenedb::{Entity, World};
 
 use crate::components::StaticMeshMaterialSlot;
-use crate::mesh_materials::{slot_source, MeshMaterials};
+use crate::mesh_materials::{MeshMaterials, slot_source};
 
 /// The material instances of `entity`'s slots.
 fn instances(
@@ -61,7 +61,7 @@ pub(crate) fn inputs(world: &World, entity: Entity) -> Result<Vec<MaterialInputs
 /// loaded now, on the caller's thread (a worker), with the materials plugin's loader. The
 /// same answer [`inputs`] gives for a mesh object with these slots.
 pub(crate) fn slot_inputs(slots: &[StaticMeshMaterialSlot]) -> Result<Vec<MaterialInputs>, String> {
-    use helio_mats::asset::{MaterialPayload, MATERIAL_ASSET_KIND};
+    use helio_mats::asset::{MATERIAL_ASSET_KIND, MaterialPayload};
     slots
         .iter()
         .filter_map(|slot| {
@@ -71,14 +71,17 @@ pub(crate) fn slot_inputs(slots: &[StaticMeshMaterialSlot]) -> Result<Vec<Materi
                 return None;
             }
             Some(
-                helio_component::asset_component::load_asset_now(MATERIAL_ASSET_KIND, &source.asset)
-                    .and_then(|payload| {
-                        payload
-                            .downcast::<MaterialPayload>()
-                            .map(|material| material.0.inputs())
-                            .map_err(|_| format!("'{}' is not a material", source.asset))
-                    })
-                    .map_err(|error| format!("the material '{}' did not load: {error}", source.asset)),
+                helio_component::asset_component::load_asset_now(
+                    MATERIAL_ASSET_KIND,
+                    &source.asset,
+                )
+                .and_then(|payload| {
+                    payload
+                        .downcast::<MaterialPayload>()
+                        .map(|material| material.0.inputs())
+                        .map_err(|_| format!("'{}' is not a material", source.asset))
+                })
+                .map_err(|error| format!("the material '{}' did not load: {error}", source.asset)),
             )
         })
         .collect()
@@ -99,9 +102,12 @@ pub(crate) fn signature(world: &World, entity: Entity) -> u64 {
 /// Why no atlas can stand for a mesh of these materials, if none can: a
 /// bake is of opaque surfaces.
 pub(crate) fn refusal(materials: &[MaterialInputs]) -> Option<String> {
-    materials.iter().any(|material| material.translucent).then(|| {
-        "a material is translucent, and impostors are baked for opaque surfaces only".to_owned()
-    })
+    materials
+        .iter()
+        .any(|material| material.translucent)
+        .then(|| {
+            "a material is translucent, and impostors are baked for opaque surfaces only".to_owned()
+        })
 }
 
 /// The materials of `entity`'s slots as a bake traces them, and the programs
@@ -146,7 +152,12 @@ pub(crate) fn slots(
 
 /// The slot of the material in row `row` with `flags`, evaluated by `program`.
 #[cfg(feature = "prepare")]
-fn slot(row: u32, flags: u32, program: MaterialProgram, programs: &mut MaterialPrograms) -> BakeSlot {
+fn slot(
+    row: u32,
+    flags: u32,
+    program: MaterialProgram,
+    programs: &mut MaterialPrograms,
+) -> BakeSlot {
     BakeSlot {
         row,
         program: programs.index(program),
@@ -180,7 +191,12 @@ mod tests {
         let mut programs = MaterialPrograms::default();
         let plain = slot(40, 0, MaterialProgram::TABLE, &mut programs);
         assert!(plain.solid && !plain.two_sided);
-        let cut = slot(41, helio_mats::FLAG_ALPHA_TEST, MaterialProgram::TABLE, &mut programs);
+        let cut = slot(
+            41,
+            helio_mats::FLAG_ALPHA_TEST,
+            MaterialProgram::TABLE,
+            &mut programs,
+        );
         assert!(!cut.solid);
         let drawn = slot(42, helio_mats::FLAG_DOUBLE_SIDED, graph, &mut programs);
         assert!(!drawn.solid && drawn.two_sided);

@@ -320,11 +320,18 @@ mod tests {
         let sg = if s.a2 < 0 { -1 } else { 1 };
         let v = |i: usize| (s.x[i], s.y[i]);
         let p0 = (s.px0 * 256 + 128, s.py0 * 256 + 128);
-        let e0 = [edge_i(v(1), v(2), p0), edge_i(v(2), v(0), p0), edge_i(v(0), v(1), p0)].map(|w| w * sg);
+        let e0 = [
+            edge_i(v(1), v(2), p0),
+            edge_i(v(2), v(0), p0),
+            edge_i(v(0), v(1), p0),
+        ]
+        .map(|w| w * sg);
         let dx = [-(s.y[2] - s.y[1]), -(s.y[0] - s.y[2]), -(s.y[1] - s.y[0])].map(|d| d * 256 * sg);
         let dy = [s.x[2] - s.x[1], s.x[0] - s.x[2], s.x[1] - s.x[0]].map(|d| d * 256 * sg);
         let inv = 1.0 / s.a2.abs() as f32;
-        let e: Vec<i32> = (0..3).map(|i| e0[i] + dy[i] * (py - s.py0) + dx[i] * (px - s.px0)).collect();
+        let e: Vec<i32> = (0..3)
+            .map(|i| e0[i] + dy[i] * (py - s.py0) + dx[i] * (px - s.px0))
+            .collect();
         if (e[0] | e[1] | e[2]) < 0 {
             return None;
         }
@@ -340,7 +347,12 @@ mod tests {
         let sg = if s.a2 < 0 { -1 } else { 1 };
         let v = |i: usize| (s.x[i], s.y[i]);
         let p = (s.px0 * 256 + 128, py * 256 + 128);
-        let e = [edge_i(v(1), v(2), p), edge_i(v(2), v(0), p), edge_i(v(0), v(1), p)].map(|w| w * sg);
+        let e = [
+            edge_i(v(1), v(2), p),
+            edge_i(v(2), v(0), p),
+            edge_i(v(0), v(1), p),
+        ]
+        .map(|w| w * sg);
         let dx = [-(s.y[2] - s.y[1]), -(s.y[0] - s.y[2]), -(s.y[1] - s.y[0])].map(|d| d * 256 * sg);
         let width = (s.px1 - s.px0) as f32;
         let (mut first, mut last) = (0.0f32, width);
@@ -380,20 +392,38 @@ mod tests {
             }
             for py in s.py0..=s.py1 {
                 let span = walk_span(&s, py);
-                let drawn = (s.px0..=s.px1).filter(|&px| depth_at(&s, px, py).is_some()).inspect(|px| assert!(span.contains(px), "triangle {n} pixel {px},{py} outside {span:?}")).count();
-                assert!(s.px1 - s.px0 < 4 || span.clone().count() <= drawn + 2, "triangle {n} row {py}: {drawn} drawn of {span:?}");
+                let drawn = (s.px0..=s.px1)
+                    .filter(|&px| depth_at(&s, px, py).is_some())
+                    .inspect(|px| {
+                        assert!(
+                            span.contains(px),
+                            "triangle {n} pixel {px},{py} outside {span:?}"
+                        )
+                    })
+                    .count();
+                assert!(
+                    s.px1 - s.px0 < 4 || span.clone().count() <= drawn + 2,
+                    "triangle {n} row {py}: {drawn} drawn of {span:?}"
+                );
                 walked += span.count();
                 boxed += (s.px0..=s.px1).count();
                 for px in s.px0..=s.px1 {
                     let (a, b) = (depth_at(&s, px, py), walk_depth(&s, px, py));
-                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "triangle {n} pixel {px},{py}");
+                    assert_eq!(
+                        a.map(f32::to_bits),
+                        b.map(f32::to_bits),
+                        "triangle {n} pixel {px},{py}"
+                    );
                     covered += a.is_some() as u32;
                 }
             }
         }
         assert!(covered > 1000, "{covered}");
         // Half a box at most is covered; the spans are close to it.
-        assert!(walked * 10 < boxed * 4, "{covered} pixels drawn, {walked} walked of {boxed}");
+        assert!(
+            walked * 10 < boxed * 4,
+            "{covered} pixels drawn, {walked} walked of {boxed}"
+        );
     }
 
     #[test]
@@ -540,7 +570,11 @@ mod tests {
         assert!(r.keys.iter().all(|&k| k == 0 || raster_id(k) == 2));
 
         // 8000 px wide, seen through a 128 px viewport: its box there is under the cap.
-        let huge = tri([[-2000.0, -2000.0], [-2000.0, 6000.0], [6000.0, -2000.0]], 0.5, 3);
+        let huge = tri(
+            [[-2000.0, -2000.0], [-2000.0, 6000.0], [6000.0, -2000.0]],
+            0.5,
+            3,
+        );
         let r = raster(&[huge], 128, 128, None, true);
         assert_eq!((r.oversize_tris, r.float_tris), (0, 1));
         assert!(r.keys.iter().all(|&k| raster_id(k) == 3));

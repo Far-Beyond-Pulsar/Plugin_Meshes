@@ -13,7 +13,12 @@ const SPHERE: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 const AT: f32 = 99.0;
 
 fn view(away: f32) -> RefView {
-    RefView::looking_down_neg_z([0.0, 0.0, away + SPHERE[3]], 60f32.to_radians(), 0.1, 1080.0)
+    RefView::looking_down_neg_z(
+        [0.0, 0.0, away + SPHERE[3]],
+        60f32.to_radians(),
+        0.1,
+        1080.0,
+    )
 }
 
 /// How often the level changes over `frames` as the distance alternates 5% either side of `AT`,
@@ -27,15 +32,27 @@ fn level_changes(first: f32, frames: u32, memory: bool, hysteresis: f32) -> u32 
     assert!((instance_project(&reference, &inst, error, SPHERE) - TAU).abs() < 1.0e-3);
     // One group of one fine cluster, and the coarse cluster made from it.
     let mut fine = GpuCluster::zeroed();
-    (fine.sphere, fine.self_error, fine.parent_sphere, fine.parent_error) = (SPHERE, 0.0, SPHERE, error);
+    (
+        fine.sphere,
+        fine.self_error,
+        fine.parent_sphere,
+        fine.parent_error,
+    ) = (SPHERE, 0.0, SPHERE, error);
     let mut coarse = GpuCluster::zeroed();
-    (coarse.sphere, coarse.self_error, coarse.parent_sphere, coarse.parent_error) = (SPHERE, error, SPHERE, INF_ERROR);
+    (
+        coarse.sphere,
+        coarse.self_error,
+        coarse.parent_sphere,
+        coarse.parent_error,
+    ) = (SPHERE, error, SPHERE, INF_ERROR);
 
     let (mut held, mut level, mut changes) = (false, None, 0);
     for frame in 0..frames {
         let v = view(AT * if frame % 2 == 0 { first } else { 2.0 - first });
         let was = held;
-        let draws = |c: &GpuCluster| cut_draws_held_by(&v, TAU, hysteresis, &inst, c, true, &|_, _| memory && was);
+        let draws = |c: &GpuCluster| {
+            cut_draws_held_by(&v, TAU, hysteresis, &inst, c, true, &|_, _| memory && was)
+        };
         let (near, far) = (draws(&fine), draws(&coarse));
         assert!(near != far, "exactly one of the two levels is drawn");
         if level.is_some_and(|last| last != near) {
@@ -49,8 +66,16 @@ fn level_changes(first: f32, frames: u32, memory: bool, hysteresis: f32) -> u32 
 
 #[test]
 fn a_distance_wavering_about_a_level_change_changes_level_at_most_once() {
-    assert_eq!(level_changes(0.95, 32, true, TAU_HYST), 0, "refined first: held refined");
-    assert_eq!(level_changes(1.05, 32, true, TAU_HYST), 1, "coarse first: refines once and stays");
+    assert_eq!(
+        level_changes(0.95, 32, true, TAU_HYST),
+        0,
+        "refined first: held refined"
+    );
+    assert_eq!(
+        level_changes(1.05, 32, true, TAU_HYST),
+        1,
+        "coarse first: refines once and stays"
+    );
     // Without the memory the same camera changes level every frame.
     assert_eq!(level_changes(0.95, 32, false, TAU_HYST), 31);
 }

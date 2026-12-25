@@ -55,7 +55,9 @@ pub fn survivor_scale(density: f32) -> f32 {
 /// Density at which leaves of projected size `leaf_px` are thinned so survivors stay at
 /// `min_leaf_px`: `(leaf_px / min_leaf_px)^2`, at least `1 / max_boost^2`, at most 1.
 pub fn density_for(leaf_px: f32, min_leaf_px: f32, max_boost: f32) -> f32 {
-    (leaf_px / min_leaf_px.max(1e-3)).powi(2).clamp(1.0 / (max_boost * max_boost).max(1.0), 1.0)
+    (leaf_px / min_leaf_px.max(1e-3))
+        .powi(2)
+        .clamp(1.0 / (max_boost * max_boost).max(1.0), 1.0)
 }
 
 /// The GPU twin of these rules (`mp_rank_of`, `mp_survives_at`, `mp_density_for`, ...), for the
@@ -122,7 +124,9 @@ pub fn span_density(kind: &PieceKind, px_per_unit: f32, t: &Tuning) -> f32 {
     // Every piece is at most this long on screen, so where this holds the rule thins every one.
     if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
         let width_px = 2.0 * kind.tube_radius * ppu;
-        density = density.min((width_px / kind.plant.twig_px(t)).clamp(1.0 / kind.plant.twig_cap(t).max(1.0), 1.0));
+        density = density.min(
+            (width_px / kind.plant.twig_px(t)).clamp(1.0 / kind.plant.twig_cap(t).max(1.0), 1.0),
+        );
     }
     density * SPAN_SLACK
 }
@@ -216,7 +220,13 @@ fn code_exponent(c: u32) -> f32 {
 }
 
 impl PlantTuning {
-    pub const NONE: Self = Self { exponents: [1.0; 2], twig_cap: 0.0, part_px: 0.0, twig_px: 0.0, max_boost: 0.0 };
+    pub const NONE: Self = Self {
+        exponents: [1.0; 2],
+        twig_cap: 0.0,
+        part_px: 0.0,
+        twig_px: 0.0,
+        max_boost: 0.0,
+    };
 
     /// The word the GPU reads (`MpPieceKind.plant`, decoded by `mp_exponents`, `mp_twig_cap`,
     /// `mp_part_px`, `mp_twig_px`): leaf exponent code in bits 0-8, twig in 9-17 (each its grid index XOR 128, so
@@ -224,25 +234,58 @@ impl PlantTuning {
     /// is 0.
     /// Integers only: no device needs a float16 capability to read it.
     pub fn word(&self) -> u32 {
-        let cap = TWIG_CAPS.iter().position(|&c| c == self.twig_cap).map_or(0, |i| i as u32 + 1);
-        let part = PART_PX.iter().position(|&p| p == self.part_px).map_or(0, |i| i as u32 + 1);
-        let twig = TWIG_PX.iter().position(|&p| p == self.twig_px).map_or(0, |i| i as u32 + 1);
-        let boost = MAX_BOOSTS.iter().position(|&b| b == self.max_boost).map_or(0, |i| i as u32 + 1);
-        exponent_code(self.exponents[0]) | exponent_code(self.exponents[1]) << 9 | cap << 18 | part << 20 | twig << 23 | boost << 25
+        let cap = TWIG_CAPS
+            .iter()
+            .position(|&c| c == self.twig_cap)
+            .map_or(0, |i| i as u32 + 1);
+        let part = PART_PX
+            .iter()
+            .position(|&p| p == self.part_px)
+            .map_or(0, |i| i as u32 + 1);
+        let twig = TWIG_PX
+            .iter()
+            .position(|&p| p == self.twig_px)
+            .map_or(0, |i| i as u32 + 1);
+        let boost = MAX_BOOSTS
+            .iter()
+            .position(|&b| b == self.max_boost)
+            .map_or(0, |i| i as u32 + 1);
+        exponent_code(self.exponents[0])
+            | exponent_code(self.exponents[1]) << 9
+            | cap << 18
+            | part << 20
+            | twig << 23
+            | boost << 25
     }
 
     /// [`Self::word`] read back. `None` for a word no cook writes (a code out of range).
     pub fn from_word(w: u32) -> Option<Self> {
         let (cap, part, twig, boost) = ((w >> 18) & 3, (w >> 20) & 7, (w >> 23) & 3, (w >> 25) & 3);
-        if w >> 27 != 0 || part > PART_PX.len() as u32 || ((w & 0x1ff) ^ 128) > 256 || (((w >> 9) & 0x1ff) ^ 128) > 256 {
+        if w >> 27 != 0
+            || part > PART_PX.len() as u32
+            || ((w & 0x1ff) ^ 128) > 256
+            || (((w >> 9) & 0x1ff) ^ 128) > 256
+        {
             return None;
         }
         Some(Self {
             exponents: [code_exponent(w), code_exponent(w >> 9)],
             twig_cap: if cap == 0 { 0.0 } else { (2u32 << cap) as f32 },
-            part_px: if part == 0 { 0.0 } else { 2.25 - 0.25 * part as f32 },
-            twig_px: if twig == 0 { 0.0 } else { 1.25 - 0.25 * twig as f32 },
-            max_boost: if boost == 0 { 0.0 } else { 2.0 + 2.0 * boost as f32 },
+            part_px: if part == 0 {
+                0.0
+            } else {
+                2.25 - 0.25 * part as f32
+            },
+            twig_px: if twig == 0 {
+                0.0
+            } else {
+                1.25 - 0.25 * twig as f32
+            },
+            max_boost: if boost == 0 {
+                0.0
+            } else {
+                2.0 + 2.0 * boost as f32
+            },
         })
     }
 
@@ -310,17 +353,43 @@ impl Tuning {
     /// temporal rotation and the plant's cooked exponents ([`PlantTuning`]), beech_B and hazel_B
     /// stay within the quarter-pixel floor at all 48 cameras while beech at its hand-over draws about
     /// 347 k triangles (twigs widened up to 16 times). 1 px of error on leaves fails the floor.
-    pub const DEFAULT: Self = Self { pixel_error: 0.5, solid_error_scale: 1.0, min_part_px: 2.0, max_boost: 3.0, min_twig_px: 1.0, max_twig_len_px: 32.0, max_twig_widen: 16.0 };
+    pub const DEFAULT: Self = Self {
+        pixel_error: 0.5,
+        solid_error_scale: 1.0,
+        min_part_px: 2.0,
+        max_boost: 3.0,
+        min_twig_px: 1.0,
+        max_twig_len_px: 32.0,
+        max_twig_widen: 16.0,
+    };
 
     /// The WGSL `MpTuning` row (`THINNING_WGSL`): the fields in order, then a pad.
     pub fn to_gpu(&self) -> [f32; 8] {
-        [self.pixel_error, self.solid_error_scale, self.min_part_px, self.max_boost, self.min_twig_px, self.max_twig_len_px, self.max_twig_widen, 0.0]
+        [
+            self.pixel_error,
+            self.solid_error_scale,
+            self.min_part_px,
+            self.max_boost,
+            self.min_twig_px,
+            self.max_twig_len_px,
+            self.max_twig_widen,
+            0.0,
+        ]
     }
 
     /// [`Self::to_gpu`] read back.
     pub fn from_gpu(row: &[f32; 8]) -> Self {
-        let [pixel_error, solid_error_scale, min_part_px, max_boost, min_twig_px, max_twig_len_px, max_twig_widen, _] = *row;
-        Self { pixel_error, solid_error_scale, min_part_px, max_boost, min_twig_px, max_twig_len_px, max_twig_widen }
+        let [pixel_error, solid_error_scale, min_part_px, max_boost, min_twig_px, max_twig_len_px, max_twig_widen, _] =
+            *row;
+        Self {
+            pixel_error,
+            solid_error_scale,
+            min_part_px,
+            max_boost,
+            min_twig_px,
+            max_twig_len_px,
+            max_twig_widen,
+        }
     }
 }
 
@@ -339,7 +408,14 @@ pub struct Decision {
 /// the frame when thinning is temporal. The cheapest level (fewest triangles, the first of equals)
 /// whose error projects under the pixel error, level 0 when none does; then foliage thinning by its
 /// projected size and tube thinning by its projected width. The GPU twin is `mp_decide`.
-pub fn decide(levels: &[PieceLevel], kind: &PieceKind, px_per_unit: f32, rank: u32, frame: Option<u32>, t: &Tuning) -> Decision {
+pub fn decide(
+    levels: &[PieceLevel],
+    kind: &PieceKind,
+    px_per_unit: f32,
+    rank: u32,
+    frame: Option<u32>,
+    t: &Tuning,
+) -> Decision {
     let pe = pixel_error_of(kind, t);
     let mut level = 0usize;
     let mut best = u32::MAX;
@@ -349,8 +425,20 @@ pub fn decide(levels: &[PieceLevel], kind: &PieceKind, px_per_unit: f32, rank: u
             level = l;
         }
     }
-    let (scale, widen, across) = thin(kind, levels.get(level).map_or(1.0, |l| l.widen), px_per_unit, rank, frame, t);
-    Decision { level: level as u32, scale, widen, across }
+    let (scale, widen, across) = thin(
+        kind,
+        levels.get(level).map_or(1.0, |l| l.widen),
+        px_per_unit,
+        rank,
+        frame,
+        t,
+    );
+    Decision {
+        level: level as u32,
+        scale,
+        widen,
+        across,
+    }
 }
 
 /// The pixel error a piece's level is chosen under (bark's scaled by `solid_error_scale`).
@@ -364,23 +452,47 @@ pub fn pixel_error_of(kind: &PieceKind, t: &Tuning) -> f32 {
 
 /// The thinning half of [`decide`], after the level is chosen (`level_widen` its own tube
 /// widening): (scale, widen, across). The GPU twin is `mp_thin`.
-pub fn thin(kind: &PieceKind, level_widen: f32, px_per_unit: f32, rank: u32, frame: Option<u32>, t: &Tuning) -> (f32, f32, bool) {
+pub fn thin(
+    kind: &PieceKind,
+    level_widen: f32,
+    px_per_unit: f32,
+    rank: u32,
+    frame: Option<u32>,
+    t: &Tuning,
+) -> (f32, f32, bool) {
     let (mut scale, mut widen, mut across) = (1.0f32, level_widen, false);
     let diameter_px = 2.0 * kind.radius * px_per_unit;
     if t.min_part_px > 0.0 && kind.foliage {
         let density = density_for(diameter_px, kind.plant.part_px(t), kind.plant.max_boost(t));
         // A needle keeps its length: all of the area goes into its width.
         across = kind.needle && density < 1.0;
-        let grown = if across { 1.0 / density } else { survivor_scale(density) };
-        let grown = if kind.plant.exponents[0] != 1.0 { grown.powf(kind.plant.exponents[0]) } else { grown };
-        scale = if survives_at(rank, density, frame) { grown } else { 0.0 };
+        let grown = if across {
+            1.0 / density
+        } else {
+            survivor_scale(density)
+        };
+        let grown = if kind.plant.exponents[0] != 1.0 {
+            grown.powf(kind.plant.exponents[0])
+        } else {
+            grown
+        };
+        scale = if survives_at(rank, density, frame) {
+            grown
+        } else {
+            0.0
+        };
     }
     if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
         // Widened by the level's own factor first: that is the width the tube is drawn at.
         let width_px = 2.0 * kind.tube_radius * widen * px_per_unit;
-        let density = (width_px / kind.plant.twig_px(t)).clamp(1.0 / kind.plant.twig_cap(t).max(1.0), 1.0);
+        let density =
+            (width_px / kind.plant.twig_px(t)).clamp(1.0 / kind.plant.twig_cap(t).max(1.0), 1.0);
         if survives_at(rank, density, frame) {
-            widen = if kind.plant.exponents[1] != 1.0 { widen * (1.0 / density).powf(kind.plant.exponents[1]) } else { widen / density };
+            widen = if kind.plant.exponents[1] != 1.0 {
+                widen * (1.0 / density).powf(kind.plant.exponents[1])
+            } else {
+                widen / density
+            };
         } else {
             scale = 0.0;
         }
@@ -401,7 +513,9 @@ pub fn thin_density(kind: &PieceKind, level_widen: f32, px_per_unit: f32, t: &Tu
     }
     if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
         let width_px = 2.0 * kind.tube_radius * level_widen * px_per_unit;
-        density = density.min((width_px / kind.plant.twig_px(t)).clamp(1.0 / kind.plant.twig_cap(t).max(1.0), 1.0));
+        density = density.min(
+            (width_px / kind.plant.twig_px(t)).clamp(1.0 / kind.plant.twig_cap(t).max(1.0), 1.0),
+        );
     }
     density
 }
@@ -413,7 +527,9 @@ mod tests {
     /// A stream of `u32`s for the randomised tests.
     fn stream(mut x: u64) -> impl FnMut() -> u32 {
         move || {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (splitmix(x) >> 32) as u32
         }
     }
@@ -436,23 +552,37 @@ mod tests {
             let rotation = frame.map_or(0, |f| f.wrapping_mul(GOLDEN_STEP));
             let extent = if i % 2 == 0 { next() % 24 } else { next() };
             // Half the starts just before the circle closes.
-            let start = if i % 4 < 2 { 0u32.wrapping_sub(next() % 32).wrapping_sub(rotation) } else { next() };
+            let start = if i % 4 < 2 {
+                0u32.wrapping_sub(next() % 32).wrapping_sub(rotation)
+            } else {
+                next()
+            };
             let mut ranks = vec![start, start.wrapping_add(extent)];
             if extent < 24 {
                 ranks = (0..=extent).map(|k| start.wrapping_add(k)).collect();
             } else {
-                for rank in [0u32.wrapping_sub(rotation), threshold(density).wrapping_sub(1).wrapping_sub(rotation)] {
+                for rank in [
+                    0u32.wrapping_sub(rotation),
+                    threshold(density).wrapping_sub(1).wrapping_sub(rotation),
+                ] {
                     if rank.wrapping_sub(start) <= extent {
                         ranks.push(rank);
                     }
                 }
             }
             let want = ranks.iter().any(|&r| survives_at(r, density, frame));
-            assert_eq!(span_survives_at(start, extent, density, frame), want, "{start:#x} + {extent:#x} at {density} in {frame:?}");
+            assert_eq!(
+                span_survives_at(start, extent, density, frame),
+                want,
+                "{start:#x} + {extent:#x} at {density} in {frame:?}"
+            );
             wrapped += usize::from(start.wrapping_add(rotation).checked_add(extent).is_none());
             dropped += usize::from(!want);
         }
-        assert!(wrapped > 10_000 && dropped > 10_000, "{wrapped} spans wrapped, {dropped} dropped");
+        assert!(
+            wrapped > 10_000 && dropped > 10_000,
+            "{wrapped} spans wrapped, {dropped} dropped"
+        );
     }
 
     /// The span's density is at least the density any of its pieces is thinned at: a piece that
@@ -465,31 +595,62 @@ mod tests {
         for i in 0..60_000u32 {
             let foliage = i % 3 != 0;
             let tubes = i % 3 != 1;
-            let plant = PlantTuning { exponents: [1.0; 2], twig_cap: [0.0, 4.0, 8.0][i as usize % 3], part_px: [0.0, 1.5][i as usize % 2], twig_px: [0.0, 0.75, 0.5][i as usize / 2 % 3], max_boost: [0.0, 6.0][i as usize / 3 % 2] };
+            let plant = PlantTuning {
+                exponents: [1.0; 2],
+                twig_cap: [0.0, 4.0, 8.0][i as usize % 3],
+                part_px: [0.0, 1.5][i as usize % 2],
+                twig_px: [0.0, 0.75, 0.5][i as usize / 2 % 3],
+                max_boost: [0.0, 6.0][i as usize / 3 % 2],
+            };
             let ppu = 1.0 + unit() * unit() * 600.0;
             let n = 1 + i % 9;
             let pieces: Vec<(PieceKind, f32, f32, u32)> = (0..n)
                 .map(|_| {
-                    let kind = PieceKind { radius: 0.002 + unit() * 0.05, tube_radius: if tubes { 0.0002 + unit() * 0.003 } else { 0.0 }, needle: false, solid: !foliage, foliage, plant };
-                    (kind, 1.0 + unit(), ppu * (0.5 + 0.5 * unit()), (unit() * 1.0e9) as u32)
+                    let kind = PieceKind {
+                        radius: 0.002 + unit() * 0.05,
+                        tube_radius: if tubes { 0.0002 + unit() * 0.003 } else { 0.0 },
+                        needle: false,
+                        solid: !foliage,
+                        foliage,
+                        plant,
+                    };
+                    (
+                        kind,
+                        1.0 + unit(),
+                        ppu * (0.5 + 0.5 * unit()),
+                        (unit() * 1.0e9) as u32,
+                    )
                 })
                 .collect();
             let kind = PieceKind {
                 radius: pieces.iter().map(|p| p.0.radius).fold(0.0, f32::max),
-                tube_radius: pieces.iter().map(|p| p.0.tube_radius * p.1).fold(0.0, f32::max),
+                tube_radius: pieces
+                    .iter()
+                    .map(|p| p.0.tube_radius * p.1)
+                    .fold(0.0, f32::max),
                 ..pieces[0].0
             };
             let lo = pieces.iter().map(|p| p.3).min().unwrap();
             let extent = pieces.iter().map(|p| p.3).max().unwrap() - lo;
             let (offset, frame) = ((unit() * 4.0e9) as u32, Some(i));
             let t = Tuning::DEFAULT;
-            let span = span_survives_at(lo.wrapping_add(offset), extent, span_density(&kind, ppu, &t), frame);
-            let any = pieces.iter().any(|(kind, widen, ppu, rank)| thin(kind, *widen, *ppu, rank.wrapping_add(offset), frame, &t).0 > 0.0);
+            let span = span_survives_at(
+                lo.wrapping_add(offset),
+                extent,
+                span_density(&kind, ppu, &t),
+                frame,
+            );
+            let any = pieces.iter().any(|(kind, widen, ppu, rank)| {
+                thin(kind, *widen, *ppu, rank.wrapping_add(offset), frame, &t).0 > 0.0
+            });
             assert!(span || !any, "{kind:?} at {ppu}");
             culled += usize::from(!span);
             kept += usize::from(span);
         }
-        assert!(culled > 2_000 && kept > 2_000, "{culled} culled, {kept} kept");
+        assert!(
+            culled > 2_000 && kept > 2_000,
+            "{culled} culled, {kept} kept"
+        );
     }
 
     /// A placement rotates its prototype's order and changes nothing else: at any offset the
@@ -503,8 +664,13 @@ mod tests {
         for first in (0..200u32).map(|k| k * 137) {
             let offset = placement_offset(first);
             offsets.insert(offset);
-            let drawn: Vec<bool> = order.iter().map(|&p| survives_at(part_rank(p, offset), 1.0 / 9.0, Some(first))).collect();
-            let edges = (0..drawn.len()).filter(|&i| drawn[i] != drawn[(i + 1) % drawn.len()]).count();
+            let drawn: Vec<bool> = order
+                .iter()
+                .map(|&p| survives_at(part_rank(p, offset), 1.0 / 9.0, Some(first)))
+                .collect();
+            let edges = (0..drawn.len())
+                .filter(|&i| drawn[i] != drawn[(i + 1) % drawn.len()])
+                .count();
             assert_eq!(edges, 2, "one arc");
             let share = drawn.iter().filter(|&&d| d).count() as f32 / n as f32;
             assert!((share - 1.0 / 9.0).abs() < 0.03, "{share}");
@@ -518,18 +684,34 @@ mod tests {
     /// was, copied here).
     #[test]
     fn exponents_of_one_change_nothing() {
-        fn before(kind: &PieceKind, level_widen: f32, px: f32, rank: u32, frame: Option<u32>, t: &Tuning) -> (f32, f32, bool) {
+        fn before(
+            kind: &PieceKind,
+            level_widen: f32,
+            px: f32,
+            rank: u32,
+            frame: Option<u32>,
+            t: &Tuning,
+        ) -> (f32, f32, bool) {
             let (mut scale, mut widen, mut across) = (1.0f32, level_widen, false);
             let diameter_px = 2.0 * kind.radius * px;
             if t.min_part_px > 0.0 && kind.foliage {
                 let density = density_for(diameter_px, t.min_part_px, t.max_boost);
                 across = kind.needle && density < 1.0;
-                let grown = if across { 1.0 / density } else { survivor_scale(density) };
-                scale = if survives_at(rank, density, frame) { grown } else { 0.0 };
+                let grown = if across {
+                    1.0 / density
+                } else {
+                    survivor_scale(density)
+                };
+                scale = if survives_at(rank, density, frame) {
+                    grown
+                } else {
+                    0.0
+                };
             }
             if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
                 let width_px = 2.0 * kind.tube_radius * widen * px;
-                let density = (width_px / t.min_twig_px).clamp(1.0 / t.max_twig_widen.max(1.0), 1.0);
+                let density =
+                    (width_px / t.min_twig_px).clamp(1.0 / t.max_twig_widen.max(1.0), 1.0);
                 if survives_at(rank, density, frame) {
                     widen /= density;
                 } else {
@@ -540,16 +722,32 @@ mod tests {
         }
         let mut x = 12345u64;
         let mut unit = || {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (x >> 40) as f32 / (1u64 << 24) as f32
         };
         let t = Tuning::DEFAULT;
         for i in 0..20_000u32 {
             let k = i % 4;
-            let kind = PieceKind { radius: 0.01 + unit(), tube_radius: if k == 0 { 0.001 + unit() * 0.03 } else { 0.0 }, needle: k == 1, solid: k == 0 || k == 3, foliage: k == 1 || k == 2, plant: PlantTuning::NONE };
+            let kind = PieceKind {
+                radius: 0.01 + unit(),
+                tube_radius: if k == 0 { 0.001 + unit() * 0.03 } else { 0.0 },
+                needle: k == 1,
+                solid: k == 0 || k == 3,
+                foliage: k == 1 || k == 2,
+                plant: PlantTuning::NONE,
+            };
             let (lw, px, frame) = (1.0 + unit(), unit() * unit() * 400.0, Some(i % 7));
-            let (a, b) = (thin(&kind, lw, px, rank_of(i), frame, &t), before(&kind, lw, px, rank_of(i), frame, &t));
-            assert_eq!((a.0.to_bits(), a.1.to_bits(), a.2), (b.0.to_bits(), b.1.to_bits(), b.2), "{kind:?} {px}");
+            let (a, b) = (
+                thin(&kind, lw, px, rank_of(i), frame, &t),
+                before(&kind, lw, px, rank_of(i), frame, &t),
+            );
+            assert_eq!(
+                (a.0.to_bits(), a.1.to_bits(), a.2),
+                (b.0.to_bits(), b.1.to_bits(), b.2),
+                "{kind:?} {px}"
+            );
         }
     }
 
@@ -558,14 +756,28 @@ mod tests {
     #[test]
     fn a_plant_s_twig_width_moves_only_its_own_cut() {
         let t = Tuning::DEFAULT;
-        let with = |twig_px| PieceKind { radius: 0.05, tube_radius: 0.001, needle: false, solid: true, foliage: false, plant: PlantTuning { twig_px, ..PlantTuning::NONE } };
+        let with = |twig_px| PieceKind {
+            radius: 0.05,
+            tube_radius: 0.001,
+            needle: false,
+            solid: true,
+            foliage: false,
+            plant: PlantTuning {
+                twig_px,
+                ..PlantTuning::NONE
+            },
+        };
         let (none, one, fine) = (with(0.0), with(1.0), with(0.75));
         // 0.4 pixels of width, 20 pixels long: density 0.4 under the setting, 0.4 / 0.75 under the plant.
         let ppu = 200.0;
         let (mut drawn, mut drawn_fine) = (0u32, 0u32);
         for i in 0..20_000 {
             let rank = rank_of(i);
-            let (a, b, c) = (thin(&none, 1.0, ppu, rank, None, &t), thin(&one, 1.0, ppu, rank, None, &t), thin(&fine, 1.0, ppu, rank, None, &t));
+            let (a, b, c) = (
+                thin(&none, 1.0, ppu, rank, None, &t),
+                thin(&one, 1.0, ppu, rank, None, &t),
+                thin(&fine, 1.0, ppu, rank, None, &t),
+            );
             assert_eq!(a, b);
             drawn += u32::from(a.0 > 0.0);
             drawn_fine += u32::from(c.0 > 0.0);
@@ -575,11 +787,20 @@ mod tests {
             }
         }
         assert!((drawn as f32 / 20_000.0 - 0.4).abs() < 0.02, "{drawn}");
-        assert!((drawn_fine as f32 / 20_000.0 - 0.4 / 0.75).abs() < 0.02, "{drawn_fine}");
+        assert!(
+            (drawn_fine as f32 / 20_000.0 - 0.4 / 0.75).abs() < 0.02,
+            "{drawn_fine}"
+        );
         assert!(span_density(&fine, ppu, &t) > span_density(&none, ppu, &t));
         // The setting off stays off.
-        let off = Tuning { min_twig_px: 0.0, ..t };
-        assert_eq!(thin(&fine, 1.0, ppu, u32::MAX, None, &off), (1.0, 1.0, false));
+        let off = Tuning {
+            min_twig_px: 0.0,
+            ..t
+        };
+        assert_eq!(
+            thin(&fine, 1.0, ppu, u32::MAX, None, &off),
+            (1.0, 1.0, false)
+        );
     }
 
     /// Every value a cook writes packs into the word and back exactly; NONE is 0; a word no cook
@@ -593,23 +814,54 @@ mod tests {
                 let part = [0.0, 2.0, 1.75, 1.5, 1.25][(i as usize + k) % 5];
                 let twig_px = [0.0, 1.0, 0.75, 0.5][(i as usize + 2 * k) % 4];
                 let max_boost = [0.0, 4.0, 6.0, 8.0][(i as usize + 3 * k) % 4];
-                let p = PlantTuning { exponents: [e, quantize_exponent(2.0 - e)], twig_cap: cap, part_px: part, twig_px, max_boost };
+                let p = PlantTuning {
+                    exponents: [e, quantize_exponent(2.0 - e)],
+                    twig_cap: cap,
+                    part_px: part,
+                    twig_px,
+                    max_boost,
+                };
                 assert!(p.is_valid(), "{p:?}");
                 assert_eq!(PlantTuning::from_word(p.word()), Some(p));
             }
         }
         assert_eq!(quantize_exponent(0.9), 0.8984375);
-        assert!(!PlantTuning { exponents: [0.9, 1.0], ..PlantTuning::NONE }.is_valid());
-        assert!(!PlantTuning { twig_cap: 5.0, ..PlantTuning::NONE }.is_valid());
+        assert!(!PlantTuning {
+            exponents: [0.9, 1.0],
+            ..PlantTuning::NONE
+        }
+        .is_valid());
+        assert!(!PlantTuning {
+            twig_cap: 5.0,
+            ..PlantTuning::NONE
+        }
+        .is_valid());
         assert_eq!(PlantTuning::from_word(5 << 20), None);
         assert_eq!(PlantTuning::from_word(1 << 27), None);
-        assert!(!PlantTuning { max_boost: 5.0, ..PlantTuning::NONE }.is_valid());
+        assert!(!PlantTuning {
+            max_boost: 5.0,
+            ..PlantTuning::NONE
+        }
+        .is_valid());
         // A word cooked before the growth cap existed keeps the setting.
-        assert_eq!(PlantTuning::from_word(2 << 23).map(|p| p.max_boost), Some(0.0));
-        assert!(!PlantTuning { twig_px: 0.6, ..PlantTuning::NONE }.is_valid());
+        assert_eq!(
+            PlantTuning::from_word(2 << 23).map(|p| p.max_boost),
+            Some(0.0)
+        );
+        assert!(!PlantTuning {
+            twig_px: 0.6,
+            ..PlantTuning::NONE
+        }
+        .is_valid());
         // A word cooked before the twig width existed (bits 23 and up zero) keeps the setting.
-        assert_eq!(PlantTuning::from_word(2 << 20 | 3 << 18).map(|p| p.twig_px), Some(0.0));
-        assert_eq!(PlantTuning::from_word(2 << 23).map(|p| p.twig_px), Some(0.75));
+        assert_eq!(
+            PlantTuning::from_word(2 << 20 | 3 << 18).map(|p| p.twig_px),
+            Some(0.0)
+        );
+        assert_eq!(
+            PlantTuning::from_word(2 << 23).map(|p| p.twig_px),
+            Some(0.75)
+        );
     }
 
     /// A plant's growth cap moves only foliage at its density floor: a needle a tenth of a pixel wide
@@ -618,14 +870,33 @@ mod tests {
     #[test]
     fn a_plant_s_growth_cap_draws_fewer_larger_leaves_at_the_floor() {
         let t = Tuning::DEFAULT;
-        let leaf = |max_boost| PieceKind { radius: 0.005, tube_radius: 0.0, needle: false, solid: false, foliage: true, plant: PlantTuning { max_boost, ..PlantTuning::NONE } };
+        let leaf = |max_boost| PieceKind {
+            radius: 0.005,
+            tube_radius: 0.0,
+            needle: false,
+            solid: false,
+            foliage: true,
+            plant: PlantTuning {
+                max_boost,
+                ..PlantTuning::NONE
+            },
+        };
         assert!((thin_density(&leaf(0.0), 1.0, 10.0, &t) - 1.0 / 9.0).abs() < 1e-6);
         assert!((thin_density(&leaf(6.0), 1.0, 10.0, &t) - 1.0 / 36.0).abs() < 1e-6);
         // Where the leaf is large enough nothing changes.
-        assert_eq!(thin_density(&leaf(6.0), 1.0, 100.0, &t), thin_density(&leaf(0.0), 1.0, 100.0, &t));
+        assert_eq!(
+            thin_density(&leaf(6.0), 1.0, 100.0, &t),
+            thin_density(&leaf(0.0), 1.0, 100.0, &t)
+        );
         // A setting of 1 keeps every survivor at its size.
-        let off = Tuning { max_boost: 1.0, ..t };
-        assert_eq!(thin_density(&leaf(8.0), 1.0, 10.0, &off), thin_density(&leaf(0.0), 1.0, 10.0, &off));
+        let off = Tuning {
+            max_boost: 1.0,
+            ..t
+        };
+        assert_eq!(
+            thin_density(&leaf(8.0), 1.0, 10.0, &off),
+            thin_density(&leaf(0.0), 1.0, 10.0, &off)
+        );
     }
 
     /// The one number [`thin_density`] gives is [`thin`]'s survival, whatever rules apply.
@@ -637,10 +908,29 @@ mod tests {
         let (mut kept, mut cut) = (0u32, 0u32);
         for i in 0..20_000u32 {
             let k = i % 4;
-            let kind = PieceKind { radius: 0.001 + unit() * 0.05, tube_radius: if k % 2 == 0 { 0.0005 + unit() * 0.002 } else { 0.0 }, needle: k == 1, solid: k == 0, foliage: k != 0, plant: PlantTuning::NONE };
-            let (lw, px, frame) = (1.0 + unit(), unit() * unit() * 400.0, (i % 3 == 0).then_some(i));
+            let kind = PieceKind {
+                radius: 0.001 + unit() * 0.05,
+                tube_radius: if k % 2 == 0 {
+                    0.0005 + unit() * 0.002
+                } else {
+                    0.0
+                },
+                needle: k == 1,
+                solid: k == 0,
+                foliage: k != 0,
+                plant: PlantTuning::NONE,
+            };
+            let (lw, px, frame) = (
+                1.0 + unit(),
+                unit() * unit() * 400.0,
+                (i % 3 == 0).then_some(i),
+            );
             let drawn = thin(&kind, lw, px, rank_of(i), frame, &t).0 > 0.0;
-            assert_eq!(drawn, survives_at(rank_of(i), thin_density(&kind, lw, px, &t), frame), "{kind:?} at {px}");
+            assert_eq!(
+                drawn,
+                survives_at(rank_of(i), thin_density(&kind, lw, px, &t), frame),
+                "{kind:?} at {px}"
+            );
             kept += u32::from(drawn);
             cut += u32::from(!drawn);
         }
@@ -651,10 +941,17 @@ mod tests {
     fn temporal_thinning_draws_every_piece_its_share() {
         let (d, frames) = (0.25f32, 64u32);
         for i in 0..2000u32 {
-            let n = (0..frames).filter(|&f| survives_at(rank_of(i), d, Some(f))).count() as f32;
-            assert!((n / frames as f32 - d).abs() <= 2.0 / frames as f32, "{i}: {n}");
+            let n = (0..frames)
+                .filter(|&f| survives_at(rank_of(i), d, Some(f)))
+                .count() as f32;
+            assert!(
+                (n / frames as f32 - d).abs() <= 2.0 / frames as f32,
+                "{i}: {n}"
+            );
             for f in 0..4 {
-                assert!(!survives_at(rank_of(i), 0.1, Some(f)) || survives_at(rank_of(i), 0.3, Some(f)));
+                assert!(
+                    !survives_at(rank_of(i), 0.1, Some(f)) || survives_at(rank_of(i), 0.3, Some(f))
+                );
             }
         }
     }

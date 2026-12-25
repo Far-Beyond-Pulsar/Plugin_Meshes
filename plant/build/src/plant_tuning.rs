@@ -43,7 +43,9 @@ use crate::fidelity::{
 };
 use helio_clade_format::cooked::Clade;
 use helio_clade_format::source::MaterialRole;
-use helio_clade_format::thinning::{quantize_exponent, PlantTuning, EXPONENT_RANGE, PART_PX, TWIG_CAPS, TWIG_PX};
+use helio_clade_format::thinning::{
+    quantize_exponent, PlantTuning, EXPONENT_RANGE, PART_PX, TWIG_CAPS, TWIG_PX,
+};
 use rayon::prelude::*;
 
 /// The hand-over: the plant's diameter as a share of the gate's image height (the plan's 200 of 720).
@@ -77,12 +79,28 @@ fn views(pieces: &Plant) -> (Vec<View>, Vec<View>) {
     let hand_over: Vec<View> = [0.0f32, -30.0]
         .iter()
         .flat_map(|&p| [0.0f32, 90.0, 180.0, 270.0].map(move |y| (y, p)))
-        .map(|(y, p)| View { cam: camera_for(c, r, SHARE * crop, y.to_radians(), p.to_radians(), crop_fov), h: HEIGHT, frames: FRAMES })
+        .map(|(y, p)| View {
+            cam: camera_for(c, r, SHARE * crop, y.to_radians(), p.to_radians(), crop_fov),
+            h: HEIGHT,
+            frames: FRAMES,
+        })
         .collect();
     let near: Vec<View> = [2.0f32, 4.0]
         .iter()
-        .flat_map(|&k| [(0.0f32, 0.0f32), (180.0, 0.0), (90.0, -30.0), (270.0, -30.0)].map(move |(y, p)| (k, y, p)))
-        .map(|(k, y, p)| View { cam: camera_for(c, r, SHARE * k, y.to_radians(), p.to_radians(), fov), h: GATE_HEIGHT, frames: NEAR_FRAMES })
+        .flat_map(|&k| {
+            [
+                (0.0f32, 0.0f32),
+                (180.0, 0.0),
+                (90.0, -30.0),
+                (270.0, -30.0),
+            ]
+            .map(move |(y, p)| (k, y, p))
+        })
+        .map(|(k, y, p)| View {
+            cam: camera_for(c, r, SHARE * k, y.to_radians(), p.to_radians(), fov),
+            h: GATE_HEIGHT,
+            frames: NEAR_FRAMES,
+        })
         .collect();
     (hand_over, near)
 }
@@ -94,11 +112,33 @@ fn covered(img: &Image) -> f64 {
 /// Triangles the plant draws at its hand-over with `tuning` (the mean over the 8 hand-over views,
 /// [`Thinning::DEFAULT`], [`DEFAULT_PIXEL_ERROR`], frame 0): what [`BUDGET`] bounds.
 /// `cooked.plant` is ignored.
-pub fn hand_over_triangles(pieces: &Plant, cooked: &Cooked, roles: &[Role], tuning: PlantTuning) -> f64 {
+pub fn hand_over_triangles(
+    pieces: &Plant,
+    cooked: &Cooked,
+    roles: &[Role],
+    tuning: PlantTuning,
+) -> f64 {
     let t: Vec<u64> = views(pieces)
         .0
         .par_iter()
-        .map(|v| choose_at(pieces, cooked, roles, &v.cam, v.h, DEFAULT_PIXEL_ERROR, &Thinning::DEFAULT, Some(0), tuning).iter().zip(&pieces.placements).filter(|(c, _)| c.scale > 0.0).map(|(c, p)| cooked.chains[p.proto as usize][c.rep].proto.tris.len() as u64).sum())
+        .map(|v| {
+            choose_at(
+                pieces,
+                cooked,
+                roles,
+                &v.cam,
+                v.h,
+                DEFAULT_PIXEL_ERROR,
+                &Thinning::DEFAULT,
+                Some(0),
+                tuning,
+            )
+            .iter()
+            .zip(&pieces.placements)
+            .filter(|(c, _)| c.scale > 0.0)
+            .map(|(c, p)| cooked.chains[p.proto as usize][c.rep].proto.tris.len() as u64)
+            .sum()
+        })
         .collect();
     t.iter().sum::<u64>() as f64 / t.len().max(1) as f64
 }
@@ -122,50 +162,139 @@ pub fn solve(pieces: &Plant, cooked: &Cooked, roles: &[Role]) -> PlantTuning {
     let pe = DEFAULT_PIXEL_ERROR;
     let (hand_over, near) = views(pieces);
     let all: Vec<&View> = hand_over.iter().chain(&near).collect();
-    let thinned = |v: &View, thin: &Thinning, plant: PlantTuning| render_temporal(&|f| apply(pieces, cooked, &choose_at(pieces, cooked, roles, &v.cam, v.h, pe, thin, Some(f), plant)), &v.cam, v.h, v.h, SS, v.frames, &light).resolved;
+    let thinned = |v: &View, thin: &Thinning, plant: PlantTuning| {
+        render_temporal(
+            &|f| {
+                apply(
+                    pieces,
+                    cooked,
+                    &choose_at(pieces, cooked, roles, &v.cam, v.h, pe, thin, Some(f), plant),
+                )
+            },
+            &v.cam,
+            v.h,
+            v.h,
+            SS,
+            v.frames,
+            &light,
+        )
+        .resolved
+    };
     let triangles = |plant: PlantTuning| hand_over_triangles(pieces, cooked, roles, plant);
     let thin = Thinning::DEFAULT;
     let mut plant = PlantTuning::NONE;
 
     // 1. Twig cap.
-    let largest = triangles(PlantTuning { twig_cap: TWIG_CAPS[TWIG_CAPS.len() - 1], ..plant });
-    plant.twig_cap = TWIG_CAPS.iter().copied().find(|&cap| {
-        let t = triangles(PlantTuning { twig_cap: cap, ..plant });
-        t <= BUDGET || t <= 1.05 * largest
-    }).unwrap_or(TWIG_CAPS[TWIG_CAPS.len() - 1]);
+    let largest = triangles(PlantTuning {
+        twig_cap: TWIG_CAPS[TWIG_CAPS.len() - 1],
+        ..plant
+    });
+    plant.twig_cap = TWIG_CAPS
+        .iter()
+        .copied()
+        .find(|&cap| {
+            let t = triangles(PlantTuning {
+                twig_cap: cap,
+                ..plant
+            });
+            t <= BUDGET || t <= 1.05 * largest
+        })
+        .unwrap_or(TWIG_CAPS[TWIG_CAPS.len() - 1]);
 
     // 2. Exponents, over every view.
     // The mean of each view's ratio: a sum over views would weigh the near views by their many more pixels
     // and leave the hand-over under-covered (heather 0.97, `study33_heather_twig`).
-    let full: Vec<f64> = all.par_iter().map(|v| covered(&render_resolved(pieces, &v.cam, v.h, v.h, SS, v.frames, &light))).collect();
+    let full: Vec<f64> = all
+        .par_iter()
+        .map(|v| {
+            covered(&render_resolved(
+                pieces, &v.cam, v.h, v.h, SS, v.frames, &light,
+            ))
+        })
+        .collect();
     let ratio = |thin: &Thinning, plant: PlantTuning| -> f64 {
-        let c: Vec<f64> = all.par_iter().map(|v| covered(&thinned(v, thin, plant))).collect();
-        c.iter().zip(&full).map(|(c, f)| c / f.max(1e-12)).sum::<f64>() / c.len().max(1) as f64
+        let c: Vec<f64> = all
+            .par_iter()
+            .map(|v| covered(&thinned(v, thin, plant)))
+            .collect();
+        c.iter()
+            .zip(&full)
+            .map(|(c, f)| c / f.max(1e-12))
+            .sum::<f64>()
+            / c.len().max(1) as f64
     };
-    let twigs_only = Thinning { min_part_px: 0.0, ..thin };
-    plant.exponents[1] = solve_exponent(&|e| ratio(&twigs_only, PlantTuning { exponents: [1.0, e], ..plant }));
-    let leaf_at = |plant: PlantTuning| solve_exponent(&|e| ratio(&thin, PlantTuning { exponents: [e, plant.exponents[1]], ..plant }));
+    let twigs_only = Thinning {
+        min_part_px: 0.0,
+        ..thin
+    };
+    plant.exponents[1] = solve_exponent(&|e| {
+        ratio(
+            &twigs_only,
+            PlantTuning {
+                exponents: [1.0, e],
+                ..plant
+            },
+        )
+    });
+    let leaf_at = |plant: PlantTuning| {
+        solve_exponent(&|e| {
+            ratio(
+                &thin,
+                PlantTuning {
+                    exponents: [e, plant.exponents[1]],
+                    ..plant
+                },
+            )
+        })
+    };
     plant.exponents[0] = leaf_at(plant);
 
     // 3. Thinning size: views within the floor at the hand-over.
     // Each view's full plant and its quarter-pixel floor.
     let references = |views: &[View]| -> (Vec<Image>, Vec<Fidelity>) {
-        let truth: Vec<Image> = views.par_iter().map(|v| render_temporal(&|_| pieces.clone(), &v.cam, v.h, v.h, SS, v.frames, &light).resolved).collect();
+        let truth: Vec<Image> = views
+            .par_iter()
+            .map(|v| {
+                render_temporal(&|_| pieces.clone(), &v.cam, v.h, v.h, SS, v.frames, &light)
+                    .resolved
+            })
+            .collect();
         let floors = views
             .par_iter()
             .zip(&truth)
-            .map(|(v, t)| compare(&render_resolved(pieces, &quarter_pixel_moved(&v.cam, pieces.sphere().0, v.h), v.h, v.h, SS, v.frames, &light), t))
+            .map(|(v, t)| {
+                compare(
+                    &render_resolved(
+                        pieces,
+                        &quarter_pixel_moved(&v.cam, pieces.sphere().0, v.h),
+                        v.h,
+                        v.h,
+                        SS,
+                        v.frames,
+                        &light,
+                    ),
+                    t,
+                )
+            })
             .collect();
         (truth, floors)
     };
     let within = |views: &[View], of: &(Vec<Image>, Vec<Fidelity>), plant: PlantTuning| -> usize {
-        views.par_iter().zip(&of.0).zip(&of.1).filter(|((v, t), floor)| within_floor(&compare(&thinned(v, &thin, plant), t), floor)).count()
+        views
+            .par_iter()
+            .zip(&of.0)
+            .zip(&of.1)
+            .filter(|((v, t), floor)| within_floor(&compare(&thinned(v, &thin, plant), t), floor))
+            .count()
     };
     let at_hand_over = references(&hand_over);
     let plant = 'part: {
         let mut best: Option<(usize, PlantTuning)> = None;
         for &part in PART_PX.iter() {
-            let mut p = PlantTuning { part_px: part, ..plant };
+            let mut p = PlantTuning {
+                part_px: part,
+                ..plant
+            };
             if part != PART_PX[0] {
                 p.exponents[0] = leaf_at(p);
             }
@@ -185,18 +314,33 @@ pub fn solve(pieces: &Plant, cooked: &Cooked, roles: &[Role]) -> PlantTuning {
     let at_quarter = references(quarter);
     let mut others: Option<(Vec<Image>, Vec<Fidelity>)> = None;
     let twig_px = choose_twig_px(quarter.len(), |width| {
-        let p = PlantTuning { twig_px: width, ..plant };
+        let p = PlantTuning {
+            twig_px: width,
+            ..plant
+        };
         let nearest = within(quarter, &at_quarter, p);
         // A width that cannot be chosen is not measured further.
         if nearest < quarter.len() && width > 0.0 {
-            return TwigTrial { nearest, others: 0, triangles: f64::INFINITY };
+            return TwigTrial {
+                nearest,
+                others: 0,
+                triangles: f64::INFINITY,
+            };
         }
         // The setting's width passing them all ends the choice: nothing else is needed.
         if nearest == quarter.len() && width == 0.0 {
-            return TwigTrial { nearest, others: 0, triangles: 0.0 };
+            return TwigTrial {
+                nearest,
+                others: 0,
+                triangles: 0.0,
+            };
         }
         let at_half = others.get_or_insert_with(|| references(half));
-        TwigTrial { nearest, others: within(&hand_over, &at_hand_over, p) + within(half, at_half, p), triangles: triangles(p) }
+        TwigTrial {
+            nearest,
+            others: within(&hand_over, &at_hand_over, p) + within(half, at_half, p),
+            triangles: triangles(p),
+        }
     });
     PlantTuning { twig_px, ..plant }
 }
@@ -266,8 +410,16 @@ mod tests {
     fn a_larger_growth_cap_draws_no_more_at_the_hand_over() {
         use crate::cook::{PieceShape, Rep};
         use crate::fidelity::{Material, Placement, Proto, Vertex};
-        let vertex = |x: f32, y: f32| Vertex { p: [x, y, 0.0], n: [0.0, 0.0, 1.0], uv: [0.0; 2] };
-        let leaf = Proto { verts: vec![vertex(0.0, 0.0), vertex(0.003, 0.0), vertex(0.0, 0.003)], tris: vec![[0, 1, 2]], tri_material: vec![0] };
+        let vertex = |x: f32, y: f32| Vertex {
+            p: [x, y, 0.0],
+            n: [0.0, 0.0, 1.0],
+            uv: [0.0; 2],
+        };
+        let leaf = Proto {
+            verts: vec![vertex(0.0, 0.0), vertex(0.003, 0.0), vertex(0.0, 0.003)],
+            tris: vec![[0, 1, 2]],
+            tri_material: vec![0],
+        };
         let step = |i: u32| i as f32 / 9.0 - 0.5;
         let placements = (0..1000)
             .map(|i| {
@@ -276,22 +428,51 @@ mod tests {
                 Placement { proto: 0, m }
             })
             .collect();
-        let pieces = Plant { protos: vec![leaf.clone()], placements, materials: vec![Material::default()] };
+        let pieces = Plant {
+            protos: vec![leaf.clone()],
+            placements,
+            materials: vec![Material::default()],
+        };
         let cooked = Cooked {
-            chains: vec![vec![Rep { proto: leaf, error: 0.0, grow: 1.0, widen: 1.0 }]],
-            shapes: vec![PieceShape { centre: [0.0015, 0.0015, 0.0], radius: 0.0022, ..PieceShape::default() }],
+            chains: vec![vec![Rep {
+                proto: leaf,
+                error: 0.0,
+                grow: 1.0,
+                widen: 1.0,
+            }]],
+            shapes: vec![PieceShape {
+                centre: [0.0015, 0.0015, 0.0],
+                radius: 0.0022,
+                ..PieceShape::default()
+            }],
             materials: vec![Material::default()],
             plant: PlantTuning::NONE,
         };
-        let count = |max_boost| hand_over_triangles(&pieces, &cooked, &[Role::Foliage], PlantTuning { max_boost, ..PlantTuning::NONE });
+        let count = |max_boost| {
+            hand_over_triangles(
+                &pieces,
+                &cooked,
+                &[Role::Foliage],
+                PlantTuning {
+                    max_boost,
+                    ..PlantTuning::NONE
+                },
+            )
+        };
         let (setting, larger) = (count(0.0), count(8.0));
-        assert!(larger > 0.0 && larger < setting && setting < 1000.0, "{larger} {setting}");
+        assert!(
+            larger > 0.0 && larger < setting && setting < 1000.0,
+            "{larger} {setting}"
+        );
     }
 
     #[test]
     fn an_exponent_the_views_cannot_see_stays_one() {
         // The hornbeam's: slightly over 1 all along, for a reason that is not the leaves.
-        assert_eq!(solve_exponent(&|e| 1.0001 + 0.0011 * f64::from(e - 0.5)), 1.0);
+        assert_eq!(
+            solve_exponent(&|e| 1.0001 + 0.0011 * f64::from(e - 0.5)),
+            1.0
+        );
         let solved = solve_exponent(&|e| 1.0 + 0.04 * f64::from(e - 0.8));
         assert!((solved - 0.8).abs() <= 1.0 / 128.0, "{solved}");
         assert_eq!(solve_exponent(&|e| 1.01 + 0.04 * f64::from(e - 0.5)), 0.5);
@@ -300,8 +481,18 @@ mod tests {
     /// The choice over made-up measurements, one per width: the setting's, then 0.75, then 0.5.
     fn chosen(trials: [(usize, usize, f64); 3]) -> f32 {
         choose_twig_px(4, |width| {
-            let (nearest, others, triangles) = trials[if width == 0.0 { 0 } else if width == 0.75 { 1 } else { 2 }];
-            TwigTrial { nearest, others, triangles }
+            let (nearest, others, triangles) = trials[if width == 0.0 {
+                0
+            } else if width == 0.75 {
+                1
+            } else {
+                2
+            }];
+            TwigTrial {
+                nearest,
+                others,
+                triangles,
+            }
         })
     }
 
@@ -318,7 +509,10 @@ mod tests {
 
     #[test]
     fn a_width_that_loses_views_or_breaks_the_budget_is_not_taken() {
-        assert_eq!(chosen([(3, 10, 1.0), (4, 9, 1.0), (4, 10, BUDGET + 1.0)]), 0.0);
+        assert_eq!(
+            chosen([(3, 10, 1.0), (4, 9, 1.0), (4, 10, BUDGET + 1.0)]),
+            0.0
+        );
         assert_eq!(chosen([(3, 10, 1.0), (3, 12, 1.0), (3, 12, 1.0)]), 0.0);
     }
 }

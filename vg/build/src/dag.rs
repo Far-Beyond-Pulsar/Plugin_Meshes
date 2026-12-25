@@ -57,9 +57,7 @@ use crate::mesh::{mark_pieces, weld, BuildError, MeshInput, Tri, VertexStore};
 use crate::pack::{write_vgeo, BuildOptions};
 use crate::partition::partition;
 use crate::room::{Footprint, Load};
-use crate::simplify::{
-    simplify_group, GlobalEdges, NewAttr, NewPid, SimplifyResult,
-};
+use crate::simplify::{simplify_group, GlobalEdges, NewAttr, NewPid, SimplifyResult};
 use crate::skin::{self, Poses, Skin};
 
 /// A stage of a build, as [`crate::build_vgeo_observed`] reports its end.
@@ -226,18 +224,35 @@ fn split_into_clusters(vs: &VertexStore, tris: &[MatTri]) -> Vec<Piece> {
 
 /// Gives what a group left out, pieces `left_out` of its `members`' triangles and what those had
 /// been given, to the nearest of what it `produced`.
-fn pass_on(dag: &mut Dag, members: &[u32], produced: &[u32], original: &[[u32; 3]], left_out: &[u32]) {
+fn pass_on(
+    dag: &mut Dag,
+    members: &[u32],
+    produced: &[u32],
+    original: &[[u32; 3]],
+    left_out: &[u32],
+) {
     let middle = |tris: &mut dyn Iterator<Item = [u32; 3]>| -> V3 {
-        let (sum, n) = tris.flatten().fold(([0.0; 3], 0usize), |(s, n), v| (add(s, dag.vs.pos[v as usize]), n + 1));
+        let (sum, n) = tris.flatten().fold(([0.0; 3], 0usize), |(s, n), v| {
+            (add(s, dag.vs.pos[v as usize]), n + 1)
+        });
         scale(sum, 1.0 / n.max(1) as f32)
     };
-    let at: Vec<V3> = produced.iter().map(|&c| middle(&mut dag.clusters[c as usize].tris.iter().copied())).collect();
+    let at: Vec<V3> = produced
+        .iter()
+        .map(|&c| middle(&mut dag.clusters[c as usize].tris.iter().copied()))
+        .collect();
     let mut given: Vec<Vec<u32>> = vec![Vec::new(); produced.len()];
     for c in members.iter().map(|&c| &dag.clusters[c as usize]) {
-        let own = c.refs.iter().filter(|&&t| left_out.binary_search(&dag.vs.piece[original[t as usize][0] as usize]).is_ok());
+        let own = c.refs.iter().filter(|&&t| {
+            left_out
+                .binary_search(&dag.vs.piece[original[t as usize][0] as usize])
+                .is_ok()
+        });
         for &t in own.chain(&c.left_out) {
             let p = middle(&mut std::iter::once(original[t as usize]));
-            if let Some(i) = (0..at.len()).min_by(|&a, &b| dist(at[a], p).total_cmp(&dist(at[b], p))) {
+            if let Some(i) =
+                (0..at.len()).min_by(|&a, &b| dist(at[a], p).total_cmp(&dist(at[b], p)))
+            {
                 given[i].push(t);
             }
         }
@@ -259,7 +274,15 @@ fn take_back(dag: &mut Dag, cur: Vec<u32>, error: f32) -> Vec<u32> {
     let gone: Vec<bool> = dag.clusters.iter().map(|c| undone(c.producer)).collect();
     let new_ids = |gone: &mut dyn Iterator<Item = bool>| -> Vec<u32> {
         let mut next = 0;
-        gone.map(|gone| if gone { NONE } else { next += 1; next - 1 }).collect()
+        gone.map(|gone| {
+            if gone {
+                NONE
+            } else {
+                next += 1;
+                next - 1
+            }
+        })
+        .collect()
     };
     let cluster = new_ids(&mut gone.iter().copied());
     let group = new_ids(&mut (0..dag.groups.len() as u32).map(undone));
@@ -270,9 +293,16 @@ fn take_back(dag: &mut Dag, cur: Vec<u32>, error: f32) -> Vec<u32> {
     });
     dag.groups.retain(|g| g.error <= error);
     for g in &mut dag.groups {
-        g.clusters.iter_mut().chain(&mut g.produced).for_each(|c| *c = cluster[*c as usize]);
+        g.clusters
+            .iter_mut()
+            .chain(&mut g.produced)
+            .for_each(|c| *c = cluster[*c as usize]);
     }
-    let mut now: Vec<u32> = cur.iter().map(|&c| cluster[c as usize]).filter(|&c| c != NONE).collect();
+    let mut now: Vec<u32> = cur
+        .iter()
+        .map(|&c| cluster[c as usize])
+        .filter(|&c| c != NONE)
+        .collect();
     for (i, c) in dag.clusters.iter_mut().enumerate() {
         if c.producer != NONE {
             c.producer = group[c.producer as usize];
@@ -302,34 +332,57 @@ fn level_of_cells(
     size: f32,
     footprint: &Footprint,
 ) -> Vec<u32> {
-    let loads: Vec<Load> = cur.iter().map(|&c| footprint.load_of(&dag.clusters[c as usize].tris)).collect();
+    let loads: Vec<Load> = cur
+        .iter()
+        .map(|&c| footprint.load_of(&dag.clusters[c as usize].tris))
+        .collect();
     let groups = partition(&dag.vs, &cur, &dag.clusters, &loads);
     let refs: Vec<Vec<u32>> = groups
         .par_iter()
         .map(|g| {
-            let mut refs: Vec<u32> = g.iter().map(|&c| &dag.clusters[c as usize]).flat_map(|c| c.refs.iter().chain(&c.left_out).copied()).collect();
+            let mut refs: Vec<u32> = g
+                .iter()
+                .map(|&c| &dag.clusters[c as usize])
+                .flat_map(|c| c.refs.iter().chain(&c.left_out).copied())
+                .collect();
             refs.sort_unstable();
             refs
         })
         .collect();
     let laid: Vec<Vec<cells::Laid>> = {
         let attr = |v: u32| VertexAttr::decode(dag.vs.record(v, attributes));
-        let source = cells::Source { vs: &dag.vs, tris: original, material, attr: &attr };
-        let of: Vec<Vec<cells::Cell>> = refs.par_iter().map(|refs| cells::cells_of(&source, refs, size)).collect();
+        let source = cells::Source {
+            vs: &dag.vs,
+            tris: original,
+            material,
+            attr: &attr,
+        };
+        let of: Vec<Vec<cells::Cell>> = refs
+            .par_iter()
+            .map(|refs| cells::cells_of(&source, refs, size))
+            .collect();
         let all: Vec<&cells::Cell> = of.iter().flatten().collect();
         let thinning = cells::thinning(&source, &all, size);
-        refs.par_iter().zip(&of).map(|(refs, of)| cells::lay_out(&source, refs, of, size, thinning)).collect()
+        refs.par_iter()
+            .zip(&of)
+            .map(|(refs, of)| cells::lay_out(&source, refs, of, size, thinning))
+            .collect()
     };
     let mut next = Vec::new();
     for (members, laid) in groups.into_iter().zip(laid) {
         let pieces = cells::place(&mut dag.vs, laid, size);
         let first = dag.clusters[members[0] as usize].sphere;
-        let mut sphere = members.iter().fold(first, |s, &c| sphere_union(s, dag.clusters[c as usize].sphere));
+        let mut sphere = members.iter().fold(first, |s, &c| {
+            sphere_union(s, dag.clusters[c as usize].sphere)
+        });
         for t in pieces.iter().flat_map(|p| &p.tris) {
             let p = dag.vs.pos[t[0] as usize];
             sphere = sphere_union(sphere, [p[0], p[1], p[2], 0.0]);
         }
-        let below = members.iter().map(|&c| dag.clusters[c as usize].self_error).fold(0.0f32, f32::max);
+        let below = members
+            .iter()
+            .map(|&c| dag.clusters[c as usize].self_error)
+            .fold(0.0f32, f32::max);
         let error = size.max(below.next_up());
         let gid = dag.groups.len() as u32;
         for &c in &members {
@@ -359,7 +412,14 @@ fn level_of_cells(
             });
         }
         next.extend_from_slice(&produced);
-        dag.groups.push(Group { clusters: members, level, sphere, error, is_root: false, produced });
+        dag.groups.push(Group {
+            clusters: members,
+            level,
+            sphere,
+            error,
+            is_root: false,
+            produced,
+        });
     }
     next
 }
@@ -367,7 +427,12 @@ fn level_of_cells(
 /// The DAG [`crate::build_vgeo`] writes.
 pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
     build_dag_observed(mesh, None, false, &mut |_| {}, &mut |dag| {
-        let file = write_vgeo(dag, mesh.attributes, mesh.attribute_stride, &BuildOptions::default());
+        let file = write_vgeo(
+            dag,
+            mesh.attributes,
+            mesh.attribute_stride,
+            &BuildOptions::default(),
+        );
         !matches!(file, Err(BuildError::RootTooLarge { .. }))
     })
 }
@@ -481,137 +546,164 @@ pub(crate) fn build_dag_observed(
     // The size of the cells the next level is made of, once they are fewer than triangles.
     let mut cells: Option<f32> = None;
     loop {
-    while cur.len() > 1 {
-        if cells.is_none() && loose && level > 0 {
-            let attr = |v: u32| attr_of(&dag.vs, v);
-            let source = cells::Source { vs: &dag.vs, tris: &original, material: &material, attr: &attr };
-            let error = cells::middle_error(&cur, &dag.clusters);
-            let triangles = cur.iter().map(|&c| dag.clusters[c as usize].tris.len()).sum();
-            cells = cells::start(&source, triangles, error, GROWTH * error);
-            if let Some(size) = cells {
-                cur = take_back(&mut dag, cur, size);
-            }
-        }
-        if let Some(size) = cells {
-            if cells::coarsest(size, 2.0 * bounding_sphere(dag.vs.bounds.iter().copied())[3]) {
-                break;
-            }
-            cur = level_of_cells(&mut dag, cur, level, &original, &material, mesh.attributes, size, &footprint);
-            level += 1;
-            cells = Some(size * cells::GROWTH);
-            done(Stage::Split);
-            continue;
-        }
-        let loads: Vec<Load> = cur.iter().map(|&c| footprint.load_of(&dag.clusters[c as usize].tris)).collect();
-        let groups = partition(&dag.vs, &cur, &dag.clusters, &loads);
-        // A group that covers everything left has no interior boundary to
-        // protect.
-        let whole = groups.len() == 1;
-        let global = (!whole).then(|| {
-            GlobalEdges::build(
-                &dag.vs,
-                cur.iter()
-                    .flat_map(|&c| dag.clusters[c as usize].tris.iter()),
-            )
-        });
-        let inputs: Vec<Vec<Tri>> = groups
-            .iter()
-            .map(|g| {
-                g.iter()
-                    .flat_map(|&c| {
-                        let cn = &dag.clusters[c as usize];
-                        cn.tris.iter().map(move |t| Tri { v: *t, mat: cn.mat })
-                    })
-                    .collect()
-            })
-            .collect();
-        done(Stage::Group);
-        // Reference error and diameter of each group (see the module docs).
-        let reference: Vec<(f32, f32)> = groups
-            .par_iter()
-            .zip(inputs.par_iter())
-            .map(|(g, tris)| {
-                let child = g
+        while cur.len() > 1 {
+            if cells.is_none() && loose && level > 0 {
+                let attr = |v: u32| attr_of(&dag.vs, v);
+                let source = cells::Source {
+                    vs: &dag.vs,
+                    tris: &original,
+                    material: &material,
+                    attr: &attr,
+                };
+                let error = cells::middle_error(&cur, &dag.clusters);
+                let triangles = cur
                     .iter()
-                    .map(|&c| dag.clusters[c as usize].self_error)
-                    .fold(0.0f32, f32::max);
-                let mut sum = 0.0f64;
-                for t in tris {
-                    let p = t.v.map(|v| dag.vs.pos[v as usize]);
-                    sum += f64::from(dist(p[0], p[1]) + dist(p[1], p[2]) + dist(p[2], p[0]));
+                    .map(|&c| dag.clusters[c as usize].tris.len())
+                    .sum();
+                cells = cells::start(&source, triangles, error, GROWTH * error);
+                if let Some(size) = cells {
+                    cur = take_back(&mut dag, cur, size);
                 }
-                let mean_edge = (sum / (3 * tris.len().max(1)) as f64) as f32;
-                let sphere = g.iter().fold(dag.clusters[g[0] as usize].sphere, |s, &c| {
-                    sphere_union(s, dag.clusters[c as usize].sphere)
-                });
-                (child.max(SAMPLING_FRACTION * mean_edge), 2.0 * sphere[3])
-            })
-            .collect();
-        let free = again.is_some_and(|from| level >= from);
-        let mut relax = 1.0f32;
-        let (results, accepted) = loop {
-            let attr = |v: u32| attr_of(&dag.vs, v);
-            let attr_dyn: Option<&(dyn Fn(u32) -> Option<VertexAttr> + Sync)> =
-                format_layout.then_some(&attr as _);
-            let results: Vec<SimplifyResult> = inputs
-                .par_iter()
-                .zip(reference.par_iter())
-                .map(|(tris, &(r, _))| {
-                    simplify_group(
-                        &dag.vs,
-                        tris,
-                        tris.len() * RATIO.0 / RATIO.1,
-                        GROWTH * r * relax,
-                        whole,
-                        free,
-                        keep_cover || again.is_some(),
-                        global.as_ref(),
-                        attr_dyn,
-                        skin,
-                    )
+            }
+            if let Some(size) = cells {
+                if cells::coarsest(
+                    size,
+                    2.0 * bounding_sphere(dag.vs.bounds.iter().copied())[3],
+                ) {
+                    break;
+                }
+                cur = level_of_cells(
+                    &mut dag,
+                    cur,
+                    level,
+                    &original,
+                    &material,
+                    mesh.attributes,
+                    size,
+                    &footprint,
+                );
+                level += 1;
+                cells = Some(size * cells::GROWTH);
+                done(Stage::Split);
+                continue;
+            }
+            let loads: Vec<Load> = cur
+                .iter()
+                .map(|&c| footprint.load_of(&dag.clusters[c as usize].tris))
+                .collect();
+            let groups = partition(&dag.vs, &cur, &dag.clusters, &loads);
+            // A group that covers everything left has no interior boundary to
+            // protect.
+            let whole = groups.len() == 1;
+            let global = (!whole).then(|| {
+                GlobalEdges::build(
+                    &dag.vs,
+                    cur.iter()
+                        .flat_map(|&c| dag.clusters[c as usize].tris.iter()),
+                )
+            });
+            let inputs: Vec<Vec<Tri>> = groups
+                .iter()
+                .map(|g| {
+                    g.iter()
+                        .flat_map(|&c| {
+                            let cn = &dag.clusters[c as usize];
+                            cn.tris.iter().map(move |t| Tri { v: *t, mat: cn.mat })
+                        })
+                        .collect()
                 })
                 .collect();
-            let accepted: Vec<bool> = results
-                .iter()
-                .zip(&inputs)
-                .map(|(r, i)| r.tris.len() * ACCEPT.1 <= i.len() * ACCEPT.0)
+            done(Stage::Group);
+            // Reference error and diameter of each group (see the module docs).
+            let reference: Vec<(f32, f32)> = groups
+                .par_iter()
+                .zip(inputs.par_iter())
+                .map(|(g, tris)| {
+                    let child = g
+                        .iter()
+                        .map(|&c| dag.clusters[c as usize].self_error)
+                        .fold(0.0f32, f32::max);
+                    let mut sum = 0.0f64;
+                    for t in tris {
+                        let p = t.v.map(|v| dag.vs.pos[v as usize]);
+                        sum += f64::from(dist(p[0], p[1]) + dist(p[1], p[2]) + dist(p[2], p[0]));
+                    }
+                    let mean_edge = (sum / (3 * tris.len().max(1)) as f64) as f32;
+                    let sphere = g.iter().fold(dag.clusters[g[0] as usize].sphere, |s, &c| {
+                        sphere_union(s, dag.clusters[c as usize].sphere)
+                    });
+                    (child.max(SAMPLING_FRACTION * mean_edge), 2.0 * sphere[3])
+                })
                 .collect();
-            let exhausted = reference
-                .iter()
-                .all(|&(r, diameter)| GROWTH * r * relax >= diameter);
-            if accepted.iter().any(|&a| a) || exhausted {
-                break (results, accepted);
-            }
-            relax *= 2.0;
-        };
-        // How much of the area of the groups that got through is left.
-        let kept = {
-            let mut areas = [0.0f64; 2];
-            let base = dag.vs.len() as u32;
-            for ((result, input), _) in results.iter().zip(&inputs).zip(&accepted).filter(|x| *x.1) {
-                let area = |p: [V3; 3]| 0.5 * f64::from(length(cross(sub(p[1], p[0]), sub(p[2], p[0]))));
-                let at = |v: u32| match v.checked_sub(base) {
-                    Some(new) => result.new_verts[new as usize].pos,
-                    None => dag.vs.pos[v as usize],
-                };
-                areas[0] += input.iter().map(|t| area(t.v.map(at))).sum::<f64>();
-                areas[1] += result.tris.iter().map(|t| area(t.0.map(at))).sum::<f64>();
-            }
-            areas[1] / areas[0].max(1e-30)
-        };
-        if std::env::var("VG_DBG").is_ok() {
-            let (l, v, fl) = results.iter().fold((0usize, 0usize, 0usize), |a, r| {
-                (a.0 + r.locked, a.1 + r.verts, a.2 + r.small)
-            });
-            let old: usize = inputs.iter().map(Vec::len).sum();
-            let new: usize = results
-                .iter()
-                .zip(&accepted)
-                .zip(&inputs)
-                .map(|((r, &a), i)| if a { r.tris.len() } else { i.len() })
-                .sum();
-            eprintln!("DBG area kept {:.4}", kept);
-            eprintln!(
+            let free = again.is_some_and(|from| level >= from);
+            let mut relax = 1.0f32;
+            let (results, accepted) = loop {
+                let attr = |v: u32| attr_of(&dag.vs, v);
+                let attr_dyn: Option<&(dyn Fn(u32) -> Option<VertexAttr> + Sync)> =
+                    format_layout.then_some(&attr as _);
+                let results: Vec<SimplifyResult> = inputs
+                    .par_iter()
+                    .zip(reference.par_iter())
+                    .map(|(tris, &(r, _))| {
+                        simplify_group(
+                            &dag.vs,
+                            tris,
+                            tris.len() * RATIO.0 / RATIO.1,
+                            GROWTH * r * relax,
+                            whole,
+                            free,
+                            keep_cover || again.is_some(),
+                            global.as_ref(),
+                            attr_dyn,
+                            skin,
+                        )
+                    })
+                    .collect();
+                let accepted: Vec<bool> = results
+                    .iter()
+                    .zip(&inputs)
+                    .map(|(r, i)| r.tris.len() * ACCEPT.1 <= i.len() * ACCEPT.0)
+                    .collect();
+                let exhausted = reference
+                    .iter()
+                    .all(|&(r, diameter)| GROWTH * r * relax >= diameter);
+                if accepted.iter().any(|&a| a) || exhausted {
+                    break (results, accepted);
+                }
+                relax *= 2.0;
+            };
+            // How much of the area of the groups that got through is left.
+            let kept = {
+                let mut areas = [0.0f64; 2];
+                let base = dag.vs.len() as u32;
+                for ((result, input), _) in
+                    results.iter().zip(&inputs).zip(&accepted).filter(|x| *x.1)
+                {
+                    let area = |p: [V3; 3]| {
+                        0.5 * f64::from(length(cross(sub(p[1], p[0]), sub(p[2], p[0]))))
+                    };
+                    let at = |v: u32| match v.checked_sub(base) {
+                        Some(new) => result.new_verts[new as usize].pos,
+                        None => dag.vs.pos[v as usize],
+                    };
+                    areas[0] += input.iter().map(|t| area(t.v.map(at))).sum::<f64>();
+                    areas[1] += result.tris.iter().map(|t| area(t.0.map(at))).sum::<f64>();
+                }
+                areas[1] / areas[0].max(1e-30)
+            };
+            if std::env::var("VG_DBG").is_ok() {
+                let (l, v, fl) = results.iter().fold((0usize, 0usize, 0usize), |a, r| {
+                    (a.0 + r.locked, a.1 + r.verts, a.2 + r.small)
+                });
+                let old: usize = inputs.iter().map(Vec::len).sum();
+                let new: usize = results
+                    .iter()
+                    .zip(&accepted)
+                    .zip(&inputs)
+                    .map(|((r, &a), i)| if a { r.tris.len() } else { i.len() })
+                    .sum();
+                eprintln!("DBG area kept {:.4}", kept);
+                eprintln!(
                 "DBG level {level} clusters {} groups {} accepted {} relax {relax} old {old} new {new} locked {:.1}% small pieces {:.1}%",
                 cur.len(),
                 groups.len(),
@@ -619,184 +711,201 @@ pub(crate) fn build_dag_observed(
                 100.0 * l as f64 / v.max(1) as f64,
                 100.0 * fl as f64 / old.max(1) as f64
             );
-        }
-        if again.is_none() {
-            if accepted.contains(&false) {
-                stalled.get_or_insert(level);
             }
-            if before.is_none() && (stalled.is_some() || kept < KEEPS_COVER) {
-                before = Some(Before::of(&dag, &cur, level));
-            }
-        }
-        if !accepted.iter().any(|&a| a) {
-            // Nothing simplifies at any error: the current clusters are the
-            // roots.
-            break;
-        }
-
-        done(Stage::Simplify);
-
-        // What moves the vertices the simplifier placed: what moves the original surface
-        // the group stands for, where they are.
-        let moved: Vec<Vec<Influences>> = if skin.is_some() {
-            let of = |(i, result): (usize, &SimplifyResult)| {
-                if !accepted[i] || result.new_verts.is_empty() {
-                    return Vec::new();
+            if again.is_none() {
+                if accepted.contains(&false) {
+                    stalled.get_or_insert(level);
                 }
-                let clusters = groups[i].iter().map(|&c| &dag.clusters[c as usize]);
-                let mut region: Vec<u32> =
-                    clusters.flat_map(|c| c.refs.iter().chain(&c.claimed).copied()).collect();
-                region.sort_unstable();
-                region.dedup();
-                let region = region.iter().map(|&t| original[t as usize]).collect();
-                skin::of_placed(&dag.vs, &inputs[i], result, region, GROWTH * reference[i].0 * relax)
-            };
-            results.par_iter().enumerate().map(of).collect()
-        } else {
-            vec![Vec::new(); results.len()]
-        };
+                if before.is_none() && (stalled.is_some() || kept < KEEPS_COVER) {
+                    before = Some(Before::of(&dag, &cur, level));
+                }
+            }
+            if !accepted.iter().any(|&a| a) {
+                // Nothing simplifies at any error: the current clusters are the
+                // roots.
+                break;
+            }
 
-        // Serial: allocate the placed vertices (ids must not depend on thread
-        // scheduling) and translate output corners to global ids.
-        let base0 = dag.vs.len() as u32;
-        let mut staged: Vec<Option<Vec<MatTri>>> = Vec::with_capacity(results.len());
-        // Of each group, the error of leaving pieces out and which.
-        let mut thinned: Vec<(f32, Vec<u32>)> = Vec::with_capacity(results.len());
-        for ((res, &ok), moved) in results.iter().zip(&accepted).zip(&moved) {
-            thinned.push((res.thinned, res.left_out.clone()));
-            if !ok {
-                staged.push(None);
-                continue;
-            }
-            let wedge_pids: Vec<u32> = (0..res.wedges).map(|_| dag.vs.new_pid()).collect();
-            let mut per_pid: BTreeMap<u32, u32> = BTreeMap::new();
-            let pids: Vec<u32> = res
-                .new_verts
-                .iter()
-                .map(|nv| match nv.pid {
-                    NewPid::Existing(p) => p,
-                    NewPid::Wedge(w) => wedge_pids[w as usize],
-                })
-                .collect();
-            for (nv, &p) in res.new_verts.iter().zip(&pids) {
-                // A position shared with an existing vertex is a seam either way.
-                *per_pid.entry(p).or_default() += if matches!(nv.pid, NewPid::Existing(_)) {
-                    2
-                } else {
-                    1
+            done(Stage::Simplify);
+
+            // What moves the vertices the simplifier placed: what moves the original surface
+            // the group stands for, where they are.
+            let moved: Vec<Vec<Influences>> = if skin.is_some() {
+                let of = |(i, result): (usize, &SimplifyResult)| {
+                    if !accepted[i] || result.new_verts.is_empty() {
+                        return Vec::new();
+                    }
+                    let clusters = groups[i].iter().map(|&c| &dag.clusters[c as usize]);
+                    let mut region: Vec<u32> = clusters
+                        .flat_map(|c| c.refs.iter().chain(&c.claimed).copied())
+                        .collect();
+                    region.sort_unstable();
+                    region.dedup();
+                    let region = region.iter().map(|&t| original[t as usize]).collect();
+                    skin::of_placed(
+                        &dag.vs,
+                        &inputs[i],
+                        result,
+                        region,
+                        GROWTH * reference[i].0 * relax,
+                    )
                 };
-            }
-            let ids: Vec<u32> = res
-                .new_verts
-                .iter()
-                .zip(&pids)
-                .enumerate()
-                .map(|(i, (nv, &pid))| {
-                    let record = match nv.attr {
-                        NewAttr::Record(r) => r,
-                        NewAttr::Bytes(b) => dag.vs.add_record(&b),
-                    };
-                    dag.vs
-                        .push_placed(nv.pos, record, pid, per_pid[&pid] > 1, nv.piece, moved.get(i).copied())
-                })
-                .collect();
-            staged.push(Some(
-                res.tris
+                results.par_iter().enumerate().map(of).collect()
+            } else {
+                vec![Vec::new(); results.len()]
+            };
+
+            // Serial: allocate the placed vertices (ids must not depend on thread
+            // scheduling) and translate output corners to global ids.
+            let base0 = dag.vs.len() as u32;
+            let mut staged: Vec<Option<Vec<MatTri>>> = Vec::with_capacity(results.len());
+            // Of each group, the error of leaving pieces out and which.
+            let mut thinned: Vec<(f32, Vec<u32>)> = Vec::with_capacity(results.len());
+            for ((res, &ok), moved) in results.iter().zip(&accepted).zip(&moved) {
+                thinned.push((res.thinned, res.left_out.clone()));
+                if !ok {
+                    staged.push(None);
+                    continue;
+                }
+                let wedge_pids: Vec<u32> = (0..res.wedges).map(|_| dag.vs.new_pid()).collect();
+                let mut per_pid: BTreeMap<u32, u32> = BTreeMap::new();
+                let pids: Vec<u32> = res
+                    .new_verts
                     .iter()
-                    .map(|&(c, m)| {
-                        let f = |x: u32| {
-                            if x >= base0 {
-                                ids[(x - base0) as usize]
-                            } else {
-                                x
-                            }
-                        };
-                        ([f(c[0]), f(c[1]), f(c[2])], m)
+                    .map(|nv| match nv.pid {
+                        NewPid::Existing(p) => p,
+                        NewPid::Wedge(w) => wedge_pids[w as usize],
                     })
-                    .collect(),
-            ));
-        }
-        drop(results);
-        // Triangles that now reach across charts get corners on one of them.
-        if free && format_layout {
-            let attr = |v: u32| attr_of(&dag.vs, v);
-            if chart.is_none() {
-                chart = Some(crate::charts::charts(&dag.vs, &original, &attr).unwrap_or_default());
+                    .collect();
+                for (nv, &p) in res.new_verts.iter().zip(&pids) {
+                    // A position shared with an existing vertex is a seam either way.
+                    *per_pid.entry(p).or_default() += if matches!(nv.pid, NewPid::Existing(_)) {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                let ids: Vec<u32> = res
+                    .new_verts
+                    .iter()
+                    .zip(&pids)
+                    .enumerate()
+                    .map(|(i, (nv, &pid))| {
+                        let record = match nv.attr {
+                            NewAttr::Record(r) => r,
+                            NewAttr::Bytes(b) => dag.vs.add_record(&b),
+                        };
+                        dag.vs.push_placed(
+                            nv.pos,
+                            record,
+                            pid,
+                            per_pid[&pid] > 1,
+                            nv.piece,
+                            moved.get(i).copied(),
+                        )
+                    })
+                    .collect();
+                staged.push(Some(
+                    res.tris
+                        .iter()
+                        .map(|&(c, m)| {
+                            let f = |x: u32| {
+                                if x >= base0 {
+                                    ids[(x - base0) as usize]
+                                } else {
+                                    x
+                                }
+                            };
+                            ([f(c[0]), f(c[1]), f(c[2])], m)
+                        })
+                        .collect(),
+                ));
             }
-            let chart = chart.as_deref().filter(|c| !c.is_empty()).unwrap_or_default();
-            let torn: Vec<_> = groups
+            drop(results);
+            // Triangles that now reach across charts get corners on one of them.
+            if free && format_layout {
+                let attr = |v: u32| attr_of(&dag.vs, v);
+                if chart.is_none() {
+                    chart =
+                        Some(crate::charts::charts(&dag.vs, &original, &attr).unwrap_or_default());
+                }
+                let chart = chart
+                    .as_deref()
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or_default();
+                let torn: Vec<_> = groups
+                    .par_iter()
+                    .zip(&staged)
+                    .map(|(members, tris)| {
+                        let clusters = members.iter().map(|&c| &dag.clusters[c as usize]);
+                        let mut region: Vec<u32> = clusters
+                            .flat_map(|c| c.refs.iter().chain(&c.claimed).copied())
+                            .collect();
+                        region.sort_unstable();
+                        region.dedup();
+                        match tris {
+                            Some(tris) if !chart.is_empty() => {
+                                crate::charts::torn(&dag.vs, &original, chart, &region, tris, &attr)
+                            }
+                            _ => Vec::new(),
+                        }
+                    })
+                    .collect();
+                for (tris, torn) in staged.iter_mut().zip(torn) {
+                    for (t, records) in torn {
+                        let corners = &mut tris.as_mut().expect("a torn triangle")[t as usize].0;
+                        for (v, record) in corners.iter_mut().zip(records) {
+                            let i = *v as usize;
+                            let vs = &mut dag.vs;
+                            vs.seam[i] = true;
+                            let (pos, pid, piece) = (vs.pos[i], vs.pid[i], vs.piece[i]);
+                            let moved = vs.skin.get(i).copied();
+                            let record = vs.add_record(&record);
+                            *v = vs.push_placed(pos, record, pid, true, piece, moved);
+                        }
+                    }
+                }
+            }
+            let parts: Vec<Option<Vec<Piece>>> = staged
+                .par_iter()
+                .map(|s| s.as_ref().map(|t| split_into_clusters(&dag.vs, t)))
+                .collect();
+
+            done(Stage::Split);
+
+            // Each accepted group's sphere contains every child sphere (so
+            // containment is monotone up the DAG) and every vertex the simplifier
+            // produced; with it the largest error of its children.
+            let spheres: Vec<Option<([f32; 4], f32)>> = groups
                 .par_iter()
                 .zip(&staged)
                 .map(|(members, tris)| {
-                    let clusters = members.iter().map(|&c| &dag.clusters[c as usize]);
-                    let mut region: Vec<u32> =
-                        clusters.flat_map(|c| c.refs.iter().chain(&c.claimed).copied()).collect();
-                    region.sort_unstable();
-                    region.dedup();
-                    match tris {
-                        Some(tris) if !chart.is_empty() => {
-                            crate::charts::torn(&dag.vs, &original, chart, &region, tris, &attr)
-                        }
-                        _ => Vec::new(),
+                    let mut sphere = dag.clusters[members[0] as usize].sphere;
+                    let mut child_err = 0.0f32;
+                    for &c in members {
+                        sphere = sphere_union(sphere, dag.clusters[c as usize].sphere);
+                        child_err = child_err.max(dag.clusters[c as usize].self_error);
                     }
+                    for &v in tris.as_ref()?.iter().flat_map(|(t, _)| t) {
+                        let p = dag.vs.pos[v as usize];
+                        sphere = sphere_union(sphere, [p[0], p[1], p[2], 0.0]);
+                    }
+                    Some((sphere, child_err))
                 })
                 .collect();
-            for (tris, torn) in staged.iter_mut().zip(torn) {
-                for (t, records) in torn {
-                    let corners = &mut tris.as_mut().expect("a torn triangle")[t as usize].0;
-                    for (v, record) in corners.iter_mut().zip(records) {
-                        let i = *v as usize;
-                        let vs = &mut dag.vs;
-                        vs.seam[i] = true;
-                        let (pos, pid, piece) = (vs.pos[i], vs.pid[i], vs.piece[i]);
-                        let moved = vs.skin.get(i).copied();
-                        let record = vs.add_record(&record);
-                        *v = vs.push_placed(pos, record, pid, true, piece, moved);
-                    }
-                }
-            }
-        }
-        let parts: Vec<Option<Vec<Piece>>> = staged
-            .par_iter()
-            .map(|s| s.as_ref().map(|t| split_into_clusters(&dag.vs, t)))
-            .collect();
+            drop(staged);
+            let floor_of = |sphere: [f32; 4]| 1e-5 * sphere[3].max(1e-6);
 
-        done(Stage::Split);
-
-        // Each accepted group's sphere contains every child sphere (so
-        // containment is monotone up the DAG) and every vertex the simplifier
-        // produced; with it the largest error of its children.
-        let spheres: Vec<Option<([f32; 4], f32)>> = groups
-            .par_iter()
-            .zip(&staged)
-            .map(|(members, tris)| {
-                let mut sphere = dag.clusters[members[0] as usize].sphere;
-                let mut child_err = 0.0f32;
-                for &c in members {
-                    sphere = sphere_union(sphere, dag.clusters[c as usize].sphere);
-                    child_err = child_err.max(dag.clusters[c as usize].self_error);
-                }
-                for &v in tris.as_ref()?.iter().flat_map(|(t, _)| t) {
-                    let p = dag.vs.pos[v as usize];
-                    sphere = sphere_union(sphere, [p[0], p[1], p[2], 0.0]);
-                }
-                Some((sphere, child_err))
-            })
-            .collect();
-        drop(staged);
-        let floor_of = |sphere: [f32; 4]| 1e-5 * sphere[3].max(1e-6);
-
-        // Measure the deviation of every simplified group from the original
-        // surface it stands for (both directions, see `deviation`).
-        let attr = |v: u32| attr_of(&dag.vs, v);
-        let surface = Surface {
-            pos: &dag.vs.pos,
-            attr: &attr,
-            seam: &dag.vs.seam,
-        };
-        // Level triangles by position id, to find each group's neighbours.
-        let by_pid: Vec<(u32, u32, u32)> =
-            {
+            // Measure the deviation of every simplified group from the original
+            // surface it stands for (both directions, see `deviation`).
+            let attr = |v: u32| attr_of(&dag.vs, v);
+            let surface = Surface {
+                pos: &dag.vs.pos,
+                attr: &attr,
+                seam: &dag.vs.seam,
+            };
+            // Level triangles by position id, to find each group's neighbours.
+            let by_pid: Vec<(u32, u32, u32)> = {
                 let mut v: Vec<(u32, u32, u32)> =
                     cur.iter()
                         .flat_map(|&c| {
@@ -810,239 +919,261 @@ pub(crate) fn build_dag_observed(
                 v.dedup();
                 v
             };
-        let mut measured: Vec<Option<Measured>> = groups
-            .par_iter()
-            .zip(parts.par_iter())
-            .zip(inputs.par_iter())
-            .enumerate()
-            .map(|(group, ((members, pieces), input))| {
-                let pieces = pieces.as_ref()?;
-                let mut owned: Vec<u32> = members
-                    .iter()
-                    .flat_map(|&c| dag.clusters[c as usize].refs.iter().copied())
-                    .collect();
-                // A piece left out is no longer what the group is measured against: its
-                // error says what that changed.
-                let (error, left_out) = &thinned[group];
-                if !left_out.is_empty() {
-                    owned.retain(|&i| {
-                        let v = original[i as usize][0];
-                        left_out.binary_search(&dag.vs.piece[v as usize]).is_err()
-                    });
-                }
-                owned.sort_unstable();
-                let mut claimed: Vec<u32> = members
-                    .iter()
-                    .flat_map(|&c| dag.clusters[c as usize].claimed.iter().copied())
-                    .collect();
-                claimed.sort_unstable();
-                claimed.dedup();
-                claimed.retain(|i| owned.binary_search(i).is_err());
-                // Triangles of other clusters sharing a position with the group.
-                let mut sorted_members = members.clone();
-                sorted_members.sort_unstable();
-                let mut pids: Vec<u32> = input
-                    .iter()
-                    .flat_map(|t| t.v.map(|v| dag.vs.pid[v as usize]))
-                    .collect();
-                pids.sort_unstable();
-                pids.dedup();
-                let mut near: Vec<(u32, u32)> = Vec::new();
-                for p in pids {
-                    let lo = by_pid.partition_point(|e| e.0 < p);
-                    for &(q, c, t) in &by_pid[lo..] {
-                        if q != p {
-                            break;
-                        }
-                        if sorted_members.binary_search(&c).is_err() {
-                            near.push((c, t));
+            let mut measured: Vec<Option<Measured>> = groups
+                .par_iter()
+                .zip(parts.par_iter())
+                .zip(inputs.par_iter())
+                .enumerate()
+                .map(|(group, ((members, pieces), input))| {
+                    let pieces = pieces.as_ref()?;
+                    let mut owned: Vec<u32> = members
+                        .iter()
+                        .flat_map(|&c| dag.clusters[c as usize].refs.iter().copied())
+                        .collect();
+                    // A piece left out is no longer what the group is measured against: its
+                    // error says what that changed.
+                    let (error, left_out) = &thinned[group];
+                    if !left_out.is_empty() {
+                        owned.retain(|&i| {
+                            let v = original[i as usize][0];
+                            left_out.binary_search(&dag.vs.piece[v as usize]).is_err()
+                        });
+                    }
+                    owned.sort_unstable();
+                    let mut claimed: Vec<u32> = members
+                        .iter()
+                        .flat_map(|&c| dag.clusters[c as usize].claimed.iter().copied())
+                        .collect();
+                    claimed.sort_unstable();
+                    claimed.dedup();
+                    claimed.retain(|i| owned.binary_search(i).is_err());
+                    // Triangles of other clusters sharing a position with the group.
+                    let mut sorted_members = members.clone();
+                    sorted_members.sort_unstable();
+                    let mut pids: Vec<u32> = input
+                        .iter()
+                        .flat_map(|t| t.v.map(|v| dag.vs.pid[v as usize]))
+                        .collect();
+                    pids.sort_unstable();
+                    pids.dedup();
+                    let mut near: Vec<(u32, u32)> = Vec::new();
+                    for p in pids {
+                        let lo = by_pid.partition_point(|e| e.0 < p);
+                        for &(q, c, t) in &by_pid[lo..] {
+                            if q != p {
+                                break;
+                            }
+                            if sorted_members.binary_search(&c).is_err() {
+                                near.push((c, t));
+                            }
                         }
                     }
-                }
-                near.sort_unstable();
-                near.dedup();
-                // Originals across the border belong to the bordering clusters: the
-                // result near the border is measured against them too.
-                let mut bordering: Vec<u32> = near.iter().map(|&(c, _)| c).collect();
-                bordering.dedup();
-                for c in bordering {
-                    claimed.extend_from_slice(&dag.clusters[c as usize].refs);
-                }
-                claimed.sort_unstable();
-                claimed.dedup();
-                claimed.retain(|i| owned.binary_search(i).is_err());
-                let neighbours: Vec<[V3; 3]> = near
-                    .iter()
-                    .map(|&(c, t)| {
-                        dag.clusters[c as usize].tris[t as usize].map(|v| dag.vs.pos[v as usize])
-                    })
-                    .collect();
-                let piece_tris: Vec<&[[u32; 3]]> = pieces.iter().map(|p| p.0.as_slice()).collect();
-                // What the group's error is at least.
-                let enough = spheres[group]
-                    .map_or(0.0, |(sphere, child)| child.max(floor_of(sphere)))
-                    .max(*error);
-                let mut measured = measure(
-                    &original,
-                    Region {
-                        owned: &owned,
-                        claimed: &claimed,
-                    },
-                    &piece_tris,
-                    &neighbours,
-                    &surface,
-                    &|v| {
-                        let kind = dag.vs.kind(v);
-                        kind.small.then(|| (dag.vs.piece[v as usize], kind.size))
-                    },
-                    free,
-                    enough,
-                );
-                if let Some(poses) = &poses {
-                    // Joints that turn can take the surfaces farther apart than they are at rest.
-                    let owned: Vec<[u32; 3]> = owned.iter().map(|&t| original[t as usize]).collect();
-                    let around = near.iter().map(|&(c, t)| dag.clusters[c as usize].tris[t as usize]);
-                    let result: Vec<[u32; 3]> =
-                        pieces.iter().flat_map(|p| p.0.iter().copied()).chain(around).collect();
-                    let v = skin::Vertices { pos: &dag.vs.pos, moved: &dag.vs.skin };
-                    measured.position = measured.position.max(poses.apart(v, &owned, &result));
-                }
-                Some(measured)
-            })
-            .collect();
+                    near.sort_unstable();
+                    near.dedup();
+                    // Originals across the border belong to the bordering clusters: the
+                    // result near the border is measured against them too.
+                    let mut bordering: Vec<u32> = near.iter().map(|&(c, _)| c).collect();
+                    bordering.dedup();
+                    for c in bordering {
+                        claimed.extend_from_slice(&dag.clusters[c as usize].refs);
+                    }
+                    claimed.sort_unstable();
+                    claimed.dedup();
+                    claimed.retain(|i| owned.binary_search(i).is_err());
+                    let neighbours: Vec<[V3; 3]> = near
+                        .iter()
+                        .map(|&(c, t)| {
+                            dag.clusters[c as usize].tris[t as usize]
+                                .map(|v| dag.vs.pos[v as usize])
+                        })
+                        .collect();
+                    let piece_tris: Vec<&[[u32; 3]]> =
+                        pieces.iter().map(|p| p.0.as_slice()).collect();
+                    // What the group's error is at least.
+                    let enough = spheres[group]
+                        .map_or(0.0, |(sphere, child)| child.max(floor_of(sphere)))
+                        .max(*error);
+                    let mut measured = measure(
+                        &original,
+                        Region {
+                            owned: &owned,
+                            claimed: &claimed,
+                        },
+                        &piece_tris,
+                        &neighbours,
+                        &surface,
+                        &|v| {
+                            let kind = dag.vs.kind(v);
+                            kind.small.then(|| (dag.vs.piece[v as usize], kind.size))
+                        },
+                        free,
+                        enough,
+                    );
+                    if let Some(poses) = &poses {
+                        // Joints that turn can take the surfaces farther apart than they are at rest.
+                        let owned: Vec<[u32; 3]> =
+                            owned.iter().map(|&t| original[t as usize]).collect();
+                        let around = near
+                            .iter()
+                            .map(|&(c, t)| dag.clusters[c as usize].tris[t as usize]);
+                        let result: Vec<[u32; 3]> = pieces
+                            .iter()
+                            .flat_map(|p| p.0.iter().copied())
+                            .chain(around)
+                            .collect();
+                        let v = skin::Vertices {
+                            pos: &dag.vs.pos,
+                            moved: &dag.vs.skin,
+                        };
+                        measured.position = measured.position.max(poses.apart(v, &owned, &result));
+                    }
+                    Some(measured)
+                })
+                .collect();
 
-        // The parents of a group have at least its error, so one far beyond what it
-        // was simplified to spoils all above it. It waits for the next level, among
-        // other neighbours; but not when no group is better. Only of leaves and stems:
-        // a solid has no part that can go missing, and waiting costs it triangles.
-        let beyond: Vec<bool> = measured
-            .iter()
-            .zip(&reference)
-            .zip(&inputs)
-            .map(|((m, &(r, _)), input)| {
-                input.iter().any(|t| dag.vs.kind(t.v[0]).outlined) && m.as_ref().is_some_and(|m| m.position.max(m.shading) > BEYOND * GROWTH * r * relax)
-            })
-            .collect();
-        if measured.iter().zip(&beyond).any(|(m, &beyond)| m.is_some() && !beyond) {
-            for (m, _) in measured.iter_mut().zip(&beyond).filter(|x| *x.1) {
-                *m = None;
-            }
-        }
-        done(Stage::Measure);
-        let mut next: Vec<u32> = Vec::with_capacity(cur.len());
-        for ((((members, pieces), meas), (thinned, left_out)), sphere) in groups
-            .into_iter()
-            .zip(parts)
-            .zip(measured)
-            .zip(thinned)
-            .zip(spheres)
-        {
-            let (Some(pieces), Some(meas)) = (pieces, meas) else {
-                // Kept its triangles: the clusters wait for the next level.
-                next.extend_from_slice(&members);
-                continue;
-            };
-            let (sphere, child_err) = sphere.expect("a group with pieces has a sphere");
-            let floor = floor_of(sphere);
-            // The measured two-sided deviation from the original surface
-            // (position, and normal/uv in the same unit) is the stored
-            // error: a bound on what swapping this group in changes, with
-            // nothing relaxed for density (the runtime controls overdraw
-            // per tile instead). It already contains everything earlier
-            // levels changed, so it is combined with the children's error
-            // by max, only to keep the DAG monotone. Pieces that were left out
-            // are not measured but count with their size (`thin`).
-            let mut error = child_err.max(meas.position).max(meas.shading).max(thinned).max(floor);
-            if error <= child_err {
-                error = f32::from_bits(child_err.to_bits() + 1);
-            }
-
-            let gid = dag.groups.len() as u32;
-            for &c in &members {
-                let cn = &mut dag.clusters[c as usize];
-                cn.parent_error = error;
-                cn.parent_sphere = sphere;
-                cn.consumer = gid;
-                // Cells may take the group's place later (`take_back`).
-                if !loose {
-                    cn.refs = Vec::new();
-                }
-                cn.claimed = Vec::new();
-            }
-            let mut produced = Vec::new();
-            for (((tris, mat), refs), claimed) in pieces
-                .into_iter()
-                .zip(meas.piece_refs)
-                .zip(meas.piece_claimed)
+            // The parents of a group have at least its error, so one far beyond what it
+            // was simplified to spoils all above it. It waits for the next level, among
+            // other neighbours; but not when no group is better. Only of leaves and stems:
+            // a solid has no part that can go missing, and waiting costs it triangles.
+            let beyond: Vec<bool> = measured
+                .iter()
+                .zip(&reference)
+                .zip(&inputs)
+                .map(|((m, &(r, _)), input)| {
+                    input.iter().any(|t| dag.vs.kind(t.v[0]).outlined)
+                        && m.as_ref().is_some_and(|m| {
+                            m.position.max(m.shading) > BEYOND * GROWTH * r * relax
+                        })
+                })
+                .collect();
+            if measured
+                .iter()
+                .zip(&beyond)
+                .any(|(m, &beyond)| m.is_some() && !beyond)
             {
-                produced.push(dag.clusters.len() as u32);
-                next.push(dag.clusters.len() as u32);
-                dag.clusters.push(ClusterNode {
-                    tris,
-                    mat,
+                for (m, _) in measured.iter_mut().zip(&beyond).filter(|x| *x.1) {
+                    *m = None;
+                }
+            }
+            done(Stage::Measure);
+            let mut next: Vec<u32> = Vec::with_capacity(cur.len());
+            for ((((members, pieces), meas), (thinned, left_out)), sphere) in groups
+                .into_iter()
+                .zip(parts)
+                .zip(measured)
+                .zip(thinned)
+                .zip(spheres)
+            {
+                let (Some(pieces), Some(meas)) = (pieces, meas) else {
+                    // Kept its triangles: the clusters wait for the next level.
+                    next.extend_from_slice(&members);
+                    continue;
+                };
+                let (sphere, child_err) = sphere.expect("a group with pieces has a sphere");
+                let floor = floor_of(sphere);
+                // The measured two-sided deviation from the original surface
+                // (position, and normal/uv in the same unit) is the stored
+                // error: a bound on what swapping this group in changes, with
+                // nothing relaxed for density (the runtime controls overdraw
+                // per tile instead). It already contains everything earlier
+                // levels changed, so it is combined with the children's error
+                // by max, only to keep the DAG monotone. Pieces that were left out
+                // are not measured but count with their size (`thin`).
+                let mut error = child_err
+                    .max(meas.position)
+                    .max(meas.shading)
+                    .max(thinned)
+                    .max(floor);
+                if error <= child_err {
+                    error = f32::from_bits(child_err.to_bits() + 1);
+                }
+
+                let gid = dag.groups.len() as u32;
+                for &c in &members {
+                    let cn = &mut dag.clusters[c as usize];
+                    cn.parent_error = error;
+                    cn.parent_sphere = sphere;
+                    cn.consumer = gid;
+                    // Cells may take the group's place later (`take_back`).
+                    if !loose {
+                        cn.refs = Vec::new();
+                    }
+                    cn.claimed = Vec::new();
+                }
+                let mut produced = Vec::new();
+                for (((tris, mat), refs), claimed) in pieces
+                    .into_iter()
+                    .zip(meas.piece_refs)
+                    .zip(meas.piece_claimed)
+                {
+                    produced.push(dag.clusters.len() as u32);
+                    next.push(dag.clusters.len() as u32);
+                    dag.clusters.push(ClusterNode {
+                        tris,
+                        mat,
+                        sphere,
+                        parent_sphere: sphere,
+                        self_error: error,
+                        parent_error: f32::INFINITY,
+                        level: level + 1,
+                        producer: gid,
+                        consumer: NONE,
+                        part: 0,
+                        leaf: false,
+                        cells: None,
+                        refs,
+                        claimed,
+                        left_out: Vec::new(),
+                    });
+                }
+                if loose {
+                    pass_on(&mut dag, &members, &produced, &original, &left_out);
+                }
+                dag.groups.push(Group {
+                    clusters: members,
+                    level,
                     sphere,
-                    parent_sphere: sphere,
-                    self_error: error,
-                    parent_error: f32::INFINITY,
-                    level: level + 1,
-                    producer: gid,
-                    consumer: NONE,
-                    part: 0,
-                    leaf: false,
-                    cells: None,
-                    refs,
-                    claimed,
-                    left_out: Vec::new(),
+                    error,
+                    is_root: false,
+                    produced,
                 });
             }
-            if loose {
-                pass_on(&mut dag, &members, &produced, &original, &left_out);
+            next.sort_unstable();
+            cur = next;
+            level += 1;
+        }
+
+        // ── roots ──────────────────────────────────────────────────────────────
+        for chunk in cur.chunks(ROOT_CHUNK) {
+            let gid = dag.groups.len() as u32;
+            let mut sphere = dag.clusters[chunk[0] as usize].sphere;
+            for &c in chunk {
+                sphere = sphere_union(sphere, dag.clusters[c as usize].sphere);
+            }
+            for &c in chunk {
+                let cn = &mut dag.clusters[c as usize];
+                cn.parent_error = f32::INFINITY;
+                cn.parent_sphere = cn.sphere;
+                cn.consumer = gid;
             }
             dag.groups.push(Group {
-                clusters: members,
+                clusters: chunk.to_vec(),
                 level,
                 sphere,
-                error,
-                is_root: false,
-                produced,
+                error: f32::INFINITY,
+                is_root: true,
+                produced: Vec::new(),
             });
         }
-        next.sort_unstable();
-        cur = next;
-        level += 1;
-    }
-
-    // ── roots ──────────────────────────────────────────────────────────────
-    for chunk in cur.chunks(ROOT_CHUNK) {
-        let gid = dag.groups.len() as u32;
-        let mut sphere = dag.clusters[chunk[0] as usize].sphere;
-        for &c in chunk {
-            sphere = sphere_union(sphere, dag.clusters[c as usize].sphere);
+        if fits(&dag) || again.is_some() {
+            break;
         }
-        for &c in chunk {
-            let cn = &mut dag.clusters[c as usize];
-            cn.parent_error = f32::INFINITY;
-            cn.parent_sphere = cn.sphere;
-            cn.consumer = gid;
-        }
-        dag.groups.push(Group {
-            clusters: chunk.to_vec(),
-            level,
-            sphere,
-            error: f32::INFINITY,
-            is_root: true,
-            produced: Vec::new(),
-        });
-    }
-    if fits(&dag) || again.is_some() {
-        break;
-    }
-    let Some(before) = before.take() else {
-        break;
-    };
-    (cur, level) = before.restore(&mut dag);
-    cells = None;
-    again = Some(stalled.unwrap_or(level));
+        let Some(before) = before.take() else {
+            break;
+        };
+        (cur, level) = before.restore(&mut dag);
+        cells = None;
+        again = Some(stalled.unwrap_or(level));
     }
     for c in &mut dag.clusters {
         c.refs = Vec::new();

@@ -15,8 +15,8 @@ use helio_impostor_bake::{BakeOptions, REFERENCE_OCCLUSION_RANGE};
 use helio_impostor_format::ViewMapping;
 use helio_mesh_api::quality;
 use helio_settings::{
-    advanced, choice, display_pixels, following, integer, live, metres, number, only_when, pick, replaces, toggle,
-    Choice, Fixed, Follows, Group, Resolved, WasUnit,
+    advanced, choice, display_pixels, following, integer, live, metres, number, only_when, pick,
+    replaces, toggle, Choice, Fixed, Follows, Group, Resolved, WasUnit,
 };
 
 const HANDOVER: &str = "Hand-Over";
@@ -506,12 +506,18 @@ impl ImpostorMarch {
             ("IMPOSTOR_VIEWS", f64::from(self.views)),
             ("IMPOSTOR_LOD_BIAS", f64::from(self.mip_bias)),
             ("IMPOSTOR_TRILINEAR", f64::from(u8::from(self.trilinear))),
-            ("IMPOSTOR_SETTLE_MAGNIFIED", f64::from(u8::from(self.settle_magnified))),
+            (
+                "IMPOSTOR_SETTLE_MAGNIFIED",
+                f64::from(u8::from(self.settle_magnified)),
+            ),
             ("IMPOSTOR_SKIP_EMPTY", f64::from(u8::from(self.skip_empty))),
             ("IMPOSTOR_RANGE_CLAMP", f64::from(self.range_clamp)),
             ("IMPOSTOR_FLAT_SIZE", f64::from(self.flat_size.0)),
             ("IMPOSTOR_SMALL_SIZE", f64::from(self.small_size.0)),
-            ("IMPOSTOR_COHERENT_VIEW", f64::from(u8::from(self.coherent_view))),
+            (
+                "IMPOSTOR_COHERENT_VIEW",
+                f64::from(u8::from(self.coherent_view)),
+            ),
         ]
     }
 }
@@ -798,7 +804,8 @@ mod tests {
         }
         for (name, _) in ImpostorMarch::default().constants() {
             assert!(
-                views.contains(&format!("override {name}:")) || march.contains(&format!("override {name}:")),
+                views.contains(&format!("override {name}:"))
+                    || march.contains(&format!("override {name}:")),
                 "{name}"
             );
         }
@@ -871,12 +878,26 @@ mod tests {
         }
         assert_eq!(with("mip_bias", Value::Number(0.0)).march.mip_bias, 0.0);
         assert!(with("near_hull", Value::Bool(true)).near_hull);
-        assert_eq!(with("bake_resolution", Value::Number(448.0)).bake.options.resolution, 448);
         assert_eq!(
-            with("bake_views_from", Value::Text("sphere".into())).bake.options.mapping,
+            with("bake_resolution", Value::Number(448.0))
+                .bake
+                .options
+                .resolution,
+            448
+        );
+        assert_eq!(
+            with("bake_views_from", Value::Text("sphere".into()))
+                .bake
+                .options
+                .mapping,
             ViewMapping::Sphere
         );
-        assert_eq!(with("atlas_budget_mb", Value::Number(1024.0)).bake.budget_bytes, 1 << 30);
+        assert_eq!(
+            with("atlas_budget_mb", Value::Number(1024.0))
+                .bake
+                .budget_bytes,
+            1 << 30
+        );
     }
 
     /// A band past half the switch size draws whole stands of trees twice: a
@@ -902,7 +923,11 @@ mod tests {
         let mut keys = std::collections::HashSet::new();
         for s in IMPOSTORS.settings {
             assert!(keys.insert(s.key), "{} twice", s.key);
-            assert!(!s.label.is_empty() && s.description.len() > 40, "{} is not described", s.key);
+            assert!(
+                !s.label.is_empty() && s.description.len() > 40,
+                "{} is not described",
+                s.key
+            );
             assert!(sections.contains(&s.page), "{} is in no section", s.key);
             match s.kind {
                 Kind::Number { min, max, step } => assert!(min < max && step > 0.0, "{}", s.key),
@@ -910,10 +935,23 @@ mod tests {
                 Kind::Choice(options) => assert!(options.len() > 1, "{}", s.key),
                 Kind::Toggle | Kind::Color => {}
             }
-            assert_eq!(s.accept(s.default.clone()).as_ref(), Some(&s.default), "{}: default out of range", s.key);
-            assert!(s.advanced, "{}: the front page is the choices' owner's", s.key);
+            assert_eq!(
+                s.accept(s.default.clone()).as_ref(),
+                Some(&s.default),
+                "{}: default out of range",
+                s.key
+            );
+            assert!(
+                s.advanced,
+                "{}: the front page is the choices' owner's",
+                s.key
+            );
             if let Some((key, _)) = s.enabled_when {
-                assert!(IMPOSTORS.setting(key).is_some(), "{} waits for {key}", s.key);
+                assert!(
+                    IMPOSTORS.setting(key).is_some(),
+                    "{} waits for {key}",
+                    s.key
+                );
             }
         }
     }
@@ -922,15 +960,60 @@ mod tests {
     fn what_rebuilds_and_what_applies_live() {
         let rebuilds = |key: &str| IMPOSTORS.setting(key).unwrap().applies == Applies::Rebuild;
         // Pipeline constants and graph settings.
-        for key in ["enabled", "switch_size", "dissolve_band", "draw_distance", "far_quad_distance", "depth_shell",
-            "views_per_ray", "mip_bias", "trilinear", "settle_magnified_coverage", "skip_empty_tiles", "near_hull", "march_range_clamp", "flat_below_size",
-            "small_plant_size", "coherent_view_pick", "far_proxy", "march_path", "compute_max_instances", "compute_tile_refs", "compute_max_per_tile", "shadow_early_depth", "traced_shadows", "traced_shadows_in_reflections", "fog_shadows", "fog_shadow_resolution", "fog_shadow_reach", "traced_shadow_first_cascade", "traced_cell_metres"] {
+        for key in [
+            "enabled",
+            "switch_size",
+            "dissolve_band",
+            "draw_distance",
+            "far_quad_distance",
+            "depth_shell",
+            "views_per_ray",
+            "mip_bias",
+            "trilinear",
+            "settle_magnified_coverage",
+            "skip_empty_tiles",
+            "near_hull",
+            "march_range_clamp",
+            "flat_below_size",
+            "small_plant_size",
+            "coherent_view_pick",
+            "far_proxy",
+            "march_path",
+            "compute_max_instances",
+            "compute_tile_refs",
+            "compute_max_per_tile",
+            "shadow_early_depth",
+            "traced_shadows",
+            "traced_shadows_in_reflections",
+            "fog_shadows",
+            "fog_shadow_resolution",
+            "fog_shadow_reach",
+            "traced_shadow_first_cascade",
+            "traced_cell_metres",
+        ] {
             assert!(rebuilds(key), "{key}");
         }
         // Read by the host each frame.
-        for key in ["drawn_leaf_normals", "bake_batches_per_submission", "bakes_at_once",
-            "atlas_upload_mb", "atlas_budget_mb", "atlas_compression", "cast_shadows", "bake_views", "bake_resolution", "bake_texel_cm", "bake_max_resolution",
-            "bake_views_from", "bake_supersample", "bake_occlusion_rays", "bake_occlusion_range", "bake_visibility_rays", "traced_shadow_block", "count_pixels"] {
+        for key in [
+            "drawn_leaf_normals",
+            "bake_batches_per_submission",
+            "bakes_at_once",
+            "atlas_upload_mb",
+            "atlas_budget_mb",
+            "atlas_compression",
+            "cast_shadows",
+            "bake_views",
+            "bake_resolution",
+            "bake_texel_cm",
+            "bake_max_resolution",
+            "bake_views_from",
+            "bake_supersample",
+            "bake_occlusion_rays",
+            "bake_occlusion_range",
+            "bake_visibility_rays",
+            "traced_shadow_block",
+            "count_pixels",
+        ] {
             assert!(!rebuilds(key), "{key}");
         }
     }

@@ -38,19 +38,38 @@ fn words(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> V
     let mut encoder = device.create_command_encoder(&Default::default());
     encoder.copy_buffer_to_buffer(buffer, 0, &readback, 0, buffer.size());
     queue.submit([encoder.finish()]);
-    readback.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
-    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
-    bytemuck::pod_collect_to_vec(&readback.slice(..).get_mapped_range().expect("mapped").to_vec())
+    readback
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll");
+    bytemuck::pod_collect_to_vec(
+        &readback
+            .slice(..)
+            .get_mapped_range()
+            .expect("mapped")
+            .to_vec(),
+    )
 }
 
 /// Small clumps far apart and a thin upright card: mostly empty views.
-fn sparse_bake(device: &wgpu::Device, queue: &wgpu::Queue, resolution: u32, supersample: u32) -> Impostor {
+fn sparse_bake(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    resolution: u32,
+    supersample: u32,
+) -> Impostor {
     let mut state = 17u32;
     let mut next = move || random(&mut state) * 2.0 - 1.0;
     let mut positions = Vec::new();
     let mut normals = Vec::new();
     let mut materials = Vec::new();
-    for centre in [Vec3::new(-0.8, 1.6, 0.3), Vec3::new(0.9, 0.4, -0.6), Vec3::new(0.2, 1.0, 0.9)] {
+    for centre in [
+        Vec3::new(-0.8, 1.6, 0.3),
+        Vec3::new(0.9, 0.4, -0.6),
+        Vec3::new(0.2, 1.0, 0.9),
+    ] {
         for _ in 0..120 {
             let a = centre + Vec3::new(next(), next(), next()) * 0.2;
             let b = a + Vec3::new(next(), next(), next()) * 0.1;
@@ -61,8 +80,16 @@ fn sparse_bake(device: &wgpu::Device, queue: &wgpu::Queue, resolution: u32, supe
         }
     }
     for [a, b, c] in [
-        [Vec3::new(-0.02, 0.0, 0.0), Vec3::new(0.02, 0.0, 0.0), Vec3::new(0.02, 1.5, 0.0)],
-        [Vec3::new(-0.02, 0.0, 0.0), Vec3::new(0.02, 1.5, 0.0), Vec3::new(-0.02, 1.5, 0.0)],
+        [
+            Vec3::new(-0.02, 0.0, 0.0),
+            Vec3::new(0.02, 0.0, 0.0),
+            Vec3::new(0.02, 1.5, 0.0),
+        ],
+        [
+            Vec3::new(-0.02, 0.0, 0.0),
+            Vec3::new(0.02, 1.5, 0.0),
+            Vec3::new(-0.02, 1.5, 0.0),
+        ],
     ] {
         positions.extend([a, b, c]);
         normals.extend([Vec3::Z; 3]);
@@ -87,7 +114,16 @@ fn sparse_bake(device: &wgpu::Device, queue: &wgpu::Queue, resolution: u32, supe
         occlusion_rays: 0,
         ..Default::default()
     };
-    bake(device, queue, &mesh, &[Paint { colour: [0.3, 0.6, 0.2], hole: false }], &options)
+    bake(
+        device,
+        queue,
+        &mesh,
+        &[Paint {
+            colour: [0.3, 0.6, 0.2],
+            hole: false,
+        }],
+        &options,
+    )
 }
 
 /// Rays at the mesh from all round, through `desc`'s levels in turn.
@@ -100,7 +136,8 @@ fn rays(desc: &ImpostorDesc) -> Vec<BatchRay> {
             let a = std::f32::consts::TAU * next();
             let r = (1.0 - y * y).sqrt();
             let from = Vec3::new(r * a.cos(), y, r * a.sin());
-            let target = desc.center + (Vec3::new(next(), next(), next()) * 2.0 - 1.0) * (1.1 * desc.radius);
+            let target =
+                desc.center + (Vec3::new(next(), next(), next()) * 2.0 - 1.0) * (1.1 * desc.radius);
             let origin = desc.center + from * (3.0 * desc.radius);
             BatchRay {
                 origin: origin.to_array(),
@@ -117,9 +154,15 @@ fn build(device: &wgpu::Device, queue: &wgpu::Queue, builder: &TileBuilder, atla
     let mut encoder = device.create_command_encoder(&Default::default());
     {
         let mut cmds = CommandRecorder::from_encoder(&mut encoder);
-        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: None,
+        });
         assert!(builder.record(device, &mut pass, atlas.gpu()));
-        assert!(!builder.record(device, &mut pass, atlas.gpu()), "built once");
+        assert!(
+            !builder.record(device, &mut pass, atlas.gpu()),
+            "built once"
+        );
     }
     queue.submit([encoder.finish()]);
 }
@@ -129,7 +172,12 @@ fn build(device: &wgpu::Device, queue: &wgpu::Queue, builder: &TileBuilder, atla
 /// touches, and its depth in that tile's segment's range. `tiles` is the
 /// occupancy of the atlas whose finest level is the bake's level `base`.
 /// Returns the covered texels checked.
-fn assert_holds_the_bake(tiles: &[u32], impostor: &Impostor, desc: &ImpostorDesc, base: u32) -> u64 {
+fn assert_holds_the_bake(
+    tiles: &[u32],
+    impostor: &Impostor,
+    desc: &ImpostorDesc,
+    base: u32,
+) -> u64 {
     let views = desc.grid * desc.grid;
     let rows = desc.mips * views * TILE_SIDE;
     let mut covered = 0;
@@ -141,7 +189,8 @@ fn assert_holds_the_bake(tiles: &[u32], impostor: &Impostor, desc: &ImpostorDesc
             let (cx, cy) = (view % desc.grid, view / desc.grid);
             for y in 0..h {
                 for x in 0..w {
-                    let [depth, coverage, ..] = texels[((cy * h + y) * width + cx * w + x) as usize];
+                    let [depth, coverage, ..] =
+                        texels[((cy * h + y) * width + cx * w + x) as usize];
                     if f32::from(coverage) / 255.0 <= 0.02 {
                         continue;
                     }
@@ -154,7 +203,8 @@ fn assert_holds_the_bake(tiles: &[u32], impostor: &Impostor, desc: &ImpostorDesc
                                 "base {base} level {level} view {view}: texel {x},{y} is not in tile {column},{row}"
                             );
                             let segment = column / TILE_SEGMENT;
-                            let range = tiles[(1 + rows + 2 * at + segment / 2) as usize] >> (16 * (segment & 1));
+                            let range = tiles[(1 + rows + 2 * at + segment / 2) as usize]
+                                >> (16 * (segment & 1));
                             let (far, near) = (range & 0xff, (range >> 8) & 0xff);
                             assert!(
                                 far <= u32::from(depth) && u32::from(depth) <= near,

@@ -102,7 +102,9 @@ pub(crate) struct PoseTable {
 
 impl PoseTable {
     pub fn new(limits: &wgpu::Limits) -> Self {
-        let bytes = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        let bytes = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
         Self {
             table: Vec::new(),
             rows: 0,
@@ -144,22 +146,29 @@ impl PoseTable {
     fn show_own(&mut self, entity: Entity, palette: &[[[f32; 4]; 4]], moves: bool, changed: bool) {
         let joints = palette.len() as u32;
         let (held, follows) = match self.instances.get(&entity) {
-            Some(Instance { shown: Shown::Own(own), used }) if own.joints == joints => {
-                (Some(*own), used + 1 == self.frame)
-            }
+            Some(Instance {
+                shown: Shown::Own(own),
+                used,
+            }) if own.joints == joints => (Some(*own), used + 1 == self.frame),
             _ => (None, false),
         };
         let own = match held {
             // The pose shown the frame before is the one shown now.
-            Some(own) if follows && (!changed || self.shows(&own, palette)) => {
-                Some(Own { moving: false, ..own }).inspect(|still| {
-                    if own.moving {
-                        self.point(entity, still.at(true), still.at(true), joints);
-                    }
-                })
-            }
+            Some(own) if follows && (!changed || self.shows(&own, palette)) => Some(Own {
+                moving: false,
+                ..own
+            })
+            .inspect(|still| {
+                if own.moving {
+                    self.point(entity, still.at(true), still.at(true), joints);
+                }
+            }),
             Some(own) => {
-                let next = Own { second: !own.second, moving: follows && moves, ..own };
+                let next = Own {
+                    second: !own.second,
+                    moving: follows && moves,
+                    ..own
+                };
                 self.write(next.at(true), palette);
                 let before = next.at(!next.moving);
                 self.point(entity, next.at(true), before, joints);
@@ -168,7 +177,12 @@ impl PoseTable {
             None => {
                 self.remove(entity);
                 self.take(joints * 2).map(|first| {
-                    let own = Own { first, joints, second: false, moving: false };
+                    let own = Own {
+                        first,
+                        joints,
+                        second: false,
+                        moving: false,
+                    };
                     self.write(first, palette);
                     self.point(entity, first, first, joints);
                     own
@@ -177,7 +191,13 @@ impl PoseTable {
         };
         if let Some(own) = own {
             let used = self.frame;
-            self.instances.insert(entity, Instance { shown: Shown::Own(own), used });
+            self.instances.insert(
+                entity,
+                Instance {
+                    shown: Shown::Own(own),
+                    used,
+                },
+            );
         }
     }
 
@@ -201,14 +221,24 @@ impl PoseTable {
                 return;
             };
             self.write(first, &palette.joints);
-            self.shared.insert(key, Shared { first, joints, used: self.frame });
+            self.shared.insert(
+                key,
+                Shared {
+                    first,
+                    joints,
+                    used: self.frame,
+                },
+            );
         }
         let used = self.frame;
         let shared = self.shared.get_mut(&key).expect("held or made above");
         shared.used = used;
         let Shared { first, joints, .. } = *shared;
         match self.instances.get_mut(&entity) {
-            Some(Instance { shown: Shown::Shared(shown), used: last }) => {
+            Some(Instance {
+                shown: Shown::Shared(shown),
+                used: last,
+            }) => {
                 let same = std::mem::replace(shown, key) == key;
                 *last = used;
                 if same {
@@ -217,7 +247,13 @@ impl PoseTable {
             }
             _ => {
                 self.remove(entity);
-                self.instances.insert(entity, Instance { shown: Shown::Shared(key), used });
+                self.instances.insert(
+                    entity,
+                    Instance {
+                        shown: Shown::Shared(key),
+                        used,
+                    },
+                );
             }
         }
         self.point(entity, first, first, joints);
@@ -236,7 +272,12 @@ impl PoseTable {
 
     /// Keep only the instances `keep` holds.
     pub fn retain(&mut self, keep: impl Fn(Entity) -> bool) {
-        let gone: Vec<Entity> = self.instances.keys().copied().filter(|e| !keep(*e)).collect();
+        let gone: Vec<Entity> = self
+            .instances
+            .keys()
+            .copied()
+            .filter(|e| !keep(*e))
+            .collect();
         for entity in gone {
             self.remove(entity);
         }
@@ -276,7 +317,8 @@ impl PoseTable {
             let most = self.limit.saturating_sub(self.rows);
             let grown = (held + len).next_power_of_two().min(most);
             if grown > held {
-                self.table.resize((self.rows + grown) as usize, Words::default());
+                self.table
+                    .resize((self.rows + grown) as usize, Words::default());
                 self.ranges.give(held, grown - held);
             } else if !self.drop_unused(0) {
                 self.warn_full();
@@ -297,7 +339,8 @@ impl PoseTable {
     fn shows(&self, own: &Own, palette: &[[[f32; 4]; 4]]) -> bool {
         let first = (self.rows + own.at(true)) as usize;
         let held = self.table[first..].chunks_exact(JOINT_ROWS as usize);
-        held.zip(palette).all(|(rows, joint)| rows == joint_rows(joint))
+        held.zip(palette)
+            .all(|(rows, joint)| rows == joint_rows(joint))
     }
 
     /// Write `palette` from the matrices' row `first` on.
@@ -319,7 +362,15 @@ impl PoseTable {
             return;
         }
         let (now, before) = (self.rows + now, self.rows + before);
-        self.set_row(index, PoseRow { now, before, joints, _pad: 0 });
+        self.set_row(
+            index,
+            PoseRow {
+                now,
+                before,
+                joints,
+                _pad: 0,
+            },
+        );
     }
 
     /// Have rows up to instance `index`'s: the matrices move up, and the rows with them. False
@@ -337,7 +388,8 @@ impl PoseTable {
             *row = bytemuck::cast(pose);
         }
         let at = self.rows as usize;
-        self.table.splice(at..at, std::iter::repeat_n(Words::default(), more as usize));
+        self.table
+            .splice(at..at, std::iter::repeat_n(Words::default(), more as usize));
         self.rows += more;
         // All of it is elsewhere: the buffer is another one's size now and takes it whole.
         self.stale.clear();
@@ -357,7 +409,11 @@ impl PoseTable {
         if bytes == 0 {
             return;
         }
-        if self.buffer.as_ref().is_none_or(|buffer| buffer.size() != bytes) {
+        if self
+            .buffer
+            .as_ref()
+            .is_none_or(|buffer| buffer.size() != bytes)
+        {
             self.stale.clear();
             self.stale.push(0..self.table.len() as u32);
             self.epoch += 1;
@@ -476,7 +532,9 @@ mod tests {
 
     #[test]
     fn a_pose_moves_from_the_one_shown_before_and_then_stops() {
-        let [a, b] = entities(2)[..] else { unreachable!() };
+        let [a, b] = entities(2)[..] else {
+            unreachable!()
+        };
         let mut t = table(1 << 20);
         let (one, two, three) = (palette(5, 1.0), palette(5, 2.0), palette(5, 3.0));
         t.frame(&[(a, &one), (b, &three)]);
@@ -538,11 +596,17 @@ mod tests {
         let poses: Vec<_> = (0..4).map(|i| palette(8, i as f32)).collect();
         let show = |i: usize| (all[i], &poses[i][..]);
         t.frame(&[show(0), show(1), show(2)]);
-        assert_eq!([0, 1, 2].map(|i| t.moves(all[i]).is_some()), [true, true, false]);
+        assert_eq!(
+            [0, 1, 2].map(|i| t.moves(all[i]).is_some()),
+            [true, true, false]
+        );
         assert!(t.warned_full);
         // One nobody shows any more makes room.
         t.frame(&[show(1), show(2)]);
-        assert_eq!([0, 1, 2].map(|i| t.moves(all[i]).is_some()), [false, true, true]);
+        assert_eq!(
+            [0, 1, 2].map(|i| t.moves(all[i]).is_some()),
+            [false, true, true]
+        );
     }
 
     #[test]

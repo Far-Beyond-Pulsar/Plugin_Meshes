@@ -120,7 +120,13 @@ impl PagePool {
 
     /// Append a cluster of volume cells of `size`: where each is, and its
     /// `helio_vg_format::cell_record`.
-    pub fn push_cells(&mut self, cells: &[([f32; 3], [u8; 16])], size: f32, material: u32, instance: u32) -> u32 {
+    pub fn push_cells(
+        &mut self,
+        cells: &[([f32; 3], [u8; 16])],
+        size: f32,
+        material: u32,
+        instance: u32,
+    ) -> u32 {
         let positions: Vec<[f32; 3]> = cells.iter().map(|c| c.0).collect();
         let tris: Vec<[u8; 3]> = (0..cells.len() as u8).map(|v| [v; 3]).collect();
         let index = self.push(&positions, &tris, material, instance);
@@ -168,7 +174,8 @@ impl PagePool {
                 attrs: a.as_deref(),
             })
             .collect();
-        let parts: Vec<Option<(u32, Vec<u8>)>> = self.entries.iter().map(|e| e.parts.clone()).collect();
+        let parts: Vec<Option<(u32, Vec<u8>)>> =
+            self.entries.iter().map(|e| e.parts.clone()).collect();
         let mut page = TestPage::build_with_parts(0, &clusters, &parts);
         for (i, e) in self.entries.iter().enumerate() {
             if let Some((size, _)) = e.cells {

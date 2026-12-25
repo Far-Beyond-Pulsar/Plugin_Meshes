@@ -1,6 +1,9 @@
 //! What this crate's tests over the whole graph share: a device, a renderer of the deferred
 //! preset over scene rows a test makes, and its image.
-#![allow(dead_code, reason = "each test binary uses a part of the shared helpers")]
+#![allow(
+    dead_code,
+    reason = "each test binary uses a part of the shared helpers"
+)]
 use std::sync::Arc;
 
 use helio::{
@@ -24,7 +27,10 @@ pub fn device_with(rays: bool) -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> 
             .request_device(&wgpu::DeviceDescriptor {
                 required_features: required_wgpu_features_with(adapter.features(), rays),
                 required_limits: required_wgpu_limits(adapter.limits()),
-                experimental_features: required_experimental_features_with(adapter.features(), rays),
+                experimental_features: required_experimental_features_with(
+                    adapter.features(),
+                    rays,
+                ),
                 ..Default::default()
             })
             .await
@@ -63,7 +69,13 @@ pub fn build(
     queue: &Arc<wgpu::Queue>,
     runtime: Option<&VgRuntime>,
 ) -> helio::Renderer {
-    build_with(device, queue, runtime, helio_feature_api::FeatureSet::new(), None)
+    build_with(
+        device,
+        queue,
+        runtime,
+        helio_feature_api::FeatureSet::new(),
+        None,
+    )
 }
 
 /// [`build`] with another plugin's `features`, over the scene rows `derived` publishes.
@@ -105,22 +117,21 @@ pub fn target(device: &wgpu::Device) -> wgpu::TextureView {
 }
 
 pub fn target_texture(device: &wgpu::Device) -> wgpu::Texture {
-    device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some("vg graph smoke target"),
-            size: wgpu::Extent3d {
-                width: 320,
-                height: 180,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        })
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("vg graph smoke target"),
+        size: wgpu::Extent3d {
+            width: 320,
+            height: 180,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
 }
 
 /// Virtual-geometry instances and their object rows.
@@ -151,10 +162,21 @@ impl helio_core::SceneDerivation for SceneRows {
             content_generation: 1,
         };
         let mut buffers = vec![
-            (helio_mesh_api::VG_INSTANCE_ROWS.key(), handle(&self.0.instances, 16)),
-            (helio_mesh_api::STATIC_OBJECTS.key(), handle(&self.0.objects, 240)),
+            (
+                helio_mesh_api::VG_INSTANCE_ROWS.key(),
+                handle(&self.0.instances, 16),
+            ),
+            (
+                helio_mesh_api::STATIC_OBJECTS.key(),
+                handle(&self.0.objects, 240),
+            ),
         ];
-        buffers.extend(self.0.poses.as_ref().map(|poses| (helio_mesh_api::SKIN_POSES.key(), handle(poses, 16))));
+        buffers.extend(
+            self.0
+                .poses
+                .as_ref()
+                .map(|poses| (helio_mesh_api::SKIN_POSES.key(), handle(poses, 16))),
+        );
         helio_core::SceneDerivationOutput {
             buffers,
             ..Default::default()
@@ -174,13 +196,23 @@ pub fn read_image(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Te
         texture.as_image_copy(),
         wgpu::TexelCopyBufferInfo {
             buffer: &staging,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(1280), rows_per_image: None },
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(1280),
+                rows_per_image: None,
+            },
         },
         texture.size(),
     );
     queue.submit([encoder.finish()]);
-    staging.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+    staging
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.expect("map"));
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let bytes = staging.slice(..).get_mapped_range().expect("range").to_vec();
+    let bytes = staging
+        .slice(..)
+        .get_mapped_range()
+        .expect("range")
+        .to_vec();
     bytes
 }

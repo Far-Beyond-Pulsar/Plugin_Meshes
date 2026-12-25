@@ -13,7 +13,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use meshes_component::components::{
-    relink_skeletal_meshes, skeleton_file_changed, SkeletalMeshComponent,
+    SkeletalMeshComponent, relink_skeletal_meshes, skeleton_file_changed,
 };
 use pulsar_reflection::{AssetKind as _, SkeletalMeshAssetKind, SkeletonAssetKind};
 use pulsar_scenedb::World;
@@ -99,11 +99,13 @@ fn a_link_resolves_when_it_is_indexed_and_a_write_does_not_look_it_up() {
     assert!(!id.is_zero());
     assert_eq!(world.asset_ref_count(id), 1);
     resolve(&mut world);
-    assert!(world
-        .get::<SkeletalMeshComponent>(entity)
-        .unwrap()
-        .loaded_mesh
-        .is_some());
+    assert!(
+        world
+            .get::<SkeletalMeshComponent>(entity)
+            .unwrap()
+            .loaded_mesh
+            .is_some()
+    );
     assert_eq!(relink_skeletal_meshes(&mut world), 0, "nothing moved");
 
     // With nothing to resolve a link against, a write still counts the same

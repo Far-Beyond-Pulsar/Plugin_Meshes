@@ -39,7 +39,11 @@ pub(crate) fn charts(
             parent[a.max(b) as usize] = a.min(b);
         }
     }
-    Some((0..original.len() as u32).map(|i| root(&mut parent, i)).collect())
+    Some(
+        (0..original.len() as u32)
+            .map(|i| root(&mut parent, i))
+            .collect(),
+    )
 }
 
 /// The triangles of `tris` that reach across charts, with the records their
@@ -95,8 +99,12 @@ pub(crate) fn torn(
         };
         let (has, on) = ([a.0, b.0, c.0], [a.1, b.1, c.1]);
         // Off by more than half its own size on the chart, beyond rounding.
-        let size = (0..3).map(|k| apart(on[k].uv0, on[(k + 1) % 3].uv0)).fold(0.0, f32::max);
-        let off = (0..3).map(|k| apart(on[k].uv0, has[k].uv0)).fold(0.0, f32::max);
+        let size = (0..3)
+            .map(|k| apart(on[k].uv0, on[(k + 1) % 3].uv0))
+            .fold(0.0, f32::max);
+        let off = (0..3)
+            .map(|k| apart(on[k].uv0, has[k].uv0))
+            .fold(0.0, f32::max);
         if off > 0.5 * size + 2.0 * UV_STEP {
             out.push((at as u32, on.map(|a| a.encode())));
         }

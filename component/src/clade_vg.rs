@@ -246,7 +246,11 @@ impl ComposedPlant {
             return None;
         }
         let u32_at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().expect("4 bytes"));
-        Some((u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes")), u32_at(16), u32_at(20)))
+        Some((
+            u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes")),
+            u32_at(16),
+            u32_at(20),
+        ))
     }
 
     /// The options hash of a whole stored file, from its end, without decoding it; 0 without a layer
@@ -254,7 +258,9 @@ impl ComposedPlant {
     pub fn peek_options_hash(bytes: &[u8]) -> u64 {
         let body = &bytes[..bytes.len().saturating_sub(8)];
         match body.strip_suffix(&LAYER_TAG[..]) {
-            Some(rest) => rest.last_chunk::<8>().map_or(0, |hash| u64::from_le_bytes(*hash)),
+            Some(rest) => rest
+                .last_chunk::<8>()
+                .map_or(0, |hash| u64::from_le_bytes(*hash)),
             None => 0,
         }
     }
@@ -283,7 +289,9 @@ impl ComposedPlant {
         if materials > 0xffff || prototypes > 1 << 16 || placements > 1 << 24 {
             return Err("composed plant: counts".into());
         }
-        let material_foliage = (0..materials).map(|_| r.u32().map(|v| v != 0)).collect::<Result<_, _>>()?;
+        let material_foliage = (0..materials)
+            .map(|_| r.u32().map(|v| v != 0))
+            .collect::<Result<_, _>>()?;
         let mut placement_rows = Vec::with_capacity(placements);
         for _ in 0..placements {
             let prototype = r.u32()?;
@@ -301,7 +309,14 @@ impl ComposedPlant {
             for x in &mut sphere {
                 *x = r.f32()?;
             }
-            placement_rows.push(ComposedPlacement { prototype, transform, rank_base, sphere, max_error: r.f32()?, sky: r.u32()? });
+            placement_rows.push(ComposedPlacement {
+                prototype,
+                transform,
+                rank_base,
+                sphere,
+                max_error: r.f32()?,
+                sky: r.u32()?,
+            });
         }
         let mut prototype_rows = Vec::with_capacity(prototypes);
         for _ in 0..prototypes {
@@ -310,11 +325,21 @@ impl ComposedPlant {
             let triangles = r.u64()?;
             let root_clusters = r.u32()?;
             let count = r.u32()? as usize;
-            let part_bytes = r.take(count.checked_mul(std::mem::size_of::<ComposedPart>()).ok_or("composed plant: parts")?)?;
+            let part_bytes = r.take(
+                count
+                    .checked_mul(std::mem::size_of::<ComposedPart>())
+                    .ok_or("composed plant: parts")?,
+            )?;
             let parts = bytemuck::pod_collect_to_vec(part_bytes);
             let len = usize::try_from(r.u64()?).map_err(|_| "composed plant: asset size")?;
             let vgeo = r.take(len)?.to_vec();
-            prototype_rows.push(PrototypeAsset { content: u128::from(hi) << 64 | u128::from(lo), vgeo, parts, triangles, root_clusters });
+            prototype_rows.push(PrototypeAsset {
+                content: u128::from(hi) << 64 | u128::from(lo),
+                vgeo,
+                parts,
+                triangles,
+                root_clusters,
+            });
         }
         let proxy = match r.u32()? {
             0 => None,
@@ -329,11 +354,19 @@ impl ComposedPlant {
                     *x = r.f32()?;
                 }
                 let len = usize::try_from(r.u64()?).map_err(|_| "composed plant: proxy size")?;
-                Some(PlantProxy { content: u128::from(hi) << 64 | u128::from(lo), vgeo: r.take(len)?.to_vec(), triangles, error, pixels, sky })
+                Some(PlantProxy {
+                    content: u128::from(hi) << 64 | u128::from(lo),
+                    vgeo: r.take(len)?.to_vec(),
+                    triangles,
+                    error,
+                    pixels,
+                    sky,
+                })
             }
             _ => return Err("composed plant: proxy".into()),
         };
-        let mean: ImpostorMeanRow = bytemuck::pod_read_unaligned(r.take(std::mem::size_of::<ImpostorMeanRow>())?);
+        let mean: ImpostorMeanRow =
+            bytemuck::pod_read_unaligned(r.take(std::mem::size_of::<ImpostorMeanRow>())?);
         let mut profile = [0f32; MEAN_PROFILE_BANDS];
         for x in &mut profile {
             *x = r.f32()?;
@@ -349,8 +382,13 @@ impl ComposedPlant {
         if r.at != r.bytes.len() {
             let rest = &r.bytes[r.at..];
             // The count, the hash and the tag, after the overrides.
-            let pairs = rest.len().checked_sub(16).filter(|_| rest.ends_with(&LAYER_TAG)).ok_or("composed plant: trailing bytes")?;
-            let count = u32::from_le_bytes(rest[pairs..pairs + 4].try_into().expect("4 bytes")) as usize;
+            let pairs = rest
+                .len()
+                .checked_sub(16)
+                .filter(|_| rest.ends_with(&LAYER_TAG))
+                .ok_or("composed plant: trailing bytes")?;
+            let count =
+                u32::from_le_bytes(rest[pairs..pairs + 4].try_into().expect("4 bytes")) as usize;
             if count.checked_mul(8) != Some(pairs) {
                 return Err("composed plant: layer block".into());
             }
@@ -383,14 +421,20 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let end = self.at.checked_add(n).filter(|&e| e <= self.bytes.len()).ok_or("composed plant: truncated")?;
+        let end = self
+            .at
+            .checked_add(n)
+            .filter(|&e| e <= self.bytes.len())
+            .ok_or("composed plant: truncated")?;
         let s = &self.bytes[self.at..end];
         self.at = end;
         Ok(s)
     }
 
     fn u32(&mut self) -> Result<u32, String> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().expect("4 bytes"),
+        ))
     }
 
     fn f32(&mut self) -> Result<f32, String> {
@@ -398,10 +442,11 @@ impl<'a> Reader<'a> {
     }
 
     fn u64(&mut self) -> Result<u64, String> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
+        Ok(u64::from_le_bytes(
+            self.take(8)?.try_into().expect("8 bytes"),
+        ))
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -418,21 +463,40 @@ mod tests {
             prototypes: vec![PrototypeAsset {
                 content: 99 << 64 | 5,
                 vgeo: vec![1, 2, 3],
-                parts: vec![ComposedPart { radius: 2.0, ..Default::default() }],
+                parts: vec![ComposedPart {
+                    radius: 2.0,
+                    ..Default::default()
+                }],
                 triangles: 12,
                 root_clusters: 4,
             }],
             placements: vec![ComposedPlacement {
                 prototype: 0,
-                transform: [[1.0, 0.0, 0.0, 4.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+                transform: [
+                    [1.0, 0.0, 0.0, 4.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                ],
                 rank_base: 3,
                 sphere: [4.0, 0.5, 0.0, 1.25],
                 max_error: 0.03,
                 sky: 0x01fe_0380,
             }],
-            proxy: Some(PlantProxy { content: 17 << 64 | 9, vgeo: vec![4, 5, 6, 7], triangles: 300, error: 0.2, pixels: 96.0, sky: [0.1, -0.2, 0.05, 0.6] }),
+            proxy: Some(PlantProxy {
+                content: 17 << 64 | 9,
+                vgeo: vec![4, 5, 6, 7],
+                triangles: 300,
+                error: 0.2,
+                pixels: 96.0,
+                sky: [0.1, -0.2, 0.05, 0.6],
+            }),
             mean_look: MeanLook {
-                mean: ImpostorMeanRow { albedo: [0.1, 0.3, 0.05, 0.8], normal: [0.0, 0.6, 0.0, 0.7], surface: [0.4, 0.8, 0.0, 0.25], views: [0; 4] },
+                mean: ImpostorMeanRow {
+                    albedo: [0.1, 0.3, 0.05, 0.8],
+                    normal: [0.0, 0.6, 0.0, 0.7],
+                    surface: [0.4, 0.8, 0.0, 0.25],
+                    views: [0; 4],
+                },
                 profile: [0.1, 0.2, 0.6, 0.9, 1.0, 0.9, 0.5, 0.2],
             },
             hand_over: None,
@@ -464,7 +528,10 @@ mod tests {
         let bytes = layered.encode();
         assert_eq!(ComposedPlant::decode(&bytes).unwrap(), layered);
         assert_eq!(ComposedPlant::peek(&bytes), Some((7, 2, 14)));
-        assert_eq!(ComposedPlant::peek_options_hash(&bytes), layered.options_hash);
+        assert_eq!(
+            ComposedPlant::peek_options_hash(&bytes),
+            layered.options_hash
+        );
         assert_eq!(ComposedPlant::peek_options_hash(&plain.encode()), 0);
         assert_eq!(bytes.len(), plain.encode().len() + 2 * 8 + 16);
         // A role-only layer: the key, no overrides.
@@ -524,10 +591,16 @@ mod tests {
         old[4..8].copy_from_slice(&(VERSION - 1).to_le_bytes());
         let old = reseal(old);
         assert_eq!(ComposedPlant::peek(&old), None);
-        assert_eq!(ComposedPlant::decode(&old).err().as_deref(), Some("composed plant: version"));
+        assert_eq!(
+            ComposedPlant::decode(&old).err().as_deref(),
+            Some("composed plant: version")
+        );
         let mut extra = body.clone();
         extra.extend_from_slice(&[0; 4]);
-        assert_eq!(ComposedPlant::decode(&reseal(extra)).err().as_deref(), Some("composed plant: trailing bytes"));
+        assert_eq!(
+            ComposedPlant::decode(&reseal(extra)).err().as_deref(),
+            Some("composed plant: trailing bytes")
+        );
         // The proxy word follows the header (36 B), two materials (8 B), one placement (80 B) and
         // one prototype (24 B of ids and triangles, root count, part count, one 48 B part, the
         // asset's length and its 3 B).
@@ -535,6 +608,9 @@ mod tests {
         assert_eq!(body[proxy_word..proxy_word + 4], 1u32.to_le_bytes());
         let mut wrong = body;
         wrong[proxy_word] = 2;
-        assert_eq!(ComposedPlant::decode(&reseal(wrong)).err().as_deref(), Some("composed plant: proxy"));
+        assert_eq!(
+            ComposedPlant::decode(&reseal(wrong)).err().as_deref(),
+            Some("composed plant: proxy")
+        );
     }
 }

@@ -262,7 +262,8 @@ fn material_resources(g: &Gpu, cut_out: bool, double_sided: bool) -> Alpha {
     material[14] = u32::MAX;
     material[15] = u32::MAX;
     let flag = |on: bool, flag: u32| if on { flag } else { 0 };
-    material[18] = flag(cut_out, helio_mats::FLAG_ALPHA_TEST) | flag(double_sided, helio_mats::FLAG_DOUBLE_SIDED);
+    material[18] = flag(cut_out, helio_mats::FLAG_ALPHA_TEST)
+        | flag(double_sided, helio_mats::FLAG_DOUBLE_SIDED);
     // MaterialTextureData single row with params.w = -1: texture ids come
     // straight from the GpuMaterial, cutoff 0.5.
     let mut tex_data = [0u32; 88];
@@ -290,10 +291,18 @@ fn scene(flip: bool) -> Scene {
 }
 
 /// `mesh` with every triangle's vertices its own.
-fn apart((pos, uv, tris): (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>)) -> (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>) {
+fn apart(
+    (pos, uv, tris): (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>),
+) -> (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>) {
     let corners = || tris.iter().flatten().map(|&v| v as usize);
-    let own = (0..tris.len() as u8).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect();
-    (corners().map(|v| pos[v]).collect(), corners().map(|v| uv[v]).collect(), own)
+    let own = (0..tris.len() as u8)
+        .map(|t| [3 * t, 3 * t + 1, 3 * t + 2])
+        .collect();
+    (
+        corners().map(|v| pos[v]).collect(),
+        corners().map(|v| uv[v]).collect(),
+        own,
+    )
 }
 
 fn scene_of((p, uv, t): (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>)) -> Scene {
@@ -387,7 +396,12 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
     let objects = buffer_init(g, "objects", &object, st);
     let hw_indirect = buffer_init(g, "hw indirect", &hw, wgpu::BufferUsages::INDIRECT);
     // Every hardware bin's base is row 0.
-    let hw_ranges = buffer_init(g, "hw ranges", &[0u32; 2 * HW_DRAWS], wgpu::BufferUsages::VERTEX);
+    let hw_ranges = buffer_init(
+        g,
+        "hw ranges",
+        &[0u32; 2 * HW_DRAWS],
+        wgpu::BufferUsages::VERTEX,
+    );
     let sw_meta_buf = buffer_init(g, "sw meta", &sw_meta, st);
     let sw_dispatch_buf = buffer_init(g, "sw dispatch", &sw_dispatch, wgpu::BufferUsages::INDIRECT);
     let view_refs: Vec<&wgpu::TextureView> = alpha.views.iter().collect();
@@ -490,7 +504,13 @@ fn rasters_alike_share_the_masked_pipelines() {
     let Some(g) = gpu() else { return };
     let share = VgMaskedShare::default();
     let raster = |row_dissolve| {
-        let mut raster = VgRaster::new(&g.device, VgRasterConfig { row_dissolve, ..Default::default() });
+        let mut raster = VgRaster::new(
+            &g.device,
+            VgRasterConfig {
+                row_dissolve,
+                ..Default::default()
+            },
+        );
         raster.share_masked(&share);
         raster
     };
@@ -556,11 +576,20 @@ fn hardware_masked_two_sided_keeps_back_faces_and_single_sided_drops_them() {
 }
 
 /// What a depth map holds of `s`: 1 where nothing is.
-fn depth_map(g: &Gpu, raster: &helio_pass_vg_raster::depth::VgDepthRaster, s: &Scene, alpha: &Alpha) -> Vec<f32> {
+fn depth_map(
+    g: &Gpu,
+    raster: &helio_pass_vg_raster::depth::VgDepthRaster,
+    s: &Scene,
+    alpha: &Alpha,
+) -> Vec<f32> {
     use helio_pass_vg_raster::depth::{VgDepthInputs, SHADOW_DEPTH_FORMAT};
     let depth = g.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("depth map"),
-        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -573,7 +602,12 @@ fn depth_map(g: &Gpu, raster: &helio_pass_vg_raster::depth::VgDepthRaster, s: &S
     let st = wgpu::BufferUsages::STORAGE;
     let mut pages = s.built.bytes.clone();
     pages.resize(pages.len().next_multiple_of(16) + 16, 0);
-    let inst = GpuVgInstance { asset_slot: 0, flags: INST_ENABLED, lod_error_scale: 1.0, object_row: 0 };
+    let inst = GpuVgInstance {
+        asset_slot: 0,
+        flags: INST_ENABLED,
+        lod_error_scale: 1.0,
+        object_row: 0,
+    };
     let mut object = [0f32; 60];
     object[4..20].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
     // The cull's state with every hardware draw empty but the last class of the cut-outs.
@@ -587,8 +621,18 @@ fn depth_map(g: &Gpu, raster: &helio_pass_vg_raster::depth::VgDepthRaster, s: &S
     let visible = buffer_init(g, "visible", &s.built.visible, st);
     let instances = buffer_init(g, "instances", &[inst], st);
     let objects = buffer_init(g, "objects", &object, st);
-    let contexts = buffer_init(g, "contexts", &helio_vg_format::instance_context_stand_in(), st);
-    let state = buffer_init(g, "state", &state, wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::VERTEX);
+    let contexts = buffer_init(
+        g,
+        "contexts",
+        &helio_vg_format::instance_context_stand_in(),
+        st,
+    );
+    let state = buffer_init(
+        g,
+        "state",
+        &state,
+        wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::VERTEX,
+    );
     let view_refs: Vec<&wgpu::TextureView> = alpha.views.iter().collect();
     let groups = raster.groups(
         &g.device,
@@ -623,7 +667,10 @@ fn depth_map(g: &Gpu, raster: &helio_pass_vg_raster::depth::VgDepthRaster, s: &S
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &view,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
                 stencil_ops: None,
             }),
             timestamp_writes: None,
@@ -633,7 +680,10 @@ fn depth_map(g: &Gpu, raster: &helio_pass_vg_raster::depth::VgDepthRaster, s: &S
         raster.draw(&mut pass, &groups, &state);
     }
     g.queue.submit([enc.finish()]);
-    read_vis(g, &depth).into_iter().map(f32::from_bits).collect()
+    read_vis(g, &depth)
+        .into_iter()
+        .map(f32::from_bits)
+        .collect()
 }
 
 /// A shadow face: the holes of a leaf let light through, and the leaf shades whichever side of it
@@ -644,7 +694,12 @@ fn a_depth_map_holds_the_cut_out_from_both_sides() {
     let Some(g) = gpu() else { return };
     let raster = helio_pass_vg_raster::depth::VgDepthRaster::new(&g.device);
     for (flip, double_sided) in [(false, true), (false, false), (true, true), (true, false)] {
-        let depths = depth_map(&g, &raster, &scene(flip), &alpha_resources(&g, double_sided));
+        let depths = depth_map(
+            &g,
+            &raster,
+            &scene(flip),
+            &alpha_resources(&g, double_sided),
+        );
         check(
             &format!("depth map, flipped {flip}, two-sided {double_sided}"),
             |x, y| depths[(y * W + x) as usize] != 1.0,
@@ -660,7 +715,12 @@ fn a_depth_map_holds_the_pixels_a_cell_keeps() {
     let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let Some(g) = gpu() else { return };
     let raster = helio_pass_vg_raster::depth::VgDepthRaster::new(&g.device);
-    let cells = |normal_z| [cell(12.4, 20.0, 0.6, normal_z, [0.0; 2]), cell(40.0, 22.7, 1.0, normal_z, [0.0; 2])];
+    let cells = |normal_z| {
+        [
+            cell(12.4, 20.0, 0.6, normal_z, [0.0; 2]),
+            cell(40.0, 22.7, 1.0, normal_z, [0.0; 2]),
+        ]
+    };
     let material = material_resources(&g, false, false);
     let drawn = cells_drawn(&g, &material, &cells(1.0), 7.0);
     for normal_z in [1.0, -1.0] {
@@ -668,7 +728,13 @@ fn a_depth_map_holds_the_pixels_a_cell_keeps() {
         pool.push_cells(&cells(normal_z), 7.0 / 16.0, 0, 0);
         let depths = depth_map(&g, &raster, &scene_with(pool), &material);
         for i in 0..depths.len() {
-            assert_eq!(depths[i] != 1.0, drawn[i].is_some(), "pixel ({}, {}), facing {normal_z}", i as u32 % W, i as u32 / W);
+            assert_eq!(
+                depths[i] != 1.0,
+                drawn[i].is_some(),
+                "pixel ({}, {}), facing {normal_z}",
+                i as u32 % W,
+                i as u32 / W
+            );
         }
     }
 }
@@ -723,21 +789,52 @@ fn software_masked_discards_checker_holes() {
 /// A volume cell at pixel (x, y) from the picture's upper left corner, two units ahead, where a
 /// unit is 16 pixels.
 fn cell(x: f32, y: f32, cover: f32, normal_z: f32, uv: [f32; 2]) -> ([f32; 3], [u8; 16]) {
-    let look = helio_vg_format::VertexAttr { normal: [0.0, 0.0, normal_z], tangent: [1.0, 0.0, 0.0], bitangent_sign: 1.0, uv0: uv, uv1: [0.0; 2] };
-    ([(x - 32.0) / 16.0, (32.0 - y) / 16.0, -2.0], helio_vg_format::cell_record(&look, cover))
+    let look = helio_vg_format::VertexAttr {
+        normal: [0.0, 0.0, normal_z],
+        tangent: [1.0, 0.0, 0.0],
+        bitangent_sign: 1.0,
+        uv0: uv,
+        uv1: [0.0; 2],
+    };
+    (
+        [(x - 32.0) / 16.0, (32.0 - y) / 16.0, -2.0],
+        helio_vg_format::cell_record(&look, cover),
+    )
 }
 
 /// What each pixel shows of cells `pixels` large in both rasters, which must agree: the cell of
 /// the cluster, or nothing.
-fn cells_drawn(g: &Gpu, material: &Alpha, cells: &[([f32; 3], [u8; 16])], pixels: f32) -> Vec<Option<u32>> {
+fn cells_drawn(
+    g: &Gpu,
+    material: &Alpha,
+    cells: &[([f32; 3], [u8; 16])],
+    pixels: f32,
+) -> Vec<Option<u32>> {
     let mut pool = PagePool::default();
     pool.push_cells(cells, pixels / 16.0, 0, 0);
     let s = scene_with(pool);
-    let hardware: Vec<Option<u32>> = run(g, &s, material, false).vis.iter().map(|&v| (v != VIS_EMPTY).then_some(v & 127)).collect();
+    let hardware: Vec<Option<u32>> = run(g, &s, material, false)
+        .vis
+        .iter()
+        .map(|&v| (v != VIS_EMPTY).then_some(v & 127))
+        .collect();
     if g.int64 {
-        let software: Vec<Option<u32>> = run(g, &s, material, true).sw_keys.iter().map(|k| (k[1] != 0).then_some(k[0] & 127)).collect();
-        let differ: Vec<usize> = (0..hardware.len()).filter(|&i| hardware[i] != software[i]).collect();
-        assert!(differ.is_empty(), "{} pixels differ, the first {:?}", differ.len(), differ.first().map(|&i| (i as u32 % W, i as u32 / W, hardware[i], software[i])));
+        let software: Vec<Option<u32>> = run(g, &s, material, true)
+            .sw_keys
+            .iter()
+            .map(|k| (k[1] != 0).then_some(k[0] & 127))
+            .collect();
+        let differ: Vec<usize> = (0..hardware.len())
+            .filter(|&i| hardware[i] != software[i])
+            .collect();
+        assert!(
+            differ.is_empty(),
+            "{} pixels differ, the first {:?}",
+            differ.len(),
+            differ
+                .first()
+                .map(|&i| (i as u32 % W, i as u32 / W, hardware[i], software[i]))
+        );
     }
     hardware
 }
@@ -750,7 +847,17 @@ fn a_full_cell_is_the_square_around_it() {
     let Some(g) = gpu() else { return };
     // 5 x 4 cells of 4.5 pixels, off the grid of pixels, from (7.3, 9.1) on.
     let size = 4.5;
-    let cells: Vec<_> = (0..20).map(|i| cell(7.3 + size * ((i % 5) as f32 + 0.5), 9.1 + size * ((i / 5) as f32 + 0.5), 1.0, 1.0, [0.06; 2])).collect();
+    let cells: Vec<_> = (0..20)
+        .map(|i| {
+            cell(
+                7.3 + size * ((i % 5) as f32 + 0.5),
+                9.1 + size * ((i / 5) as f32 + 0.5),
+                1.0,
+                1.0,
+                [0.06; 2],
+            )
+        })
+        .collect();
     for cut_out in [false, true] {
         let drawn = cells_drawn(&g, &material_resources(&g, cut_out, false), &cells, size);
         for y in 0..H {
@@ -758,7 +865,11 @@ fn a_full_cell_is_the_square_around_it() {
                 let at = [(x as f32 + 0.5 - 7.3) / size, (y as f32 + 0.5 - 9.1) / size];
                 let inside = at[0] >= 0.0 && at[0] < 5.0 && at[1] >= 0.0 && at[1] < 4.0;
                 let want = inside.then(|| at[1] as u32 * 5 + at[0] as u32);
-                assert_eq!(drawn[(y * W + x) as usize], want, "cut-out {cut_out}, pixel ({x}, {y})");
+                assert_eq!(
+                    drawn[(y * W + x) as usize],
+                    want,
+                    "cut-out {cut_out}, pixel ({x}, {y})"
+                );
             }
         }
     }
@@ -773,8 +884,19 @@ fn a_cell_keeps_the_share_it_covers() {
     let Some(g) = gpu() else { return };
     let material = material_resources(&g, false, true);
     for cover in [0.02f32, 0.25, 0.5, 0.73, 0.98] {
-        let kept = cells_drawn(&g, &material, &[cell(24.0, 24.0, cover, 1.0, [0.0; 2])], 16.0).iter().flatten().count() as f32;
-        assert!((kept - cover * 256.0).abs() <= 1.5, "{cover}: {kept} of 256");
+        let kept = cells_drawn(
+            &g,
+            &material,
+            &[cell(24.0, 24.0, cover, 1.0, [0.0; 2])],
+            16.0,
+        )
+        .iter()
+        .flatten()
+        .count() as f32;
+        assert!(
+            (kept - cover * 256.0).abs() <= 1.5,
+            "{cover}: {kept} of 256"
+        );
     }
 }
 
@@ -786,10 +908,16 @@ fn a_cell_in_a_hole_of_its_leaf_is_not_drawn() {
     let check = 1.0 / CHECKS as f32;
     let on = |x: u32, y: u32| [(x as f32 + 0.5) * check, (y as f32 + 0.5) * check];
     // Checks are opaque where x + y is even.
-    let cells: Vec<_> = (0..6).map(|i| cell(6.0 + 8.0 * i as f32, 20.0, 1.0, 1.0, on(i, 1))).collect();
+    let cells: Vec<_> = (0..6)
+        .map(|i| cell(6.0 + 8.0 * i as f32, 20.0, 1.0, 1.0, on(i, 1)))
+        .collect();
     let drawn = cells_drawn(&g, &alpha_resources(&g, true), &cells, 4.0);
     for i in 0..6 {
-        assert_eq!(drawn.iter().filter(|d| **d == Some(i)).count(), if i % 2 == 1 { 16 } else { 0 }, "cell {i}");
+        assert_eq!(
+            drawn.iter().filter(|d| **d == Some(i)).count(),
+            if i % 2 == 1 { 16 } else { 0 },
+            "cell {i}"
+        );
     }
 }
 
@@ -799,9 +927,21 @@ fn a_cell_faces_where_its_leaf_does() {
     let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let Some(g) = gpu() else { return };
     for (double_sided, both) in [(false, false), (true, true)] {
-        let cells = [cell(16.0, 16.0, 1.0, 1.0, [0.0; 2]), cell(40.0, 16.0, 1.0, -1.0, [0.0; 2])];
-        let drawn = cells_drawn(&g, &material_resources(&g, false, double_sided), &cells, 4.0);
+        let cells = [
+            cell(16.0, 16.0, 1.0, 1.0, [0.0; 2]),
+            cell(40.0, 16.0, 1.0, -1.0, [0.0; 2]),
+        ];
+        let drawn = cells_drawn(
+            &g,
+            &material_resources(&g, false, double_sided),
+            &cells,
+            4.0,
+        );
         let of = |i: u32| drawn.iter().filter(|d| **d == Some(i)).count();
-        assert_eq!([of(0), of(1)], [16, if both { 16 } else { 0 }], "two-sided {double_sided}");
+        assert_eq!(
+            [of(0), of(1)],
+            [16, if both { 16 } else { 0 }],
+            "two-sided {double_sided}"
+        );
     }
 }

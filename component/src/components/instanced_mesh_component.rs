@@ -89,8 +89,16 @@ impl Default for InstancedMeshComponent {
 impl InstancedMeshComponent {
     /// Where its placements dissolve and end, in metres (0 and 0: nowhere).
     pub fn fade(&self) -> (f32, f32) {
-        let end = if self.draw_distance > 0.0 { self.draw_distance } else { 0.0 };
-        let start = if self.fade_start >= 0.0 { self.fade_start.min(end) } else { end };
+        let end = if self.draw_distance > 0.0 {
+            self.draw_distance
+        } else {
+            0.0
+        };
+        let start = if self.fade_start >= 0.0 {
+            self.fade_start.min(end)
+        } else {
+            end
+        };
         (start, end)
     }
 }
@@ -115,7 +123,12 @@ mod tests {
     #[test]
     fn a_fade_ends_where_the_set_does() {
         let of = |fade_start, draw_distance| {
-            InstancedMeshComponent { fade_start, draw_distance, ..Default::default() }.fade()
+            InstancedMeshComponent {
+                fade_start,
+                draw_distance,
+                ..Default::default()
+            }
+            .fade()
         };
         assert_eq!(of(50.0, 100.0), (50.0, 100.0));
         assert_eq!(of(100.0, 100.0), (100.0, 100.0), "a hard cut");

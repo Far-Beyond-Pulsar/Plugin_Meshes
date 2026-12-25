@@ -32,7 +32,10 @@ fn quilt() -> TestMesh {
     let sphere = icosphere(7);
     let (mut vertices, mut indices) = (Vec::new(), Vec::new());
     for (chart, tris) in sphere.indices.chunks(12).enumerate() {
-        let origin = [(chart * 37 % 286) as f32 / 286.0, (chart * 101 % 287) as f32 / 287.0];
+        let origin = [
+            (chart * 37 % 286) as f32 / 286.0,
+            (chart * 101 % 287) as f32 / 287.0,
+        ];
         let mut own: HashMap<u32, u32> = HashMap::new();
         for &v in tris {
             let next = vertices.len() as u32;
@@ -40,7 +43,10 @@ fn quilt() -> TestMesh {
             if id == next {
                 let p = sphere.positions[v as usize];
                 let q = sphere.positions[tris[0] as usize];
-                let uv = [origin[0] + 0.1 * (p[0] - q[0]), origin[1] + 0.1 * (p[1] - q[1])];
+                let uv = [
+                    origin[0] + 0.1 * (p[0] - q[0]),
+                    origin[1] + 0.1 * (p[1] - q[1]),
+                ];
                 vertices.push((p, p, uv));
             }
             indices.push(id);
@@ -74,7 +80,10 @@ fn fronds() -> TestMesh {
 /// How often each edge is used, by position.
 fn uses(dag: &Dag, clusters: &[u32]) -> BTreeMap<(u32, u32), u32> {
     let mut uses = BTreeMap::new();
-    for t in clusters.iter().flat_map(|&c| &dag.clusters[c as usize].tris) {
+    for t in clusters
+        .iter()
+        .flat_map(|&c| &dag.clusters[c as usize].tris)
+    {
         let p = t.map(|v| dag.vs.pid[v as usize]);
         for e in 0..3 {
             let (a, b) = (p[e], p[(e + 1) % 3]);
@@ -98,8 +107,10 @@ fn check(mesh: &TestMesh, open: bool) {
         }
     }
     for groups in before.values() {
-        let level: Vec<BTreeMap<(u32, u32), u32>> =
-            groups.iter().map(|&g| uses(&dag, &dag.groups[g as usize].clusters)).collect();
+        let level: Vec<BTreeMap<(u32, u32), u32>> = groups
+            .iter()
+            .map(|&g| uses(&dag, &dag.groups[g as usize].clusters))
+            .collect();
         let mut all: BTreeMap<(u32, u32), u32> = BTreeMap::new();
         for (&edge, _) in level.iter().flatten() {
             *all.entry(edge).or_default() += 1;
@@ -107,12 +118,18 @@ fn check(mesh: &TestMesh, open: bool) {
         for (&g, input) in groups.iter().zip(&level) {
             let output = uses(&dag, &dag.groups[g as usize].produced);
             for (edge, _) in input.iter().filter(|(e, _)| all[e] > 1) {
-                assert!(output.contains_key(edge), "group {g} lost the edge {edge:?} it shares");
+                assert!(
+                    output.contains_key(edge),
+                    "group {g} lost the edge {edge:?} it shares"
+                );
             }
             if !open {
                 // A closed surface stays closed: a new edge is never used once.
                 for (edge, n) in &output {
-                    assert!(*n > 1 || input.contains_key(edge), "group {g} has a hole at {edge:?}");
+                    assert!(
+                        *n > 1 || input.contains_key(edge),
+                        "group {g} has a hole at {edge:?}"
+                    );
                 }
             }
         }
@@ -120,9 +137,16 @@ fn check(mesh: &TestMesh, open: bool) {
     let bytes = build_vgeo(&mesh.input(), &BuildOptions::default()).unwrap();
     let r = VgeoReader::parse(&bytes).unwrap();
     assert!(r.header.asset.root_page_count <= MAX_ROOT_PAGES);
-    let far = Projection { eye: [0.0, 0.0, 1e6], scale: 1000.0 };
+    let far = Projection {
+        eye: [0.0, 0.0, 1e6],
+        scale: 1000.0,
+    };
     let (_, tris) = cut_tris(&r, 1.0, &far);
-    println!("{} triangles, {} seen from far away", mesh.tri_count(), tris.len());
+    println!(
+        "{} triangles, {} seen from far away",
+        mesh.tri_count(),
+        tris.len()
+    );
     assert!(tris.len() * 50 < mesh.tri_count(), "{} left", tris.len());
 }
 
@@ -148,7 +172,11 @@ fn every_triangle_keeps_to_one_chart() {
     // A chart of the quilt is this large at most.
     let mut chart = 0.0f32;
     let mut most = 0.0f32;
-    for (i, t) in dag.clusters.iter().flat_map(|c| c.tris.iter().map(move |t| (c.level, t))) {
+    for (i, t) in dag
+        .clusters
+        .iter()
+        .flat_map(|c| c.tris.iter().map(move |t| (c.level, t)))
+    {
         let [a, b, c] = t.map(uv);
         let edge = [(a, b), (b, c), (c, a)].map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]));
         let edge = edge.into_iter().fold(0.0, f32::max);
@@ -158,7 +186,10 @@ fn every_triangle_keeps_to_one_chart() {
         most = most.max(edge);
     }
     println!("{chart} in a chart, {most} at most");
-    assert!(most < 4.0 * chart + 0.002, "{most} across, {chart} in one chart");
+    assert!(
+        most < 4.0 * chart + 0.002,
+        "{most} across, {chart} in one chart"
+    );
 }
 
 #[test]

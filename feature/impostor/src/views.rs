@@ -551,7 +551,10 @@ impl DrawDebugKit {
         ));
         let targets = helio_frame_api::gbuffer::color_targets();
         let hexagon = [("IMPOSTOR_FAR_HEXAGON", 1.0)];
-        let make = |layouts: &wgpu::PipelineLayout, entry: &str, cull_mode: Option<wgpu::Face>, vertex: &[(&str, f64)]| {
+        let make = |layouts: &wgpu::PipelineLayout,
+                    entry: &str,
+                    cull_mode: Option<wgpu::Face>,
+                    vertex: &[(&str, f64)]| {
             helio_core::shader::create_render_pipeline(
                 device,
                 wgpu::RenderPipelineDescriptor {
@@ -608,7 +611,12 @@ impl DrawDebugKit {
                 "IMPOSTOR_HULL_FRONT_CW",
                 f64::from(u8::from(view.front_face() == wgpu::FrontFace::Cw)),
             ));
-            make(&with_hulls, "vs_debug_hull", Some(wgpu::Face::Back), &vertex)
+            make(
+                &with_hulls,
+                "vs_debug_hull",
+                Some(wgpu::Face::Back),
+                &vertex,
+            )
         });
         Self {
             layout,
