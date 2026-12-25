@@ -246,7 +246,7 @@ fn read_bytes(
 
 /// A device that samples BC, as the editor's does where the card can.
 fn bc_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::default();
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()
@@ -304,7 +304,7 @@ fn compressed() -> AtlasTexels {
 #[test]
 fn compressed_slices_put_every_block_in_its_place() {
     let Some((device, queue)) = bc_device() else {
-        eprintln!("no GPU with BC: skipped");
+        common::skipped("no GPU that samples BC");
         return;
     };
     let texels = Arc::new(compressed());

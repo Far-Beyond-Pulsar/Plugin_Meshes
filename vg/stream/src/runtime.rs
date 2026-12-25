@@ -73,6 +73,8 @@ pub struct VgRuntimeSettings {
     pub sw_edge_px: f32,
     /// The same of cut-out and two-sided surfaces (`VgCullConfig::sw_edge_masked_px`).
     pub sw_edge_masked_px: f32,
+    /// How far under the threshold a refined group is held (`VgCullConfig::level_hysteresis`).
+    pub level_hysteresis: f32,
     /// Whether the scene's ordinary meshes draw with virtual geometry. False while the machinery
     /// runs only for owners that draw their own instances (Clade foliage with the project's mode
     /// off): the meshes keep their classic geometry and the renderer's decision for them is no.
@@ -99,6 +101,7 @@ impl Default for VgRuntimeSettings {
             ask_in_view: None,
             sw_edge_px: 4.0,
             sw_edge_masked_px: 4.0,
+            level_hysteresis: 0.25,
             meshes: true,
             foliage_cull: helio_vg_format::VgCullScope::Full,
         }

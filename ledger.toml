@@ -382,7 +382,7 @@ status = "verified"
 [[buffer]]
 key = "builtin_mesh_index"
 producers = ["MeshComponent", "SkeletalMeshComponent", "StaticMeshComponent"]
-consumers = ["helio-mesh-api", "helio-mesh-host", "helio-pass-cables", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-mesh-rays", "helio-pass-shadow", "helio-pass-transparent", "meshes_component"]
+consumers = ["helio-mesh-api", "helio-mesh-host", "helio-pass-cables", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-instance-sets", "helio-pass-mesh-rays", "helio-pass-shadow", "meshes_component"]
 owner = "helio_component (StaticMeshComponent pools); also declared by gbuffer's MeshComponent"
 disposition = "keep: same as builtin_mesh_vertex"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
@@ -392,7 +392,7 @@ status = "verified"
 [[buffer]]
 key = "builtin_mesh_vertex"
 producers = ["MeshComponent", "SkeletalMeshComponent", "StaticMeshComponent"]
-consumers = ["helio-mesh-api", "helio-mesh-host", "helio-pass-cables", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-mesh-rays", "helio-pass-shadow", "helio-pass-transparent", "meshes_component"]
+consumers = ["helio-mesh-api", "helio-mesh-host", "helio-pass-cables", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-instance-sets", "helio-pass-mesh-rays", "helio-pass-shadow", "meshes_component"]
 owner = "helio_component (StaticMeshComponent pools); also declared by gbuffer's MeshComponent"
 disposition = "keep: authored StaticMeshComponent pools are the canonical geometry; retire or merge the second, pass-owned producer"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
@@ -472,7 +472,7 @@ status = "unverified"
 [[buffer]]
 key = "scene_objects_moved"
 producers = []
-consumers = ["helio-pass-object-batch", "helio-pass-vg-bvh"]
+consumers = ["helio-pass-object-batch"]
 owner = "helio-pass-object-batch"
 disposition = "keep: the kind's own, moved with it into its plugin (plugin-migration.md Phases B and C)"
 target_contract = "Phase C; plugin-migration.md"
@@ -534,7 +534,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-instance-sets"
 in_default_graph = false
-reads = ["materials"]
+reads = ["builtin_mesh_index", "builtin_mesh_vertex", "mesh_set_cells", "mesh_set_draws", "mesh_set_records", "mesh_sets", "owned_geometry_sections"]
 owner = "helio-pass-instance-sets (the feature registers its own nodes)"
 disposition = "keep: culls the cells and instances of the mesh instance sets for the view and for each shadow face, and lists what is left for the virtual-geometry run, the classic drawer and the shadow atlas (.agents/MESH_INSTANCE_SETS.md)"
 target_contract = ".agents/MESH_INSTANCE_SETS.md"
@@ -594,7 +594,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-transparent"
 in_default_graph = false
-reads = ["builtin_mesh_index", "builtin_mesh_vertex", "materials", "mesh_pool_vertices", "scene_lights", "skin_cache", "skin_cache_rows"]
+reads = ["materials", "mesh_pool_vertices", "scene_lights", "skin_cache", "skin_cache_rows"]
 owner = "helio-presets (mapping); helio-pass-transparent (algorithm)"
 disposition = "keep: reads the authored mesh pools, materials and joined lights, all verified upstream; the pass runs in the editor graph"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
@@ -604,7 +604,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-vg-bvh"
 in_default_graph = false
-reads = ["scene_objects_moved", "scene_objects_structure", "static_objects", "vg_instances"]
+reads = ["scene_objects_structure", "static_objects", "vg_instances"]
 owner = "helio-presets (mapping); helio-pass-vg-bvh (algorithm)"
 disposition = "keep: the global instance BVH (GPU LBVH + refit, batch leaves) built from the vg_instances and static_objects scene buffers each frame; execution data only (vg_gcbvh_nodes/header/items are graph resources, not a second scene owner)"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
@@ -832,7 +832,7 @@ status = "verified"
 [[buffer]]
 key = "mesh_pool_vertices"
 producers = []
-consumers = ["helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-shadow", "helio-pass-transparent"]
+consumers = ["helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-shadow", "helio-pass-transparent", "meshes_component"]
 owner = "helio_mesh_api (contract MESH_POOL_VERTICES); written by meshes_component::skin_cache"
 disposition = "keep: the numbers of the pool's vertices, read as a vertex buffer: a drawer cannot take them from the vertex index, which leaves out an indirect draw's base vertex on DirectX 12"
 target_contract = "SceneDB#84; 03-gpu-reflection-and-rendering.md"
@@ -950,4 +950,24 @@ owner = "helio_mesh_api::rows (contract SKIN_SHADOW_REACH)"
 disposition = "keep: which skinned instances' shadows the frame shows; the skin cache owns it, the shadow cull fills it"
 target_contract = "Phase 4; 03-gpu-reflection-and-rendering.md"
 test = "none: no named test covers this row yet"
+status = "unverified"
+
+[[site]]
+pattern = "change-cursor"
+file = "plugins/vendor/meshes/component/src/expected_geometry.rs"
+count = 2
+owner = "meshes_component::expected_geometry"
+disposition = "keep: the static mesh journal, so the meshes a level names are told to the mesh pools when they change, without scanning every step"
+target_contract = "Phase 6; 04-state-notifications.md"
+test = "plugins/vendor/meshes/component/src/expected_geometry.rs (tests module)"
+status = "unverified"
+
+[[site]]
+pattern = "change-cursor"
+file = "plugins/vendor/meshes/component/src/instanced_mesh_host.rs"
+count = 8
+owner = "meshes_component::instanced_mesh_host"
+disposition = "keep: independent cursors of the mesh instance sets (components, owners, transforms, parents, visibility), so a frame with no change compares counters"
+target_contract = ".agents/MESH_INSTANCE_SETS.md"
+test = "plugins/vendor/meshes/component/src/instanced_mesh_host.rs (tests module)"
 status = "unverified"

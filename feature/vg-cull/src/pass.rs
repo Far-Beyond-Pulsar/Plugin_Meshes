@@ -281,6 +281,8 @@ pub struct VgCullDynamic {
     pub sw_edge_px: f32,
     /// See [`crate::VgCullConfig::sw_edge_masked_px`].
     pub sw_edge_masked_px: f32,
+    /// See [`crate::VgCullConfig::level_hysteresis`].
+    pub level_hysteresis: f32,
     /// Ceiling on visible clusters per frame.
     pub max_visible_clusters: u32,
     /// Count the Clade frame report ([`crate::VgCullConfig::report`]).
@@ -388,6 +390,8 @@ impl RenderPass for VgCullEarlyPass {
             let edge = |px: f32| if px.is_finite() { px.clamp(0.0, crate::SW_MAX_EDGE_PX) } else { 4.0 };
             core.config.sw_edge_px = edge(s.sw_edge_px);
             core.config.sw_edge_masked_px = edge(s.sw_edge_masked_px);
+            core.config.level_hysteresis =
+                if s.level_hysteresis.is_finite() { s.level_hysteresis.clamp(0.0, 1.0) } else { crate::TAU_HYST };
             // One bin may hold a quarter of the visible-cluster budget (distant crowds put
             // nearly everything in the smallest hardware class; an even 1/8 split
             // dropped 475k clusters of a 100k-instance view). Clamped to MAX_BIN_CAPACITY

@@ -464,7 +464,7 @@ mod tests {
         for case in 0..60_000u32 {
             let kind = [FOLIAGE, FOLIAGE | NEEDLE, SOLID, FOLIAGE][case as usize % 4];
             let tubes = case % 4 >= 2;
-            let exponents = PlantTuning { exponents: [1.0; 2], twig_cap: [0.0, 4.0, 16.0][case as usize % 3], part_px: [0.0, 1.5][case as usize / 4 % 2], twig_px: [0.0, 0.75, 0.5][case as usize / 8 % 3] }.word();
+            let exponents = PlantTuning { exponents: [1.0; 2], twig_cap: [0.0, 4.0, 16.0][case as usize % 3], part_px: [0.0, 1.5][case as usize / 4 % 2], twig_px: [0.0, 0.75, 0.5][case as usize / 8 % 3], max_boost: [0.0, 4.0, 8.0][case as usize / 2 % 3] }.word();
             // Neighbours of the rank order of a bundle of 256 pieces.
             let bundle = rng.bits() % 1000;
             let mut order: Vec<u32> = (0..256).map(|p| bundle * 256 + p).collect();

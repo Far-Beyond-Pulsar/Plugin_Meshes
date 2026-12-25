@@ -9,7 +9,7 @@
 //! under `pixel_error` pixels at the placement's nearest point to the eye.
 //!
 //! A level also stores `grow`, the enlargement about the prototype's centre that gives it back
-//! L0's one-sided area (the smart-parts rule): a simplified leaf shrinks inward, and a placement
+//! L0's one-sided area: a simplified leaf shrinks inward, and a placement
 //! drawn with `grow` keeps its coverage ([`apply`] with `grow` on).
 //!
 //! Not yet here (stage 6's other parts): the acceptance by rendered coverage over 26 views and

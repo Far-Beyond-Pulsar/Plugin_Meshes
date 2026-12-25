@@ -2,7 +2,7 @@
 //! drawer of the G-buffer phase, and the material evaluation of atlas bakes. A graph has them when the host set up an
 //! [`ImpostorRuntime`] and impostors are on.
 
-use helio_feature_api::{pass_node, Feature, FeatureRegistrar, NodeBuild};
+use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Phase, Slot};
 
 use crate::pass::{
@@ -10,8 +10,8 @@ use crate::pass::{
 };
 use crate::shadow::ImpostorShadowCaster;
 use crate::traced::{
-    SharedTraced, TraceDebugPass, TraceDebugPorts, TraceGridPass, TraceGridPorts, TracePass,
-    TracePorts,
+    CoarseSunPass, CoarseSunPorts, SharedTraced, TraceDebugPass, TraceDebugPorts, TraceGridPass,
+    TraceGridPorts, TracePass, TracePorts,
 };
 use crate::views::{ImpostorDebugPass, ImpostorDebugPorts};
 use crate::settings::{ImpostorDrawDistance, ImpostorFarHexagon, ImpostorFarQuads, ImpostorNearHull};
@@ -239,20 +239,37 @@ struct TracedShared(SharedTraced);
 
 /// Whether this graph can trace: the deferred lighting reads the visibility,
 /// and the atlases are bound as an array.
-fn traces(build: &mut NodeBuild<'_, '_>) -> bool {
-    helio_frame_api::lighting::lighting_model(build.env)
+fn traces(env: &helio_feature_api::BuildEnv<'_>) -> bool {
+    helio_frame_api::lighting::lighting_model(env)
         == Some(helio_frame_api::lighting::model::DEFERRED)
-        && build
-            .env
+        && env
             .device
             .features()
             .contains(helio_core::TEXTURE_BINDING_ARRAYS)
+}
+
+/// The side and reach of the coarse sun map this graph publishes; `None` when
+/// it publishes none (`impostors.fog_shadows` off or nothing traced).
+fn coarse_sun(env: &helio_feature_api::BuildEnv<'_>) -> Option<(u32, f32)> {
+    let runtime = env.setting::<ImpostorRuntime>()?;
+    if runtime.traced_shadows() && traces(env) {
+        runtime.fog_shadows()
+    } else {
+        None
+    }
 }
 
 /// The traced sun shadows' passes ([`crate::traced`]): built with the setting
 /// on, in graphs of the deferred lighting, which reads the visibility they
 /// write, on devices with binding arrays. With it off a graph has none of them.
 fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
+    // Before any node builds, so that a reader of the map (ray fog) knows the
+    // graph publishes one.
+    registrar.prepare(std::sync::Arc::new(|env| {
+        if coarse_sun(env).is_some() {
+            env.shared(|| helio_light_api::CoarseSunPublished);
+        }
+    }));
     registrar.node(
         pass_node(
             "impostor_trace_grid",
@@ -263,7 +280,7 @@ fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
                 let Some(runtime) = build.env.setting::<ImpostorRuntime>().cloned() else {
                     return Ok(());
                 };
-                if !runtime.traced_shadows() || !traces(build) {
+                if !runtime.traced_shadows() || !traces(build.env) {
                     return Ok(());
                 }
                 let traced = build.env.shared(TracedShared::default).0.clone();
@@ -297,7 +314,8 @@ fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
                 // A capture's graph leaves the grid's once-a-frame pass out
                 // and reads what the frame's published.
                 if !helio_frame_api::view::view_of(build.env).is_primary() {
-                    if runtime.traced_shadows() && runtime.traced_in_captures() && traces(build) {
+                    if runtime.traced_shadows() && runtime.traced_in_captures() && traces(build.env)
+                    {
                         build
                             .graph
                             .add_pass(Box::new(TracePass::for_capture(runtime, traced)));
@@ -305,7 +323,7 @@ fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
                     return Ok(());
                 }
                 // The grid's own condition.
-                if !runtime.traced_shadows() || !traces(build) {
+                if !runtime.traced_shadows() || !traces(build.env) {
                     return Ok(());
                 }
                 // Here, before the tracer: the history's passes stand where
@@ -324,6 +342,34 @@ fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
     );
     registrar.node(
         pass_node(
+            "impostor_coarse_sun",
+            "Shadows: Coarse Sun Map for Fog",
+            "Passes: Lighting",
+            "The traced trees' sun shadows as a small map fog reads, built while a fog asks for it.",
+            |build| {
+                let Some((side, reach)) = coarse_sun(build.env) else {
+                    return Ok(());
+                };
+                let Some(runtime) = build.env.setting::<ImpostorRuntime>().cloned() else {
+                    return Ok(());
+                };
+                let traced = build.env.shared(TracedShared::default).0.clone();
+                build.graph.add_pass(Box::new(CoarseSunPass::new(
+                    build.env.device,
+                    runtime,
+                    traced,
+                    side,
+                    reach,
+                )));
+                Ok(())
+            },
+        )
+        .with_ports::<CoarseSunPorts>()
+        .once_per_frame()
+        .in_slot(Slot::LightingInputs, -11),
+    );
+    registrar.node(
+        pass_node(
             "impostor_trace_debug",
             "Debug: Traced Impostor Shadows",
             "Passes: Debug",
@@ -332,7 +378,7 @@ fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
                 let Some(runtime) = build.env.setting::<ImpostorRuntime>().cloned() else {
                     return Ok(());
                 };
-                if !runtime.traced_shadows() || !traces(build) {
+                if !runtime.traced_shadows() || !traces(build.env) {
                     return Ok(());
                 }
                 build.graph.add_pass(Box::new(TraceDebugPass::new(
@@ -359,6 +405,11 @@ pub fn with_impostors(
     runtime.set_traced_shadows(settings.traced_shadows);
     runtime.set_traced_rate(settings.traced_shadow_block);
     runtime.set_traced_in_captures(settings.traced_shadows_in_reflections);
+    runtime.set_fog_shadows(
+        settings
+            .fog_shadows
+            .then_some((settings.fog_shadow_resolution, settings.fog_shadow_reach)),
+    );
     runtime.set_traced_first_cascade(settings.traced_first_cascade);
     runtime.set_traced_cell_metres(settings.traced_cell_metres);
     config.features.insert(settings.switch());

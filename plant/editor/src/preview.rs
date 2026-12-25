@@ -163,11 +163,31 @@ struct Built {
     mailbox: Option<HelioEditorMailbox>,
 }
 
+/// The file both halves draw: the imported `.mesh`, else the source model beside it (the meshes' host loads
+/// either, and finds the plant's Clade by the same stem). `None`: neither is there.
+fn drawn_mesh(project: &Path, mesh: &str) -> Option<String> {
+    std::iter::once("mesh")
+        .chain(crate::original::EXTENSIONS)
+        .map(|e| {
+            Path::new(mesh)
+                .with_extension(e)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .find(|file| engine_fs::virtual_fs::is_file(&project.join(file)))
+}
+
 fn build(plant: &Plant, side: Side) -> Result<Built, String> {
-    if !engine_fs::virtual_fs::is_file(&plant.project.join(&plant.mesh)) {
-        return Err(rust_i18n::t!("Clade.Preview.NoMesh", path = plant.mesh).to_string());
-    }
-    let level = write_scene(plant, side).map_err(|e| rust_i18n::t!("Clade.Preview.NotWritten", error = e).to_string())?;
+    let mesh = drawn_mesh(&plant.project, &plant.mesh)
+        .ok_or_else(|| rust_i18n::t!("Clade.Preview.NoMesh", path = plant.mesh).to_string())?;
+    let level = write_scene(
+        &Plant {
+            mesh,
+            ..plant.clone()
+        },
+        side,
+    )
+    .map_err(|e| rust_i18n::t!("Clade.Preview.NotWritten", error = e).to_string())?;
     let scene = Arc::new(parking_lot::RwLock::new(new_scene()));
     // Never waits for the assets: the frame pump binds them as they finish.
     let prepared = RuntimeLevel::prepare_for_project(&level).map_err(|e| rust_i18n::t!("Clade.Preview.NotLoaded", error = e).to_string())?;
@@ -340,6 +360,8 @@ pub struct Viewport {
     /// The OS pointer capture while the camera is held (`ui_helio_viewport::capture`). None where the platform could
     /// not give it: the ordinary mouse-move events drive the camera then.
     pointer: Option<PointerCapture>,
+    /// The button holding the camera; only its release ends the hold.
+    held: Option<capture::Button>,
     /// Where the wipe's divider stands, 0 to 1 of the width.
     pub(crate) split: f32,
     /// Whether the divider is held (followed by window listeners until the button goes up).
@@ -376,6 +398,7 @@ impl Viewport {
             keys: Keys::default(),
             fly: None,
             pointer: None,
+            held: None,
             split: 0.5,
             wiping: false,
             strips: [0.0; 2],
@@ -546,6 +569,7 @@ impl Viewport {
             return;
         }
         self.capture = capture;
+        self.held = Some(button);
         self.last_pointer = Some(at);
         self.pointer = PointerCapture::begin(window, at, button);
         window.focus(&self.focus, cx);
@@ -566,12 +590,20 @@ impl Viewport {
     /// (the tab went behind another, Escape, focus loss).
     fn release(&mut self) {
         self.pointer = None;
+        self.held = None;
         self.capture = Capture::None;
         self.last_pointer = None;
         self.turning = None;
         self.wiping = false;
         self.fly = None;
         self.keys = Keys::default();
+    }
+
+    /// A camera button went up: ends the hold it started, not one the other button holds.
+    fn button_up(&mut self, button: capture::Button) {
+        if capture::released_ends(self.held, button) {
+            self.release();
+        }
     }
 
     /// One tick of a held camera: the pointer's raw motion (look, or pan), then the fly keys.
@@ -832,11 +864,11 @@ impl Render for Viewport {
                 this.begin_capture(viewport_input::capture_for(viewport_input::Button::Middle, false), capture::Button::Middle, event.position, window, cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.turning = None))
-            .on_mouse_up(MouseButton::Right, cx.listener(|this, _, _, _| this.release()))
-            .on_mouse_up(MouseButton::Middle, cx.listener(|this, _, _, _| this.release()))
+            .on_mouse_up(MouseButton::Right, cx.listener(|this, _, _, _| this.button_up(capture::Button::Right)))
+            .on_mouse_up(MouseButton::Middle, cx.listener(|this, _, _, _| this.button_up(capture::Button::Middle)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.turning = None))
-            .on_mouse_up_out(MouseButton::Right, cx.listener(|this, _, _, _| this.release()))
-            .on_mouse_up_out(MouseButton::Middle, cx.listener(|this, _, _, _| this.release()))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(|this, _, _, _| this.button_up(capture::Button::Right)))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(|this, _, _, _| this.button_up(capture::Button::Middle)))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.pointer_moved(event, cx)))
             .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
                 let dy = f32::from(event.delta.pixel_delta(px(16.0)).y);
@@ -889,7 +921,10 @@ impl Render for Viewport {
 
 #[cfg(test)]
 mod tests {
-    use super::{coarser, fit, level_json, mesh_beside, nearest_side, side_yaw, split_at, strip, SIDES, SPLIT, STRIP_STEP};
+    use super::{
+        SIDES, SPLIT, STRIP_STEP, coarser, drawn_mesh, fit, level_json, mesh_beside, nearest_side,
+        side_yaw, split_at, strip,
+    };
     use crate::drawn::{FOV_DEGREES, HEIGHT_PX};
 
     #[::core::prelude::v1::test]
@@ -969,5 +1004,24 @@ mod tests {
     fn a_stored_type_names_the_mesh_beside_the_source() {
         assert_eq!(mesh_beside("trees/beech_B/beech_B.plantsrc"), "trees/beech_B/beech_B.mesh");
         assert_eq!(mesh_beside("a\\b\\x.clade"), "a/b/x.mesh");
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_views_draw_the_source_model_until_it_is_imported() {
+        let project =
+            std::env::temp_dir().join(format!("clade_editor_drawn_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&project);
+        std::fs::create_dir_all(project.join("trees")).unwrap();
+        let drawn = || drawn_mesh(&project, "trees/beech.mesh");
+        assert_eq!(drawn(), None);
+        std::fs::write(project.join("trees/beech.gltf"), "{}").unwrap();
+        assert_eq!(drawn().as_deref(), Some("trees/beech.gltf"));
+        std::fs::write(project.join("trees/beech.mesh"), "").unwrap();
+        assert_eq!(
+            drawn().as_deref(),
+            Some("trees/beech.mesh"),
+            "the import is what a level names"
+        );
+        std::fs::remove_dir_all(&project).unwrap();
     }
 }

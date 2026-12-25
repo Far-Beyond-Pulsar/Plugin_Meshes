@@ -27,6 +27,8 @@ pub static SUB_OBJECTS: SubObjectFns = SubObjectFns {
     pick_ray,
     resolve,
     count,
+    // Handles are record numbers, but no step holds any: the set is not edited here.
+    numbering: None,
     pick_volume: Some(pick_volume),
     // A placement is a record of a file a tool wrote: it is edited there.
     apply: None,

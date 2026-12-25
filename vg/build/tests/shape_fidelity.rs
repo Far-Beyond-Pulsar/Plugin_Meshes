@@ -857,234 +857,53 @@ fn synthetic_shapes_keep_silhouette_and_simplify() {
     }
 }
 
-// ── smart parts ──────────────────────────────────────────────────────────────────────────────
+// ── part grouping ────────────────────────────────────────────────────────────────────────────
 
-pub struct PartsRow {
-    pub cam: String,
-    pub mode: &'static str,
-    pub original_tris: usize,
-    pub parts_tris: usize,
-    pub parts: ShotDiff,
-    pub original: ShotDiff,
-    pub survivors: usize,
-    pub density: f32,
-}
-
-/// The parts cut of one camera (forced): the remainder's cut plus the planned instances, with
-/// `colour` giving each triangle's debug colour (None: the shading normal). Uses the same
-/// `PartsAsset::plan` a runtime consumer calls.
-fn parts_cut(
-    asset: &PartsAsset,
-    rem: Option<&VgeoReader>,
-    cam: &Cam,
-    height: u32,
-    centre: V3,
-    colour: &dyn Fn(Option<usize>, u32) -> Option<V3>,
-) -> (Vec<[Vert; 3]>, usize, f32, usize) {
-    let scale_px = cam.scale(height);
-    let plan = asset.plan_always(&PartsView { eye: cam.p, px_per_unit_at_1: scale_px, centre, tuning: PartsTuning::default() });
-    let mut out = Vec::new();
-    if let Some(r) = rem {
-        let sel = r.select_clusters(1.0, &Projection { eye: cam.p, scale: scale_px }).unwrap();
-        let mut t = cut_tris(r, &sel);
-        if let Some(c) = colour(None, 0) {
-            for v in t.iter_mut().flatten() {
-                v.n = [c[0] * 2.0 - 1.0, c[1] * 2.0 - 1.0, c[2] * 2.0 - 1.0];
-            }
-        }
-        out.extend(t);
-    }
-    let stride = asset.attribute_stride;
-    for d in &plan.instances {
-        let proto = &asset.prototypes[d.proto as usize];
-        let lod = &proto.lods[d.lod as usize];
-        let col = colour(Some(d.instance as usize), d.proto);
-        let vert = |vi: u32| {
-            let r = quat_rotate(d.quat, proto.positions[vi as usize]);
-            let p = [r[0] * d.scale + d.translation[0], r[1] * d.scale + d.translation[1], r[2] * d.scale + d.translation[2]];
-            let n = match col {
-                Some(c) => [c[0] * 2.0 - 1.0, c[1] * 2.0 - 1.0, c[2] * 2.0 - 1.0],
-                None => quat_rotate(d.quat, VertexAttr::decode(&proto.attributes[vi as usize * stride..]).unwrap().normal),
-            };
-            Vert { p, n }
-        };
-        for t in lod.indices.chunks_exact(3) {
-            out.push([vert(t[0]), vert(t[1]), vert(t[2])]);
-        }
-    }
-    (out, plan.instances.len(), plan.density, asset.instances.len())
-}
-
-fn proto_colour(i: u32) -> V3 {
-    let x = i.wrapping_mul(2654435761).wrapping_add(12345);
-    [((x >> 8) & 255) as f32 / 255.0 * 0.8 + 0.15, ((x >> 16) & 255) as f32 / 255.0 * 0.8 + 0.15, ((x >> 24) & 255) as f32 / 255.0 * 0.8 + 0.15]
-}
-
-/// Parts A/B: builds the parts blob, then compares at every camera the original cut and the parts
-/// cut (forced, whatever the switch would pick) against the full mesh.
-pub fn parts_ab(name: &str, mesh: &RawMesh, opts: &PartsOptions, height: u32, out: Option<&Path>) -> Option<(PartsStats, usize, usize, Vec<PartsRow>)> {
-    let started = std::time::Instant::now();
-    let bo = BuildOptions { content_id: [1, 2], resident_levels: 2 };
-    let (blob, stats) = build_parts(&mesh.input(), &bo, opts).unwrap()?;
-    let asset = PartsAsset::parse(&blob).expect("parts blob parses");
-    let base = build_vgeo(&mesh.input(), &bo).unwrap();
-    let r = VgeoReader::parse(&base).unwrap();
-    let rem = (!asset.remainder.is_empty()).then(|| VgeoReader::parse(asset.remainder).unwrap());
-    let (c, rad) = mesh.bounds();
-    let full = full_tris(mesh);
-    let protos_bytes: usize = asset.prototypes.iter().map(|p| p.positions.len() * 12 + p.attributes.len() + p.lods.iter().map(|l| 12 + l.indices.len() * 4 + l.tri_material.len() * 4).sum::<usize>()).sum();
-    let parts_section = protos_bytes + asset.instances.len() * 44;
-    println!(
-        "PARTS {name}: {} tris, {} components, {} leaf-like, {} instances of {} prototypes ({} proto tris), remainder {} tris (trunk {}, unmatched leaves {}) | parts section {} KiB (+ remainder vgeo {} KiB) vs original vgeo {} KiB | {:.1} s",
-        full.len(), stats.components, stats.leaf_like, stats.instanced, stats.prototypes, stats.prototype_tris,
-        stats.remainder_tris, stats.trunk_tris, stats.loose_tris, parts_section / 1024, asset.remainder.len() / 1024, base.len() / 1024, started.elapsed().as_secs_f32()
-    );
-    let w = height * 4 / 3;
-    let mut rows = Vec::new();
-    for (cam_name, frac, yaw, pitch) in CAMS {
-        let cam = cam_for(c, rad, frac, yaw, pitch);
-        let sel = r.select_clusters(1.0, &Projection { eye: cam.p, scale: cam.scale(height) }).unwrap();
-        let orig = cut_tris(&r, &sel);
-        let (pt, survivors, density, _) = parts_cut(&asset, rem.as_ref(), &cam, height, c, &|_, _| None);
-        let (a, b, d) = {
-            let (a, (b, d)) = rayon::join(|| raster(&orig, &cam, w, height, 2), || rayon::join(|| raster(&pt, &cam, w, height, 2), || raster(&full, &cam, w, height, 2)));
-            (a, b, d)
-        };
-        let (orig_d, parts_d) = (compare_shots(&a, &d, rad), compare_shots(&b, &d, rad));
-        let leaf_px = asset.median_leaf_size * cam.scale(height) / dist3(c, cam.p).max(1e-6);
-        let rem_cut = rem.as_ref().map_or(0, |rr| cut_tris(rr, &rr.select_clusters(1.0, &Projection { eye: cam.p, scale: cam.scale(height) }).unwrap()).len());
-        let mode = if leaf_px <= asset.parts_leaf_px { "parts" } else { "original" };
-        println!(
-            "PARTS {name} {cam_name}: leaf {:.1} px -> {mode} | original {} tris iou {:.4} area {:.4} nrm p95 {:.1} | parts {} tris iou {:.4} area {:.4} nrm p95 {:.1} (density {:.2}, {} of {} instances; remainder cut {})",
-            leaf_px, orig.len(), orig_d.iou, orig_d.area_ratio, orig_d.normal_p95_deg, pt.len(), parts_d.iou, parts_d.area_ratio, parts_d.normal_p95_deg,
-            density, survivors, asset.instances.len(), rem_cut
-        );
-        if let Some(o) = out {
-            let fr = focus_rect(&d);
-            // Debug sheet: shading | prototype colours | part vs trunk | thinning rank | original (full) | diff.
-            let shade = |t: &[[Vert; 3]]| focus(&shot_image(&raster(t, &cam, w, height, 2)), fr);
-            let by_proto = parts_cut(&asset, rem.as_ref(), &cam, height, c, &|i, p| Some(if i.is_some() { proto_colour(p) } else { [0.35, 0.3, 0.25] })).0;
-            let part_trunk = parts_cut(&asset, rem.as_ref(), &cam, height, c, &|i, _| Some(if i.is_some() { [0.2, 0.8, 0.3] } else { [0.6, 0.4, 0.2] })).0;
-            let nn = asset.instances.len().max(1) as f32;
-            let _ = nn;
-            let rank_view = parts_cut(&asset, rem.as_ref(), &cam, height, c, &|i, _| {
-                Some(match i {
-                    Some(i) => ramp(asset.instances[i].rank as f32 / 4294967296.0),
-                    None => [0.3, 0.3, 0.3],
-                })
-            })
-            .0;
-            let diff = RgbImage::from_fn(w, height, |x, y| {
-                let k = (y * w + x) as usize;
-                let dc = (b.cov[k] - d.cov[k]).abs();
-                let both = b.cov[k] > 0.5 && d.cov[k] > 0.5;
-                let ang = if both { dot3(b.nrm[k], d.nrm[k]).clamp(-1.0, 1.0).acos().to_degrees() } else { 0.0 };
-                let (rr, gg) = ((dc * 255.0) as u8, ((ang / 30.0).min(1.0) * 255.0) as u8);
-                image::Rgb([rr.max(gg), gg, if both { 40 } else { 0 }])
-            });
-            let sheet = hstack(&[
-                focus(&shot_image(&a), fr),
-                shade(&pt),
-                shade(&by_proto),
-                shade(&part_trunk),
-                shade(&rank_view),
-                focus(&shot_image(&d), fr),
-                focus(&diff, fr),
-            ]);
-            sheet
-                .save(o.join(format!("{name}_{cam_name}_parts_original-parts-prototypes-trunk-thinningrank-full-diff.png")))
-                .unwrap();
-        }
-        rows.push(PartsRow { cam: cam_name.to_string(), mode, original_tris: orig.len(), parts_tris: pt.len(), parts: parts_d, original: orig_d, survivors, density });
-    }
-    Some((stats, parts_section, base.len(), rows))
-}
-
-fn dist3(a: V3, b: V3) -> f32 {
-    let d = sub3(a, b);
-    dot3(d, d).sqrt()
-}
-
+/// A synthetic tree (identical leaf cards at random orientations on a trunk): every leaf groups
+/// into one prototype at its own size, the trunk stays in the remainder, and the result is the same
+/// on every run.
 #[test]
-#[ignore = "diagnostic: VGFIX_MESHES=name=path;..., VGFIX_CPU_OUT=<dir>, VGFIX_TOL (default 0.06)"]
-fn parts_ab_real_meshes() {
-    let list = std::env::var("VGFIX_MESHES").expect("VGFIX_MESHES");
-    let out = std::env::var_os("VGFIX_CPU_OUT").map(PathBuf::from);
-    if let Some(o) = &out {
-        std::fs::create_dir_all(o).unwrap();
-    }
-    let mut opts = PartsOptions::default();
-    if let Some(t) = std::env::var("VGFIX_TOL").ok().and_then(|v| v.parse().ok()) {
-        opts.tolerance = t;
-    }
-    for item in list.split(';').filter(|s| !s.is_empty()) {
-        let (name, path) = item.split_once('=').unwrap();
-        let mesh = read_mesh(Path::new(path));
-        if parts_ab(name, &mesh, &opts, 768, out.as_deref()).is_none() {
-            println!("PARTS {name}: nothing groups");
-        }
-    }
-}
-
-fn single(rows: &[PartsRow], cam: &str) -> usize {
-    rows.iter().position(|r| r.cam == cam).unwrap()
-}
-
-/// Smart parts on a synthetic tree (identical leaf cards at random orientations on a trunk): every
-/// leaf must group into one prototype, the trunk stays in the remainder, the blob is deterministic
-/// and round-trips, thinning is stable and keeps area, and the parts cut keeps the silhouette.
-#[test]
-fn smart_parts_group_identical_leaves_and_keep_coverage() {
+fn grouping_gathers_identical_leaves_and_leaves_the_trunk() {
     let mesh = leaf_fan_with(3000, 1.0, 0.1, 11, true);
-    let bo = BuildOptions { content_id: [1, 2], resident_levels: 2 };
     let o = PartsOptions::default();
-    let (blob, stats) = build_parts(&mesh.input(), &bo, &o).unwrap().expect("groups");
-    let (blob2, _) = build_parts(&mesh.input(), &bo, &o).unwrap().unwrap();
-    assert_eq!(blob, blob2, "deterministic");
-    assert_eq!(stats.prototypes, 1, "one prototype for identical leaves, got {}", stats.prototypes);
-    assert_eq!(stats.instanced, 3000);
-    assert_eq!(stats.remainder_tris, 432, "trunk box only");
-    let asset = PartsAsset::parse(&blob).unwrap();
-    assert_eq!(asset.instances.len(), 3000);
-    assert!(asset.instances.iter().all(|i| (i.scale - 1.0).abs() < 0.02), "equal leaves keep scale 1");
-    // Thinning: stable (a lower density keeps a subset) and area-preserving.
-    for (hi, lo) in [(1.0f32, 0.5f32), (0.5, 0.25)] {
-        let a: Vec<bool> = asset.instances.iter().map(|i| survives(i.rank, hi)).collect();
-        assert!(asset.instances.iter().zip(&a).all(|(i, &keep_hi)| !survives(i.rank, lo) || keep_hi), "subset");
+    let g = group_parts(&mesh.input(), &o);
+    assert_eq!(
+        g.protos.len(),
+        1,
+        "one prototype for identical leaves, {:?}",
+        g.stats
+    );
+    assert_eq!(g.instances.len(), 3000);
+    assert_eq!(g.remainder.len(), 432, "trunk box only");
+    assert_eq!(
+        g.instances.len() * g.protos[0].len() + g.remainder.len(),
+        mesh.indices.len() / 3,
+        "no triangle lost"
+    );
+    let again = group_parts(&mesh.input(), &o);
+    assert_eq!(
+        (&g.protos, &g.remainder),
+        (&again.protos, &again.remainder),
+        "deterministic"
+    );
+    for i in 0..g.instances.len() {
+        let m = g.placement(i);
+        assert_eq!(
+            (g.instances[i].proto, m),
+            (again.instances[i].proto, again.placement(i)),
+            "deterministic"
+        );
+        for axis in 0..3 {
+            let length = (0..3)
+                .map(|row| m[row][axis] * m[row][axis])
+                .sum::<f32>()
+                .sqrt();
+            assert!(
+                (length - 1.0).abs() < 0.02,
+                "equal leaves keep scale 1, leaf {i}: {length}"
+            );
+        }
     }
-    let n = asset.instances.len() as f32;
-    for d in [0.5f32, 0.25] {
-        let kept = asset.instances.iter().filter(|i| survives(i.rank, d)).count() as f32;
-        let area = kept * survivor_scale(d).powi(2) / n;
-        assert!((area - 1.0).abs() < 0.08, "density {d}: area kept {area}");
-    }
-    // The plan: the original while leaves are large, parts below the switch, tuning overrides win.
-    let view = |dist: f32, tuning: PartsTuning| PartsView { eye: [0.0, 0.0, dist], px_per_unit_at_1: 700.0, centre: [0.0; 3], tuning };
-    let near = asset.plan(&view(1.5, PartsTuning::default()));
-    assert!(!near.use_parts && near.instances.is_empty(), "large leaves keep the original (leaf {} px)", near.leaf_px);
-    let far = asset.plan(&view(150.0, PartsTuning::default()));
-    assert!(far.use_parts && far.density < 1.0 && !far.instances.is_empty() && far.instances.len() < 3000);
-    let kept = asset.plan(&view(150.0, PartsTuning { min_leaf_px: Some(0.1), ..Default::default() }));
-    assert_eq!(kept.instances.len(), 3000, "a low min_leaf_px keeps every instance");
-    let forced = asset.plan(&view(1.5, PartsTuning { parts_leaf_px: Some(1000.0), ..Default::default() }));
-    assert!(forced.use_parts, "the override moves the switch");
-    // The parts cut against the full mesh, forced, at 384 px.
-    let (_, _, _, rows) = parts_ab("canopy", &mesh, &o, 384, None).unwrap();
-    for cam in ["near_a", "mid_a"] {
-        let r = &rows[single(&rows, cam)];
-        assert!(r.parts.iou >= 0.985, "{cam}: parts IoU {}", r.parts.iou);
-        assert!((r.parts.area_ratio - 1.0).abs() < 0.03, "{cam}: area {}", r.parts.area_ratio);
-    }
-}
-
-#[test]
-#[ignore = "diagnostic: VGFIX_CPU_OUT=<dir> writes the parts debug sheets of the synthetic tree"]
-fn parts_ab_synthetic() {
-    let out = std::env::var_os("VGFIX_CPU_OUT").map(PathBuf::from);
-    if let Some(o) = &out {
-        std::fs::create_dir_all(o).unwrap();
-    }
-    parts_ab("canopy", &leaf_fan_with(6000, 1.0, 0.07, 11, true), &PartsOptions::default(), 768, out.as_deref());
 }
 
 // ── textures ─────────────────────────────────────────────────────────────────────────────────

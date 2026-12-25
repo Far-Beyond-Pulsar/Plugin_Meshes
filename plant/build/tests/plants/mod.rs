@@ -30,7 +30,7 @@ pub fn drawn_by_piece(levels: &[PieceLevel], kind: &PieceKind, px: f32) -> f64 {
     let diameter_px = 2.0 * kind.radius * px;
     let mut density = 1.0f64;
     if t.min_part_px > 0.0 && kind.foliage {
-        density *= f64::from(density_for(diameter_px, kind.plant.part_px(&t), t.max_boost));
+        density *= f64::from(density_for(diameter_px, kind.plant.part_px(&t), kind.plant.max_boost(&t)));
     }
     if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
         density *= f64::from((2.0 * kind.tube_radius * level.widen * px / kind.plant.twig_px(&t)).clamp(1.0 / kind.plant.twig_cap(&t).max(1.0), 1.0));
