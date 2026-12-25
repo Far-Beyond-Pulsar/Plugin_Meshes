@@ -113,6 +113,7 @@ fn a_posed_triangle_keeps_exact_motion_and_normals() {
             poses: Some(&table),
             view: Mat4::IDENTITY,
             proj,
+            material_flags: 0,
             prev_vp: proj * Mat4::from_translation(Vec3::new(0.03, -0.02, 0.0)),
             world: std::array::from_fn(|k| placed(k, &now).0),
             before: std::array::from_fn(|k| placed(k, &before).0),

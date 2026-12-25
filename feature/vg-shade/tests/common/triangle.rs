@@ -22,6 +22,8 @@ pub struct Triangle<'a> {
     pub poses: Option<&'a [u8]>,
     pub view: Mat4,
     pub proj: Mat4,
+    /// The flags of its material (`helio_mats::FLAG_DOUBLE_SIDED`).
+    pub material_flags: u32,
     /// The view-projection of the frame before.
     pub prev_vp: Mat4,
     /// Where the corners are, where they were the frame before, and their normals.
@@ -92,11 +94,9 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
         }),
         storage,
     );
-    let materials = init(
-        "materials",
-        bytemuck::cast_slice(&material([0.8, 0.4, 0.2, 1.0], 0)),
-        storage,
-    );
+    let mut material = material([0.8, 0.4, 0.2, 1.0], 0);
+    material[18] = t.material_flags;
+    let materials = init("materials", bytemuck::cast_slice(&material), storage);
     let mut spaces = vec![0f32; 256 * 16];
     spaces[..16].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
     let coordinate_spaces = init("spaces", bytemuck::cast_slice(&spaces), storage);

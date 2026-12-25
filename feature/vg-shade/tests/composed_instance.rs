@@ -132,6 +132,7 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
             poses: None,
             view,
             proj,
+            material_flags: 0,
             prev_vp,
             world: std::array::from_fn(|k| model.transform_point3(vertices[k])),
             before: std::array::from_fn(|k| prev_model.transform_point3(vertices[k])),
