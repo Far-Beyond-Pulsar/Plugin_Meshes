@@ -28,6 +28,20 @@ pub fn object_icon(
         ))
 }
 
+/// The primitive models are in centimetres (a cube is 200 across); the scene is
+/// in metres, so a new primitive is scaled to one metre, the size of a default
+/// collider (which does not follow the object's scale). The scale is on the
+/// object, not the mesh: levels that already place these models keep their size.
+const PRIMITIVE_SCALE: f32 = 0.005;
+
+/// Where and how large a new primitive is.
+fn primitive_transform() -> Transform {
+    Transform {
+        scale: [PRIMITIVE_SCALE; 3],
+        ..Transform::default()
+    }
+}
+
 /// A primitive mesh (`meshes/primitives/<file>`) at the origin.
 fn primitive(state: &mut LevelEditorState, name: &str, file: &str) -> CommandResult {
     let mesh = StaticMeshComponent::for_mesh_asset(&format!("meshes/primitives/{file}"));
@@ -35,7 +49,7 @@ fn primitive(state: &mut LevelEditorState, name: &str, file: &str) -> CommandRes
         state,
         name,
         ObjectType::Empty,
-        Transform::default(),
+        primitive_transform(),
         vec![TypedComponent::new(mesh)],
     )
 }
@@ -79,3 +93,17 @@ pub const PRIMITIVES: [Primitive; 4] = [
         create: |state| primitive(state, "Plane", "SM_Plane.fbx"),
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_primitive_is_metres_not_centimetres_across() {
+        let transform = primitive_transform();
+        assert_eq!(transform.scale, [0.005; 3]);
+        // The cube model spans -100..100: one metre, a default box collider.
+        assert!((200.0 * transform.scale[0] - 1.0).abs() < 1e-6);
+        assert_eq!(transform.position, [0.0; 3]);
+    }
+}
