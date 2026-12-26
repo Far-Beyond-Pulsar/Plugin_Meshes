@@ -130,7 +130,7 @@ use helio_core::{
 use helio_mats::instance::{MaterialInstanceComponent, row_of};
 use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
-    CanopyVolume, CanopyVolumes, EmitterShapeKey, EmitterTable, RAY_INSTANCE_EMITS,
+    CanopyVolume, CanopyVolumes, EmitterShapeKey, EmitterTable, RAY_INSTANCE_CONSTANT_EMISSION, RAY_INSTANCE_EMITS,
     RAY_INSTANCE_GROUND, RAY_INSTANCE_MASKED, RAY_INSTANCE_SKINNED, RAY_INSTANCE_TWO_SIDED,
     RAY_SPACE_GROUP, RAY_SPACE_SLOTS, RayEmitterShape, RayEmitters, RayInstance, RayTransform,
 };
@@ -3264,6 +3264,16 @@ impl WorldRayScene {
                 template: key.material_class,
                 graph_hash: key.graph_hash,
             });
+            // The table program's emission is the row's, times the emissive texture where there is one.
+            let constant_emission = emits
+                && program == MaterialProgram::TABLE
+                && row.material_class == 0
+                && row.flags & helio_mats::FLAG_HAS_CUSTOM_SHADER == 0
+                && row.tex_emissive == helio_mats::GpuMaterial::NO_TEXTURE
+                && (row.flags & helio_mats::FLAG_TEXTURE_DATA == 0
+                    || helio_mats::instance::resolved_texture_data(mirror, entity).is_some_and(
+                        |data| data.emissive.texture_index == helio_mats::GpuMaterial::NO_TEXTURE,
+                    ));
 
             // Glass is a sheet even where it is also cut out (a broken pane):
             // as a cut-out it would block the sun and probe rays like a solid.
@@ -3285,7 +3295,12 @@ impl WorldRayScene {
                 sheet,
                 flags: if masked { RAY_INSTANCE_MASKED } else { 0 }
                     | if two_sided { RAY_INSTANCE_TWO_SIDED } else { 0 }
-                    | if emits { RAY_INSTANCE_EMITS } else { 0 },
+                    | if emits { RAY_INSTANCE_EMITS } else { 0 }
+                    | if constant_emission {
+                        RAY_INSTANCE_CONSTANT_EMISSION
+                    } else {
+                        0
+                    },
                 program,
             }
         });

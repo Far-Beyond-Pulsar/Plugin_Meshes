@@ -43,6 +43,8 @@ const RAY_INSTANCE_GROUND: u32 = 32u;
 const RAY_INSTANCE_VOLUME: u32 = 64u;
 // `helio_mesh_api::RAY_INSTANCE_CUT`: the drawn surface is a cut chosen by size on screen.
 const RAY_INSTANCE_CUT: u32 = 128u;
+// `helio_mesh_api::RAY_INSTANCE_CONSTANT_EMISSION`: the surface emits its material row's emission everywhere.
+const RAY_INSTANCE_CONSTANT_EMISSION: u32 = 1u << 16u;
 // `helio_mesh_api::RAY_INSTANCE_SPACE_SHIFT`: the row's coordinate space slot.
 const RAY_INSTANCE_SPACE_SHIFT: u32 = 8u;
 
