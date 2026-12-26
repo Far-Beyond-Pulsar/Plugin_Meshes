@@ -79,7 +79,7 @@ fn cooks() -> usize {
     editor_task_queue::global()
         .snapshots()
         .iter()
-        .filter(|task| task.title.starts_with("Prepare Clade"))
+        .filter(|task| task.title.starts_with("Prepare Clade: beech"))
         .count()
 }
 
