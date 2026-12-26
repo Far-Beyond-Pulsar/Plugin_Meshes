@@ -211,6 +211,7 @@ pub fn rebuild(project: &Path, asset: &Path) -> Result<asset_preparation::Ticket
 }
 
 /// The cook of the source `bytes` at `asset`; `again`: also the levels a current `.clade` already holds.
+/// Cancelled, it answers with an error: whoever waits for the plant (packaging) must not go on without it.
 fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result<Job, String> {
     let layer = layer_of(asset)?;
     let wanted = wanted(&bytes, &layer);
@@ -226,7 +227,7 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
         task.set_phase("Reading the source");
         let source = PlantSource::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         if task.is_cancelled() {
-            return Ok(());
+            return Err("cancelled".into());
         }
         let started = std::time::Instant::now();
         let mut job = Details { layer: Some((layer.edits.len(), layer.materials.len())), ..Details::default() };
@@ -247,7 +248,7 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
                     task.info(&format!("twigs are thinned under {} times the twig width setting", plant.tuning.twig_px));
                 }
                 if task.is_cancelled() {
-                    return Ok(());
+                    return Err("cancelled".into());
                 }
                 task.set_phase("Saving");
                 let encoded = plant.encode().map_err(|e| format!("{}: {e}", path.display()))?;
@@ -268,13 +269,13 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
             }
         };
         if task.is_cancelled() {
-            return Ok(());
+            return Err("cancelled".into());
         }
         task.set_phase("Building the hierarchy above the pieces (prototypes, proxy, mean look)");
         let (mut composed, hierarchy) = crate::clade_vg_cook::cook(&plant).map_err(|e| format!("{}: {e}", path.display()))?;
         composed.section_overrides = layer.section_overrides();
         if task.is_cancelled() {
-            return Ok(());
+            return Err("cancelled".into());
         }
         // The gate. Nothing that failed is in the composed plant (a refused level is not written, a
         // proxy outside the floor is not made), so it is saved and drawn within its error; where the
