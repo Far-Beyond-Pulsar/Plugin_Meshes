@@ -81,7 +81,7 @@ fn leaf_opacity_casts_identical_cutout_shadows_from_both_sides() {
             [1.0; 4], 0.8, 0.0, [0.0; 3], 0.0,
         ));
         material.flags = 5; // double-sided + alpha-test
-        // Not id 0: the table keeps it for the fallback, which reads as a texture not here yet.
+                            // Not id 0: the table keeps it for the fallback, which reads as a texture not here yet.
         material.tex_base_color = 1;
         let material_buffer = buffer(bytemuck::bytes_of(&material));
         let mut metadata = [0u32; 88];
@@ -132,7 +132,14 @@ fn leaf_opacity_casts_identical_cutout_shadows_from_both_sides() {
         ];
         let identity_entries = helio_mats::create_identity_entries(&device, views.len().max(1));
         let graph_textures = helio_mats::create_empty_graph_textures(&device);
-        binding.append_bind_group_entries(&mut entries, 2, &views, &sampler, &identity_entries, &graph_textures);
+        binding.append_bind_group_entries(
+            &mut entries,
+            2,
+            &views,
+            &sampler,
+            &identity_entries,
+            &graph_textures,
+        );
         // The shading layout binds no demand buffer (a shadow pass records nothing).
         let group1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,

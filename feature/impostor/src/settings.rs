@@ -5,17 +5,18 @@
 //! this group is advanced: what most projects choose is on the page of whoever
 //! offers [`helio_mesh_api::quality`]'s choices, which three settings here follow.
 //!
-//! Sizes on screen are in display pixels; the graph's build converts them
-//! ([`ImpostorSettings::at_scale`]). The sections: Hand-Over (which meshes draw
-//! as impostors), Drawing (the march), Baking (what an atlas holds: a change
-//! bakes every atlas again), Memory, Shadows and Debug.
+//! Sizes on screen are in display pixels ([`DisplayPixels`]); the passes convert
+//! them each frame. The sections: Hand-Over (which meshes draw as impostors),
+//! Drawing (the march), Baking (what an atlas holds: a change bakes every atlas
+//! again), Memory, Shadows and Debug.
 
+use helio_core::DisplayPixels;
 use helio_impostor_bake::{BakeOptions, REFERENCE_OCCLUSION_RANGE};
 use helio_impostor_format::ViewMapping;
 use helio_mesh_api::quality;
 use helio_settings::{
-    advanced, choice, display_pixels, following, integer, live, metres, number, only_when, pick, replaces, toggle,
-    Choice, Fixed, Follows, Group, Resolved, WasUnit,
+    advanced, choice, display_pixels, following, integer, live, metres, number, only_when, pick,
+    replaces, toggle, Choice, Fixed, Follows, Group, Resolved, WasUnit,
 };
 
 const HANDOVER: &str = "Hand-Over";
@@ -482,10 +483,10 @@ pub struct ImpostorMarch {
     /// Samples outside occupied tiles are not taken: 0 none, 1 tiles, 2 tiles
     /// and depths.
     pub range_clamp: u32,
-    /// Plants narrower than this (render pixels) take one sample; 0: none.
-    pub flat_pixels: f32,
-    /// Plants narrower than this (render pixels) go through one view; 0: none.
-    pub small_pixels: f32,
+    /// Plants narrower than this take one sample; 0: none.
+    pub flat_size: DisplayPixels,
+    /// Plants narrower than this go through one view; 0: none.
+    pub small_size: DisplayPixels,
     /// One view a plant.
     pub coherent_view: bool,
 }
@@ -505,12 +506,18 @@ impl ImpostorMarch {
             ("IMPOSTOR_VIEWS", f64::from(self.views)),
             ("IMPOSTOR_LOD_BIAS", f64::from(self.mip_bias)),
             ("IMPOSTOR_TRILINEAR", f64::from(u8::from(self.trilinear))),
-            ("IMPOSTOR_SETTLE_MAGNIFIED", f64::from(u8::from(self.settle_magnified))),
+            (
+                "IMPOSTOR_SETTLE_MAGNIFIED",
+                f64::from(u8::from(self.settle_magnified)),
+            ),
             ("IMPOSTOR_SKIP_EMPTY", f64::from(u8::from(self.skip_empty))),
             ("IMPOSTOR_RANGE_CLAMP", f64::from(self.range_clamp)),
-            ("IMPOSTOR_FLAT_PIXELS", f64::from(self.flat_pixels)),
-            ("IMPOSTOR_SMALL_PIXELS", f64::from(self.small_pixels)),
-            ("IMPOSTOR_COHERENT_VIEW", f64::from(u8::from(self.coherent_view))),
+            ("IMPOSTOR_FLAT_SIZE", f64::from(self.flat_size.0)),
+            ("IMPOSTOR_SMALL_SIZE", f64::from(self.small_size.0)),
+            (
+                "IMPOSTOR_COHERENT_VIEW",
+                f64::from(u8::from(self.coherent_view)),
+            ),
         ]
     }
 }
@@ -567,12 +574,11 @@ impl Default for ImpostorBakeSettings {
     }
 }
 
-/// [`IMPOSTORS`] as read: sizes on screen in display pixels, until
-/// [`Self::at_scale`].
+/// [`IMPOSTORS`] as read.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImpostorSettings {
     pub enabled: bool,
-    pub switch_size: f32,
+    pub switch_size: DisplayPixels,
     /// The switch's dissolve band, as a fraction of its width; 0: none.
     pub dissolve_band: f32,
     /// Metres past which no impostor draws; 0: no limit.
@@ -617,7 +623,7 @@ impl ImpostorSettings {
         let whole = |key: &str| settings.number(key).max(0.0);
         Self {
             enabled: settings.bool("enabled"),
-            switch_size: whole("switch_size") as f32,
+            switch_size: DisplayPixels(whole("switch_size") as f32),
             dissolve_band: whole("dissolve_band") as f32,
             draw_distance: whole("draw_distance") as f32,
             far_quad_distance: whole("far_quad_distance") as f32,
@@ -634,8 +640,8 @@ impl ImpostorSettings {
                     "tiles" => 1,
                     _ => 2,
                 },
-                flat_pixels: whole("flat_below_size") as f32,
-                small_pixels: whole("small_plant_size") as f32,
+                flat_size: DisplayPixels(whole("flat_below_size") as f32),
+                small_size: DisplayPixels(whole("small_plant_size") as f32),
                 coherent_view: settings.bool("coherent_view_pick"),
             },
             compute: ImpostorCompute {
@@ -682,24 +688,13 @@ impl ImpostorSettings {
         }
     }
 
-    /// These settings for frames rendered at `scale` of the display's
-    /// resolution: every size on screen in render pixels, so the hand-overs stay
-    /// where they are on the display. The one place they are converted
-    /// (`helio_feature_api::FeatureSettings::insert_scaled` calls it).
-    pub fn at_scale(mut self, scale: f32) -> Self {
-        self.switch_size *= scale;
-        self.march.flat_pixels *= scale;
-        self.march.small_pixels *= scale;
-        self
-    }
-
     /// What the meshes' geometry cull and the impostor cull switch at.
     pub fn switch(&self) -> helio_mesh_api::ImpostorSwitch {
         helio_mesh_api::ImpostorSwitch {
-            pixels: if self.enabled {
+            size: if self.enabled {
                 self.switch_size
             } else {
-                0.0
+                DisplayPixels(0.0)
             },
             dissolve_band: self.dissolve_band,
         }
@@ -730,8 +725,8 @@ mod tests {
         let s = ImpostorSettings::default();
         assert!(s.enabled);
         // 510 render pixels at the default render scale of 0.75 (512 before sizes were in display pixels).
-        assert_eq!(s.switch_size, 680.0);
-        assert_eq!(s.at_scale(0.75).switch_size, 510.0);
+        assert_eq!(s.switch().size, DisplayPixels(680.0));
+        assert_eq!(s.switch().size.at(0.75), 510.0);
         assert_eq!(s.dissolve_band, 0.0);
         assert_eq!(s.draw_distance, 0.0);
         assert_eq!(s.far_quad_distance, 192.0);
@@ -748,8 +743,8 @@ mod tests {
                 settle_magnified: true,
                 skip_empty: true,
                 range_clamp: 2,
-                flat_pixels: 0.0,
-                small_pixels: 0.0,
+                flat_size: DisplayPixels(0.0),
+                small_size: DisplayPixels(0.0),
                 coherent_view: false,
             }
         );
@@ -801,15 +796,16 @@ mod tests {
         for line in [
             "override IMPOSTOR_VIEWS: u32 = 3u;",
             "override IMPOSTOR_RANGE_CLAMP: u32 = 2u;",
-            "override IMPOSTOR_FLAT_PIXELS: f32 = 0.0;",
-            "override IMPOSTOR_SMALL_PIXELS: f32 = 0.0;",
+            "override IMPOSTOR_FLAT_SIZE: f32 = 0.0;",
+            "override IMPOSTOR_SMALL_SIZE: f32 = 0.0;",
             "override IMPOSTOR_COHERENT_VIEW: bool = false;",
         ] {
             assert!(march.contains(line), "{line}");
         }
         for (name, _) in ImpostorMarch::default().constants() {
             assert!(
-                views.contains(&format!("override {name}:")) || march.contains(&format!("override {name}:")),
+                views.contains(&format!("override {name}:"))
+                    || march.contains(&format!("override {name}:")),
                 "{name}"
             );
         }
@@ -882,12 +878,26 @@ mod tests {
         }
         assert_eq!(with("mip_bias", Value::Number(0.0)).march.mip_bias, 0.0);
         assert!(with("near_hull", Value::Bool(true)).near_hull);
-        assert_eq!(with("bake_resolution", Value::Number(448.0)).bake.options.resolution, 448);
         assert_eq!(
-            with("bake_views_from", Value::Text("sphere".into())).bake.options.mapping,
+            with("bake_resolution", Value::Number(448.0))
+                .bake
+                .options
+                .resolution,
+            448
+        );
+        assert_eq!(
+            with("bake_views_from", Value::Text("sphere".into()))
+                .bake
+                .options
+                .mapping,
             ViewMapping::Sphere
         );
-        assert_eq!(with("atlas_budget_mb", Value::Number(1024.0)).bake.budget_bytes, 1 << 30);
+        assert_eq!(
+            with("atlas_budget_mb", Value::Number(1024.0))
+                .bake
+                .budget_bytes,
+            1 << 30
+        );
     }
 
     /// A band past half the switch size draws whole stands of trees twice: a
@@ -895,18 +905,6 @@ mod tests {
     #[test]
     fn the_band_ends_where_it_still_makes_sense() {
         assert_eq!(with("dissolve_band", Value::Number(2.0)).dissolve_band, 0.5);
-    }
-
-    /// The hand-over is at the same width on the display at every render scale.
-    #[test]
-    fn sizes_on_screen_follow_the_display() {
-        let s = with("flat_below_size", Value::Number(16.0));
-        for scale in [0.5, 0.67, 0.75, 1.0] {
-            let at = s.at_scale(scale);
-            assert!((at.switch().pixels / scale - 680.0).abs() < 1e-3, "{scale}");
-            assert!((at.march.flat_pixels / scale - 16.0).abs() < 1e-4, "{scale}");
-            assert_eq!(at.switch().dissolve_band, s.dissolve_band, "a share of the size has no pixels");
-        }
     }
 
     #[test]
@@ -925,7 +923,11 @@ mod tests {
         let mut keys = std::collections::HashSet::new();
         for s in IMPOSTORS.settings {
             assert!(keys.insert(s.key), "{} twice", s.key);
-            assert!(!s.label.is_empty() && s.description.len() > 40, "{} is not described", s.key);
+            assert!(
+                !s.label.is_empty() && s.description.len() > 40,
+                "{} is not described",
+                s.key
+            );
             assert!(sections.contains(&s.page), "{} is in no section", s.key);
             match s.kind {
                 Kind::Number { min, max, step } => assert!(min < max && step > 0.0, "{}", s.key),
@@ -933,10 +935,23 @@ mod tests {
                 Kind::Choice(options) => assert!(options.len() > 1, "{}", s.key),
                 Kind::Toggle | Kind::Color => {}
             }
-            assert_eq!(s.accept(s.default.clone()).as_ref(), Some(&s.default), "{}: default out of range", s.key);
-            assert!(s.advanced, "{}: the front page is the choices' owner's", s.key);
+            assert_eq!(
+                s.accept(s.default.clone()).as_ref(),
+                Some(&s.default),
+                "{}: default out of range",
+                s.key
+            );
+            assert!(
+                s.advanced,
+                "{}: the front page is the choices' owner's",
+                s.key
+            );
             if let Some((key, _)) = s.enabled_when {
-                assert!(IMPOSTORS.setting(key).is_some(), "{} waits for {key}", s.key);
+                assert!(
+                    IMPOSTORS.setting(key).is_some(),
+                    "{} waits for {key}",
+                    s.key
+                );
             }
         }
     }
@@ -945,15 +960,60 @@ mod tests {
     fn what_rebuilds_and_what_applies_live() {
         let rebuilds = |key: &str| IMPOSTORS.setting(key).unwrap().applies == Applies::Rebuild;
         // Pipeline constants and graph settings.
-        for key in ["enabled", "switch_size", "dissolve_band", "draw_distance", "far_quad_distance", "depth_shell",
-            "views_per_ray", "mip_bias", "trilinear", "settle_magnified_coverage", "skip_empty_tiles", "near_hull", "march_range_clamp", "flat_below_size",
-            "small_plant_size", "coherent_view_pick", "far_proxy", "march_path", "compute_max_instances", "compute_tile_refs", "compute_max_per_tile", "shadow_early_depth", "traced_shadows", "traced_shadows_in_reflections", "fog_shadows", "fog_shadow_resolution", "fog_shadow_reach", "traced_shadow_first_cascade", "traced_cell_metres"] {
+        for key in [
+            "enabled",
+            "switch_size",
+            "dissolve_band",
+            "draw_distance",
+            "far_quad_distance",
+            "depth_shell",
+            "views_per_ray",
+            "mip_bias",
+            "trilinear",
+            "settle_magnified_coverage",
+            "skip_empty_tiles",
+            "near_hull",
+            "march_range_clamp",
+            "flat_below_size",
+            "small_plant_size",
+            "coherent_view_pick",
+            "far_proxy",
+            "march_path",
+            "compute_max_instances",
+            "compute_tile_refs",
+            "compute_max_per_tile",
+            "shadow_early_depth",
+            "traced_shadows",
+            "traced_shadows_in_reflections",
+            "fog_shadows",
+            "fog_shadow_resolution",
+            "fog_shadow_reach",
+            "traced_shadow_first_cascade",
+            "traced_cell_metres",
+        ] {
             assert!(rebuilds(key), "{key}");
         }
         // Read by the host each frame.
-        for key in ["drawn_leaf_normals", "bake_batches_per_submission", "bakes_at_once",
-            "atlas_upload_mb", "atlas_budget_mb", "atlas_compression", "cast_shadows", "bake_views", "bake_resolution", "bake_texel_cm", "bake_max_resolution",
-            "bake_views_from", "bake_supersample", "bake_occlusion_rays", "bake_occlusion_range", "bake_visibility_rays", "traced_shadow_block", "count_pixels"] {
+        for key in [
+            "drawn_leaf_normals",
+            "bake_batches_per_submission",
+            "bakes_at_once",
+            "atlas_upload_mb",
+            "atlas_budget_mb",
+            "atlas_compression",
+            "cast_shadows",
+            "bake_views",
+            "bake_resolution",
+            "bake_texel_cm",
+            "bake_max_resolution",
+            "bake_views_from",
+            "bake_supersample",
+            "bake_occlusion_rays",
+            "bake_occlusion_range",
+            "bake_visibility_rays",
+            "traced_shadow_block",
+            "count_pixels",
+        ] {
             assert!(!rebuilds(key), "{key}");
         }
     }

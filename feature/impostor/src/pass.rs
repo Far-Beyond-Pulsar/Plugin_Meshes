@@ -3,11 +3,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use helio_core::shader::deferred::{DeferredCompute, DeferredRender};
 use helio_core::frame_values::{COORDINATE_SPACES, COORDINATE_SPACES_PREV};
-use helio_core::graph::ports::{
-    Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Texture, Value,
-};
+use helio_core::graph::ports::{Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Texture, Value};
+use helio_core::shader::deferred::{DeferredCompute, DeferredRender};
 use helio_core::{
     DescriptorContext, PassContext, PassIo, PortReads, PrepareContext, RenderPass,
     Result as HelioResult,
@@ -82,14 +80,11 @@ impl Draws {
     /// Per slot, the texels its atlas resolves across the bounding sphere;
     /// 0: no atlas uploaded.
     pub(crate) fn atlas_texels(&self) -> impl Iterator<Item = u32> + '_ {
-        self.atlases
-            .iter()
-            .take(MAX_SLOTS as usize)
-            .map(|held| {
-                held.as_ref()
-                    .and_then(Held::drawn)
-                    .map_or(0, |atlas| atlas.gpu().desc().square)
-            })
+        self.atlases.iter().take(MAX_SLOTS as usize).map(|held| {
+            held.as_ref()
+                .and_then(Held::drawn)
+                .map_or(0, |atlas| atlas.gpu().desc().square)
+        })
     }
 
     /// The slot's atlas, once every texel of it is uploaded.
@@ -99,7 +94,12 @@ impl Draws {
 
     /// Records the occupancy of atlases that have none yet (each once a
     /// device), a few a frame.
-    fn build_tiles(&self, device: &wgpu::Device, pass: &mut helio_core::ComputeCmds<'_>, tiles: &TileBuilder) {
+    fn build_tiles(
+        &self,
+        device: &wgpu::Device,
+        pass: &mut helio_core::ComputeCmds<'_>,
+        tiles: &TileBuilder,
+    ) {
         let mut built = 0;
         for atlas in self.atlases.iter().flatten().filter_map(Held::drawn) {
             if built == TILE_BUILDS_A_FRAME {
@@ -110,7 +110,12 @@ impl Draws {
     }
 
     /// Records the near hulls of atlases that have none yet, one a frame.
-    fn build_hulls(&self, device: &wgpu::Device, pass: &mut helio_core::ComputeCmds<'_>, hulls: &HullBuilder) {
+    fn build_hulls(
+        &self,
+        device: &wgpu::Device,
+        pass: &mut helio_core::ComputeCmds<'_>,
+        hulls: &HullBuilder,
+    ) {
         let mut built = 0;
         for atlas in self.atlases.iter().flatten().filter_map(Held::drawn) {
             if built == HULL_BUILDS_A_FRAME {
@@ -305,7 +310,7 @@ pub(crate) fn cull_uniforms(
     CullUniforms {
         frustum_planes: helio_core::depth::frustum_planes(ctx.camera_data.view_proj),
         view_height: ctx.height as f32,
-        switch_pixels: switch.pixels,
+        switch_pixels: switch.size.at(ctx.render_scale()),
         slot_count: slots,
         dissolve_band: switch.dissolve_band,
     }
@@ -338,10 +343,11 @@ pub(crate) struct Globals {
     screen: [f32; 2],
     frame: u32,
     drawn_normals: u32,
-    /// `ImpostorSwitch::pixels` and `dissolve_band`: what the drawer dissolves with.
+    /// `ImpostorSwitch`: its size in the frame's pixels and `dissolve_band`, what the drawer dissolves with.
     switch_pixels: f32,
     dissolve_band: f32,
-    _pad: [u32; 2],
+    render_scale: f32,
+    _pad: u32,
 }
 
 impl Globals {
@@ -355,9 +361,10 @@ impl Globals {
             screen: [ctx.width as f32, ctx.height as f32],
             frame: ctx.frame_num as u32,
             drawn_normals: u32::from(runtime.drawn_leaf_normals()),
-            switch_pixels: switch.pixels,
+            switch_pixels: switch.size.at(ctx.render_scale()),
             dissolve_band: switch.dissolve_band,
-            _pad: [0; 2],
+            render_scale: ctx.render_scale(),
+            _pad: 0,
         }
     }
 }
@@ -428,7 +435,10 @@ pub fn cull_source() -> &'static str {
 /// run before the march. Occluded proxy fragments are then never marched.
 /// Needs `SHADER_EARLY_DEPTH_TEST` on the device.
 pub fn conservative_draw_source() -> String {
-    debug_assert_eq!(helio_core::depth::NEARER_EQUAL, wgpu::CompareFunction::GreaterEqual);
+    debug_assert_eq!(
+        helio_core::depth::NEARER_EQUAL,
+        wgpu::CompareFunction::GreaterEqual
+    );
     // A checkout may have CRLF line endings, which the pattern below would miss.
     draw_source().replace("\r\n", "\n").replacen(
         "@fragment\nfn fs_main(",
@@ -531,7 +541,10 @@ impl ImpostorCullPass {
         let layout = cull_layout(device);
         let mut constants = stats.slot_constants(&[
             ("STAT_INSTANCES", helio_mesh_api::stats::IMPOSTOR_INSTANCES),
-            ("STAT_AS_GEOMETRY", helio_mesh_api::stats::IMPOSTOR_AS_GEOMETRY),
+            (
+                "STAT_AS_GEOMETRY",
+                helio_mesh_api::stats::IMPOSTOR_AS_GEOMETRY,
+            ),
             (
                 "STAT_FRUSTUM_CULLED",
                 helio_mesh_api::stats::IMPOSTOR_FRUSTUM_CULLED,
@@ -627,7 +640,7 @@ impl RenderPass for ImpostorCullPass {
         // A few slices a frame, not a whole atlas in one write.
         draws.upload(ctx.queue, &self.runtime, ctx.delta_time);
         let batch = ctx.ports.try_value(self.ports.batch);
-        let used = self.switch.pixels > 0.0 && draws.atlases.iter().any(Option::is_some);
+        let used = self.switch.size.0 > 0.0 && draws.atlases.iter().any(Option::is_some);
         draws.slots = 0;
         let Some(batch) = batch.filter(|_| used) else {
             return Ok(());
@@ -741,11 +754,17 @@ impl RenderPass for ImpostorCullPass {
         }
         pass.set_bind_group(0, &group, &[]);
         pass.set_pipeline(&self.pipelines[0]);
-        pass.dispatch_workgroups_indirect(&batch.group_dispatch.buffer, batch.group_dispatch.offset);
+        pass.dispatch_workgroups_indirect(
+            &batch.group_dispatch.buffer,
+            batch.group_dispatch.offset,
+        );
         pass.set_pipeline(&self.pipelines[1]);
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(&self.pipelines[2]);
-        pass.dispatch_workgroups_indirect(&batch.group_dispatch.buffer, batch.group_dispatch.offset);
+        pass.dispatch_workgroups_indirect(
+            &batch.group_dispatch.buffer,
+            batch.group_dispatch.offset,
+        );
         self.demand.record(&mut pass, &measured);
         drop(pass);
         self.demand.copy(&mut cmds, &measured, ctx.frame_num);
@@ -840,49 +859,57 @@ impl ImpostorGBufferPass {
             f64::from(u8::from(view.clipped)),
         )];
         constants.extend(march.constants());
-        constants.push(("IMPOSTOR_CONSERVATIVE_DEPTH", f64::from(u8::from(conservative))));
+        constants.push((
+            "IMPOSTOR_CONSERVATIVE_DEPTH",
+            f64::from(u8::from(conservative)),
+        ));
         let targets = helio_frame_api::gbuffer::color_targets();
         let hexagon = [("IMPOSTOR_FAR_HEXAGON", 1.0)];
-        let make = |layout: &wgpu::PipelineLayout, entry: &str, cull_mode: Option<wgpu::Face>, vertex: &[(&str, f64)]| helio_core::shader::create_render_pipeline_deferred(
-            device,
-            wgpu::RenderPipelineDescriptor {
-                label: Some("Impostor GBuffer"),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: vertex,
+        let make = |layout: &wgpu::PipelineLayout,
+                    entry: &str,
+                    cull_mode: Option<wgpu::Face>,
+                    vertex: &[(&str, f64)]| {
+            helio_core::shader::create_render_pipeline_deferred(
+                device,
+                wgpu::RenderPipelineDescriptor {
+                    label: Some("Impostor GBuffer"),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some(entry),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: vertex,
+                            ..Default::default()
+                        },
+                        buffers: &[Some(helio_mesh_api::DRAW_SLOT_LAYOUT)],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        front_face: view.front_face(),
+                        cull_mode,
                         ..Default::default()
                     },
-                    buffers: &[Some(helio_mesh_api::DRAW_SLOT_LAYOUT)],
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(helio_core::depth::NEARER_EQUAL),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs_main"),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &constants,
+                            ..Default::default()
+                        },
+                        targets: &targets,
+                    }),
+                    multiview_mask: None,
+                    cache: None,
                 },
-                primitive: wgpu::PrimitiveState {
-                    front_face: view.front_face(),
-                    cull_mode,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(helio_core::depth::NEARER_EQUAL),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &constants,
-                        ..Default::default()
-                    },
-                    targets: &targets,
-                }),
-                multiview_mask: None,
-                cache: None,
-            },
-        );
+            )
+        };
         let pipeline = make(&pipeline_layout, "vs_main", Some(wgpu::Face::Back), &[]);
         let far_pipeline = make(&pipeline_layout, "vs_far", None, &[]);
         let hexagon_pipeline = make(&pipeline_layout, "vs_far", None, &hexagon);
@@ -899,7 +926,10 @@ impl ImpostorGBufferPass {
                 "IMPOSTOR_HULL_FRONT_CW",
                 f64::from(u8::from(view.front_face() == wgpu::FrontFace::Cw)),
             ));
-            (make(&with_hulls, "vs_hull", Some(wgpu::Face::Back), &vertex), hulls)
+            (
+                make(&with_hulls, "vs_hull", Some(wgpu::Face::Back), &vertex),
+                hulls,
+            )
         });
         let (decls, ports) = ImpostorGBufferPorts::declared(Vec::new());
         Self {
@@ -1047,7 +1077,7 @@ impl RenderPass for ImpostorGBufferPass {
             let near_hull = self.near_hull.is_some();
             let params = DrawDebug {
                 view: self.mode,
-                switch_pixels: self.switch.pixels,
+                switch_pixels: self.switch.size.at(ctx.render_scale()),
                 instances: self
                     .stats
                     .latest()
@@ -1071,7 +1101,9 @@ impl RenderPass for ImpostorGBufferPass {
         if !self.wants_debug() {
             let resident = ctx.ports.try_value(self.ports.draws).map_or(0, |shared| {
                 let draws = lock(&shared);
-                (0..draws.slots).filter(|&slot| draws.atlas(slot).is_some()).count()
+                (0..draws.slots)
+                    .filter(|&slot| draws.atlas(slot).is_some())
+                    .count()
             });
             let (view, march, stats) = (self.view, self.march, self.stats.clone());
             if let Some(compute) = self.compute.as_mut() {
@@ -1180,8 +1212,14 @@ impl RenderPass for ImpostorGBufferPass {
         // The near draws with hulls: their pipeline and layout of group 2. The debug
         // program counts and paints what they launch.
         let hull = match kit {
-            Some(kit) => kit.hull_pipeline.as_ref().zip(self.near_hull.as_ref().map(|h| &h.1)),
-            None => self.near_hull.as_ref().map(|(hull, layout)| (&**hull, layout)),
+            Some(kit) => kit
+                .hull_pipeline
+                .as_ref()
+                .zip(self.near_hull.as_ref().map(|h| &h.1)),
+            None => self
+                .near_hull
+                .as_ref()
+                .map(|(hull, layout)| (&**hull, layout)),
         };
         // Each slot's hulls, once built; the box draws until then.
         let hull_groups: Vec<Option<&wgpu::BindGroup>> = (0..draws.slots)
@@ -1239,7 +1277,8 @@ impl RenderPass for ImpostorGBufferPass {
                             }
                         }
                         pass.set_bind_group(1, atlas.bind_group(), &[]);
-                        let draw = u64::from(band) * u64::from(helio_mesh_api::IMPOSTOR_MAX_SLOTS) + u64::from(slot);
+                        let draw = u64::from(band) * u64::from(helio_mesh_api::IMPOSTOR_MAX_SLOTS)
+                            + u64::from(slot);
                         pass.draw_indirect(&offer.args, draw * ARGS_BYTES);
                     }
                 }

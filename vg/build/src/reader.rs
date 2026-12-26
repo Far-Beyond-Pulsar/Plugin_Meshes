@@ -3,9 +3,10 @@
 //! The reader mirrors what `helio-vg-stream` and the GPU passes do with the
 //! file, so tests can check the *serialized* data (not just the in-memory
 //! DAG): header/hierarchy/group refs are parsed eagerly (they are always
-//! resident at runtime), pages are decoded on demand.
+//! resident at runtime), pages are decoded on demand and kept.
 
 use std::fmt;
+use std::sync::OnceLock;
 
 use bytemuck::Pod;
 use helio_vg_format::*;
@@ -19,6 +20,8 @@ pub enum ParseError {
     BadVersion(u32),
     BadOffsets,
     PageOutOfRange,
+    /// A stored page that does not decode.
+    BadPage,
     BadCluster,
 }
 
@@ -59,9 +62,11 @@ pub struct VgeoReader<'a> {
     pub page_dir: Vec<PageDirEntry>,
     /// Pages that must be resident before page `i` may be (parents of its clusters).
     pub page_deps: Vec<Vec<u32>>,
+    /// The pages asked for so far, decoded.
+    decoded: Vec<OnceLock<Vec<u8>>>,
 }
 
-/// One 128 KiB page.
+/// One 128 KiB page, decoded.
 pub struct PageView<'a> {
     bytes: &'a [u8],
     pub header: PageHeader,
@@ -94,8 +99,10 @@ impl<'a> VgeoReader<'a> {
             header.page_dir_offset as usize,
             a.page_count as usize,
         )?;
-        let pages_end = header.pages_offset as usize + a.page_count as usize * PAGE_BYTES as usize;
-        if pages_end > bytes.len() || a.root_page_count > a.page_count {
+        let inside = |e: &PageDirEntry| {
+            u64::from(e.file_offset) + u64::from(e.stored_bytes) <= bytes.len() as u64
+        };
+        if !page_dir.iter().all(inside) || a.root_page_count > a.page_count {
             return Err(ParseError::BadOffsets);
         }
         let mut page_deps = vec![Vec::new(); a.page_count as usize];
@@ -120,21 +127,27 @@ impl<'a> VgeoReader<'a> {
             meta,
             nodes,
             group_refs,
+            decoded: page_dir.iter().map(|_| OnceLock::new()).collect(),
             page_dir,
             page_deps,
         })
     }
 
-    pub fn page(&self, id: u32) -> Result<PageView<'a>, ParseError> {
+    pub fn page(&self, id: u32) -> Result<PageView<'_>, ParseError> {
         let e = self
             .page_dir
             .get(id as usize)
             .ok_or(ParseError::PageOutOfRange)?;
-        let off = e.file_offset as usize;
-        let bytes = self
-            .bytes
-            .get(off..off + PAGE_BYTES as usize)
-            .ok_or(ParseError::Truncated)?;
+        let cell = &self.decoded[id as usize];
+        let bytes = match cell.get() {
+            Some(page) => page,
+            None => {
+                let stored = &self.bytes[e.file_offset as usize..][..e.stored_bytes as usize];
+                let page = helio_vg_codec::decode_page(stored, PAGE_BYTES as usize)
+                    .map_err(|_| ParseError::BadPage)?;
+                cell.get_or_init(|| page)
+            }
+        };
         let header: PageHeader = read_pod(bytes, 0)?;
         if header.magic != PAGE_MAGIC {
             return Err(ParseError::BadMagic);
@@ -208,7 +221,7 @@ impl<'a> VgeoReader<'a> {
         Ok(out)
     }
 
-    pub fn decode(&self, sel: &SelectedCluster) -> Result<DecodedCluster<'a>, ParseError> {
+    pub fn decode(&self, sel: &SelectedCluster) -> Result<DecodedCluster<'_>, ParseError> {
         self.page(sel.page_id)?.decode_cluster(sel.cluster_index)
     }
 }
@@ -304,6 +317,9 @@ impl<'a> PageView<'a> {
             return Ok(vec![0; nv]);
         }
         let at = c.index_offset as usize + (c.tri_count() as usize * 3).next_multiple_of(4);
-        self.bytes.get(at..at + nv).map(<[u8]>::to_vec).ok_or(ParseError::Truncated)
+        self.bytes
+            .get(at..at + nv)
+            .map(<[u8]>::to_vec)
+            .ok_or(ParseError::Truncated)
     }
 }

@@ -6,12 +6,15 @@
 
 use std::sync::{Arc, Mutex};
 
+use helio_core::DisplayPixels;
+
 /// What the proxies are this frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ShadowProxyState {
-    /// The renderer's [`crate::ImpostorSwitch`] in pixels: a proxy casts only
-    /// for instances no view could draw as geometry where the face is read.
-    pub switch_pixels: f32,
+    /// The renderer's [`crate::ImpostorSwitch::size`]: a proxy casts only for
+    /// instances no view could draw as geometry where the face is read. On the
+    /// display, so what the faces hold is the same at every render scale.
+    pub switch_size: DisplayPixels,
     /// Moves when a proxy's content changes, so cached faces are redrawn.
     pub revision: u64,
     /// Vertices of one proxy instance.
@@ -246,7 +249,11 @@ impl ShadowProxies {
     /// again).
     pub fn offer_source(&self, name: &'static str, source: Arc<dyn ShadowCasterSource>) {
         let mut offers = self.offers();
-        match offers.sources.iter_mut().find(|(offered, _)| *offered == name) {
+        match offers
+            .sources
+            .iter_mut()
+            .find(|(offered, _)| *offered == name)
+        {
             Some(held) => held.1 = source,
             None => offers.sources.push((name, source)),
         }
@@ -254,13 +261,21 @@ impl ShadowProxies {
 
     /// The offered sources, in the order they were first offered.
     pub fn sources(&self) -> Vec<Arc<dyn ShadowCasterSource>> {
-        self.offers().sources.iter().map(|(_, source)| Arc::clone(source)).collect()
+        self.offers()
+            .sources
+            .iter()
+            .map(|(_, source)| Arc::clone(source))
+            .collect()
     }
 
     /// Offers the sun tracer `source` under `name`, replacing the offer of that name.
     pub fn offer_traced(&self, name: &'static str, source: Arc<dyn TracedCasterSource>) {
         let mut offers = self.offers();
-        match offers.traced.iter_mut().find(|(offered, _)| *offered == name) {
+        match offers
+            .traced
+            .iter_mut()
+            .find(|(offered, _)| *offered == name)
+        {
             Some(held) => held.1 = source,
             None => offers.traced.push((name, source)),
         }
@@ -268,7 +283,11 @@ impl ShadowProxies {
 
     /// The sun tracer's offered sources, in the order they were first offered.
     pub fn traced_sources(&self) -> Vec<Arc<dyn TracedCasterSource>> {
-        self.offers().traced.iter().map(|(_, source)| Arc::clone(source)).collect()
+        self.offers()
+            .traced
+            .iter()
+            .map(|(_, source)| Arc::clone(source))
+            .collect()
     }
 }
 
@@ -283,7 +302,12 @@ mod tests {
             self.0
         }
         fn prepare_faces(&self, _: &ShadowSourceFrame<'_>, _: &[ShadowSourceJob]) {}
-        fn list_face(&self, _: &wgpu::Device, _: &mut helio_core::CommandRecorder<'_>, _: usize) -> Option<ShadowSourceLists> {
+        fn list_face(
+            &self,
+            _: &wgpu::Device,
+            _: &mut helio_core::CommandRecorder<'_>,
+            _: usize,
+        ) -> Option<ShadowSourceLists> {
             None
         }
     }
@@ -294,7 +318,8 @@ mod tests {
         assert!(proxies.sources().is_empty());
         proxies.offer_source("a", Arc::new(Idle(1)));
         proxies.offer_source("b", Arc::new(Idle(2)));
-        let revisions = |p: &ShadowProxies| p.sources().iter().map(|s| s.revision()).collect::<Vec<_>>();
+        let revisions =
+            |p: &ShadowProxies| p.sources().iter().map(|s| s.revision()).collect::<Vec<_>>();
         assert_eq!(revisions(&proxies), [1, 2]);
         proxies.offer_source("a", Arc::new(Idle(3)));
         assert_eq!(revisions(&proxies), [3, 2], "replaced in place, order kept");

@@ -133,7 +133,10 @@ impl Checkpoint {
             let Ok(bytes) = engine_fs::virtual_fs::read_file(&path) else {
                 continue;
             };
-            if self.restore_segment(&bytes, plan, sheet, &mut traced).is_none() {
+            if self
+                .restore_segment(&bytes, plan, sheet, &mut traced)
+                .is_none()
+            {
                 // Of another atlas, or damaged: traced again.
                 let _ = engine_fs::virtual_fs::delete_path(&path);
             }
@@ -205,7 +208,10 @@ impl Checkpoint {
 
     /// Writes what has been pending for long enough.
     pub fn tick(&mut self) {
-        if self.since.is_some_and(|(_, at)| at.elapsed() >= SEGMENT_AGE) {
+        if self
+            .since
+            .is_some_and(|(_, at)| at.elapsed() >= SEGMENT_AGE)
+        {
             self.flush();
         }
     }
@@ -293,7 +299,8 @@ mod tests {
                 let v = i as f32 / 64.0;
                 let coverage = (i % 3) as f32 / 2.0;
                 texel([
-                    v, 0.5, 0.25, v, 0.0, 1.0, 0.0, -v, coverage, 1.0, v, 0.0, v, v, 2.0, 0.0, -v, v, 0.0, v,
+                    v, 0.5, 0.25, v, 0.0, 1.0, 0.0, -v, coverage, 1.0, v, 0.0, v, v, 2.0, 0.0, -v,
+                    v, 0.0, v,
                 ])
             })
             .collect()

@@ -9,13 +9,9 @@ at `plugins/vendor/meshes`.
 
 ## What it owns
 
-Every object kind is a plugin. A plugin owns its SceneDB components (their
-data and scriptable methods; the editor calls the same methods scripts do),
-the contracts other kinds read (its `api` crate: graph keys, row ABIs, WGSL
-snippets), the Helio feature that renders it (passes, scene derivations,
-settings), its file formats and its editor UI. Helio knows no object kind,
-and other kinds meet this one only through frame contracts, extension points,
-draw phases and api crates.
+The plugin brings everything about its kind: its data and methods, the contracts other plugins read, how it is
+drawn, its settings and its editor UI. The engine and Helio do not know it by name.
+[How Pulsar fits together](https://github.com/Far-Beyond-Pulsar/Pulsar-Native/blob/main/ARCHITECTURE.md) explains this on one page.
 
 | Crate | Path | What |
 |---|---|---|
@@ -23,18 +19,21 @@ draw phases and api crates.
 | `helio-mesh-api` | `api/` | The meshes' public contract: the rows their components author, the batch, draw and frame data their passes publish, the ray-instance rows their acceleration publishes, and their WGSL. The one crate another kind reads a mesh concept from. |
 | `helio-asset-compat` | `asset-compat/` | SolidRS integration layer for Helio renderer - asset loading and conversion |
 | `meshes_plugin` | `./` (`src/`) | The plugin's root crate: the one place it registers everything it contributes (`src/runtime.rs`; `src/editor.rs` with the `editor` feature). Its integration tests are in `tests/`. |
-| `meshes_component` | `component/` | Meshes (pulsar.meshes): the SceneDB components (static and skeletal meshes, their draw rows, authored LOD, virtual-geometry overrides), mesh assets and their import, the scene join, LOD selection, the virtual-geometry host and picking. |
-| `meshes_editor` | `editor/` | Meshes (pulsar.meshes): the editor crate -- the level editor's mesh entries and icon and the asset browser's mesh thumbnails |
+| `meshes_component` | `component/` | The SceneDB components (static and skeletal meshes, their draw rows, authored LOD, virtual-geometry overrides), mesh assets and their import, the scene join, LOD selection, the virtual-geometry host and picking. |
+| `meshes_editor` | `editor/` | The editor crate: the level editor's mesh entries and icon and the asset browser's mesh thumbnails |
 | `meshes-examples` | `examples/` | The meshes plugin's standalone hosts on Helio: its demos and GPU tests |
-| `helio-pass-forward-lit` | `feature/forward/` | Helio pass: the forward-lit mesh drawer (presets without a G-buffer) |
-| `helio-pass-gbuffer` | `feature/gbuffer/` | Helio pass: the meshes' G-buffer drawer (opens the G-buffer phase) |
-| `helio-pass-indirect-dispatch` | `feature/indirect-dispatch/` | Helio pass: builds the meshes' indirect draw arguments |
+| `helio-pass-forward-lit` | `feature/forward/` | The forward-lit mesh drawer (presets without a G-buffer) |
+| `helio-pass-gbuffer` | `feature/gbuffer/` | The meshes' G-buffer drawer (opens the G-buffer phase) |
+| `helio-pass-impostor` | `feature/impostor/` | Mesh impostors: the atlas bake in compute, the atlas textures and the march that draws a distant mesh from them |
+| `helio-impostor-bake` | `impostor/bake/` | The CPU side of an impostor bake (view layout, BVH, atlas assembly) and a CPU reference of the march |
+| `helio-impostor-format` | `impostor/format/` | The impostor atlas's layout, view mapping and file format, shared by the baker and the renderer |
+| `helio-pass-indirect-dispatch` | `feature/indirect-dispatch/` | Builds the meshes' indirect draw arguments |
 | `helio-pass-object-batch` | `feature/object-batch/` | GPU-driven sort/group/batch pipeline: turns SceneDB's StaticObjectComponent rows into instances/draw_calls/material_class_ranges with zero per-frame CPU involvement |
-| `helio-pass-occlusion-cull` | `feature/occlusion-cull/` | Helio pass: Hi-Z occlusion culling of the mesh instances |
-| `helio-pass-mesh-rays` | `feature/rays/` | Helio pass: the meshes' tracer of ray streams (`helio_frame_api::rays::stream`): ray queries against the frame's TLAS culled by the ray's coordinate space (`RAY_SPACE_GROUPS`), nearest hits and occlusion, and the surface passes: each hit's material evaluated by its program (the drawers' template and graph composed into the meshes' hit program, textures at the ray cone's footprint) over the hits binned by program |
-| `helio-pass-shadow` | `feature/shadow/` | Helio pass: the meshes' shadow-caster drawer (opens the shadow-caster phase) |
-| `helio-pass-shadow-dirty` | `feature/shadow-dirty/` | Helio pass: which shadow views need redrawing |
-| `helio-pass-transparent` | `feature/transparent/` | Helio pass: the meshes' transparent drawer |
+| `helio-pass-occlusion-cull` | `feature/occlusion-cull/` | Hi-Z occlusion culling of the mesh instances |
+| `helio-pass-mesh-rays` | `feature/rays/` | The meshes' tracer of ray streams (`helio_frame_api::rays::stream`): ray queries against the frame's TLAS culled by the ray's coordinate space (`RAY_SPACE_GROUPS`), nearest hits and occlusion, and the surface passes: each hit's material evaluated by its program (the drawers' template and graph composed into the meshes' hit program, textures at the ray cone's footprint) over the hits binned by program |
+| `helio-pass-shadow` | `feature/shadow/` | The meshes' shadow-caster drawer (opens the shadow-caster phase) |
+| `helio-pass-shadow-dirty` | `feature/shadow-dirty/` | Which shadow views need redrawing |
+| `helio-pass-transparent` | `feature/transparent/` | The meshes' transparent drawer |
 | `helio-pass-vg` | `feature/vg/` | Virtual geometry's graph glue as a Helio feature: the pass chain, its order, and the passes that tie the streaming store to the graph. |
 | `helio-pass-vg-bvh` | `feature/vg-bvh/` | Virtual geometry: GPU Morton LBVH (GCBVH top level) over VG instances, with batch leaves and refit-only updates |
 | `helio-pass-vg-cull` | `feature/vg-cull/` | Virtual geometry GPU culling: instance BVH + cluster DAG cut, two-phase Hi-Z occlusion, tier/bin output |
@@ -44,8 +43,12 @@ draw phases and api crates.
 | `helio-mesh-host` | `host/` | The meshes' SceneDB components and ray-tracing projection for standalone Helio hosts (pulsar.meshes): the plugin's examples, tests, web and Android demos. Engines register their own components. |
 | `helio-snapshot` | `snapshot/` | Headless snapshot renderer for Helio — loads a model file, renders one frame, saves a PNG |
 | `helio-vg-build` | `vg/build/` | Virtual geometry cluster-DAG builder and .vgeo writer/reader (pure CPU, no GPU dependencies) |
+| `helio-vg-codec` | `vg/codec/` | How a virtual geometry page is stored in a .vgeo file: lossless coding of the page the GPU reads |
 | `helio-vg-format` | `vg/format/` | Virtual geometry cluster/page/hierarchy formats shared by the offline builder, streamer and GPU passes |
 | `helio-vg-stream` | `vg/stream/` | Virtual geometry page streaming: GPU page pool, residency table, request readback, upload scheduler |
+| `helio-clade-build` | `plant/build/` | Clade, plants built from repeated parts: the cook (pure CPU) |
+| `helio-clade-format` | `plant/format/` | Clade's file formats: the plant source (`.plantsrc`) and the cooked Clade (`.clade`) |
+| `clade_editor` | `plant/editor/` | The Clade editor: a plant's original mesh beside its Clade, its parts, and what each costs from a distance |
 | `helio-web-demos` | `web-demos/` | The meshes plugin's scenes compiled to WASM, one feature per demo; `cargo run --bin web` builds every demo and serves them |
 
 - **Root crate** `meshes_plugin`: the only crate that registers anything
@@ -56,9 +59,10 @@ draw phases and api crates.
 - **Requires**: nothing. A project enables or disables the plugin in its
   `Pulsar.toml` (`[plugins]`); disabled, the kind is absent and the frame
   draws without it.
-- **Reads other kinds through**: `helio-light-api` (lights); `helio-mats` (materials).
-- **Its standalone hosts also compose**: `helio-light-api, helio-light-host, helio-pass-billboard, helio-pass-deferred-light, helio-pass-light-cull` (lights); `helio-mats, helio-pass-materials` (materials) (demos and GPU tests
-  draw a whole scene; the plugin itself does not depend on these).
+- **Works with, when they are enabled**: lights, materials, animation, bake, portals, foliage and GI, through
+  `helio-light-api`, `helio-mats`, `skeletal_assets`, `helio-bake-api`, `helio-portal-api`, `helio-foliage-api` and `helio-gi-api`. All optional.
+- **Its examples and GPU tests** draw whole scenes, so they also use the plugins for lights, materials, bake, view icons, GI and sky.
+  The plugin itself does not need them.
 
 ## Animated models without a skin
 
@@ -131,6 +135,56 @@ counts as movable whatever it says, because the frame moves it.
 (`movement_scaling_report`); `examples/move_benchmark.rs` times whole frames, with ray queries where the device has
 them.
 
+## Settings for trees and far meshes
+
+All are project settings, listed as advanced. They are new and **not yet verified by a run**: nothing has been
+measured or looked at in the editor. The rest of the meshes' settings are described where they are declared
+(`component/src/*_settings.rs`, `feature/*/src/settings.rs`).
+
+| Setting | Default | Range | What it does |
+|---|---|---|---|
+| `virtual_geometry.level_fade_band` | 0 | 0 to 1 | Cross-fade between two levels: while a group's error is within this share above the threshold, both levels draw complementary pixels (one dither value per pixel and instance), so a change of level does not pop. Replaces the hysteresis while on; costs both levels' triangles for the parts in the band. Declared in `component/src/vg_settings.rs` |
+| `virtual_geometry.level_hysteresis` | 0.25 | 0 to 1 | How much closer to the threshold part of a mesh must get before it changes back to the coarser level, so a camera wavering about one distance does not make it flip. Higher keeps fine detail a little longer and draws somewhat more. 0: the level depends only on the view. One cut serves meshes and Clades. Declared in `component/src/vg_settings.rs` |
+| `clade.mesh_objects` | off | on, off | Also draws mesh objects that have a cooked Clade (a `.plantsrc` beside the mesh, or one already derived from it) twig by twig and leaf by leaf, in a virtual-geometry run of their own. Their shadows still come from the mesh. Portals are not handled by this. Needs Clade on |
+| `clade.crown_normal_blend` | 0 (off) | 0 to 1 | Turns the shading of a near tree's leaves toward the shape of the whole crown as the tree gets small on screen, so it looks more like its distant stand-in |
+| `clade.broad_transmission` | off | on, off | Leaves of near trees that are small on screen let sunlight through as a whole crown does |
+| `clade.crown_starts_under` | 800 display px | 64 to 4000 | The two settings above start when a tree is narrower than this on the display and are full at a quarter of it |
+| `impostors.fog_shadows` | off | on, off | Gives ray fog the distant trees' sun shadows from a small map, read without tracing. Shown when `impostors.traced_shadows` is on. Only where ray fog reads the shadow maps (no ray tracing) |
+| `impostors.fog_shadow_resolution` | 512 | 256 to 1024 | Texels along a side of that map. Double the size takes four times the memory and work. Shown when `fog_shadows` is on |
+| `impostors.fog_shadow_reach` | 512 m | 128 to 1024 m | How far each way from the camera fog sees the traced trees. Farther spreads the same texels over more ground, so shafts are softer. Shown when `fog_shadows` is on |
+
+The `clade.*` settings are declared in `component/src/clade_settings.rs` (the shading is described in `vg/format/src/crown.rs`), the `impostors.*` ones in `feature/impostor/src/settings.rs`.
+
+## MCP tool `clade_frame_report`
+
+Asks every running renderer to count what its Clade cull emits and returns each one's latest sample. Read-only. Registered by the editor part of this plugin (`src/clade_tools.rs`).
+
+| Argument | Meaning |
+|---|---|
+| `lease_seconds` | How long the renderers keep counting after the call (default 10, held to 1 to 600) |
+
+The answer is `clade` (the near tier) and `frame_tiers` (the other two).
+
+`clade` has one entry for each Clade cull: `sample` (grows with each new count), `clusters`, `triangles`, `level_clusters`, `level_triangles`, `instances_walked`, `instances_not_ready`, `instances_drawn_as_impostor`, `clusters_kept`, `clusters_thinned`, `clusters_enlarged_under_2x`, `clusters_enlarged_2x_or_more`.
+
+- The first call starts the counting and returns `null` for a renderer that has no sample yet: call again while the viewport is drawing.
+- Samples are a few frames old.
+- `clade` entries are not named after their renderer: with a Clade editor preview open beside the level, both are listed.
+- With no renderer running, the call is an error.
+
+`frame_tiers` has one entry for each render runtime, from its frame statistics (the same ones `show_performance` prints):
+
+| Field | Meaning |
+|---|---|
+| `renderer` | The runtime's name |
+| `classic.vertices_all_geometry` | Vertices of every counted draw of that renderer. Classic meshes have no counter of their own, so this also holds foliage and other passes: an upper bound |
+| `classic.mesh_draws` | Indirect mesh draws with at least one instance |
+| `impostor.instances` | Instances drawn from their impostor (no triangle count) |
+| `impostor.instances_with_atlas_drawn_as_geometry` | Instances with an impostor that are near enough to be drawn as geometry |
+| `impostor.fragments` | Marched proxy fragments, only while the impostor pixel counts are on |
+
+`null` means not counted, not zero.
+
 ## Building and testing
 
 Like [Plugin_Physics](https://github.com/Far-Beyond-Pulsar/Plugin_Physics), this plugin's crates are members
@@ -141,8 +195,8 @@ only inside a Pulsar-Native checkout:
 ```bash
 git clone --recursive https://github.com/Far-Beyond-Pulsar/Pulsar-Native
 cd Pulsar-Native
-cargo check -p helio-android-demos -p helio-mesh-api -p helio-asset-compat -p meshes_component -p meshes_editor -p meshes_plugin --features meshes_plugin/editor -p meshes-examples -p helio-pass-forward-lit -p helio-pass-gbuffer -p helio-pass-indirect-dispatch -p helio-pass-object-batch -p helio-pass-occlusion-cull -p helio-pass-mesh-rays -p helio-pass-shadow -p helio-pass-shadow-dirty -p helio-pass-transparent -p helio-pass-vg -p helio-pass-vg-bvh -p helio-pass-vg-cull -p helio-pass-vg-raster -p helio-pass-vg-shade -p helio-pass-instance-sets -p helio-mesh-host -p helio-snapshot -p helio-vg-build -p helio-vg-format -p helio-vg-stream -p helio-web-demos --tests
-cargo test -p helio-mesh-api -p meshes_component -p meshes_plugin -p helio-pass-forward-lit -p helio-pass-gbuffer -p helio-pass-indirect-dispatch -p helio-pass-object-batch -p helio-pass-occlusion-cull -p helio-pass-mesh-rays -p helio-pass-shadow -p helio-pass-shadow-dirty -p helio-pass-transparent -p helio-pass-vg -p helio-pass-vg-bvh -p helio-pass-vg-cull -p helio-pass-vg-raster -p helio-pass-vg-shade -p helio-pass-instance-sets
+cargo check -p helio-android-demos -p helio-mesh-api -p helio-asset-compat -p meshes_component -p meshes_editor -p meshes_plugin --features meshes_plugin/editor -p meshes-examples -p helio-pass-forward-lit -p helio-pass-gbuffer -p helio-pass-impostor -p helio-impostor-bake -p helio-impostor-format -p helio-pass-indirect-dispatch -p helio-pass-object-batch -p helio-pass-occlusion-cull -p helio-pass-mesh-rays -p helio-pass-shadow -p helio-pass-shadow-dirty -p helio-pass-transparent -p helio-pass-vg -p helio-pass-vg-bvh -p helio-pass-vg-cull -p helio-pass-vg-raster -p helio-pass-vg-shade -p helio-pass-instance-sets -p helio-clade-build -p helio-clade-format -p clade_editor -p helio-mesh-host -p helio-snapshot -p helio-vg-build -p helio-vg-codec -p helio-vg-format -p helio-vg-stream -p helio-web-demos --tests
+cargo test -p helio-mesh-api -p meshes_component -p meshes_plugin -p helio-pass-forward-lit -p helio-pass-gbuffer -p helio-pass-impostor -p helio-impostor-bake -p helio-impostor-format -p helio-clade-build -p helio-clade-format -p helio-pass-indirect-dispatch -p helio-pass-object-batch -p helio-pass-occlusion-cull -p helio-pass-mesh-rays -p helio-pass-shadow -p helio-pass-shadow-dirty -p helio-pass-transparent -p helio-pass-vg -p helio-pass-vg-bvh -p helio-pass-vg-cull -p helio-pass-vg-raster -p helio-pass-vg-shade -p helio-pass-instance-sets -p helio-vg-codec
 ```
 
 Suites that render real frames need a GPU; CI leaves them out by name
@@ -173,4 +227,4 @@ Helio's repository; this repository's history starts with that move
 
 ## License
 
-MIT, as the rest of Pulsar (`LICENSE.md`).
+MPL-2.0, as the rest of Pulsar (`LICENSE`).

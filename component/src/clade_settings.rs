@@ -9,12 +9,12 @@
 //! camera draws identical frames). Every one is read each frame, so all apply at once.
 
 use helio_clade_format::thinning::Tuning;
-use helio_vg_format::{crown::Crown, VgCullScope};
 use helio_mesh_api::quality;
 use helio_settings::{
-    advanced, choice, display_pixels, following, live, number, pick, replaces, toggle, Fixed, Follows, Group,
-    Resolved, WasUnit,
+    Fixed, Follows, Group, Resolved, WasUnit, advanced, choice, display_pixels, following, live,
+    number, pick, replaces, toggle,
 };
+use helio_vg_format::{VgCullScope, crown::Crown};
 
 const DETAIL: &str = "Detail";
 const THINNING: &str = "Thinning";
@@ -22,7 +22,11 @@ const DEBUG: &str = "Debug";
 
 /// A size [`quality::NEAR_DETAIL`] gives, by its options.
 const fn near_detail(values: &'static [(&'static str, Fixed)]) -> Follows {
-    Follows { group: quality::GROUP, key: quality::NEAR_DETAIL, values }
+    Follows {
+        group: quality::GROUP,
+        key: quality::NEAR_DETAIL,
+        values,
+    }
 }
 
 const LEVEL_ERRORS: &[(&str, Fixed)] = &[
@@ -57,14 +61,28 @@ pub static CLADE: Group = Group {
             true,
             "Draw near trees from their separate twigs and leaves, in the foliage layers that have Virtual Geometry on. Off: those layers draw their near trees as whole meshes. It does not depend on the project's Virtual Geometry mode, which is about other meshes",
         ))),
-        advanced(display_pixels(following(near_detail(LEVEL_ERRORS), replaces("pixel_error", WasUnit::RenderPixels, live(number(
-            "level_error",
-            "Shape Error",
+        advanced(live(toggle(
+            "mesh_objects",
+            "Clade for Mesh Objects",
             DETAIL,
-            (0.05, 8.0, 0.01),
-            0.67,
-            "How far a simplified twig or leaf may be from its real shape. Higher draws fewer triangles and looks coarser; half the value draws about twice as many",
-        )))))),
+            false,
+            "Also draw mesh objects that have a cooked Clade (a plant source beside the mesh, or one already derived from it) twig by twig and leaf by leaf. Their shadows still come from the mesh. Off: mesh objects draw their mesh",
+        ))),
+        advanced(display_pixels(following(
+            near_detail(LEVEL_ERRORS),
+            replaces(
+                "pixel_error",
+                WasUnit::RenderPixels,
+                live(number(
+                    "level_error",
+                    "Shape Error",
+                    DETAIL,
+                    (0.05, 8.0, 0.01),
+                    0.67,
+                    "How far a simplified twig or leaf may be from its real shape. Higher draws fewer triangles and looks coarser; half the value draws about twice as many",
+                )),
+            ),
+        ))),
         advanced(live(number(
             "solid_error_scale",
             "Bark Error Scale",
@@ -73,14 +91,21 @@ pub static CLADE: Group = Group {
             Tuning::DEFAULT.solid_error_scale as f64,
             "Multiplies Shape Error for bark. Above 1, trunks and branches get coarser before leaves do, which saves triangles",
         ))),
-        advanced(display_pixels(following(near_detail(LEAF_SIZES), replaces("min_part_px", WasUnit::RenderPixels, live(number(
-            "thin_leaves_under",
-            "Thin Leaves Under",
-            THINNING,
-            (0.0, 16.0, 0.1),
-            2.7,
-            "Leaves smaller than this on the display are drawn fewer and larger, so the crown stays as full for much less work. Too high looks clumpy. 0: every leaf is drawn",
-        )))))),
+        advanced(display_pixels(following(
+            near_detail(LEAF_SIZES),
+            replaces(
+                "min_part_px",
+                WasUnit::RenderPixels,
+                live(number(
+                    "thin_leaves_under",
+                    "Thin Leaves Under",
+                    THINNING,
+                    (0.0, 16.0, 0.1),
+                    2.7,
+                    "Leaves smaller than this on the display are drawn fewer and larger, so the crown stays as full for much less work. Too high looks clumpy. 0: every leaf is drawn",
+                )),
+            ),
+        ))),
         advanced(live(number(
             "max_boost",
             "Largest Leaf Growth",
@@ -89,22 +114,33 @@ pub static CLADE: Group = Group {
             Tuning::DEFAULT.max_boost as f64,
             "How many times larger a remaining leaf may be drawn. Higher lets more leaves be left out, faster and clumpier",
         ))),
-        advanced(display_pixels(following(near_detail(TWIG_SIZES), replaces("min_twig_px", WasUnit::RenderPixels, live(number(
-            "thin_twigs_under",
-            "Thin Twigs Under",
-            THINNING,
-            (0.0, 8.0, 0.1),
-            1.3,
-            "Short twigs thinner than this on the display are drawn fewer and thicker. Too high makes bare branches look sparse. 0: every twig is drawn",
-        )))))),
-        advanced(display_pixels(replaces("max_twig_len_px", WasUnit::RenderPixels, live(number(
-            "thin_twigs_shorter",
-            "Thin Only Twigs Shorter Than",
-            THINNING,
-            (0.0, 512.0, 1.0),
-            43.0,
-            "Longer branches than this on the display are always drawn, so no limb goes missing. Lower thins less",
-        ))))),
+        advanced(display_pixels(following(
+            near_detail(TWIG_SIZES),
+            replaces(
+                "min_twig_px",
+                WasUnit::RenderPixels,
+                live(number(
+                    "thin_twigs_under",
+                    "Thin Twigs Under",
+                    THINNING,
+                    (0.0, 8.0, 0.1),
+                    1.3,
+                    "Short twigs thinner than this on the display are drawn fewer and thicker. Too high makes bare branches look sparse. 0: every twig is drawn",
+                )),
+            ),
+        ))),
+        advanced(display_pixels(replaces(
+            "max_twig_len_px",
+            WasUnit::RenderPixels,
+            live(number(
+                "thin_twigs_shorter",
+                "Thin Only Twigs Shorter Than",
+                THINNING,
+                (0.0, 512.0, 1.0),
+                43.0,
+                "Longer branches than this on the display are always drawn, so no limb goes missing. Lower thins less",
+            )),
+        ))),
         advanced(live(number(
             "max_twig_widen",
             "Largest Twig Growth",
@@ -179,6 +215,8 @@ pub static CLADE: Group = Group {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CladeSettings {
     pub enabled: bool,
+    /// Mesh objects with a cooked Clade are drawn as plants too.
+    pub mesh_objects: bool,
     pub tuning: Tuning,
     pub temporal: bool,
     /// How many times the thinned pieces are drawn, each keeping the matching share of its pixels
@@ -204,6 +242,7 @@ impl CladeSettings {
         let n = |key: &str| settings.number(key) as f32;
         Self {
             enabled: settings.bool("enabled"),
+            mesh_objects: settings.bool("mesh_objects"),
             tuning: Tuning {
                 pixel_error: n("level_error"),
                 solid_error_scale: n("solid_error_scale"),
@@ -244,14 +283,14 @@ impl CladeSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helio_settings::{Applies, Value};
+    use helio_settings::{Applies, Value, upscale::TsrQuality};
 
     /// At the render scale the tuning was measured at, a project without keys draws what it did when
     /// these sizes were in render pixels, to a few percent. (Sizes on the display stay as they are when
     /// the default scale moves.)
     #[test]
     fn the_defaults_are_the_measured_tuning_at_the_scale_it_was_measured_at() {
-        let now = CladeSettings::default().at_scale(helio_settings::upscale::QUALITY);
+        let now = CladeSettings::default().at_scale(TsrQuality::Quality.render_scale());
         let near = |a: f32, b: f32| assert!((a / b - 1.0).abs() < 0.03, "{a} for {b}");
         let t = Tuning::DEFAULT;
         near(now.tuning.pixel_error, t.pixel_error);
@@ -259,11 +298,16 @@ mod tests {
         near(now.tuning.min_twig_px, t.min_twig_px);
         near(now.tuning.max_twig_len_px, t.max_twig_len_px);
         assert_eq!(
-            (now.tuning.solid_error_scale, now.tuning.max_boost, now.tuning.max_twig_widen),
+            (
+                now.tuning.solid_error_scale,
+                now.tuning.max_boost,
+                now.tuning.max_twig_widen
+            ),
             (t.solid_error_scale, t.max_boost, t.max_twig_widen)
         );
         assert!(now.enabled && !now.temporal && now.dither == 1.0 && now.force_level == 0);
         assert_eq!(now.cull, VgCullScope::Full);
+        assert!(!now.mesh_objects, "mesh objects draw their mesh by default");
         assert_eq!(now.crown.flags(), 0, "crown shading is off by default");
     }
 
@@ -278,7 +322,12 @@ mod tests {
                 _ => Value::Number(6.0),
             };
             let changed = CLADE.resolve(|key| (key == s.key).then(|| other.clone()));
-            assert_ne!(CladeSettings::from_settings(&changed), CladeSettings::default(), "{}", s.key);
+            assert_ne!(
+                CladeSettings::from_settings(&changed),
+                CladeSettings::default(),
+                "{}",
+                s.key
+            );
         }
     }
 }

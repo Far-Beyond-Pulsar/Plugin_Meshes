@@ -5,9 +5,11 @@ use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Phase};
 use helio_vg_stream::VgSettings;
 
+use crate::plant_instances::VgPlantInstancesPorts;
 use crate::portal_instances::VgPortalInstancesPorts;
 use crate::{
-    add_mesh_set_virtual_geometry_passes, add_portal_virtual_geometry_passes, add_virtual_geometry_passes, RunNode,
+    add_mesh_set_virtual_geometry_passes, add_portal_virtual_geometry_passes,
+    add_plant_virtual_geometry_passes, add_virtual_geometry_passes, RunNode,
 };
 use helio_pass_vg_shade::VgShadeSources;
 use helio_vg_format::VgRun;
@@ -32,12 +34,18 @@ fn shade_sources(env: &mut BuildEnv<'_>) -> VgShadeSources {
 /// Virtual geometry draws after the terrain (40), so its depth hides meshes and an owner's plants, and
 /// before the impostors, which they hide.
 const RUN_ORDER: i32 = helio_mesh_api::IMPOSTOR_DRAWER_ORDER - 5;
-const _: () = assert!(RUN_ORDER > 40 && helio_mesh_api::IMPOSTOR_LATE_DRAWER_ORDER < helio_portal_api::MASK_ORDER);
+const _: () = assert!(
+    RUN_ORDER > 40 && helio_mesh_api::IMPOSTOR_LATE_DRAWER_ORDER < helio_portal_api::MASK_ORDER
+);
 
 /// The instance sets' run follows the direct run, whose streaming it reads: a level's sets are most of
 /// its static geometry, so what draws later is culled against them.
 const SET_RUN_ORDER: i32 = RUN_ORDER + 1;
 const _: () = assert!(SET_RUN_ORDER < helio_mesh_api::IMPOSTOR_DRAWER_ORDER);
+
+/// The plants' run follows the sets'.
+const PLANT_RUN_ORDER: i32 = SET_RUN_ORDER + 1;
+const _: () = assert!(PLANT_RUN_ORDER < helio_mesh_api::IMPOSTOR_DRAWER_ORDER);
 
 /// Virtual geometry ([`crate`]). Its runtime is the [`VgSettings`] setting.
 pub struct VgFeature;
@@ -53,6 +61,8 @@ impl Feature for VgFeature {
         registrar.consumes(helio_mesh_api::VG_INSTANCE_ROWS);
         registrar.consumes(helio_mesh_api::STATIC_OBJECTS);
         registrar.consumes(helio_mesh_api::OBJECTS_STRUCTURE);
+        registrar.consumes(helio_mesh_api::MESH_PLANT_LIST);
+        registrar.consumes(helio_mesh_api::MESH_PLANT_COUNT);
         // Virtual-geometry instances are traced only through their proxies
         // (a ray-tracing projection with a VG runtime).
         registrar.untraced_geometry(helio_mesh_api::VG_INSTANCES);
@@ -157,6 +167,38 @@ impl Feature for VgFeature {
             )
             .with_run_ports(&VgRun::SETS)
             .drawer(Phase::GBuffer, SET_RUN_ORDER),
+        );
+   
+        registrar.node(
+            pass_node(
+                "virtual_geometry_plants",
+                "Geometry: Virtual Geometry For Mesh Plants",
+                "Passes: Geometry",
+                "Mesh objects with a cooked Clade drawn twig by twig and leaf by leaf, when the project asks (Clade for Mesh Objects). Members only while some object is drawn so.",
+                |build| {
+                    let Some(plants) = build.env.setting::<helio_mesh_api::MeshPlantRun>().cloned() else {
+                        return Ok(());
+                    };
+                    if !plants.wanted() {
+                        return Ok(());
+                    }
+                    let settings = build.env.setting::<VgSettings>().cloned().unwrap_or_default();
+                    let shade = shade_sources(build.env);
+                    let view = helio_frame_api::view::view_of(build.env);
+                    add_plant_virtual_geometry_passes(
+                        build.graph,
+                        build.env.device,
+                        &settings,
+                        view,
+                        &plants,
+                        &shade,
+                    );
+                    Ok(())
+                },
+            )
+            .with_ports::<VgPlantInstancesPorts>()
+            .with_run_ports(&helio_mesh_api::VG_PLANTS)
+            .drawer(Phase::GBuffer, PLANT_RUN_ORDER),
         );
     }
 }

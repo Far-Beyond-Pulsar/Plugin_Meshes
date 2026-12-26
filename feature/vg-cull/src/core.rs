@@ -6,13 +6,13 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::CommandRecorder;
 use helio_core::compile::Compiling;
+use helio_core::CommandRecorder;
 use helio_vg_format::{VgCullScope, VgMode};
 
 use crate::{
-    mode_bits, state, stats, FLAG_CURRENT_HIZ, FLAG_MASKED, FLAG_NO_ROOT_SHORTCUT,
-    FLAG_STATS, FLAG_SW_MASKED, FLAG_TWO_PHASE, MAX_BIN_CAPACITY,
+    mode_bits, state, stats, FLAG_CURRENT_HIZ, FLAG_MASKED, FLAG_NO_ROOT_SHORTCUT, FLAG_STATS,
+    FLAG_SW_MASKED, FLAG_TWO_PHASE, MAX_BIN_CAPACITY,
 };
 
 /// Stride of the per-phase uniform blocks (dynamic-offset alignment).
@@ -90,7 +90,13 @@ struct BudgetMemory {
 /// scale returns to the one that fit and parks there ([`BudgetMemory`]), holding while the
 /// demand stays within [`BUDGET_PARK_BAND`] of what it was at the park; a content change
 /// (camera, streaming, edits) beyond that releases it.
-fn next_budget_scale(mem: &mut BudgetMemory, scale: f32, asked: u32, capacity: u32, cannot_grow: bool) -> f32 {
+fn next_budget_scale(
+    mem: &mut BudgetMemory,
+    scale: f32,
+    asked: u32,
+    capacity: u32,
+    cannot_grow: bool,
+) -> f32 {
     if cannot_grow && asked > capacity {
         let before = mem.relaxed_from.take();
         mem.parked_demand = 0;
@@ -105,7 +111,8 @@ fn next_budget_scale(mem: &mut BudgetMemory, scale: f32, asked: u32, capacity: u
     mem.relaxed_from = None;
     if mem.parked_demand != 0 {
         let parked = mem.parked_demand as f32;
-        let held = (asked as f32) <= parked * BUDGET_PARK_BAND && (asked as f32) >= parked / BUDGET_PARK_BAND;
+        let held = (asked as f32) <= parked * BUDGET_PARK_BAND
+            && (asked as f32) >= parked / BUDGET_PARK_BAND;
         if held {
             return scale;
         }
@@ -135,8 +142,16 @@ mod scope_tests {
             assert_eq!(active_scope(asked, Some(asked), 1.0, true, true), Full);
         }
         let other: VgCullScope = Plant;
-        assert_eq!(active_scope(Frustum, Some(other), 1.0, true, true), Frustum, "another scope's failure");
-        assert_eq!(active_scope(Plant, None, 1.0, true, false), Full, "its pipeline is still compiling");
+        assert_eq!(
+            active_scope(Frustum, Some(other), 1.0, true, true),
+            Frustum,
+            "another scope's failure"
+        );
+        assert_eq!(
+            active_scope(Plant, None, 1.0, true, false),
+            Full,
+            "its pipeline is still compiling"
+        );
         assert_eq!(active_scope(Frustum, None, 1.0, true, false), Frustum);
     }
 
@@ -150,10 +165,24 @@ mod scope_tests {
             w
         };
         assert!(!narrowed_scope_broke(&words(100, 0, 0), 100, 100, 64));
-        assert!(narrowed_scope_broke(&words(101, 0, 0), 100, 100, 64), "a full bin that cannot grow");
-        assert!(!narrowed_scope_broke(&words(101, 0, 0), 100, 200, 64), "it grows instead");
-        assert!(!narrowed_scope_broke(&words(0, 1, 0), 100, 100, 64), "the queue grows instead");
-        assert!(narrowed_scope_broke(&words(0, 1, 0), 100, 100, MAX_QUEUE_CAPACITY));
+        assert!(
+            narrowed_scope_broke(&words(101, 0, 0), 100, 100, 64),
+            "a full bin that cannot grow"
+        );
+        assert!(
+            !narrowed_scope_broke(&words(101, 0, 0), 100, 200, 64),
+            "it grows instead"
+        );
+        assert!(
+            !narrowed_scope_broke(&words(0, 1, 0), 100, 100, 64),
+            "the queue grows instead"
+        );
+        assert!(narrowed_scope_broke(
+            &words(0, 1, 0),
+            100,
+            100,
+            MAX_QUEUE_CAPACITY
+        ));
         assert!(narrowed_scope_broke(&words(0, 0, 1), 100, 100, 64));
     }
 }
@@ -163,7 +192,13 @@ mod budget_tests {
     use super::{next_budget_scale, BudgetMemory, MAX_BUDGET_SCALE};
 
     fn step(scale: f32, asked: u32, capacity: u32, cannot_grow: bool) -> f32 {
-        next_budget_scale(&mut BudgetMemory::default(), scale, asked, capacity, cannot_grow)
+        next_budget_scale(
+            &mut BudgetMemory::default(),
+            scale,
+            asked,
+            capacity,
+            cannot_grow,
+        )
     }
 
     #[test]
@@ -183,7 +218,11 @@ mod budget_tests {
     /// A cut whose demand falls off a cliff: `demand(scale)` is what the fullest bin is asked
     /// for at that scale. Still camera, so the same function every frame.
     fn cliff_demand(scale: f32) -> u32 {
-        if scale >= 3.0 { 300 } else { 5000 }
+        if scale >= 3.0 {
+            300
+        } else {
+            5000
+        }
     }
 
     /// The scale a still camera settles on must not cycle: after the warm-up the whole window
@@ -199,8 +238,14 @@ mod budget_tests {
             history.push(scale);
         }
         let tail = &history[200..];
-        assert!(tail.iter().all(|s| *s == tail[0]), "scale still moving: {tail:?}");
-        assert!(cliff_demand(tail[0]) <= capacity, "settled on a scale that overflows");
+        assert!(
+            tail.iter().all(|s| *s == tail[0]),
+            "scale still moving: {tail:?}"
+        );
+        assert!(
+            cliff_demand(tail[0]) <= capacity,
+            "settled on a scale that overflows"
+        );
     }
 
     /// A content change releases the park: demand far under what it held relaxes again, and
@@ -247,9 +292,19 @@ fn active_scope(
 /// Whether a read-back of a narrower scope shows its picture differing from the full scope's: a bin or
 /// the queue that cannot grow lost work, or the overdraw valve coarsened (it counts what is emitted,
 /// hidden clusters included when there is no depth test).
-fn narrowed_scope_broke(words: &[u32], bin_capacity: u32, bin_ceiling: u32, queue_capacity: u32) -> bool {
-    let most = words[..crate::BIN_COUNT as usize].iter().copied().max().unwrap_or(0);
-    let jobs_lost = words[(state::STATS + stats::JOB_OVERFLOW) as usize] > 0 && queue_capacity >= MAX_QUEUE_CAPACITY;
+fn narrowed_scope_broke(
+    words: &[u32],
+    bin_capacity: u32,
+    bin_ceiling: u32,
+    queue_capacity: u32,
+) -> bool {
+    let most = words[..crate::BIN_COUNT as usize]
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0);
+    let jobs_lost = words[(state::STATS + stats::JOB_OVERFLOW) as usize] > 0
+        && queue_capacity >= MAX_QUEUE_CAPACITY;
     let valve = words[(state::STATS_EXT + crate::stats_ext::VALVE_ACTED) as usize] > 0;
     (most > bin_capacity && bin_capacity >= bin_ceiling) || jobs_lost || valve
 }
@@ -269,6 +324,10 @@ pub struct VgCullConfig {
     /// When a ready impostor takes an instance over, which this cull then
     /// skips: only on a view whose graph draws the impostors.
     pub impostor_switch: helio_mesh_api::ImpostorSwitch,
+    /// The share of the display's resolution the frame renders at
+    /// (`PrepareContext::render_scale`), which sizes on the display are
+    /// converted with.
+    pub render_scale: f32,
     /// Screen-space error threshold in pixels.
     pub tau_px: f32,
     /// A cluster none of whose triangle edges is longer than this on screen, in pixels, takes the
@@ -290,6 +349,11 @@ pub struct VgCullConfig {
     /// level change does not change level back and forth. 0: the level is a pure function of the
     /// view. Default [`crate::TAU_HYST`].
     pub level_hysteresis: f32,
+    /// Width of the cross-fade between two levels, as a share of tau ([`crate::FADE_ONE`]):
+    /// while a group's projected error is in `[tau, tau * (1 + level_fade_band)]`, both levels
+    /// draw complementary pixels. It replaces the hysteresis, a step it has no use for. 0 (the
+    /// default): a level change is a step.
+    pub level_fade_band: f32,
     /// Ask for finer pages only where the asking cluster is in the view, widened on every side by
     /// this share of its size; `None`: every cluster of the cut asks, also those outside.
     pub ask_in_view: Option<f32>,
@@ -366,11 +430,13 @@ impl Default for VgCullConfig {
     fn default() -> Self {
         Self {
             impostor_switch: Default::default(),
+            render_scale: 1.0,
             tau_px: 1.0,
             sw_edge_px: 4.0,
             sw_edge_masked_px: 4.0,
             crowded_error: 1.0,
             level_hysteresis: crate::TAU_HYST,
+            level_fade_band: 0.0,
             ask_in_view: None,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
             prefetch_factor: 2.0,
@@ -551,12 +617,23 @@ pub struct VgCullBuffers {
     pub contexts: wgpu::Buffer,
     /// Rows `contexts` holds (at least the instance rows of the frame it was sized for).
     pub context_rows: u32,
+    /// `visible` holds every entry's fade word after its bins (a level fade is on).
+    pub fade: bool,
 }
 
 impl VgCullBuffers {
     /// Word offset of the tile block in `state`.
     pub fn tile_base(&self) -> u32 {
         state::HISTORY + self.history_words
+    }
+
+    /// The first element of `visible` that holds fade words, 0 without them.
+    pub fn fade_base(&self) -> u32 {
+        if self.fade {
+            crate::BIN_COUNT * self.bin_capacity
+        } else {
+            0
+        }
     }
 
     fn tile_block_words(tiles: [u32; 2]) -> u64 {
@@ -573,7 +650,8 @@ impl VgCullBuffers {
     ) -> Self {
         let (state, history_ro) = Self::history_buffers(device, history_words, tiles);
         Self {
-            visible: Self::visible_buffer(device, bin_capacity),
+            visible: Self::visible_buffer(device, bin_capacity, false),
+            fade: false,
             state,
             queues: Self::queue_buffer(device, queue_capacity),
             history_ro,
@@ -588,7 +666,11 @@ impl VgCullBuffers {
 
     fn context_buffer(device: &wgpu::Device, rows: u32) -> wgpu::Buffer {
         let row = std::mem::size_of::<helio_vg_format::GpuVgInstanceContext>() as u64;
-        Self::entry_buffer(device, "VgCull Instance Contexts", u64::from(rows.max(1)) * row)
+        Self::entry_buffer(
+            device,
+            "VgCull Instance Contexts",
+            u64::from(rows.max(1)) * row,
+        )
     }
 
     /// These buffers with contexts for `rows` instance rows. A row is written again before it is
@@ -605,11 +687,14 @@ impl VgCullBuffers {
             tiles: self.tiles,
             contexts: Self::context_buffer(device, rows),
             context_rows: rows,
+            fade: self.fade,
         }
     }
 
-    fn visible_buffer(device: &wgpu::Device, bin_capacity: u32) -> wgpu::Buffer {
-        let bytes = u64::from(crate::BIN_COUNT) * u64::from(bin_capacity) * 8;
+    fn visible_buffer(device: &wgpu::Device, bin_capacity: u32, fade: bool) -> wgpu::Buffer {
+        let entries = u64::from(crate::BIN_COUNT) * u64::from(bin_capacity);
+        // Fade words are two to an element, after the entries.
+        let bytes = (entries + if fade { entries.div_ceil(2) } else { 0 }) * 8;
         Self::entry_buffer(device, "VgCull Visible", bytes)
     }
 
@@ -642,7 +727,7 @@ impl VgCullBuffers {
             visible: if bin_capacity == self.bin_capacity {
                 self.visible.clone()
             } else {
-                Self::visible_buffer(device, bin_capacity)
+                Self::visible_buffer(device, bin_capacity, self.fade)
             },
             state: self.state.clone(),
             queues: if queue_capacity == self.queue_capacity {
@@ -657,6 +742,24 @@ impl VgCullBuffers {
             tiles: self.tiles,
             contexts: self.contexts.clone(),
             context_rows: self.context_rows,
+            fade: self.fade,
+        }
+    }
+
+    /// These buffers with or without the fade words (only `visible` is replaced).
+    fn with_fade(&self, device: &wgpu::Device, fade: bool) -> Self {
+        Self {
+            visible: Self::visible_buffer(device, self.bin_capacity, fade),
+            state: self.state.clone(),
+            queues: self.queues.clone(),
+            history_ro: self.history_ro.clone(),
+            bin_capacity: self.bin_capacity,
+            queue_capacity: self.queue_capacity,
+            history_words: self.history_words,
+            tiles: self.tiles,
+            contexts: self.contexts.clone(),
+            context_rows: self.context_rows,
+            fade,
         }
     }
 
@@ -704,6 +807,7 @@ impl VgCullBuffers {
             tiles,
             contexts: self.contexts.clone(),
             context_rows: self.context_rows,
+            fade: self.fade,
         }
     }
 }
@@ -737,7 +841,8 @@ struct GpuParams {
     sw_edge_masked_px: f32,
     /// `1 / (1 + level_hysteresis)`.
     tau_hold: f32,
-    _pad: [u32; 3],
+    level_fade: f32,
+    _pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -1012,7 +1117,8 @@ impl CullKernels {
             immediate_size: 0,
         });
         let seed_source = crate::seed_live_source();
-        let seed_module = helio_core::shader::module(device, "VgCull Seed Live", seed_source.as_str());
+        let seed_module =
+            helio_core::shader::module(device, "VgCull Seed Live", seed_source.as_str());
         let seed_live = helio_core::shader::create_compute_pipeline_deferred(
             device,
             wgpu::ComputePipelineDescriptor {
@@ -1472,7 +1578,10 @@ impl VgCullCore {
         let mut bin_cap = grown_to(b.bin_capacity, inputs.demand.clusters, bin_ceiling);
         let mut queue_cap = grown_to(b.queue_capacity, inputs.demand.jobs, QUEUE_DEMAND_CEILING);
         // Another scope asked for: it may be tried.
-        if self.fallback.is_some_and(|failed| failed != self.config.scope) {
+        if self
+            .fallback
+            .is_some_and(|failed| failed != self.config.scope)
+        {
             self.fallback = None;
         }
         // And after an earlier one, by what the GPU saw.
@@ -1548,6 +1657,11 @@ impl VgCullCore {
             self.buffers = Arc::new(b.with_capacities(device, bin_cap, queue_cap));
             self.bind_cache = [None, None];
         }
+        let fade = self.config.level_fade_band > 0.0;
+        if fade != self.buffers.fade {
+            self.buffers = Arc::new(self.buffers.with_fade(device, fade));
+            self.bind_cache = [None, None];
+        }
         let tiles = [
             frame.width.max(1).div_ceil(crate::TILE_SIZE),
             frame.height.max(1).div_ceil(crate::TILE_SIZE),
@@ -1559,7 +1673,10 @@ impl VgCullCore {
         // A context row for every instance row of the frame (powers of two, never smaller).
         if inputs.instance_count > self.buffers.context_rows {
             helio_core::cpu_scope!("VgCull: grow instance contexts");
-            let rows = inputs.instance_count.checked_next_power_of_two().unwrap_or(inputs.instance_count);
+            let rows = inputs
+                .instance_count
+                .checked_next_power_of_two()
+                .unwrap_or(inputs.instance_count);
             self.buffers = Arc::new(self.buffers.with_contexts(device, rows));
             self.bind_cache = [None, None];
         }
@@ -1641,7 +1758,11 @@ impl VgCullCore {
             tiles_x: b.tiles[0],
             tiles_y: b.tiles[1],
             tile_base: b.tile_base(),
-            impostor_switch: self.config.impostor_switch.pixels,
+            impostor_switch: self
+                .config
+                .impostor_switch
+                .size
+                .at(self.config.render_scale),
             budget_scale: self.budget_scale,
             min_instance_px: if self.config.min_instance_px.is_finite() {
                 self.config.min_instance_px.max(0.0)
@@ -1651,8 +1772,13 @@ impl VgCullCore {
             crowded_error: self.config.crowded_error,
             ask_margin: self.config.ask_in_view.unwrap_or(-1.0),
             sw_edge_masked_px: self.config.sw_edge_masked_px,
-            tau_hold: 1.0 / (1.0 + self.config.level_hysteresis.max(0.0)),
-            _pad: [0; 3],
+            tau_hold: if self.config.level_fade_band > 0.0 {
+                1.0
+            } else {
+                1.0 / (1.0 + self.config.level_hysteresis.max(0.0))
+            },
+            level_fade: self.config.level_fade_band.max(0.0),
+            _pad: [0; 2],
         };
         helio_core::upload::write_buffer(queue, &self.params_buf, 0, bytemuck::bytes_of(&params));
         self.prepared = true;

@@ -20,20 +20,20 @@
 //! the collapses.
 
 pub mod batch;
+mod charts;
 mod cluster;
 mod dag;
 mod deviation;
+mod explain;
 mod file;
 mod math;
 mod mesh;
 mod nearest;
 mod pack;
-mod parts;
 mod part_chains;
 mod partition;
+mod parts;
 mod reader;
-mod charts;
-mod explain;
 mod simplify;
 mod thin;
 mod widen;
@@ -42,15 +42,18 @@ mod widen;
 mod wasm_cpp_alloc;
 
 pub use dag::{build_dag, ClusterNode, Dag, Group, Stage, NONE};
+pub use explain::explain;
 pub use file::{
-    DecodedCluster, PageDirEntry, Projection, SelectedCluster, VgeoMeta, LATTICE_BITS, LATTICE_MAX,
+    DecodedCluster, Projection, SelectedCluster, VgeoMeta, LATTICE_BITS, LATTICE_MAX,
     POS_BLOCK_HEADER_WORDS,
 };
 pub use math::sphere_contains;
 pub use mesh::{BuildError, MeshInput, VertexStore};
-pub use explain::explain;
 pub use pack::{write_vgeo, BuildOptions, MAX_ROOT_PAGES};
-pub use part_chains::{build_part_chains, part_chain_dag, part_row, PartChain, PartChainsAsset, PartChainsInput, PartLevel, PartRow, BUNDLE_TRIANGLES};
+pub use part_chains::{
+    build_part_chains, part_chain_dag, part_row, PartChain, PartChainsAsset, PartChainsInput,
+    PartLevel, PartRow, BUNDLE_TRIANGLES,
+};
 pub use parts::{group_parts, Grouping, Instance, PartsOptions, PartsStats};
 pub use reader::{PageView, ParseError, VgeoReader};
 
@@ -70,7 +73,9 @@ pub use reader::{PageView, ParseError, VgeoReader};
 /// Revision 18 simplifies small solid pieces as surfaces and bounds the deviation from the
 /// triangles each one lies over.
 /// Revision 19 is that with plants' middle levels (`thin`) and the cover of thin shapes kept.
-pub const COOK_REVISION: u32 = 19;
+/// Revision 20 leaves out triangles that fell onto an edge, which kept what is around them
+/// from being simplified.
+pub const COOK_REVISION: u32 = 20;
 
 pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {
     header.asset.flags >> 16 == COOK_REVISION
@@ -112,7 +117,8 @@ pub fn build_vgeo_observed(
     let mut file = file?;
     if keep_cover {
         use helio_vg_format::{GpuAssetHeader, VgeoHeader};
-        let at = std::mem::offset_of!(VgeoHeader, asset) + std::mem::offset_of!(GpuAssetHeader, flags);
+        let at =
+            std::mem::offset_of!(VgeoHeader, asset) + std::mem::offset_of!(GpuAssetHeader, flags);
         file[at] |= KEEP_COVER as u8;
     }
     Ok(file)

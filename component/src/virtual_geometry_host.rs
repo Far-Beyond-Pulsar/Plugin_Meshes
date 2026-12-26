@@ -87,34 +87,36 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use helio_core::{SceneDerivation, SceneDerivationContext, SceneDerivationOutput};
 use helio_mesh_api::PackedVertex;
-use helio_vg_format::{VgAssetReadyRow, FORMAT_VERSION};
+use helio_vg_format::{FORMAT_VERSION, VgAssetReadyRow};
 use helio_vg_stream::{
-    content_words, CutTable, ProxyOptions, VgAssetReport, VgRuntime, VgRuntimeSettings, VgeoBytes, VgeoSource,
+    CutTable, ProxyOptions, VgAssetReport, VgRuntime, VgRuntimeSettings, VgeoBytes, VgeoSource,
+    content_words,
 };
 use pulsar_findings::{Category, Finding, Severity};
+#[cfg(feature = "prepare")]
+use pulsar_scenedb::SharedSlice;
 use pulsar_scenedb::gpu::GpuMirrorHandle;
 use pulsar_scenedb::handle_ledger::HandleId;
 use pulsar_scenedb::{
     ChangeCursor, ChangeRead, ComponentChange, ComponentChangeKind, Entity, World,
 };
-#[cfg(feature = "prepare")]
-use pulsar_scenedb::SharedSlice;
 
 use crate::components::{
-    FallbackCut, FullGeometry, LoadedMesh, MeshAssetPath, MeshGeometry, MeshGeometryKey, StaticMeshComponent,
+    FallbackCut, FullGeometry, LoadedMesh, MeshAssetPath, MeshGeometry, MeshGeometryKey,
+    StaticMeshComponent,
 };
 use crate::copy_budget::{
-    choose, floor_error, ladder, level_of, scale_step, Copy, CopyCuts, CopyMemory, CopySettings,
+    Copy, CopyCuts, CopyMemory, CopySettings, choose, floor_error, ladder, level_of, scale_step,
 };
 use crate::mesh_cache::MeshSection;
 use crate::virtual_geometry_instances::{
-    Output, VgInstanceControl, VgInstanceKeys, VirtualGeometryInstances, VG_ASSET_READY_KEY,
-    VG_ASSET_READY_ROW_BYTES,
+    Output, VG_ASSET_READY_KEY, VG_ASSET_READY_ROW_BYTES, VgInstanceControl, VgInstanceKeys,
+    VirtualGeometryInstances,
 };
 
 enum HostAsset {
@@ -123,7 +125,10 @@ enum HostAsset {
     NotPrepared,
     /// With where the job leaves what it built.
     #[cfg(feature = "prepare")]
-    Preparing(asset_preparation::Ticket, Arc<std::sync::OnceLock<Arc<VgeoBytes>>>),
+    Preparing(
+        asset_preparation::Ticket,
+        Arc<std::sync::OnceLock<Arc<VgeoBytes>>>,
+    ),
     Ready(Arc<VgeoBytes>),
     Failed,
 }
@@ -150,9 +155,9 @@ impl HostAsset {
             #[cfg(feature = "prepare")]
             HostAsset::Preparing(ticket, built) => ticket.poll().map(|outcome| match outcome {
                 // Another renderer's job made it: read what it stored.
-                Ok(()) => built
-                    .get()
-                    .map_or(HostAsset::NotPrepared, |bytes| HostAsset::Ready(bytes.clone())),
+                Ok(()) => built.get().map_or(HostAsset::NotPrepared, |bytes| {
+                    HostAsset::Ready(bytes.clone())
+                }),
                 Err(_) => HostAsset::Failed,
             }),
             HostAsset::NotPrepared | HostAsset::Ready(_) | HostAsset::Failed => None,
@@ -432,7 +437,9 @@ impl VirtualGeometryHost {
     /// What this renderer's copies take and may take, as last settled.
     pub fn copy_memory(&self) -> CopyMemory {
         let all = COPIES.lock().unwrap_or_else(|e| e.into_inner());
-        all.get(&self.vote.host).map(|(memory, _)| *memory).unwrap_or_default()
+        all.get(&self.vote.host)
+            .map(|(memory, _)| *memory)
+            .unwrap_or_default()
     }
 
     /// The `vg_asset_ready` publisher. Install it after the scene join and
@@ -531,8 +538,9 @@ impl VirtualGeometryHost {
                     // No fallback yet: it keeps what it shows (its full
                     // geometry, or the previous fallback while a new one is
                     // cut).
-                    if let Some(FallbackCut { geometry: fallback, .. }) =
-                        content.and_then(|content| content.fallback.current.as_ref())
+                    if let Some(FallbackCut {
+                        geometry: fallback, ..
+                    }) = content.and_then(|content| content.fallback.current.as_ref())
                     {
                         if instance.shows != fallback.key.0 {
                             self.swaps.push_back((
@@ -648,10 +656,12 @@ impl VirtualGeometryHost {
             match swap {
                 Swap::Full => {
                     // Its file has to be read first: it keeps the fallback until then.
-                    let reading = world.get::<StaticMeshComponent>(entity).is_some_and(|mesh| {
-                        matches!(&mesh.full_geometry, Some(FullGeometry::Asset { mesh, .. })
+                    let reading = world
+                        .get::<StaticMeshComponent>(entity)
+                        .is_some_and(|mesh| {
+                            matches!(&mesh.full_geometry, Some(FullGeometry::Asset { mesh, .. })
                             if !mesh.ready_to_upload())
-                    });
+                        });
                     if reading {
                         waiting.push_back((entity, Swap::Full));
                         continue;
@@ -741,7 +751,11 @@ impl VirtualGeometryHost {
         let copies: Vec<Copy> = settled
             .iter()
             .zip(&ladders)
-            .map(|(&(_, scale, current), cuts)| Copy { cuts, current, scale })
+            .map(|(&(_, scale, current), cuts)| Copy {
+                cuts,
+                current,
+                scale,
+            })
             .collect();
         let choice = choose(&copies, settings.budget_bytes);
         for ((&(id, ..), cuts), level) in settled.iter().zip(&ladders).zip(&choice.levels) {
@@ -782,7 +796,11 @@ impl VirtualGeometryHost {
         }
         // Settled on what it is: that needs no job.
         if let (Some((before, looked_at)), Some(cut)) = (fallback.asked, &fallback.current) {
-            let same = CutOrder { at: order.at, ..before } == order && looked_at == asked.revision;
+            let same = CutOrder {
+                at: order.at,
+                ..before
+            } == order
+                && looked_at == asked.revision;
             if same && order.at.is_none_or(|error| error == cut.error) {
                 fallback.asked = Some(wanted);
                 return;
@@ -801,13 +819,7 @@ impl VirtualGeometryHost {
             }
         }
         fallback.asked = Some(wanted);
-        fallback.job = Some(spawn_cut(
-            id,
-            mesh,
-            bytes,
-            order,
-            fallback.current.clone(),
-        ));
+        fallback.job = Some(spawn_cut(id, mesh, bytes, order, fallback.current.clone()));
         self.busy.insert(id);
     }
 
@@ -1067,11 +1079,14 @@ fn is_vg_eligible(mesh: &StaticMeshComponent) -> bool {
 /// it).
 fn placed_scale(world: &World, entity: Entity) -> f32 {
     let owner = pulsar_scene_model::attachments::owner_of(world, entity).unwrap_or(entity);
-    let Some(matrix) = pulsar_scene_model::hierarchy_transform::world_matrix_of(world, owner) else {
+    let Some(matrix) = pulsar_scene_model::hierarchy_transform::world_matrix_of(world, owner)
+    else {
         return 1.0;
     };
     let axis = |axis: glam::DVec4| axis.truncate().length();
-    axis(matrix.x_axis).max(axis(matrix.y_axis)).max(axis(matrix.z_axis)) as f32
+    axis(matrix.x_axis)
+        .max(axis(matrix.y_axis))
+        .max(axis(matrix.z_axis)) as f32
 }
 
 /// The key a fallback of `content` cut at `error` is interned under: a
@@ -1192,7 +1207,9 @@ fn cut_settings(content: u128, error: f32) -> String {
 /// An asset's own share of the radius, within its range.
 fn own_share(asset_error: Option<f32>) -> Option<f32> {
     let (lo, hi) = crate::vg_settings::VirtualGeometrySettings::FALLBACK_RELATIVE_ERROR_RANGE;
-    asset_error.filter(|error| error.is_finite()).map(|error| error.clamp(lo, hi))
+    asset_error
+        .filter(|error| error.is_finite())
+        .map(|error| error.clamp(lo, hi))
 }
 
 /// How large the fallback [`load_fallback`] gives is, before it is cut.
@@ -1216,7 +1233,12 @@ pub(crate) fn fallback_size(path: &Path, content: u128, asset_error: Option<f32>
         let whole = [(0, std::mem::size_of::<CutTable>())];
         let bytes = pulsar_scenedb::derived_ranges(&derived(CUT_TABLE, path, &settings), &whole)?;
         let table = bytemuck::try_pod_read_unaligned(bytes.first()?).ok()?;
-        let error = floor_error(&table, own_share(asset_error), order.relative, order.coarsest);
+        let error = floor_error(
+            &table,
+            own_share(asset_error),
+            order.relative,
+            order.coarsest,
+        );
         crate::stored_geometry::stored_counts(&derived(CUT, path, &cut_settings(content, error)))
     };
     known().map_or(FallbackSize::Unknown, FallbackSize::Known)
@@ -1271,7 +1293,10 @@ fn cut_fallback(
     };
     let known = current.as_ref().map(|cut| cut.cuts.bytes_per_triangle);
     if let Some(cut) = current.filter(|cut| cut.error == error) {
-        return Ok(FallbackCut { cuts: cuts(cut.cuts.bytes_per_triangle), ..cut });
+        return Ok(FallbackCut {
+            cuts: cuts(cut.cuts.bytes_per_triangle),
+            ..cut
+        });
     }
     let why = std::cell::RefCell::new(String::from("the stored cut could not be read"));
     let make = || {
@@ -1281,7 +1306,11 @@ fn cut_fallback(
             .inspect_err(|error| why.borrow_mut().clone_from(error))
             .ok()?;
         let (vertices, indices, ranges) = cut_geometry(&proxy, sections.len());
-        Some(crate::stored_geometry::Made { vertices, indices, ranges })
+        Some(crate::stored_geometry::Made {
+            vertices,
+            indices,
+            ranges,
+        })
     };
     let stored = match path {
         Some(path) => {
@@ -1330,7 +1359,16 @@ pub(crate) fn load_fallback(
             .map(Arc::new)
             .ok_or_else(|| "it stores no current cluster data".to_owned())
     };
-    cut_fallback(&clusters, Some(path), content, sections, asset_error, order, None).ok()
+    cut_fallback(
+        &clusters,
+        Some(path),
+        content,
+        sections,
+        asset_error,
+        order,
+        None,
+    )
+    .ok()
 }
 
 /// Cut `content`'s fallback as a background task: read the mesh asset's own
@@ -1359,8 +1397,15 @@ fn spawn_cut(
             };
             let before = current.as_ref().map(|cut| cut.error);
             let clusters = || Ok(bytes.clone());
-            let result =
-                cut_fallback(&clusters, path.as_deref(), content, &sections, own_error, order, current);
+            let result = cut_fallback(
+                &clusters,
+                path.as_deref(),
+                content,
+                &sections,
+                own_error,
+                order,
+                current,
+            );
             if let Some(cut) = result.as_ref().ok().filter(|cut| Some(cut.error) != before) {
                 tracing::info!(
                     "virtual geometry fallback for {name}: {} triangles ({} KiB) at error {}, {} off the mesh",
@@ -1398,7 +1443,11 @@ fn report_copies(host: u64, copies: Option<(CopyMemory, CopySettings)>) {
         None => all.remove(&host),
     };
     let after = copies_finding(&all);
-    let text = |finding: &Option<Finding>| finding.as_ref().map(|f| (f.title.clone(), f.detail.clone()));
+    let text = |finding: &Option<Finding>| {
+        finding
+            .as_ref()
+            .map(|f| (f.title.clone(), f.detail.clone()))
+    };
     if text(&before) != text(&after) {
         pulsar_findings::publish("Shadow and ray copies", after.into_iter().collect());
     }
@@ -1509,7 +1558,10 @@ fn report_build(asset: &str, error: Option<&str>) {
         None => failed.remove(asset).is_some(),
     };
     if changed {
-        let findings = failed.iter().map(|(asset, error)| failed_build(asset, error)).collect();
+        let findings = failed
+            .iter()
+            .map(|(asset, error)| failed_build(asset, error))
+            .collect();
         pulsar_findings::publish("Virtual geometry", findings);
     }
 }
@@ -1535,10 +1587,7 @@ fn failed_build(asset: &str, error: &str) -> Finding {
 }
 
 /// Read the mesh's stored `.vgeo` as a background task.
-fn spawn_load(
-    content: u128,
-    mesh: &StaticMeshComponent,
-) -> mpsc::Receiver<Option<Arc<VgeoBytes>>> {
+fn spawn_load(content: u128, mesh: &StaticMeshComponent) -> mpsc::Receiver<Option<Arc<VgeoBytes>>> {
     let (tx, rx) = mpsc::channel();
     let store = store_for(&mesh.mesh_asset, content);
     let name = display_name(&mesh.mesh_asset, content);
@@ -1590,8 +1639,8 @@ impl Build {
 
     /// The preparation job, leaving what it built in `built`.
     fn job(self, built: Arc<std::sync::OnceLock<Arc<VgeoBytes>>>) -> asset_preparation::Job {
-        let input = std::mem::size_of_val(&self.vertices[..])
-            + std::mem::size_of_val(&self.indices[..]);
+        let input =
+            std::mem::size_of_val(&self.vertices[..]) + std::mem::size_of_val(&self.indices[..]);
         // A stored mesh is rewritten with the clusters in it.
         let file = match &self.store {
             Store::Embedded(path) => Some(path.clone()),
@@ -1630,7 +1679,8 @@ fn prepare(content: u128, mesh: &StaticMeshComponent) -> HostAsset {
 #[cfg(not(feature = "prepare"))]
 fn prepare(content: u128, mesh: &StaticMeshComponent) -> HostAsset {
     let name = display_name(&mesh.mesh_asset, content);
-    let reason = "no current cluster data came with this mesh; open it in the editor and package again";
+    let reason =
+        "no current cluster data came with this mesh; open it in the editor and package again";
     tracing::error!("virtual geometry for {name}: {reason}");
     report_build(&asset_name(&mesh.mesh_asset, content), Some(reason));
     HostAsset::Failed
@@ -1758,73 +1808,75 @@ impl Build {
             return Ok(Arc::new(loaded));
         }
 
-    // The build itself runs to its end once started.
-    if task.is_cancelled() {
-        return Err("cancelled".into());
-    }
-    task.set_phase("Building the cluster hierarchy");
-    let started = std::time::Instant::now();
-    let positions: Vec<[f32; 3]> = vertices.iter().map(|v| v.position).collect();
-    let attributes = attribute_bytes(vertices);
-    // One material section per `mesh_sections` entry: the scene join emits one
-    // `static_objects` row per section in this order.
-    let mut tri_material = Vec::new();
-    if !sections.is_empty() {
-        tri_material = vec![0u32; indices.len() / 3];
-        for (section, &(first, count)) in sections.iter().enumerate() {
-            let first_tri = (first / 3) as usize;
-            let tris = (count / 3) as usize;
-            for tri in tri_material.iter_mut().skip(first_tri).take(tris) {
-                *tri = section as u32;
+        // The build itself runs to its end once started.
+        if task.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        task.set_phase("Building the cluster hierarchy");
+        let started = std::time::Instant::now();
+        let positions: Vec<[f32; 3]> = vertices.iter().map(|v| v.position).collect();
+        let attributes = attribute_bytes(vertices);
+        // One material section per `mesh_sections` entry: the scene join emits one
+        // `static_objects` row per section in this order.
+        let mut tri_material = Vec::new();
+        if !sections.is_empty() {
+            tri_material = vec![0u32; indices.len() / 3];
+            for (section, &(first, count)) in sections.iter().enumerate() {
+                let first_tri = (first / 3) as usize;
+                let tris = (count / 3) as usize;
+                for tri in tri_material.iter_mut().skip(first_tri).take(tris) {
+                    *tri = section as u32;
+                }
             }
         }
-    }
-    let input = helio_vg_build::MeshInput {
-        positions: &positions,
-        attributes: &attributes,
-        attribute_stride: helio_vg_format::ATTR_STRIDE as usize,
-        indices: &indices[..indices.len() / 3 * 3],
-        tri_material: &tri_material,
-    };
-    let options = helio_vg_build::BuildOptions {
-        content_id: content_words(content),
-        resident_levels: 2,
-    };
-    let bytes = helio_vg_build::build_vgeo_observed(&input, &options, keep_thin_shapes(), &mut |_| {})
-        .map_err(|e| helio_vg_build::explain(&e, &input))?;
-    tracing::info!(
-        "virtual geometry: built {} triangles into {} KiB in {:.1} s",
-        indices.len() / 3,
-        bytes.len() / 1024,
-        started.elapsed().as_secs_f64()
-    );
+        let input = helio_vg_build::MeshInput {
+            positions: &positions,
+            attributes: &attributes,
+            attribute_stride: helio_vg_format::ATTR_STRIDE as usize,
+            indices: &indices[..indices.len() / 3 * 3],
+            tri_material: &tri_material,
+        };
+        let options = helio_vg_build::BuildOptions {
+            content_id: content_words(content),
+            resident_levels: 2,
+        };
+        let bytes =
+            helio_vg_build::build_vgeo_observed(&input, &options, keep_thin_shapes(), &mut |_| {})
+                .map_err(|e| helio_vg_build::explain(&e, &input))?;
+        tracing::info!(
+            "virtual geometry: built {} triangles into {} KiB in {:.1} s",
+            indices.len() / 3,
+            bytes.len() / 1024,
+            started.elapsed().as_secs_f64()
+        );
 
-    task.set_phase("Saving the cluster data");
-    let saved = match store {
-        // Keeps the classic geometry and material payload, replaces the file
-        // atomically.
-        Store::Embedded(path) => {
-            crate::mesh_cache::write_embedded_vgeo(path, content, &bytes).map(|()| path.as_path())
-        }
-        // `write_file` creates the parent folders.
-        Store::Cache(path) => engine_fs::virtual_fs::write_file(path, &bytes)
-            .map(|()| path.as_path())
-            .map_err(|e| e.to_string()),
-        Store::None => Err("no project is open".into()),
-    };
-    match saved {
-        Ok(path) => {
-            tracing::info!("virtual geometry: saved to {}", path.display());
-            // Read from the file from now on, not from the built image.
-            if let Some(stored) = load_stored(store, content) {
-                return Ok(Arc::new(stored));
+        task.set_phase("Saving the cluster data");
+        let saved = match store {
+            // Keeps the classic geometry and material payload, replaces the file
+            // atomically.
+            Store::Embedded(path) => crate::mesh_cache::write_embedded_vgeo(path, content, &bytes)
+                .map(|()| path.as_path()),
+            // `write_file` creates the parent folders.
+            Store::Cache(path) => engine_fs::virtual_fs::write_file(path, &bytes)
+                .map(|()| path.as_path())
+                .map_err(|e| e.to_string()),
+            Store::None => Err("no project is open".into()),
+        };
+        match saved {
+            Ok(path) => {
+                tracing::info!("virtual geometry: saved to {}", path.display());
+                // Read from the file from now on, not from the built image.
+                if let Some(stored) = load_stored(store, content) {
+                    return Ok(Arc::new(stored));
+                }
+            }
+            // The data is still used this run (a read-only project, a mesh that
+            // changed on disk meanwhile); it is built again next time.
+            Err(error) => {
+                tracing::warn!("virtual geometry: not saved ({error}); built again next run")
             }
         }
-        // The data is still used this run (a read-only project, a mesh that
-        // changed on disk meanwhile); it is built again next time.
-        Err(error) => tracing::warn!("virtual geometry: not saved ({error}); built again next run"),
-    }
-    VgeoBytes::new(bytes).map(Arc::new)
+        VgeoBytes::new(bytes).map(Arc::new)
     }
 }
 
@@ -1885,9 +1937,16 @@ mod tests {
 
     #[test]
     fn a_mesh_that_could_not_be_built_names_its_file_and_why() {
-        let finding = failed_build("assets/meshes/fern.mesh", "RootTooLarge: 40 pages. Split it");
+        let finding = failed_build(
+            "assets/meshes/fern.mesh",
+            "RootTooLarge: 40 pages. Split it",
+        );
         assert!(finding.title.contains("assets/meshes/fern.mesh"));
-        assert!(finding.detail.starts_with("RootTooLarge: 40 pages. Split it. Until then"));
+        assert!(
+            finding
+                .detail
+                .starts_with("RootTooLarge: 40 pages. Split it. Until then")
+        );
         let file = pulsar_findings::Location::Asset("assets/meshes/fern.mesh".into());
         assert_eq!(finding.location, file);
         // A shape made in the editor has no file to show.
@@ -2079,7 +2138,14 @@ mod tests {
         assert_eq!(shown(&world), 2);
         // In order: the first two entities are the ones swapped.
         for &entity in &entities[..2] {
-            assert_eq!(world.get::<StaticMeshComponent>(entity).unwrap().vertices.len(), 3);
+            assert_eq!(
+                world
+                    .get::<StaticMeshComponent>(entity)
+                    .unwrap()
+                    .vertices
+                    .len(),
+                3
+            );
         }
         host.apply(&mut world, Duration::MAX);
         assert_eq!(shown(&world), 5);

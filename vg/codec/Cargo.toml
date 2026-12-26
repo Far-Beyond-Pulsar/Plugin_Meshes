@@ -1,0 +1,11 @@
+[package]
+name = "helio-vg-codec"
+version = "0.1.0"
+edition = "2021"
+description = "How a virtual geometry page is stored in a .vgeo file: lossless coding of the page the GPU reads"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+helio-vg-format = { workspace = true }
+bytemuck = { workspace = true, features = ["derive"] }
+zstd = { version = "0.13", default-features = false }

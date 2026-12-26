@@ -37,39 +37,17 @@ pub mod store;
 
 /// The virtual-geometry feature's settings (a renderer config carries them in
 /// its feature settings): which runtime the graph builds VG passes for.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VgSettings {
     /// `VgRuntime::handle_id` of the runtime, or `None` for classic
     /// rendering only.
     pub runtime: Option<u64>,
-    /// The share of the display's resolution the graph's frames have: the
-    /// runtime's error threshold (`VgRuntimeSettings::tau_px`), which every
-    /// renderer shares, is in display pixels.
-    pub render_scale: f32,
-}
-
-impl Default for VgSettings {
-    fn default() -> Self {
-        Self {
-            runtime: None,
-            render_scale: 1.0,
-        }
-    }
 }
 
 impl VgSettings {
     pub fn for_runtime(runtime: &runtime::VgRuntime) -> Self {
         Self {
             runtime: Some(runtime.handle_id()),
-            ..Self::default()
-        }
-    }
-
-    /// These settings for frames rendered at `scale` of the display's resolution.
-    pub fn at_scale(self, scale: f32) -> Self {
-        Self {
-            render_scale: scale,
-            ..self
         }
     }
 }
@@ -78,8 +56,8 @@ pub use crate::core::{PageBytes, StoreCore, VgStreamConfig, VgStreamError, PAGE_
 pub use feedback::{Feedback, FeedbackLayout};
 pub use pool_size::CardMemory;
 pub use proxy::{
-    build_proxy, measure_cuts, proxy_key, CutTable, ProxyBuild, ProxyCache, ProxyCacheStats, ProxyOptions,
-    ProxySection, ProxyState, ProxyVertexData,
+    build_proxy, measure_cuts, proxy_key, CutTable, ProxyBuild, ProxyCache, ProxyCacheStats,
+    ProxyOptions, ProxySection, ProxyState, ProxyVertexData,
 };
 pub use runtime::{
     content_words, VgAssetInfo, VgAssetMemory, VgAssetReport, VgRuntime, VgRuntimeSettings,

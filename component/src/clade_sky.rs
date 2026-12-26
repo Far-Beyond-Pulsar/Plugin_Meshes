@@ -58,8 +58,12 @@ impl SkyPrototype {
         let positions: Vec<Vec3> = proto.verts.iter().map(|v| Vec3::from_array(v.p)).collect();
         let indices: Vec<u32> = proto.tris.iter().flatten().copied().collect();
         let bvh = Bvh::new(&positions, &indices);
-        let (centre, radius) =
-            bvh.nodes().next().map_or((Vec3::ZERO, 0.0), |(min, max, _, _)| ((min + max) * 0.5, (max - min).length() * 0.5));
+        let (centre, radius) = bvh
+            .nodes()
+            .next()
+            .map_or((Vec3::ZERO, 0.0), |(min, max, _, _)| {
+                ((min + max) * 0.5, (max - min).length() * 0.5)
+            });
         let corners = |tri: usize| proto.tris[tri].map(|i| positions[i as usize]);
         let mut area = 0.0f64;
         let sums: Vec<f64> = (0..proto.tris.len())
@@ -73,19 +77,32 @@ impl SkyPrototype {
             (0..POINTS)
                 .map(|i| {
                     let at = (i as f64 + 0.5) / POINTS as f64 * area;
-                    let [a, b, c] = corners(sums.partition_point(|&sum| sum <= at).min(sums.len() - 1));
+                    let [a, b, c] =
+                        corners(sums.partition_point(|&sum| sum <= at).min(sums.len() - 1));
                     // The plastic number's sequence over the triangle.
-                    let (mut u, mut v) = ((0.5 + i as f32 * 0.754_877_7).fract(), (0.5 + i as f32 * 0.569_840_3).fract());
+                    let (mut u, mut v) = (
+                        (0.5 + i as f32 * 0.754_877_7).fract(),
+                        (0.5 + i as f32 * 0.569_840_3).fract(),
+                    );
                     if u + v > 1.0 {
                         (u, v) = (1.0 - u, 1.0 - v);
                     }
-                    (a + (b - a) * u + (c - a) * v, (b - a).cross(c - a).normalize_or_zero())
+                    (
+                        a + (b - a) * u + (c - a) * v,
+                        (b - a).cross(c - a).normalize_or_zero(),
+                    )
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        Self { bvh, centre, radius, area, points }
+        Self {
+            bvh,
+            centre,
+            radius,
+            area,
+            points,
+        }
     }
 }
 
@@ -111,8 +128,16 @@ struct Placed<'a> {
 impl<'a> Placed<'a> {
     /// `None` where there is nothing to place, or the transform flattens it.
     fn new(prototypes: &'a [SkyPrototype], placement: &ComposedPlacement) -> Option<Self> {
-        let prototype = prototypes.get(placement.prototype as usize).filter(|p| !p.points.is_empty())?;
-        let column = |c: usize| Vec3::new(placement.transform[0][c], placement.transform[1][c], placement.transform[2][c]);
+        let prototype = prototypes
+            .get(placement.prototype as usize)
+            .filter(|p| !p.points.is_empty())?;
+        let column = |c: usize| {
+            Vec3::new(
+                placement.transform[0][c],
+                placement.transform[1][c],
+                placement.transform[2][c],
+            )
+        };
         let turn = Mat3::from_cols(column(0), column(1), column(2));
         let back = turn.inverse();
         if !back.is_finite() {
@@ -120,14 +145,33 @@ impl<'a> Placed<'a> {
         }
         let offset = column(3);
         let centre = turn * prototype.centre + offset;
-        let scale = column(0).length().max(column(1).length()).max(column(2).length());
+        let scale = column(0)
+            .length()
+            .max(column(1).length())
+            .max(column(2).length());
         let reach = Vec3::splat(prototype.radius * scale);
-        Some(Self { prototype, turn, back, offset, min: centre - reach, max: centre + reach })
+        Some(Self {
+            prototype,
+            turn,
+            back,
+            offset,
+            min: centre - reach,
+            max: centre + reach,
+        })
     }
 
     fn blocks(&self, origin: Vec3, direction: Vec3, reach: f32) -> bool {
         // The direction keeps its scaled length, so distances along the ray are the plant's.
-        self.prototype.bvh.intersect(self.back * (origin - self.offset), self.back * direction, 0.0, reach, u32::MAX).is_some()
+        self.prototype
+            .bvh
+            .intersect(
+                self.back * (origin - self.offset),
+                self.back * direction,
+                0.0,
+                reach,
+                u32::MAX,
+            )
+            .is_some()
     }
 }
 
@@ -148,7 +192,10 @@ struct Crown<'a> {
 impl<'a> Crown<'a> {
     fn new(placed: Vec<Placed<'a>>) -> Self {
         let mut order: Vec<u32> = (0..placed.len() as u32).collect();
-        let mut crown = Self { placed, nodes: Vec::new() };
+        let mut crown = Self {
+            placed,
+            nodes: Vec::new(),
+        };
         if !order.is_empty() {
             crown.build(&mut order);
         }
@@ -157,17 +204,30 @@ impl<'a> Crown<'a> {
 
     fn build(&mut self, order: &mut [u32]) {
         let bounds = |k: u32| (self.placed[k as usize].min, self.placed[k as usize].max);
-        let (min, max) = order.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), &k| {
-            let (min, max) = bounds(k);
-            (lo.min(min), hi.max(max))
-        });
+        let (min, max) = order
+            .iter()
+            .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), &k| {
+                let (min, max) = bounds(k);
+                (lo.min(min), hi.max(max))
+            });
         let at = self.nodes.len();
-        self.nodes.push(Node { min, max, next: order[0], leaf: order.len() == 1 });
+        self.nodes.push(Node {
+            min,
+            max,
+            next: order[0],
+            leaf: order.len() == 1,
+        });
         if order.len() == 1 {
             return;
         }
         let size = max - min;
-        let axis = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 };
+        let axis = if size.x >= size.y && size.x >= size.z {
+            0
+        } else if size.y >= size.z {
+            1
+        } else {
+            2
+        };
         let middle = |k: u32| self.placed[k as usize].min[axis] + self.placed[k as usize].max[axis];
         order.sort_by(|&a, &b| middle(a).total_cmp(&middle(b)));
         let (left, right) = order.split_at_mut(order.len() / 2);
@@ -241,7 +301,11 @@ struct Point {
 
 /// The linear function of position over a sphere that fits `points` best: its value at the centre
 /// and its change over the radius. `None` without points.
-fn fit(points: impl Iterator<Item = Point> + Clone, centre: Vec3, radius: f32) -> Option<(f64, [f64; 3])> {
+fn fit(
+    points: impl Iterator<Item = Point> + Clone,
+    centre: Vec3,
+    radius: f32,
+) -> Option<(f64, [f64; 3])> {
     let place = |p: &Point| ((p.position - centre) / radius).to_array().map(f64::from);
     let (mut weight, mut mean, mut middle) = (0.0f64, 0.0f64, [0.0f64; 3]);
     for p in points.clone() {
@@ -271,7 +335,8 @@ fn fit(points: impl Iterator<Item = Point> + Clone, centre: Vec3, radius: f32) -
     }
     // Cramer's rule: the ridge keeps the determinant above zero.
     let det = |m: &[[f64; 3]; 3]| {
-        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
             + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
     };
     let whole = det(&spread);
@@ -288,16 +353,28 @@ fn fit(points: impl Iterator<Item = Point> + Clone, centre: Vec3, radius: f32) -
 
 /// The indirect light a plant hides from each of `placements` (of `prototypes`, in their order)
 /// and from the plant as a whole, whose bounding sphere is `sphere`.
-pub fn plant_sky(prototypes: &[SkyPrototype], placements: &[ComposedPlacement], sphere: ([f32; 3], f32)) -> PlantSky {
+pub fn plant_sky(
+    prototypes: &[SkyPrototype],
+    placements: &[ComposedPlacement],
+    sphere: ([f32; 3], f32),
+) -> PlantSky {
     let radius = sphere.1;
-    let crown = Crown::new(placements.iter().filter_map(|p| Placed::new(prototypes, p)).collect());
+    let crown = Crown::new(
+        placements
+            .iter()
+            .filter_map(|p| Placed::new(prototypes, p))
+            .collect(),
+    );
     let measured: Vec<Vec<Point>> = placements
         .par_iter()
         .enumerate()
         .map(|(index, placement)| {
-            let Some(placed) = Placed::new(prototypes, placement) else { return Vec::new() };
+            let Some(placed) = Placed::new(prototypes, placement) else {
+                return Vec::new();
+            };
             // A placement counts for its area in the whole plant's fit.
-            let area = placed.prototype.area * f64::from(placed.turn.determinant().abs()).powf(2.0 / 3.0);
+            let area =
+                placed.prototype.area * f64::from(placed.turn.determinant().abs()).powf(2.0 / 3.0);
             let normals = placed.back.transpose();
             let points = placed.prototype.points.iter().enumerate();
             points
@@ -318,9 +395,16 @@ pub fn plant_sky(prototypes: &[SkyPrototype], placements: &[ComposedPlacement], 
                         }
                     }
                     // Each side's part occlusion, by how much that side is seen.
-                    let sides = [part_open(&crown, position, normal, radius, turn), part_open(&crown, position, -normal, radius, turn)];
+                    let sides = [
+                        part_open(&crown, position, normal, radius, turn),
+                        part_open(&crown, position, -normal, radius, turn),
+                    ];
                     let seen = front + back;
-                    let parts = if seen > 0.0 { (sides[0] * front + sides[1] * back) / seen } else { 0.5 * (sides[0] + sides[1]) };
+                    let parts = if seen > 0.0 {
+                        (sides[0] * front + sides[1] * back) / seen
+                    } else {
+                        0.5 * (sides[0] + sides[1])
+                    };
                     let crown_light = crown_sky_light(1.0 - (sky / RAYS as f32).clamp(0.0, 1.0));
                     Point {
                         position,
@@ -336,16 +420,23 @@ pub fn plant_sky(prototypes: &[SkyPrototype], placements: &[ComposedPlacement], 
         .zip(&measured)
         .map(|(placement, points)| {
             let [x, y, z, r] = placement.sphere;
-            fit(points.iter().copied(), Vec3::new(x, y, z), r)
-                .map_or(0, |(centre, gradient)| pack_crown_sky(centre as f32, gradient.map(|g| g as f32)))
+            fit(points.iter().copied(), Vec3::new(x, y, z), r).map_or(0, |(centre, gradient)| {
+                pack_crown_sky(centre as f32, gradient.map(|g| g as f32))
+            })
         })
         .collect();
     let centre = Vec3::from_array(sphere.0);
-    let plant = fit(measured.iter().flatten().copied(), centre, radius).map_or([0.0; 4], |(at_centre, gradient)| {
-        let [x, y, z] = gradient.map(|g| g as f32 / radius);
-        [x, y, z, at_centre as f32 - Vec3::new(x, y, z).dot(centre)]
-    });
-    PlantSky { placements: words, plant }
+    let plant = fit(measured.iter().flatten().copied(), centre, radius).map_or(
+        [0.0; 4],
+        |(at_centre, gradient)| {
+            let [x, y, z] = gradient.map(|g| g as f32 / radius);
+            [x, y, z, at_centre as f32 - Vec3::new(x, y, z).dot(centre)]
+        },
+    );
+    PlantSky {
+        placements: words,
+        plant,
+    }
 }
 
 #[cfg(test)]
@@ -378,7 +469,9 @@ mod tests {
 
         fn turn(&mut self) -> Mat3 {
             let z = self.direction();
-            let x = if z.x.abs() < 0.9 { Vec3::X } else { Vec3::Y }.cross(z).normalize();
+            let x = if z.x.abs() < 0.9 { Vec3::X } else { Vec3::Y }
+                .cross(z)
+                .normalize();
             Mat3::from_cols(x, z.cross(x), z)
         }
     }
@@ -387,9 +480,15 @@ mod tests {
         let first = proto.verts.len() as u32;
         for (x, y) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
             let p = centre + turn * Vec3::new(x * size, y * size, 0.0);
-            proto.verts.push(Vertex { p: p.to_array(), n: turn.z_axis.to_array(), uv: [0.0; 2] });
+            proto.verts.push(Vertex {
+                p: p.to_array(),
+                n: turn.z_axis.to_array(),
+                uv: [0.0; 2],
+            });
         }
-        proto.tris.extend([[first, first + 1, first + 2], [first, first + 2, first + 3]]);
+        proto
+            .tris
+            .extend([[first, first + 1, first + 2], [first, first + 2, first + 3]]);
         proto.tri_material.extend([0, 0]);
     }
 
@@ -412,7 +511,11 @@ mod tests {
         let placements = (0..80)
             .map(|_| {
                 let (turn, at) = (numbers.turn(), numbers.in_ball() * CROWN);
-                ComposedPlacement { transform: affine(turn, at), sphere: [at.x, at.y, at.z, BRANCH + 0.09], ..Default::default() }
+                ComposedPlacement {
+                    transform: affine(turn, at),
+                    sphere: [at.x, at.y, at.z, BRANCH + 0.09],
+                    ..Default::default()
+                }
             })
             .collect();
         (branch, placements)
@@ -431,12 +534,24 @@ mod tests {
     fn a_single_leaf_is_open() {
         let mut one = Proto::default();
         leaf(&mut one, Vec3::new(0.0, 3.0, 0.0), Mat3::IDENTITY, 0.1);
-        let placement = ComposedPlacement { transform: affine(Mat3::IDENTITY, Vec3::ZERO), sphere: [0.0, 3.0, 0.0, 0.08], ..Default::default() };
-        let sky = plant_sky(&[SkyPrototype::new(&one)], &[placement], ([0.0, 3.0, 0.0], 0.08));
+        let placement = ComposedPlacement {
+            transform: affine(Mat3::IDENTITY, Vec3::ZERO),
+            sphere: [0.0, 3.0, 0.0, 0.08],
+            ..Default::default()
+        };
+        let sky = plant_sky(
+            &[SkyPrototype::new(&one)],
+            &[placement],
+            ([0.0, 3.0, 0.0], 0.08),
+        );
         assert_eq!(sky.placements, [0]);
         assert!(sky.plant.iter().all(|x| x.abs() < 1e-3), "{:?}", sky.plant);
         // Nothing to measure: open.
-        let none = plant_sky(&[SkyPrototype::new(&Proto::default())], &[placement], ([0.0; 3], 1.0));
+        let none = plant_sky(
+            &[SkyPrototype::new(&Proto::default())],
+            &[placement],
+            ([0.0; 3], 1.0),
+        );
         assert_eq!((none.placements, none.plant), (vec![0], [0.0; 4]));
     }
 
@@ -447,7 +562,11 @@ mod tests {
         let sky = sky_of(&branch, &placements, CROWN + BRANCH);
         let (mut inner, mut outer, mut inward) = (Vec::new(), Vec::new(), Vec::new());
         for (placement, &word) in placements.iter().zip(&sky.placements) {
-            let from = Vec3::new(placement.sphere[0], placement.sphere[1], placement.sphere[2]);
+            let from = Vec3::new(
+                placement.sphere[0],
+                placement.sphere[1],
+                placement.sphere[2],
+            );
             let (centre, gradient) = helio_mesh_api::unpack_crown_sky(word);
             let out = from.length() / CROWN;
             if out < 0.6 {
@@ -461,7 +580,9 @@ mod tests {
         }
         let mean = |values: &[f32]| values.iter().sum::<f32>() / values.len() as f32;
         let (inner, outer, inward) = (mean(&inner), mean(&outer), mean(&inward));
-        println!("occlusion {inner:.3} inside, {outer:.3} at the rim, falling {inward:.3} a radius outward");
+        println!(
+            "occlusion {inner:.3} inside, {outer:.3} at the rim, falling {inward:.3} a radius outward"
+        );
         // The sky alone hides `1 - CROWN_SKY_FLOOR` of the light of a point that sees none; the
         // parts around hide more.
         assert!(inner > 0.45, "{inner} inside");
@@ -486,17 +607,27 @@ mod tests {
         }
         let whole = expanded(&branch, &placements).0;
         let prototypes = [SkyPrototype::new(&branch)];
-        let crown = Crown::new(placements.iter().filter_map(|p| Placed::new(&prototypes, p)).collect());
+        let crown = Crown::new(
+            placements
+                .iter()
+                .filter_map(|p| Placed::new(&prototypes, p))
+                .collect(),
+        );
         let mut numbers = Numbers(11);
         let (mut blocked, mut differ) = (0, 0);
         for _ in 0..2000 {
             let (origin, direction) = (numbers.in_ball() * 2.5, numbers.direction());
-            let wants = whole.intersect(origin, direction, 0.0, 1.5, u32::MAX).is_some();
+            let wants = whole
+                .intersect(origin, direction, 0.0, 1.5, u32::MAX)
+                .is_some();
             blocked += usize::from(wants);
             differ += usize::from(crown.blocked(origin, direction, 1.5) != wants);
         }
         assert!((200..1800).contains(&blocked), "{blocked} of 2000 blocked");
-        assert!(differ <= 2, "{differ} of 2000 rays differ (a ray through an edge may)");
+        assert!(
+            differ <= 2,
+            "{differ} of 2000 rays differ (a ray through an edge may)"
+        );
     }
 
     /// The plant's triangles, and per triangle its placement and normal.
@@ -507,10 +638,17 @@ mod tests {
             for tri in &proto.tris {
                 let corners = tri.map(|i| {
                     let p = proto.verts[i as usize].p;
-                    Vec3::from_array(std::array::from_fn(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3]))
+                    Vec3::from_array(std::array::from_fn(|r| {
+                        m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3]
+                    }))
                 });
                 positions.extend(corners);
-                faces.push((index, (corners[1] - corners[0]).cross(corners[2] - corners[0]).normalize()));
+                faces.push((
+                    index,
+                    (corners[1] - corners[0])
+                        .cross(corners[2] - corners[0])
+                        .normalize(),
+                ));
             }
         }
         let indices: Vec<u32> = (0..positions.len() as u32).collect();
@@ -532,48 +670,77 @@ mod tests {
         let (branch, placements) = ball();
         let radius = CROWN + BRANCH;
         let sky = sky_of(&branch, &placements, radius);
-        let planes: Vec<[f32; 4]> =
-            placements.iter().zip(&sky.placements).map(|(p, &word)| crown_sky_plane(word, p.sphere, &p.transform)).collect();
+        let planes: Vec<[f32; 4]> = placements
+            .iter()
+            .zip(&sky.placements)
+            .map(|(p, &word)| crown_sky_plane(word, p.sphere, &p.transform))
+            .collect();
         let (whole, faces) = expanded(&branch, &placements);
         let prototypes = [SkyPrototype::new(&branch)];
         let mut numbers = Numbers(23);
-        let (mut count, mut baked, mut near, mut proxy, mut squares) = (0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut count, mut baked, mut near, mut proxy, mut squares) =
+            (0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut parts = 0.0f64;
         for view in 0..VIEWS {
             let y = 1.0 - (2 * view + 1) as f32 / VIEWS as f32;
             let (level, around) = ((1.0 - y * y).sqrt(), view as f32 * 2.399_963);
             let towards = Vec3::new(level * around.cos(), y, level * around.sin());
-            let right = if towards.y.abs() < 0.9 { Vec3::Y } else { Vec3::X }.cross(towards).normalize();
+            let right = if towards.y.abs() < 0.9 {
+                Vec3::Y
+            } else {
+                Vec3::X
+            }
+            .cross(towards)
+            .normalize();
             let up = towards.cross(right);
             for cell in 0..SIDE * SIDE {
                 let across = |k: usize, r: f32| ((k as f32 + r) / SIDE as f32 * 2.0 - 1.0) * radius;
-                let (x, y) = (across(cell % SIDE, numbers.next()), across(cell / SIDE, numbers.next()));
+                let (x, y) = (
+                    across(cell % SIDE, numbers.next()),
+                    across(cell / SIDE, numbers.next()),
+                );
                 let origin = towards * (2.0 * radius) + right * x + up * y;
-                let Some(hit) = whole.intersect(origin, -towards, 0.0, 4.0 * radius, u32::MAX) else { continue };
+                let Some(hit) = whole.intersect(origin, -towards, 0.0, 4.0 * radius, u32::MAX)
+                else {
+                    continue;
+                };
                 let point = origin - towards * hit.t;
                 let (owner, normal) = faces[hit.triangle as usize];
                 let mut open = 0.0;
                 for _ in 0..TEXEL_RAYS {
                     let direction = numbers.direction();
                     let off = normal * (OFF_FACE * radius).copysign(normal.dot(direction));
-                    if whole.intersect(point + off, direction, 0.0, REACH * radius, u32::MAX).is_none() {
+                    if whole
+                        .intersect(point + off, direction, 0.0, REACH * radius, u32::MAX)
+                        .is_none()
+                    {
                         open += 1.0 + 2.0 * direction.y;
                     }
                 }
-                let seen_side = if normal.dot(towards) < 0.0 { -normal } else { normal };
+                let seen_side = if normal.dot(towards) < 0.0 {
+                    -normal
+                } else {
+                    normal
+                };
                 let mut unblocked = 0usize;
                 for _ in 0..TEXEL_PART_RAYS {
                     let direction = (seen_side + numbers.direction()).normalize_or(seen_side);
                     let off = seen_side * (OFF_FACE * radius);
                     let reach = REFERENCE_OCCLUSION_RANGE as f32 * radius;
-                    unblocked += usize::from(whole.intersect(point + off, direction, 0.0, reach, u32::MAX).is_none());
+                    unblocked += usize::from(
+                        whole
+                            .intersect(point + off, direction, 0.0, reach, u32::MAX)
+                            .is_none(),
+                    );
                 }
                 let part = unblocked as f64 / TEXEL_PART_RAYS as f64;
                 parts += part;
                 let wants = part * f64::from(crown_sky_light(1.0 - open / TEXEL_RAYS as f32));
                 let placed = Placed::new(&prototypes, &placements[owner]).expect("placed");
                 // As `vg_shade.wgsl` scales a material's occlusion.
-                let got = f64::from(1.0 - at(planes[owner], placed.back * (point - placed.offset)).clamp(0.0, 1.0));
+                let got = f64::from(
+                    1.0 - at(planes[owner], placed.back * (point - placed.offset)).clamp(0.0, 1.0),
+                );
                 count += 1;
                 baked += wants;
                 near += got;
@@ -585,7 +752,9 @@ mod tests {
         let n = count as f64;
         let (baked, near, proxy, error) = (baked / n, near / n, proxy / n, (squares / n).sqrt());
         let parts = parts / n;
-        println!("mean light: baked {baked:.4}, near {near:.4}, proxy {proxy:.4}; {error:.4} rms a surface, parts open {parts:.4}, {count} surfaces");
+        println!(
+            "mean light: baked {baked:.4}, near {near:.4}, proxy {proxy:.4}; {error:.4} rms a surface, parts open {parts:.4}, {count} surfaces"
+        );
         assert!(baked < 0.75, "the ball hides sky: {baked}");
         assert!(parts < 0.93, "the parts hide light of each other: {parts}");
         assert!((near - baked).abs() < 0.04, "near {near}, baked {baked}");

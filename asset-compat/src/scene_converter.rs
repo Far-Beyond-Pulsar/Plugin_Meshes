@@ -471,8 +471,8 @@ pub fn convert_scene(
     // mesh may be referenced by multiple nodes (instancing).
     let mesh_world_transforms = mesh_placements(scene);
     // Rigged sources keep no instances, and have their own geometry path.
-    let rigged = !scene.skins.is_empty()
-        || (config.rig_node_animations && !scene.animations.is_empty());
+    let rigged =
+        !scene.skins.is_empty() || (config.rig_node_animations && !scene.animations.is_empty());
     let may_keep = config.keep_instances && !rigged;
     let reused = check_budgets(scene, &mesh_world_transforms, config, may_keep)?;
     let rigs = crate::extract_rigs(scene, config)?;

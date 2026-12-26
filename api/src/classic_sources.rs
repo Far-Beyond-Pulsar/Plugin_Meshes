@@ -82,7 +82,11 @@ impl ClassicSources {
 
     /// Whether any offered source is live.
     pub fn any_live(&self) -> bool {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(_, source)| source.live())
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|(_, source)| source.live())
     }
 }
 
@@ -107,7 +111,10 @@ mod tests {
         assert!(!sources.any_live());
         let idle = Arc::new(Source(AtomicBool::new(false)));
         sources.offer("a", idle.clone());
-        assert!(!sources.any_live(), "an idle source keeps the drawer out of the graph");
+        assert!(
+            !sources.any_live(),
+            "an idle source keeps the drawer out of the graph"
+        );
         idle.0.store(true, Ordering::Relaxed);
         assert!(sources.any_live());
         sources.offer("a", Arc::new(Source(AtomicBool::new(false))));

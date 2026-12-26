@@ -32,6 +32,7 @@ use crate::impostor_host::ImpostorHost;
 use crate::instanced_mesh_host::InstancedMeshHost;
 use crate::owned_geometry_host::OwnedGeometryHost;
 use crate::vg_settings::{VirtualGeometryMode, VirtualGeometrySettings};
+use crate::plant_objects_host::PlantObjectsHost;
 use crate::virtual_geometry_host::VirtualGeometryHost;
 
 /// The project's impostor settings.
@@ -78,6 +79,8 @@ pub struct MeshesHostPart {
     owned_geometry: OwnedGeometryHost,
     /// The meshes placed from instance files.
     instanced: InstancedMeshHost,
+    /// The mesh objects drawn as composed plants.
+    plants: PlantObjectsHost,
     /// Replaces the project's virtual-geometry settings (tests, tools).
     settings_override: Option<VirtualGeometrySettings>,
     /// The share of the display's resolution the renderer's frames have, as it was last seen:
@@ -99,6 +102,16 @@ pub struct MeshesHostPart {
     /// Microseconds the last frame's impostor sync and virtual-geometry sync
     /// took, reported with the frame's statistics.
     sync_micros: [u64; 2],
+    /// A frame between [`RenderHostPart::publish_frame`] and
+    /// [`RenderHostPart::finish_publishing`].
+    publishing: Option<Publishing>,
+}
+
+/// What `publish_frame` recorded so far (skinning, bottom levels), and what
+/// the ray-traced scene took of it.
+struct Publishing {
+    encoder: wgpu::CommandEncoder,
+    ray_time: std::time::Duration,
 }
 
 enum RayScene {
@@ -117,6 +130,7 @@ impl MeshesHostPart {
             impostors: ImpostorHost::new(),
             owned_geometry: OwnedGeometryHost::new(),
             instanced: InstancedMeshHost::new(),
+            plants: Default::default(),
             settings_override: None,
             render_scale: 1.0,
             findings: Default::default(),
@@ -126,6 +140,7 @@ impl MeshesHostPart {
             expected_geometry: Default::default(),
             skin_cache: None,
             sync_micros: [0; 2],
+            publishing: None,
         }
     }
 
@@ -229,6 +244,7 @@ pub fn virtual_geometry_runtime_settings(
         sw_edge_masked_px: settings.compute_edge_leaves,
         prefetch_factor: settings.prefetch_factor,
         level_hysteresis: settings.level_hysteresis,
+        level_fade_band: settings.level_fade_band,
         tile_density_limit: settings.tile_density_limit,
         ..helio_vg_stream::VgRuntimeSettings::default()
     }
@@ -243,6 +259,7 @@ impl RenderHostPart for MeshesHostPart {
         config.features.insert(transparency_settings());
         config.features.insert(self.owned_geometry.link());
         config.features.insert(self.instanced.link());
+        config.features.insert(self.plants.link());
         config
     }
 
@@ -293,7 +310,11 @@ impl RenderHostPart for MeshesHostPart {
             self.impostors.mean_derivation(device),
             self.owned_geometry.derivation(device),
             self.instanced.derivation(device),
-            self.virtual_geometry.instances_derivation(device),
+            {
+                let mut instances = self.virtual_geometry.instances_derivation(device);
+                instances.set_plants(self.plants.table());
+                instances
+            },
             Box::new(lod),
         ]
     }
@@ -371,6 +392,10 @@ impl RenderHostPart for MeshesHostPart {
             self.owned_geometry.sync(scene, &mirror, self.virtual_geometry.runtime(), clade);
         }
         {
+            profiling::profile_scope!("plant_objects.sync");
+            self.plants.sync(scene, clade.enabled && clade.mesh_objects);
+        }
+        {
             profiling::profile_scope!("instanced_meshes.sync");
             self.instanced.sync(scene, &self.owned_geometry, self.virtual_geometry.runtime());
         }
@@ -404,7 +429,7 @@ impl RenderHostPart for MeshesHostPart {
         camera: Option<&helio::Camera>,
     ) {
         self.render_scale = renderer.render_scale();
-        if self.instanced.takes_rebuild() {
+        if self.instanced.takes_rebuild() | self.plants.takes_rebuild() {
             renderer.request_graph_rebuild();
         }
         if matches!(self.ray_scene, RayScene::Pending) {
@@ -449,13 +474,43 @@ impl RenderHostPart for MeshesHostPart {
             profiling::profile_scope!("skin_cache.update");
             skins.update(&scene.world, view.as_ref(), &queue, &mut encoder)
         };
+        let mut ray_time = std::time::Duration::ZERO;
+        if let RayScene::Ready(rays) = &mut self.ray_scene {
+            profiling::profile_scope!("ray_scene.prepare");
+            let started = std::time::Instant::now();
+            rays.set_instance_sets(self.instanced.ray_sets());
+            rays.set_opaque_glass_shadows(transparency_settings().opaque_shadows);
+            rays.prepare(
+                &scene.world,
+                renderer.world_origin(),
+                camera.map_or(renderer.world_origin(), |camera| camera.eye),
+                settings,
+                skins,
+                &skin_frame,
+                &mut encoder,
+            );
+            ray_time = started.elapsed();
+        }
+        self.publishing = Some(Publishing { encoder, ray_time });
+    }
+
+    fn finish_publishing(&mut self, renderer: &mut helio::Renderer) {
+        let Some(Publishing {
+            mut encoder,
+            mut ray_time,
+        }) = self.publishing.take()
+        else {
+            return;
+        };
         let stats = renderer.frame_stats().clone();
-        skins.report(&stats);
+        if let Some(skins) = &self.skin_cache {
+            skins.report(&stats);
+        }
         self.impostors.report(&stats);
         self.instanced.report(&stats);
         #[cfg(feature = "prepare")]
         self.loading.follow(self.virtual_geometry.loading_meshes(), std::time::Instant::now());
-        self.detail.update(self.virtual_geometry.runtime(), &device, &stats);
+        self.detail.update(self.virtual_geometry.runtime(), renderer.device(), &stats);
         let geometry = self.virtual_geometry.geometry_bytes();
         stats.add_named(helio_mesh_api::stats::VG_FALLBACK_BYTES, geometry.fallback);
         stats.add_named(helio_mesh_api::stats::VG_CLASSIC_BYTES, geometry.classic);
@@ -470,30 +525,18 @@ impl RenderHostPart for MeshesHostPart {
             self.sync_micros[1],
         );
         if let RayScene::Ready(rays) = &mut self.ray_scene {
-            profiling::profile_scope!("ray_scene.prepare");
+            profiling::profile_scope!("ray_scene.record");
             let started = std::time::Instant::now();
-            rays.set_instance_sets(self.instanced.ray_sets());
-            rays.set_opaque_glass_shadows(transparency_settings().opaque_shadows);
-            rays.prepare(
-                &scene.world,
-                renderer.world_origin(),
-                camera.map_or(renderer.world_origin(), |camera| camera.eye),
-                settings,
-                skins,
-                &skin_frame,
-                &mut encoder,
-                &stats,
-            );
+            rays.record(&mut encoder, &stats);
+            ray_time += started.elapsed();
             stats.add_named(
                 helio_mesh_api::stats::CPU_RAY_SCENE_PREPARE_US,
-                started.elapsed().as_micros() as u64,
+                ray_time.as_micros() as u64,
             );
         }
-        {
-            // The acceleration structure builds are encoded here.
-            profiling::profile_scope!("meshes publish: finish");
-            renderer.submit_with_frame(encoder.finish());
-        }
+        // Finished beside the frame's recording: the acceleration structures'
+        // builds are encoded there.
+        renderer.submit_with_frame(encoder);
         if let RayScene::Ready(rays) = &self.ray_scene {
             if let Some(scene_rays) = rays.scene_rays() {
                 renderer
@@ -547,6 +590,7 @@ mod tests {
             tau_pixels: 3.5,
             prefetch_factor: 4.5,
             level_hysteresis: 0.75,
+            level_fade_band: 0.3,
             tile_density_limit: 0.0,
             page_budget_mb: 777,
             page_uploads: 33,
@@ -567,6 +611,7 @@ mod tests {
         assert_eq!(runtime.tau_px, 3.5);
         assert_eq!(runtime.prefetch_factor, 4.5);
         assert_eq!(runtime.level_hysteresis, 0.75);
+        assert_eq!(runtime.level_fade_band, 0.3);
         assert_eq!(
             runtime.tile_density_limit, 0.0,
             "0 (valve off) is forwarded"

@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Texture, Value};
 use helio_core::{
-    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+    DisplayPixels, PassContext, PassIo, PortReads, PrepareContext, RenderPass,
+    Result as HelioResult,
 };
 use helio_vg_format::VgRun;
 
@@ -28,6 +29,9 @@ pub struct VgCullFrameData {
     pub queues: wgpu::Buffer,
     pub queue_capacity: u32,
     pub bin_capacity: u32,
+    /// The first element of `visible_clusters` holding level fade words (0: no fade,
+    /// [`VgCullBuffers::fade_base`]).
+    pub fade_base: u32,
     /// 0 after the early pass, 1 after the late pass: the args/ranges block
     /// to draw (the late block is the delta).
     pub phase: u32,
@@ -40,6 +44,7 @@ fn frame_data(buffers: &VgCullBuffers, phase: u32) -> VgCullFrameData {
         queues: buffers.queues.clone(),
         queue_capacity: buffers.queue_capacity,
         bin_capacity: buffers.bin_capacity,
+        fade_base: buffers.fade_base(),
         phase,
     }
 }
@@ -261,7 +266,8 @@ impl VgCullEarlyPass {
 /// Settings that change at runtime (project settings), re-read every frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VgCullDynamic {
-    pub tau_px: f32,
+    /// The error threshold: [`crate::VgCullConfig::tau_px`] is this one in the frame's pixels.
+    pub tau: DisplayPixels,
     /// Prefetch band: see [`crate::VgCullConfig::prefetch_factor`].
     pub prefetch_factor: f32,
     /// Overdraw valve limit: see [`crate::VgCullConfig::tile_density_limit`].
@@ -282,6 +288,8 @@ pub struct VgCullDynamic {
     pub sw_edge_masked_px: f32,
     /// See [`crate::VgCullConfig::level_hysteresis`].
     pub level_hysteresis: f32,
+    /// See [`crate::VgCullConfig::level_fade_band`].
+    pub level_fade_band: f32,
     /// Ceiling on visible clusters per frame.
     pub max_visible_clusters: u32,
     /// Count the Clade frame report ([`crate::VgCullConfig::report`]).
@@ -364,10 +372,12 @@ impl RenderPass for VgCullEarlyPass {
         };
         let inputs = data.as_inputs();
         let mut core = self.core.lock().unwrap();
+        core.config.render_scale = ctx.render_scale();
         if let Some(source) = &self.settings {
             let s = source();
-            core.config.tau_px = if s.tau_px.is_finite() {
-                s.tau_px.clamp(0.01, 1.0e6)
+            let tau_px = s.tau.at(core.config.render_scale);
+            core.config.tau_px = if tau_px.is_finite() {
+                tau_px.clamp(0.01, 1.0e6)
             } else {
                 1.0
             };
@@ -386,13 +396,37 @@ impl RenderPass for VgCullEarlyPass {
             core.config.report = s.report;
             core.config.two_phase_occlusion = s.two_phase_occlusion;
             core.config.fit_surface_bins = s.fit_surface_bins;
-            core.config.crowded_error = if s.crowded_error.is_finite() { s.crowded_error.clamp(0.01, 1.0) } else { 1.0 };
-            core.config.ask_in_view = s.ask_in_view.map(|margin| if margin.is_finite() { margin.clamp(0.0, 1.0) } else { 0.0 });
-            let edge = |px: f32| if px.is_finite() { px.clamp(0.0, crate::SW_MAX_EDGE_PX) } else { 4.0 };
+            core.config.crowded_error = if s.crowded_error.is_finite() {
+                s.crowded_error.clamp(0.01, 1.0)
+            } else {
+                1.0
+            };
+            core.config.ask_in_view = s.ask_in_view.map(|margin| {
+                if margin.is_finite() {
+                    margin.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            });
+            let edge = |px: f32| {
+                if px.is_finite() {
+                    px.clamp(0.0, crate::SW_MAX_EDGE_PX)
+                } else {
+                    4.0
+                }
+            };
             core.config.sw_edge_px = edge(s.sw_edge_px);
             core.config.sw_edge_masked_px = edge(s.sw_edge_masked_px);
-            core.config.level_hysteresis =
-                if s.level_hysteresis.is_finite() { s.level_hysteresis.clamp(0.0, 1.0) } else { crate::TAU_HYST };
+            core.config.level_hysteresis = if s.level_hysteresis.is_finite() {
+                s.level_hysteresis.clamp(0.0, 1.0)
+            } else {
+                crate::TAU_HYST
+            };
+            core.config.level_fade_band = if s.level_fade_band.is_finite() {
+                s.level_fade_band.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             // One bin may hold a quarter of the visible-cluster budget (distant crowds put
             // nearly everything in the smallest hardware class; an even 1/8 split
             // dropped 475k clusters of a 100k-instance view). Clamped to MAX_BIN_CAPACITY
@@ -418,7 +452,8 @@ impl RenderPass for VgCullEarlyPass {
                 }
             }
         }
-        self.tests_depth.store(core.config.two_phase_occlusion, Ordering::Relaxed);
+        self.tests_depth
+            .store(core.config.two_phase_occlusion, Ordering::Relaxed);
         if let Some(sink) = &self.fallback_sink {
             sink(core.fell_back());
         }

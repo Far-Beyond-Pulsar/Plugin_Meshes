@@ -19,7 +19,7 @@
 use glam::DVec3;
 use helio_core::TlasInstanceInput;
 use helio_mesh_api::{
-    CanopyVolume, RayInstance, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED, RAY_INSTANCE_VOLUME,
+    CanopyVolume, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED, RAY_INSTANCE_VOLUME, RayInstance,
 };
 use pulsar_scenedb::Entity;
 
@@ -58,7 +58,12 @@ const LEAST_TRANSMISSION: f32 = 0.15;
 /// What one face of a volume of `density` (times the setting's `scale`) lets through, linear RGB.
 pub(crate) fn transmission_of(density: f32, scale: f32) -> [f32; 3] {
     let density = (density * scale).clamp(0.0, 1.0);
-    ABSORPTION.map(|absorbs| (1.0 - density * absorbs).max(0.0).sqrt().max(LEAST_TRANSMISSION))
+    ABSORPTION.map(|absorbs| {
+        (1.0 - density * absorbs)
+            .max(0.0)
+            .sqrt()
+            .max(LEAST_TRANSMISSION)
+    })
 }
 
 /// The surface row of a volume: a proxy sheet, both faces its outside, no material of its own (row 0,
@@ -122,7 +127,14 @@ impl CanopyTail {
             return false;
         }
         let base = slots.len() - held;
-        for (k, first) in self.rows.drain(..).enumerate().collect::<Vec<_>>().into_iter().rev() {
+        for (k, first) in self
+            .rows
+            .drain(..)
+            .enumerate()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
             table.remove(base + k, first, 1, 0);
         }
         slots.truncate(base);
@@ -165,7 +177,6 @@ impl CanopyTail {
         }
         self.made_from = Some(wanted);
     }
-
 }
 
 /// The mask of a volume's slot: group 0 (the world's space is always group 0) and static.
@@ -176,11 +187,20 @@ mod tests {
     use super::*;
 
     fn volume(x: f64, density: f32) -> CanopyVolume {
-        CanopyVolume { center: [x, 10.0, 0.0], half_extents: [5.0, 4.0, 5.0], density, crowns: density }
+        CanopyVolume {
+            center: [x, 10.0, 0.0],
+            half_extents: [5.0, 4.0, 5.0],
+            density,
+            crowns: density,
+        }
     }
 
     fn key(volumes: Vec<CanopyVolume>, origin: DVec3) -> TailKey {
-        TailKey { volumes, origin, scale: 1.0 }
+        TailKey {
+            volumes,
+            origin,
+            scale: 1.0,
+        }
     }
 
     /// Three meshes' slots (their rows added as the scene does) and a tail after them.
@@ -201,9 +221,15 @@ mod tests {
             moved: Vec::new(),
         };
         for n in 0..count {
-            let first = lists.table.add(&[RayInstance::default(), RayInstance::default()], 0);
+            let first = lists
+                .table
+                .add(&[RayInstance::default(), RayInstance::default()], 0);
             lists.slots.push(Entity::DANGLING);
-            lists.instances.push(TlasInstanceInput { geometry_id: n as u64, transform: [0.0; 12], custom_data: first });
+            lists.instances.push(TlasInstanceInput {
+                geometry_id: n as u64,
+                transform: [0.0; 12],
+                custom_data: first,
+            });
             lists.masks.push(1);
         }
         lists
@@ -223,7 +249,13 @@ mod tests {
     }
 
     fn detach(tail: &mut CanopyTail, lists: &mut Lists) -> bool {
-        tail.detach(&mut lists.slots, &mut lists.instances, &mut lists.masks, &mut lists.table, &mut lists.moved)
+        tail.detach(
+            &mut lists.slots,
+            &mut lists.instances,
+            &mut lists.masks,
+            &mut lists.table,
+            &mut lists.moved,
+        )
     }
 
     #[test]
@@ -235,17 +267,32 @@ mod tests {
         };
         let mut edges = std::collections::HashMap::new();
         for triangle in BOX_INDICES.chunks(3) {
-            let (a, b, c) = (position(triangle[0]), position(triangle[1]), position(triangle[2]));
+            let (a, b, c) = (
+                position(triangle[0]),
+                position(triangle[1]),
+                position(triangle[2]),
+            );
             let normal = (b - a).cross(c - a);
             let centre = (a + b + c) / 3.0;
-            assert!(normal.dot(centre) > 0.0, "a face points inward: {triangle:?}");
-            for (from, to) in [(triangle[0], triangle[1]), (triangle[1], triangle[2]), (triangle[2], triangle[0])] {
+            assert!(
+                normal.dot(centre) > 0.0,
+                "a face points inward: {triangle:?}"
+            );
+            for (from, to) in [
+                (triangle[0], triangle[1]),
+                (triangle[1], triangle[2]),
+                (triangle[2], triangle[0]),
+            ] {
                 *edges.entry((from, to)).or_insert(0) += 1;
             }
         }
         for (&(from, to), &count) in &edges {
             assert_eq!(count, 1);
-            assert_eq!(edges.get(&(to, from)), Some(&1), "edge {from}-{to} has no partner: the box is open");
+            assert_eq!(
+                edges.get(&(to, from)),
+                Some(&1),
+                "edge {from}-{to} has no partner: the box is open"
+            );
         }
     }
 
@@ -258,29 +305,66 @@ mod tests {
             assert!((t[0] * t[0] - (1.0 - density)).abs() < 1e-5);
             assert!(t[1] >= t[0] && t[1] >= t[2], "green passes most");
         }
-        assert!(transmission_of(1.0, 1.0).iter().all(|&c| c >= LEAST_TRANSMISSION), "never opaque");
-        assert!(transmission_of(0.0, 1.0).iter().all(|&c| c == 1.0), "an empty volume is clear");
-        assert_eq!(transmission_of(0.4, 2.0), transmission_of(0.8, 1.0), "the scale multiplies the density");
-        assert!(transmission_of(0.9, 2.0).iter().all(|&c| c >= LEAST_TRANSMISSION), "past one is clamped");
+        assert!(
+            transmission_of(1.0, 1.0)
+                .iter()
+                .all(|&c| c >= LEAST_TRANSMISSION),
+            "never opaque"
+        );
+        assert!(
+            transmission_of(0.0, 1.0).iter().all(|&c| c == 1.0),
+            "an empty volume is clear"
+        );
+        assert_eq!(
+            transmission_of(0.4, 2.0),
+            transmission_of(0.8, 1.0),
+            "the scale multiplies the density"
+        );
+        assert!(
+            transmission_of(0.9, 2.0)
+                .iter()
+                .all(|&c| c >= LEAST_TRANSMISSION),
+            "past one is clamped"
+        );
     }
 
     #[test]
     fn a_row_is_a_two_sided_proxy_sheet_with_a_transmission() {
         let row = volume_row(0.5, 1.0);
-        assert_eq!(row.flags, RAY_INSTANCE_PROXY | RAY_INSTANCE_TWO_SIDED | RAY_INSTANCE_VOLUME);
-        assert!(row.transmission.iter().any(|&c| c > 0.0), "zero would be opaque");
-        assert_eq!((row.first_index, row.base_vertex), (0, 0), "the box is the proxy pool's first");
+        assert_eq!(
+            row.flags,
+            RAY_INSTANCE_PROXY | RAY_INSTANCE_TWO_SIDED | RAY_INSTANCE_VOLUME
+        );
+        assert!(
+            row.transmission.iter().any(|&c| c > 0.0),
+            "zero would be opaque"
+        );
+        assert_eq!(
+            (row.first_index, row.base_vertex),
+            (0, 0),
+            "the box is the proxy pool's first"
+        );
     }
 
     #[test]
     fn the_tail_follows_the_meshes_slots_and_leaves_them_alone() {
         let mut lists = with_meshes(3);
         let mut tail = CanopyTail::default();
-        let wanted = key(vec![volume(0.0, 0.5), volume(100.0, 0.25)], DVec3::new(10.0, 0.0, 0.0));
+        let wanted = key(
+            vec![volume(0.0, 0.5), volume(100.0, 0.25)],
+            DVec3::new(10.0, 0.0, 0.0),
+        );
         attach(&mut tail, &mut lists, wanted.clone());
         assert_eq!(tail.len(), 2);
-        assert_eq!((lists.slots.len(), lists.instances.len(), lists.masks.len()), (5, 5, 5));
-        assert_eq!(lists.table.tints().len(), 5, "the table's tints are one a slot");
+        assert_eq!(
+            (lists.slots.len(), lists.instances.len(), lists.masks.len()),
+            (5, 5, 5)
+        );
+        assert_eq!(
+            lists.table.tints().len(),
+            5,
+            "the table's tints are one a slot"
+        );
         assert!(tail.is(&wanted));
         for (k, slot) in (3..5).enumerate() {
             let instance = lists.instances[slot];
@@ -295,9 +379,18 @@ mod tests {
         // Frame-relative: the first volume at x 0 with the origin at 10 sits at -10.
         assert_eq!(lists.instances[3].transform[3], -10.0);
         assert_eq!(lists.instances[3].transform[0], 10.0, "its size on x");
-        assert!(lists.moved.contains(&3) && lists.moved.contains(&4), "their transforms are written");
+        assert!(
+            lists.moved.contains(&3) && lists.moved.contains(&4),
+            "their transforms are written"
+        );
         // The meshes' slots are as they were.
-        assert_eq!(lists.instances[..3].iter().map(|i| i.geometry_id).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(
+            lists.instances[..3]
+                .iter()
+                .map(|i| i.geometry_id)
+                .collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
     }
 
     #[test]
@@ -305,24 +398,49 @@ mod tests {
         let mut lists = with_meshes(2);
         let rows_before = lists.table.live();
         let mut tail = CanopyTail::default();
-        attach(&mut tail, &mut lists, key(vec![volume(0.0, 0.5), volume(50.0, 0.5), volume(90.0, 0.5)], DVec3::ZERO));
+        attach(
+            &mut tail,
+            &mut lists,
+            key(
+                vec![volume(0.0, 0.5), volume(50.0, 0.5), volume(90.0, 0.5)],
+                DVec3::ZERO,
+            ),
+        );
         lists.moved.push(0);
         assert!(detach(&mut tail, &mut lists));
         assert_eq!(tail.len(), 0);
-        assert_eq!((lists.slots.len(), lists.instances.len(), lists.masks.len()), (2, 2, 2));
+        assert_eq!(
+            (lists.slots.len(), lists.instances.len(), lists.masks.len()),
+            (2, 2, 2)
+        );
         assert_eq!(lists.table.tints().len(), 2);
-        assert_eq!(lists.table.live(), rows_before, "the volumes' rows are free again");
+        assert_eq!(
+            lists.table.live(),
+            rows_before,
+            "the volumes' rows are free again"
+        );
         assert_eq!(lists.moved, [0], "no moved slot past the end");
         assert!(!detach(&mut tail, &mut lists), "nothing to take off");
         // A mesh joins as slot 2 (the table's next slot), then the tail again after it.
         let first = lists.table.add(&[RayInstance::default()], 0);
         lists.slots.push(Entity::DANGLING);
-        lists.instances.push(TlasInstanceInput { geometry_id: 7, transform: [0.0; 12], custom_data: first });
+        lists.instances.push(TlasInstanceInput {
+            geometry_id: 7,
+            transform: [0.0; 12],
+            custom_data: first,
+        });
         lists.masks.push(1);
-        attach(&mut tail, &mut lists, key(vec![volume(0.0, 0.5)], DVec3::ZERO));
+        attach(
+            &mut tail,
+            &mut lists,
+            key(vec![volume(0.0, 0.5)], DVec3::ZERO),
+        );
         assert_eq!(lists.instances[2].geometry_id, 7);
         assert_eq!(lists.instances[3].geometry_id, 99);
-        assert_eq!(lists.table.rows()[lists.instances[3].custom_data as usize].instance, 3);
+        assert_eq!(
+            lists.table.rows()[lists.instances[3].custom_data as usize].instance,
+            3
+        );
     }
 
     #[test]
@@ -332,10 +450,21 @@ mod tests {
         let base = key(vec![volume(0.0, 0.5)], DVec3::ZERO);
         attach(&mut tail, &mut lists, base.clone());
         assert!(tail.is(&base));
-        assert!(!tail.is(&key(vec![volume(0.0, 0.5)], DVec3::new(1.0, 0.0, 0.0))), "the origin moved");
-        assert!(!tail.is(&key(vec![volume(0.0, 0.6)], DVec3::ZERO)), "a density changed");
-        assert!(!tail.is(&TailKey { scale: 0.5, ..base.clone() }), "the setting changed");
+        assert!(
+            !tail.is(&key(vec![volume(0.0, 0.5)], DVec3::new(1.0, 0.0, 0.0))),
+            "the origin moved"
+        );
+        assert!(
+            !tail.is(&key(vec![volume(0.0, 0.6)], DVec3::ZERO)),
+            "a density changed"
+        );
+        assert!(
+            !tail.is(&TailKey {
+                scale: 0.5,
+                ..base.clone()
+            }),
+            "the setting changed"
+        );
         assert!(!tail.is(&key(vec![], DVec3::ZERO)));
     }
-
 }

@@ -61,7 +61,11 @@ pub(crate) fn derive(request: &DerivedRequest, make: impl Fn() -> Option<Made>) 
 /// without it; `None` when none is stored.
 pub(crate) fn stored_counts(request: &DerivedRequest) -> Option<[u64; 2]> {
     let read = pulsar_scenedb::derived_ranges(request, &[(0, 16)])?;
-    let word = |at: usize| Some(u64::from_le_bytes(read.first()?.get(at..at + 8)?.try_into().ok()?));
+    let word = |at: usize| {
+        Some(u64::from_le_bytes(
+            read.first()?.get(at..at + 8)?.try_into().ok()?,
+        ))
+    };
     Some([word(0)?, word(8)?])
 }
 

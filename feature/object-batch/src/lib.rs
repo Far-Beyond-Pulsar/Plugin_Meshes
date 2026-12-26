@@ -1725,9 +1725,8 @@ impl ObjectBatchPass {
                 previous_inputs.is_some_and(|last| last[1].wrapping_add(1) == stamp[1]);
             self.use_moved = placements_only
                 && follows_last
-                && moved.is_some_and(|h| {
-                    h.content_generation != 0 && h.content_generation == stamp[1]
-                });
+                && moved
+                    .is_some_and(|h| h.content_generation != 0 && h.content_generation == stamp[1]);
             if let (true, Some(list)) = (self.use_moved, moved) {
                 if !self
                     .moved_bgs

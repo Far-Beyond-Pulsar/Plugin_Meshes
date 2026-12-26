@@ -58,6 +58,7 @@ struct Globals {
     screen_width: f32,
     screen_height: f32,
     time: f32, // RADIANT_GLOBALS_TIME: seconds since start, for graph time nodes
+    render_scale: f32, // the share of the display's resolution the frame renders at
 }
 
 // `VertexOutput::marks`: the instance moves by itself (its transform, skin or coordinate space changed since
@@ -74,9 +75,9 @@ override LIGHTMAP_PAYLOAD: bool = false;
 // (`helio_frame_api::view::CLIP_CONSTANT`): only then does the fragment
 // stage test it, so the primary view keeps early depth.
 override HELIO_VIEW_CLIP: bool = false;
-// The impostor switch in pixels (`helio_mesh_api::ImpostorSwitch`), which the
-// switch band debug view compares against.
-override MESH_SWITCH_PIXELS: f32 = 0.0;
+// The impostor switch in display pixels (`helio_mesh_api::ImpostorSwitch::size`),
+// which the dissolve band and the switch band debug view compare against.
+override MESH_SWITCH_SIZE: f32 = 0.0;
 // `ImpostorSwitch::dissolve_band`: past the switch, the ratio of the instance
 // to its width on screen where the classic geometry and the impostor dissolve
 // pixel by pixel (`mesh_dissolve_level`). 0: no instance dissolves, and the
@@ -227,7 +228,7 @@ fn mesh_switch_ratio_of(inst: GpuInstanceData) -> f32 {
     }
     let center = (coordinate_spaces[instance_coordinate_space(inst.flags)] * vec4<f32>(inst.bounds.xyz, 1.0)).xyz;
     return mesh_impostor_switch_ratio(cameras[0], inst.bounds.w, distance(center, cameras[0].position_near.xyz),
-        globals.screen_height, MESH_SWITCH_PIXELS);
+        globals.screen_height, MESH_SWITCH_SIZE * globals.render_scale);
 }
 
 /// The meshes' vertex: `inst` in its coordinate space, then through `map`
@@ -296,7 +297,9 @@ fn mesh_vertex(
     out.clip_position      = cameras[0].proj * (cameras[0].view * world_pos);
     out.world_position     = world_pos.xyz;
     out.world_normal       = normalize(normal_mat  * local_normal);
-    out.world_tangent      = normalize(model_mat3  * local_tangent);
+    // As long as it comes: the material's frame takes its direction, and a mesh
+    // without one has none (`material_normal_frame`).
+    out.world_tangent      = model_mat3 * local_tangent;
     out.bitangent_sign     = unpack4x8snorm(v.tangent).w;
     out.tex_coords         = v.tex_coords;
     out.tex_coords1        = v.lightmap_uv;

@@ -21,27 +21,34 @@
 //! (a current plant republishes its own from the stored file when the project is scanned).
 //!
 //! The input is an instanced plant source (`.plantsrc`): what the species generator writes and what
-//! a composed USD plant becomes. A `.mesh` flagged as a plant is cooked through the same function
-//! once the import keeps instancing (plan, "As built", M0 revision 4).
+//! a USD imported as a plant writes beside its `.mesh` ([`crate::import`], "Plant"): the meshes the
+//! file instances, each as one prototype, placed where the file draws them.
 
 use std::path::Path;
 
 use asset_preparation::{Job, TaskContext};
-use helio_clade_build::cook::{cook_layered, CookOptions, COOK_REVISION, OPTIONS_HASH};
+use helio_clade_build::cook::{COOK_REVISION, CookOptions, OPTIONS_HASH, cook_layered};
 use helio_clade_build::layer::{self, Layer};
 use helio_clade_build::plant_tuning::{BUDGET, hand_over_of};
 use helio_clade_build::report::{HierarchyReport, PrototypeHierarchy, ProxyReport, ReportStamp};
-use helio_clade_format::source::{PlantSource, EXTENSION};
+use helio_clade_format::source::{EXTENSION, PlantSource};
 
 use crate::clade_job::{Details, Key, Output};
 use crate::clade_store::{Store, Wanted};
 use crate::clade_vg::ComposedPlant;
 
 /// The files written beside a plant with its `.clade` that nobody opens: the composed plant and the cook's report.
-pub const DERIVED: [&str; 2] = [crate::clade_vg::EXTENSION, helio_clade_build::report::REPORT_EXTENSION];
+pub const DERIVED: [&str; 2] = [
+    crate::clade_vg::EXTENSION,
+    helio_clade_build::report::REPORT_EXTENSION,
+];
 
 fn wanted(source_bytes: &[u8], layer: &Layer) -> Wanted {
-    Wanted { cook_revision: COOK_REVISION, options_hash: OPTIONS_HASH ^ layer.cook_hash(), source_hash: helio_clade_format::fnv1a64(source_bytes) }
+    Wanted {
+        cook_revision: COOK_REVISION,
+        options_hash: OPTIONS_HASH ^ layer.cook_hash(),
+        source_hash: helio_clade_format::fnv1a64(source_bytes),
+    }
 }
 
 /// The plant's edit layer, `<name>.plantedit` beside the source: empty when there is
@@ -57,16 +64,28 @@ pub fn layer_of(asset: &Path) -> Result<Layer, String> {
 /// The stored composed plant of the plant source at `asset` (its bytes `source_bytes`), when its
 /// `.clade` and its composed file are both current: this preparer's own test, which the holder's load
 /// shares (`crate::owned_composed_host`) so a current plant is drawn without queueing for preparation.
-pub fn current_composed(project: Option<&Path>, asset: &Path, source_bytes: &[u8]) -> Option<Vec<u8>> {
+pub fn current_composed(
+    project: Option<&Path>,
+    asset: &Path,
+    source_bytes: &[u8],
+) -> Option<Vec<u8>> {
     let wanted = wanted(source_bytes, &layer_of(asset).ok()?);
     let store = Store::of(asset, project);
     // The options hash too: a cook stopped between saving the `.clade` and the composed plant leaves one
     // composed for another edit layer.
     let current = |bytes: &[u8]| {
-        ComposedPlant::peek(bytes) == Some((wanted.source_hash, COOK_REVISION, helio_vg_build::COOK_REVISION))
+        ComposedPlant::peek(bytes)
+            == Some((
+                wanted.source_hash,
+                COOK_REVISION,
+                helio_vg_build::COOK_REVISION,
+            ))
             && ComposedPlant::peek_options_hash(bytes) == wanted.options_hash
     };
-    store.is_current(wanted).then(|| store.composed().read_where(current)).flatten()
+    store
+        .is_current(wanted)
+        .then(|| store.composed().read_where(current))
+        .flatten()
 }
 
 /// Prototype lines of the hierarchy's report a cook writes to its task log (then a count of the rest).
@@ -80,14 +99,26 @@ fn gate_source(source: &Path) -> String {
 
 /// The gate's failures as findings (none: the plant's source is cleared). Each is an error under
 /// Project, grouped under the plant's name, keyed by what it is about.
-fn gate_findings(name: &str, source: &Path, failures: &[helio_clade_build::report::GateFailure]) -> Vec<pulsar_findings::Finding> {
+fn gate_findings(
+    name: &str,
+    source: &Path,
+    failures: &[helio_clade_build::report::GateFailure],
+) -> Vec<pulsar_findings::Finding> {
     use pulsar_findings::{Category, Finding, Severity};
     failures
         .iter()
         .map(|failure| {
-            Finding::new(format!("clade-gate:{}", failure.key), Category::Project, Severity::Error, format!("Clade cook of {name} fails the fidelity gate: {}", failure.title))
-                .detail(format!("{} Source: {}.", failure.detail, source.display()))
-                .subject(name.to_string())
+            Finding::new(
+                format!("clade-gate:{}", failure.key),
+                Category::Project,
+                Severity::Error,
+                format!(
+                    "Clade cook of {name} fails the fidelity gate: {}",
+                    failure.title
+                ),
+            )
+            .detail(format!("{} Source: {}.", failure.detail, source.display()))
+            .subject(name.to_string())
         })
         .collect()
 }
@@ -140,13 +171,16 @@ pub fn jobs(_task: &TaskContext, project: &Path, asset: &Path) -> Result<Vec<Job
     if asset.extension().and_then(|e| e.to_str()) != Some(EXTENSION) {
         return Ok(Vec::new());
     }
-    let bytes = engine_fs::virtual_fs::read_file(asset).map_err(|e| format!("{}: {e}", asset.display()))?;
+    let bytes =
+        engine_fs::virtual_fs::read_file(asset).map_err(|e| format!("{}: {e}", asset.display()))?;
     if let Some(stored) = current_composed(Some(project), asset, &bytes) {
         // A current plant keeps the verdict of the cook that made it: the same findings, from
         // what the stored file holds, so a plant that fell short stays in the Problems panel
         // across editor runs until a cook of it passes.
         if let Ok(mut composed) = ComposedPlant::decode(&stored) {
-            let name = asset.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+            let name = asset
+                .file_stem()
+                .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
             let mut findings = gate_findings(&name, asset, &stored_hierarchy(&composed).failures());
             // Counting needs the pieces: with no count kept and no `.clade` that reads, the gate's findings only.
             let store = Store::of(asset, Some(project));
@@ -170,7 +204,8 @@ pub fn jobs(_task: &TaskContext, project: &Path, asset: &Path) -> Result<Vec<Job
 /// stored files stay until the new ones replace them, and an earlier failure is no reason not to try. Reads
 /// the source: never on the UI thread.
 pub fn rebuild(project: &Path, asset: &Path) -> Result<asset_preparation::Ticket, String> {
-    let bytes = engine_fs::virtual_fs::read_file(asset).map_err(|e| format!("{}: {e}", asset.display()))?;
+    let bytes =
+        engine_fs::virtual_fs::read_file(asset).map_err(|e| format!("{}: {e}", asset.display()))?;
     asset_preparation::retry_failed();
     Ok(asset_preparation::request(cook_job(project, asset, bytes, true)?).asked())
 }
@@ -183,7 +218,9 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
     let store = Store::of(asset, Some(project));
     let composed_store = store.composed();
     let report_store = store.report();
-    let name = asset.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    let name = asset
+        .file_stem()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
     let path = asset.to_path_buf();
     let input = bytes.len() as u64;
     Ok(Job::new(format!("clade:{:016x}:{COOK_REVISION}:{:016x}:{}", wanted.source_hash, wanted.options_hash, helio_vg_build::COOK_REVISION), if layer.cook_hash() == 0 { format!("Prepare Clade: {name}") } else { format!("Prepare Clade: {name} (edited)") }, move |task| {
@@ -309,22 +346,46 @@ mod tests {
     /// alone, and a composed plant left behind by a stopped cook, both make it stale.
     #[test]
     fn a_changed_edit_layer_makes_the_stored_plant_stale() {
-        use helio_clade_build::layer::{encode, MaterialOverride};
+        use helio_clade_build::layer::{MaterialOverride, encode};
         use helio_clade_format::cooked::Clade;
 
         let dir = std::env::temp_dir().join(format!("clade_layer_current_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let source = dir.join("plant.plantsrc");
         let bytes = b"source".to_vec();
-        let layer = |section| Layer { materials: vec![MaterialOverride { material: 1, section: Some(section), ..Default::default() }], ..Layer::default() };
-        let write_layer = |l: &Layer| std::fs::write(source.with_extension(layer::EXTENSION), encode(l).unwrap()).unwrap();
+        let layer = |section| Layer {
+            materials: vec![MaterialOverride {
+                material: 1,
+                section: Some(section),
+                ..Default::default()
+            }],
+            ..Layer::default()
+        };
+        let write_layer = |l: &Layer| {
+            std::fs::write(source.with_extension(layer::EXTENSION), encode(l).unwrap()).unwrap()
+        };
         let store = Store::of(&source, None);
         let clade = |options_hash| {
-            let plant = Clade { cook_revision: COOK_REVISION, source_hash: helio_clade_format::fnv1a64(&bytes), options_hash, tuning: helio_clade_format::thinning::PlantTuning::NONE, materials: Vec::new(), meshes: Vec::new(), prototypes: Vec::new(), placements: Vec::new() };
+            let plant = Clade {
+                cook_revision: COOK_REVISION,
+                source_hash: helio_clade_format::fnv1a64(&bytes),
+                options_hash,
+                tuning: helio_clade_format::thinning::PlantTuning::NONE,
+                materials: Vec::new(),
+                meshes: Vec::new(),
+                prototypes: Vec::new(),
+                placements: Vec::new(),
+            };
             std::fs::write(&store.beside, plant.encode().unwrap()).unwrap();
         };
         let composed = |options_hash| {
-            let plant = ComposedPlant { source_hash: helio_clade_format::fnv1a64(&bytes), clade_cook: COOK_REVISION, vg_cook: helio_vg_build::COOK_REVISION, options_hash, ..Default::default() };
+            let plant = ComposedPlant {
+                source_hash: helio_clade_format::fnv1a64(&bytes),
+                clade_cook: COOK_REVISION,
+                vg_cook: helio_vg_build::COOK_REVISION,
+                options_hash,
+                ..Default::default()
+            };
             std::fs::write(store.composed().beside, plant.encode()).unwrap();
         };
 
@@ -336,10 +397,16 @@ mod tests {
         composed(first);
         assert!(current_composed(None, &source, &bytes).is_some());
         write_layer(&layer(1));
-        assert!(current_composed(None, &source, &bytes).is_none(), "the layer changed");
+        assert!(
+            current_composed(None, &source, &bytes).is_none(),
+            "the layer changed"
+        );
         // The `.clade` cooked again, the composed plant not yet.
         clade(layer(1).cook_hash());
-        assert!(current_composed(None, &source, &bytes).is_none(), "composed for the old layer");
+        assert!(
+            current_composed(None, &source, &bytes).is_none(),
+            "composed for the old layer"
+        );
         composed(layer(1).cook_hash());
         assert!(current_composed(None, &source, &bytes).is_some());
         let _ = std::fs::remove_dir_all(&dir);
@@ -371,11 +438,32 @@ mod tests {
     /// are the failures a cook of it reported, under the same keys; one that has all three passes.
     #[test]
     fn a_stored_plant_republishes_its_gate() {
-        let mut plant = ComposedPlant { prototypes: vec![PrototypeAsset { root_clusters: 3, ..Default::default() }, PrototypeAsset { root_clusters: 138, ..Default::default() }], ..Default::default() };
-        let keys = |p: &ComposedPlant| stored_hierarchy(p).failures().into_iter().map(|f| f.key).collect::<Vec<_>>();
+        let mut plant = ComposedPlant {
+            prototypes: vec![
+                PrototypeAsset {
+                    root_clusters: 3,
+                    ..Default::default()
+                },
+                PrototypeAsset {
+                    root_clusters: 138,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let keys = |p: &ComposedPlant| {
+            stored_hierarchy(p)
+                .failures()
+                .into_iter()
+                .map(|f| f.key)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(keys(&plant), ["prototype-roots:1", "proxy", "mean-look"]);
         plant.prototypes[1].root_clusters = 5;
-        plant.proxy = Some(PlantProxy { pixels: 40.0, ..Default::default() });
+        plant.proxy = Some(PlantProxy {
+            pixels: 40.0,
+            ..Default::default()
+        });
         plant.mean_look.mean.albedo[3] = 0.2;
         assert!(keys(&plant).is_empty() && stored_hierarchy(&plant).passed());
     }
@@ -407,14 +495,36 @@ mod tests {
     #[test]
     fn gate_failures_are_error_findings_of_the_plants_own_source() {
         let source = Path::new("trees/beech_B/beech_B.plantsrc");
-        assert_eq!(gate_source(source), "Clade cook#trees/beech_B/beech_B.plantsrc");
-        assert_ne!(gate_source(source), gate_source(Path::new("trees/hazel_B/hazel_B.plantsrc")));
-        let failures = [GateFailure { key: "proxy".into(), title: "The plant has no proxy".into(), detail: "It is outside the floor.".into() }];
+        assert_eq!(
+            gate_source(source),
+            "Clade cook#trees/beech_B/beech_B.plantsrc"
+        );
+        assert_ne!(
+            gate_source(source),
+            gate_source(Path::new("trees/hazel_B/hazel_B.plantsrc"))
+        );
+        let failures = [GateFailure {
+            key: "proxy".into(),
+            title: "The plant has no proxy".into(),
+            detail: "It is outside the floor.".into(),
+        }];
         let findings = gate_findings("beech_B", source, &failures);
         assert_eq!(findings.len(), 1);
         let f = &findings[0];
-        assert_eq!((f.key.as_str(), f.category, f.severity, f.subject.as_deref()), ("clade-gate:proxy", pulsar_findings::Category::Project, pulsar_findings::Severity::Error, Some("beech_B")));
-        assert!(f.title.contains("beech_B fails the fidelity gate") && f.detail.contains("outside the floor") && f.detail.contains("beech_B.plantsrc"));
+        assert_eq!(
+            (f.key.as_str(), f.category, f.severity, f.subject.as_deref()),
+            (
+                "clade-gate:proxy",
+                pulsar_findings::Category::Project,
+                pulsar_findings::Severity::Error,
+                Some("beech_B")
+            )
+        );
+        assert!(
+            f.title.contains("beech_B fails the fidelity gate")
+                && f.detail.contains("outside the floor")
+                && f.detail.contains("beech_B.plantsrc")
+        );
         assert!(gate_findings("beech_B", source, &[]).is_empty());
     }
 }

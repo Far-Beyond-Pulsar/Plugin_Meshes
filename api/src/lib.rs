@@ -48,9 +48,9 @@ mod impostor_sources;
 mod impostor_wants;
 #[cfg(feature = "gpu")]
 mod indirect_draw;
+pub mod instance_record;
 #[cfg(feature = "gpu")]
 pub mod instance_set_rows;
-pub mod instance_record;
 pub mod instance_sets;
 #[cfg(feature = "gpu")]
 mod mesh_outline;
@@ -60,6 +60,8 @@ mod object_batch_frame_data;
 mod owned_composed;
 #[cfg(feature = "gpu")]
 mod owned_geometry;
+#[cfg(feature = "gpu")]
+mod plant_objects;
 #[cfg(feature = "gpu")]
 mod portal_occurrence_frame_data;
 #[cfg(feature = "gpu")]
@@ -78,11 +80,13 @@ mod shadow_proxies;
 mod snippets;
 #[cfg(feature = "gpu")]
 pub mod stats;
-pub mod vg_cost;
 #[cfg(feature = "gpu")]
 mod vg_columns;
+pub mod vg_cost;
 #[cfg(feature = "gpu")]
-pub use vg_columns::{vg_published_instances, vg_run_instances, VgPublishedInstances, VgRunInstances};
+pub use vg_columns::{
+    vg_published_instances, vg_run_instances, VgPublishedInstances, VgRunInstances,
+};
 
 pub use asset_types::{MeshUpload, PackedVertex, SectionedMeshUpload, SkinVertex};
 #[cfg(feature = "gpu")]
@@ -130,17 +134,18 @@ pub use impostor_wants::{ImpostorWant, ImpostorWants};
 #[cfg(feature = "gpu")]
 pub use indirect_draw::{multi_draw_indexed_indirect, GpuDrawCount, DRAW_INDEXED_INDIRECT_STRIDE};
 #[cfg(feature = "gpu")]
-pub use instance_set_rows::{
-    MeshSetCell, MeshSetDraw, MeshSetLimits, MeshSetLink, MeshSetReport, MeshSetRow, MeshSetRun, MeshSetTable,
-    MESH_INSTANCE_SETS_SNIPPET, MESH_SETS, MESH_SET_CASTS_SHADOW, MESH_SET_CELLS, MESH_SET_DRAWS,
-    MESH_SET_ENABLED, MESH_SET_MAX_SECTIONS, MESH_SET_MOVING, MESH_SET_NO_DECALS, MESH_SET_RECORDS, MESH_SET_REVERSED_FACES,
-    MESH_SET_VIRTUAL_GEOMETRY,
-};
-#[cfg(feature = "gpu")]
 pub use instance_record::MESH_INSTANCE_RECORD_SNIPPET;
 pub use instance_record::{random_of, MeshInstanceRecord};
+#[cfg(feature = "gpu")]
+pub use instance_set_rows::{
+    MeshSetCell, MeshSetDraw, MeshSetLimits, MeshSetLink, MeshSetReport, MeshSetRow, MeshSetRun,
+    MeshSetTable, MESH_INSTANCE_SETS_SNIPPET, MESH_SETS, MESH_SET_CASTS_SHADOW, MESH_SET_CELLS,
+    MESH_SET_DRAWS, MESH_SET_ENABLED, MESH_SET_MAX_SECTIONS, MESH_SET_MOVING, MESH_SET_NO_DECALS,
+    MESH_SET_RECORDS, MESH_SET_REVERSED_FACES, MESH_SET_VIRTUAL_GEOMETRY,
+};
 pub use instance_sets::{
-    sort_into_cells, write_mesh_instances, MeshInstanceCell, MeshInstanceIndex, MESH_INSTANCES_EXTENSION,
+    sort_into_cells, write_mesh_instances, MeshInstanceCell, MeshInstanceIndex,
+    MESH_INSTANCES_EXTENSION,
 };
 #[cfg(feature = "gpu")]
 pub use mesh_outline::{MeshOutline, OUTLINE_BANDS};
@@ -154,10 +159,16 @@ pub use owned_composed::{
 #[cfg(feature = "gpu")]
 pub use owned_geometry::{
     owned_geometry_key, GpuVgInstance, OwnedGeometryInfo, OwnedGeometryLink, OwnedGeometryRow,
-    OwnedGeometryWant, OwnedGeometryWants, OwnedMesh, OwnedSection, VgPublished, VgRun, VgRunGate, VgRunOffers,
-    INST_COMPOSED, INST_CONE_CULL, INST_ENABLED, INST_IMPOSTOR, INST_PUBLISHED, INST_SECTION_MASK,
-    INST_SECTION_SHIFT, OWNED_GEOMETRY, OWNED_GEOMETRY_NOT_READY, OWNED_GEOMETRY_ROW_BYTES,
-    OWNED_GEOMETRY_SECTIONS, OWNED_GEOMETRY_SNIPPET, RASTER_FLAG_HASHED_ALPHA, VG_FORMAT_SNIPPET,
+    OwnedGeometryWant, OwnedGeometryWants, OwnedMesh, OwnedSection, VgPublished, VgRun, VgRunGate,
+    VgRunOffers, INST_COMPOSED, INST_CONE_CULL, INST_ENABLED, INST_IMPOSTOR, INST_PUBLISHED,
+    INST_SECTION_MASK, INST_SECTION_SHIFT, OWNED_GEOMETRY, OWNED_GEOMETRY_NOT_READY,
+    OWNED_GEOMETRY_ROW_BYTES, OWNED_GEOMETRY_SECTIONS, OWNED_GEOMETRY_SNIPPET,
+    RASTER_FLAG_HASHED_ALPHA, VG_FORMAT_SNIPPET,
+};
+#[cfg(feature = "gpu")]
+pub use plant_objects::{
+    vg_run_composed_parts, MeshPlantRow, MeshPlantRun, CLADE_FORM_SNIPPET, MESH_PLANT_COUNT,
+    MESH_PLANT_LIST, VG_PLANTS,
 };
 #[cfg(feature = "gpu")]
 pub use portal_occurrence_frame_data::{PortalOccurrenceFrameData, PORTAL_OCCURRENCES};
@@ -175,10 +186,10 @@ pub use representation::{
 };
 #[cfg(feature = "gpu")]
 pub use rows::{
-    RenderGroupRow, SkinCacheRow, SkinnedVertex, StaticObjectRow, CLASSIC_SUPPRESSED,
-    MESH_INDICES, MESH_POOL_VERTICES, MESH_VERTICES, OBJECTS_MOVED, OBJECTS_STRUCTURE,
-    RENDER_GROUPS, SKELETAL_SKIN_VERTICES, SKIN_CACHE, SKIN_CACHE_ROWS,
-    SKIN_VERTICES, STATIC_OBJECTS, STATIC_OBJECT_OWNERS, VG_INSTANCES, VG_INSTANCE_ROWS,
+    RenderGroupRow, SkinCacheRow, SkinnedVertex, StaticObjectRow, CLASSIC_SUPPRESSED, MESH_INDICES,
+    MESH_POOL_VERTICES, MESH_VERTICES, OBJECTS_MOVED, OBJECTS_STRUCTURE, RENDER_GROUPS,
+    SKELETAL_SKIN_VERTICES, SKIN_CACHE, SKIN_CACHE_ROWS, SKIN_VERTICES, STATIC_OBJECTS,
+    STATIC_OBJECT_OWNERS, VG_INSTANCES, VG_INSTANCE_ROWS,
 };
 #[cfg(feature = "gpu")]
 pub use shadow_proxies::{

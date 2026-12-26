@@ -21,8 +21,8 @@ use engine_backend::scene::{SceneWorldExt, SpawnObject, Transform};
 use helio_component::components::ObjectMovability;
 use helio_core::{GpuCameraUniforms, PrepareContext, StandalonePorts};
 use helio_pass_object_batch::scene_join::{
-    BufferHandle, SceneBufferProjection, SceneDerivation, ENTITY_GENERATIONS_KEY, MATERIALS_KEY,
-    OBJECTS_KEY, OBJECTS_MOVED_KEY, OBJECTS_STRUCTURE_KEY,
+    BufferHandle, ENTITY_GENERATIONS_KEY, MATERIALS_KEY, OBJECTS_KEY, OBJECTS_MOVED_KEY,
+    OBJECTS_STRUCTURE_KEY, SceneBufferProjection, SceneDerivation,
 };
 use helio_pass_object_batch::{BatchInputs, BatchRun, ObjectBatchPass};
 use meshes_component::components::{MeshAssetPath, StaticMeshComponent};
@@ -296,6 +296,7 @@ impl Bench {
                 resize: false,
                 width: 64,
                 height: 64,
+                display: [64, 64],
                 delta_time: 0.016,
                 time: 0.0,
                 time_delta: 0.016,
@@ -418,7 +419,7 @@ fn read_buffer(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Buffer) -
 
 /// Moving only some objects takes the cheap path end to end, and what it
 /// leaves behind is exactly what rebuilding everything from the same rows
-/// would: the join's object rows byte for byte, the object batch's sorted
+/// would: the join's object rows byte for byte but for where they were before, the object batch's sorted
 /// instances slot for slot (matched by where the object is, since two full
 /// runs may order equal sort keys differently).
 #[test]
@@ -451,12 +452,18 @@ fn the_moved_rows_path_matches_a_full_rebuild() {
     ) {
         bench.queue.submit([commands]);
     }
+    // Without the previous transforms: a join that never ran has no history.
     let rows = |inputs: &SceneBufferProjection| {
-        read_buffer(
+        let bytes = read_buffer(
             &bench.device,
             &bench.queue,
             &inputs.get(OBJECTS_KEY).expect("objects").buffer,
-        )
+        );
+        let mut rows: Vec<helio_mesh_api::StaticObjectRow> = bytemuck::pod_collect_to_vec(&bytes);
+        for row in &mut rows {
+            row.prev_transform = row.transform;
+        }
+        rows
     };
     assert!(
         rows(&bench.last_inputs) == rows(&reference_inputs),

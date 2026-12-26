@@ -73,7 +73,12 @@ impl PartsOptions {
     /// placement is a 3x4 matrix.
     pub fn plant_source() -> Self {
         // A leaf seen from close by shows a looser fit than this; on real trees 2% finds as many copies as 6%.
-        Self { match_uv1: false, affine: true, tolerance: 0.02, ..Self::default() }
+        Self {
+            match_uv1: false,
+            affine: true,
+            tolerance: 0.02,
+            ..Self::default()
+        }
     }
 }
 
@@ -197,7 +202,11 @@ impl Parts<'_> {
     }
     fn tri(&self, t: u32) -> [u32; 3] {
         let i = t as usize * 3;
-        [self.mesh.indices[i], self.mesh.indices[i + 1], self.mesh.indices[i + 2]]
+        [
+            self.mesh.indices[i],
+            self.mesh.indices[i + 1],
+            self.mesh.indices[i + 2],
+        ]
     }
     fn material(&self, t: u32) -> u32 {
         self.mesh.tri_material.get(t as usize).copied().unwrap_or(0)
@@ -258,7 +267,10 @@ fn split_patches(p: &Parts, tris: &[u32], o: &PartsOptions) -> Vec<Vec<u32>> {
     for (i, &t) in tris.iter().enumerate() {
         let c = p.tri(t).map(&mut pid);
         for e in 0..3 {
-            by_edge.entry(edge_key(c[e], c[(e + 1) % 3])).or_default().push(i as u32);
+            by_edge
+                .entry(edge_key(c[e], c[(e + 1) % 3]))
+                .or_default()
+                .push(i as u32);
         }
     }
     let normals: Vec<V3> = tris.iter().map(|&t| normal(t)).collect();
@@ -315,7 +327,12 @@ fn canonical(p: &Parts, tris: &[u32], o: &PartsOptions) -> (Vec<u32>, Vec<V3>, u
                 let a = helio_vg_format::VertexAttr::decode(p.attr(v));
                 let uv = a.as_ref().map_or([0; 4], |a| {
                     let second = if o.match_uv1 { a.uv1 } else { [0.0; 2] };
-                    [grid(a.uv0[0]), grid(a.uv0[1]), grid(second[0]), grid(second[1])]
+                    [
+                        grid(a.uv0[0]),
+                        grid(a.uv0[1]),
+                        grid(second[0]),
+                        grid(second[1]),
+                    ]
                 });
                 let s = *slot.entry((pos_key(p.pos(v)), uv)).or_insert_with(|| {
                     verts.push(v);
@@ -343,8 +360,12 @@ fn canonical(p: &Parts, tris: &[u32], o: &PartsOptions) -> (Vec<u32>, Vec<V3>, u
             let mut next: Vec<u64> = colour.iter().map(|&c| splitmix(c)).collect();
             for (c, &t) in corners.iter().zip(tris) {
                 for k in 0..3 {
-                    let (b, d) = (colour[c[(k + 1) % 3] as usize], colour[c[(k + 2) % 3] as usize]);
-                    let around = splitmix(splitmix(b ^ u64::from(p.material(t))) ^ d.rotate_left(17));
+                    let (b, d) = (
+                        colour[c[(k + 1) % 3] as usize],
+                        colour[c[(k + 2) % 3] as usize],
+                    );
+                    let around =
+                        splitmix(splitmix(b ^ u64::from(p.material(t))) ^ d.rotate_left(17));
                     next[c[k] as usize] = next[c[k] as usize].wrapping_add(around);
                 }
             }
@@ -358,8 +379,12 @@ fn canonical(p: &Parts, tris: &[u32], o: &PartsOptions) -> (Vec<u32>, Vec<V3>, u
             break;
         }
         let mut count: HashMap<u64, u32> = HashMap::new();
-        colour.iter().for_each(|&c| *count.entry(c).or_default() += 1);
-        let Some(alike) = colour.iter().copied().filter(|c| count[c] > 1).min() else { break 'pick };
+        colour
+            .iter()
+            .for_each(|&c| *count.entry(c).or_default() += 1);
+        let Some(alike) = colour.iter().copied().filter(|c| count[c] > 1).min() else {
+            break 'pick;
+        };
         let first = colour.iter().position(|&c| c == alike).unwrap();
         colour[first] = splitmix(alike ^ 0x5157);
         kinds = distinct(&colour);
@@ -376,15 +401,35 @@ fn canonical(p: &Parts, tris: &[u32], o: &PartsOptions) -> (Vec<u32>, Vec<V3>, u
         .map(|(c, &t)| {
             let c = c.map(|i| rank[i as usize]);
             let least = (0..3).min_by_key(|&k| c[k]).unwrap();
-            [c[least], c[(least + 1) % 3], c[(least + 2) % 3], p.material(t)]
+            [
+                c[least],
+                c[(least + 1) % 3],
+                c[(least + 2) % 3],
+                p.material(t),
+            ]
         })
         .collect();
     shape.sort_unstable();
-    let key = shape.iter().flatten().fold(splitmix(verts.len() as u64), |h, &x| splitmix(h ^ u64::from(x)));
-    (order.iter().map(|&i| verts[i as usize]).collect(), order.iter().map(|&i| normals[i as usize]).collect(), key)
+    let key = shape
+        .iter()
+        .flatten()
+        .fold(splitmix(verts.len() as u64), |h, &x| {
+            splitmix(h ^ u64::from(x))
+        });
+    (
+        order.iter().map(|&i| verts[i as usize]).collect(),
+        order.iter().map(|&i| normals[i as usize]).collect(),
+        key,
+    )
 }
 
-fn describe(p: &Parts, tris: Vec<u32>, mesh_diameter: f32, o: &PartsOptions, flat_only: bool) -> (Part, bool) {
+fn describe(
+    p: &Parts,
+    tris: Vec<u32>,
+    mesh_diameter: f32,
+    o: &PartsOptions,
+    flat_only: bool,
+) -> (Part, bool) {
     let (verts, normals, key) = canonical(p, &tris, o);
     // Area, centre and covariance (exact for flat triangles).
     let mut area = 0.0f64;
@@ -397,12 +442,28 @@ fn describe(p: &Parts, tris: Vec<u32>, mesh_diameter: f32, o: &PartsOptions, fla
             c[k] += ar * f64::from(a[k] + b[k] + d[k]) / 3.0;
         }
     }
-    let centre = if area > 0.0 { [(c[0] / area) as f32, (c[1] / area) as f32, (c[2] / area) as f32] } else { p.pos(verts[0]) };
+    let centre = if area > 0.0 {
+        [
+            (c[0] / area) as f32,
+            (c[1] / area) as f32,
+            (c[2] / area) as f32,
+        ]
+    } else {
+        p.pos(verts[0])
+    };
     let mut cov = [[0.0f64; 3]; 3];
     for &t in &tris {
         let q = p.tri(t).map(|v| sub(p.pos(v), centre));
-        let ar = f64::from(tri_area(p.pos(p.tri(t)[0]), p.pos(p.tri(t)[1]), p.pos(p.tri(t)[2])));
-        let s = [q[0][0] + q[1][0] + q[2][0], q[0][1] + q[1][1] + q[2][1], q[0][2] + q[1][2] + q[2][2]];
+        let ar = f64::from(tri_area(
+            p.pos(p.tri(t)[0]),
+            p.pos(p.tri(t)[1]),
+            p.pos(p.tri(t)[2]),
+        ));
+        let s = [
+            q[0][0] + q[1][0] + q[2][0],
+            q[0][1] + q[1][1] + q[2][1],
+            q[0][2] + q[1][2] + q[2][2],
+        ];
         for i in 0..3 {
             for j in 0..3 {
                 let sum: f32 = (0..3).map(|k| q[k][i] * q[k][j]).sum();
@@ -426,11 +487,31 @@ fn describe(p: &Parts, tris: Vec<u32>, mesh_diameter: f32, o: &PartsOptions, fla
     let size = (area as f32).sqrt();
     let leafish = tris.len() <= o.max_leaf_tris
         && ext[0] <= o.max_leaf_size_frac * mesh_diameter
-        && (ext[2] <= o.max_flatness * ext[1].max(1e-12) || (!flat_only && ext[1] <= o.max_flatness * ext[0].max(1e-12)))
+        && (ext[2] <= o.max_flatness * ext[1].max(1e-12)
+            || (!flat_only && ext[1] <= o.max_flatness * ext[0].max(1e-12)))
         && size > 0.0;
-    let vcentre = scale(verts.iter().fold([0.0; 3], |a, &v| add(a, p.pos(v))), 1.0 / verts.len() as f32);
-    let rms = (verts.iter().map(|&v| dot(sub(p.pos(v), vcentre), sub(p.pos(v), vcentre))).sum::<f32>() / verts.len() as f32).sqrt();
-    (Part { tris, verts, normals, size, key, vcentre, rms }, leafish)
+    let vcentre = scale(
+        verts.iter().fold([0.0; 3], |a, &v| add(a, p.pos(v))),
+        1.0 / verts.len() as f32,
+    );
+    let rms = (verts
+        .iter()
+        .map(|&v| dot(sub(p.pos(v), vcentre), sub(p.pos(v), vcentre)))
+        .sum::<f32>()
+        / verts.len() as f32)
+        .sqrt();
+    (
+        Part {
+            tris,
+            verts,
+            normals,
+            size,
+            key,
+            vcentre,
+            rms,
+        },
+        leafish,
+    )
 }
 
 /// Jacobi eigenvectors of a symmetric 4x4: the one of the largest eigenvalue.
@@ -492,11 +573,17 @@ struct Placement {
 }
 
 impl Placement {
-    const IDENTITY: Self = Self { quat: [0.0, 0.0, 0.0, 1.0], scale: 1.0, translation: [0.0; 3], affine: None };
+    const IDENTITY: Self = Self {
+        quat: [0.0, 0.0, 0.0, 1.0],
+        scale: 1.0,
+        translation: [0.0; 3],
+        affine: None,
+    };
 
     fn rows(&self) -> [[f32; 4]; 3] {
         self.affine.unwrap_or_else(|| {
-            let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|e| scale(quat_rotate(self.quat, e), self.scale));
+            let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+                .map(|e| scale(quat_rotate(self.quat, e), self.scale));
             std::array::from_fn(|r| [axes[0][r], axes[1][r], axes[2][r], self.translation[r]])
         })
     }
@@ -525,7 +612,10 @@ fn affine(p: &Parts, member: &Part, leader: &Part, from: &Placement) -> Option<[
     let start = from.rows();
     let (mut aa, mut ba) = ([[0.0f64; 3]; 3], [[0.0f64; 3]; 3]);
     for (&vm, &vl) in member.verts.iter().zip(&leader.verts) {
-        let (a, b) = (sub(p.pos(vl), leader.vcentre), sub(p.pos(vm), member.vcentre));
+        let (a, b) = (
+            sub(p.pos(vl), leader.vcentre),
+            sub(p.pos(vm), member.vcentre),
+        );
         for r in 0..3 {
             for c in 0..3 {
                 aa[r][c] += f64::from(a[r]) * f64::from(a[c]);
@@ -541,34 +631,54 @@ fn affine(p: &Parts, member: &Part, leader: &Part, from: &Placement) -> Option<[
         }
     }
     let inv = inverse(&aa)?;
-    let m: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| ba[r][k] * inv[k][c]).sum()));
+    let m: [[f64; 3]; 3] = std::array::from_fn(|r| {
+        std::array::from_fn(|c| (0..3).map(|k| ba[r][k] * inv[k][c]).sum())
+    });
     // Its squared stretches are the eigenvalues of m^T m.
-    let (stretch, _) = eigen(std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| m[k][r] * m[k][c]).sum())));
+    let (stretch, _) = eigen(std::array::from_fn(|r| {
+        std::array::from_fn(|c| (0..3).map(|k| m[k][r] * m[k][c]).sum())
+    }));
     let det = (0..3).map(|k| m[0][k] * cofactors(&m)[0][k]).sum::<f64>();
-    let longest = (0..3).map(|c| (0..3).map(|k| m[k][c] * m[k][c]).sum::<f64>()).fold(0.0, f64::max);
-    if det <= 0.0 || stretch[0] > stretch[2] * MAX_STRETCH * MAX_STRETCH || stretch[0] > longest * MAX_SHEAR * MAX_SHEAR {
+    let longest = (0..3)
+        .map(|c| (0..3).map(|k| m[k][c] * m[k][c]).sum::<f64>())
+        .fold(0.0, f64::max);
+    if det <= 0.0
+        || stretch[0] > stretch[2] * MAX_STRETCH * MAX_STRETCH
+        || stretch[0] > longest * MAX_SHEAR * MAX_SHEAR
+    {
         return None;
     }
     Some(std::array::from_fn(|r| {
         let moved: f64 = (0..3).map(|k| m[r][k] * f64::from(leader.vcentre[k])).sum();
-        [m[r][0] as f32, m[r][1] as f32, m[r][2] as f32, (f64::from(member.vcentre[r]) - moved) as f32]
+        [
+            m[r][0] as f32,
+            m[r][1] as f32,
+            m[r][2] as f32,
+            (f64::from(member.vcentre[r]) - moved) as f32,
+        ]
     }))
 }
 
 /// Whether `m` takes every vertex of the leader onto the member's, normals too, within the tolerances.
 fn lands(p: &Parts, member: &Part, leader: &Part, m: &[[f32; 4]; 3], o: &PartsOptions) -> bool {
-    let normals = cofactors(&std::array::from_fn(|r| std::array::from_fn(|c| f64::from(m[r][c]))));
+    let normals = cofactors(&std::array::from_fn(|r| {
+        std::array::from_fn(|c| f64::from(m[r][c]))
+    }));
     (0..member.verts.len()).all(|i| {
         let (vm, vl) = (member.verts[i], leader.verts[i]);
         let a = p.pos(vl);
-        let predicted: V3 = std::array::from_fn(|r| m[r][0] * a[0] + m[r][1] * a[1] + m[r][2] * a[2] + m[r][3]);
+        let predicted: V3 =
+            std::array::from_fn(|r| m[r][0] * a[0] + m[r][1] * a[1] + m[r][2] * a[2] + m[r][3]);
         if dist(predicted, p.pos(vm)) / member.size > o.tolerance {
             return false;
         }
         let (a, b) = (member.normals[i], leader.normals[i]);
-        let n: [f64; 3] = std::array::from_fn(|r| (0..3).map(|k| normals[r][k] * f64::from(b[k])).sum());
+        let n: [f64; 3] =
+            std::array::from_fn(|r| (0..3).map(|k| normals[r][k] * f64::from(b[k])).sum());
         let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-300);
-        length(a) <= 0.5 || length(b) <= 0.5 || dot(n.map(|x| (x / l) as f32), normalize(a)) >= o.normal_tolerance.cos()
+        length(a) <= 0.5
+            || length(b) <= 0.5
+            || dot(n.map(|x| (x / l) as f32), normalize(a)) >= o.normal_tolerance.cos()
     })
 }
 
@@ -577,10 +687,14 @@ fn lands(p: &Parts, member: &Part, leader: &Part, m: &[[f32; 4]; 3], o: &PartsOp
 /// [`PartsOptions::affine`] allows it, the best affine map.
 fn fit(p: &Parts, member: &Part, leader: &Part, o: &PartsOptions) -> Option<Placement> {
     let uv_ok = |a: &[u8], b: &[u8]| -> bool {
-        match (helio_vg_format::VertexAttr::decode(a), helio_vg_format::VertexAttr::decode(b)) {
-            (Some(x), Some(y)) => {
-                (0..2).all(|k| (x.uv0[k] - y.uv0[k]).abs() <= o.uv_tolerance && (!o.match_uv1 || (x.uv1[k] - y.uv1[k]).abs() <= o.uv_tolerance))
-            }
+        match (
+            helio_vg_format::VertexAttr::decode(a),
+            helio_vg_format::VertexAttr::decode(b),
+        ) {
+            (Some(x), Some(y)) => (0..2).all(|k| {
+                (x.uv0[k] - y.uv0[k]).abs() <= o.uv_tolerance
+                    && (!o.match_uv1 || (x.uv1[k] - y.uv1[k]).abs() <= o.uv_tolerance)
+            }),
             _ => a == b,
         }
     };
@@ -602,22 +716,55 @@ fn fit(p: &Parts, member: &Part, leader: &Part, o: &PartsOptions) -> Option<Plac
         }
     }
     let n = [
-        [s[0][0] + s[1][1] + s[2][2], s[1][2] - s[2][1], s[2][0] - s[0][2], s[0][1] - s[1][0]],
-        [s[1][2] - s[2][1], s[0][0] - s[1][1] - s[2][2], s[0][1] + s[1][0], s[2][0] + s[0][2]],
-        [s[2][0] - s[0][2], s[0][1] + s[1][0], -s[0][0] + s[1][1] - s[2][2], s[1][2] + s[2][1]],
-        [s[0][1] - s[1][0], s[2][0] + s[0][2], s[1][2] + s[2][1], -s[0][0] - s[1][1] + s[2][2]],
+        [
+            s[0][0] + s[1][1] + s[2][2],
+            s[1][2] - s[2][1],
+            s[2][0] - s[0][2],
+            s[0][1] - s[1][0],
+        ],
+        [
+            s[1][2] - s[2][1],
+            s[0][0] - s[1][1] - s[2][2],
+            s[0][1] + s[1][0],
+            s[2][0] + s[0][2],
+        ],
+        [
+            s[2][0] - s[0][2],
+            s[0][1] + s[1][0],
+            -s[0][0] + s[1][1] - s[2][2],
+            s[1][2] + s[2][1],
+        ],
+        [
+            s[0][1] - s[1][0],
+            s[2][0] + s[0][2],
+            s[1][2] + s[2][1],
+            -s[0][0] - s[1][1] + s[2][2],
+        ],
     ];
     let e = top_eigenvector4(n);
     let mut q = [e[1] as f32, e[2] as f32, e[3] as f32, e[0] as f32];
-    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt().max(1e-20);
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+        .sqrt()
+        .max(1e-20);
     q = q.map(|x| x / len);
     let translation = sub(member.vcentre, scale(quat_rotate(q, leader.vcentre), k));
-    let similar = Placement { quat: q, scale: k, translation, affine: None };
+    let similar = Placement {
+        quat: q,
+        scale: k,
+        translation,
+        affine: None,
+    };
     if lands(p, member, leader, &similar.rows(), o) {
         return Some(similar);
     }
-    let free = o.affine.then(|| affine(p, member, leader, &similar)).flatten()?;
-    lands(p, member, leader, &free, o).then_some(Placement { affine: Some(free), ..similar })
+    let free = o
+        .affine
+        .then(|| affine(p, member, leader, &similar))
+        .flatten()?;
+    lands(p, member, leader, &free, o).then_some(Placement {
+        affine: Some(free),
+        ..similar
+    })
 }
 
 /// One copy of a prototype.
@@ -647,7 +794,10 @@ impl Grouping {
 }
 
 pub fn group_parts(mesh: &MeshInput, o: &PartsOptions) -> Grouping {
-    let p = Parts { mesh, stride: mesh.attribute_stride };
+    let p = Parts {
+        mesh,
+        stride: mesh.attribute_stride,
+    };
     let n_tris = (mesh.indices.len() / 3) as u32;
     let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
     for q in mesh.positions {
@@ -658,7 +808,11 @@ pub fn group_parts(mesh: &MeshInput, o: &PartsOptions) -> Grouping {
     }
     let diameter = length(sub(hi, lo));
     let comps = components(&p);
-    let mut stats = PartsStats { components: comps.len(), source_tris: n_tris as usize, ..Default::default() };
+    let mut stats = PartsStats {
+        components: comps.len(),
+        source_tris: n_tris as usize,
+        ..Default::default()
+    };
     let mut leaves: Vec<Part> = Vec::new();
     let mut keep = vec![true; n_tris as usize];
     let mut unique_tris: Vec<u32> = Vec::new();
@@ -754,7 +908,13 @@ pub fn group_parts(mesh: &MeshInput, o: &PartsOptions) -> Grouping {
     let remainder: Vec<u32> = (0..n_tris).filter(|&t| keep[t as usize]).collect();
     stats.remainder_tris = remainder.len();
     let _ = unique_tris;
-    Grouping { protos, instances, placements, remainder, stats }
+    Grouping {
+        protos,
+        instances,
+        placements,
+        remainder,
+        stats,
+    }
 }
 
 #[cfg(test)]
@@ -763,14 +923,23 @@ mod tests {
 
     /// A large solid piece (a tetrahedron) and `n` copies of one small quad, each turned about z, scaled and moved.
     fn leaves(n: usize) -> (Vec<V3>, Vec<u32>) {
-        let mut positions: Vec<V3> = vec![[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]];
+        let mut positions: Vec<V3> = vec![
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [0.0, 4.0, 0.0],
+            [0.0, 0.0, 4.0],
+        ];
         let mut indices: Vec<u32> = vec![0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3];
         for k in 0..n {
             let (s, c) = (0.7 * k as f32).sin_cos();
             let size = 0.2 + 0.02 * k as f32;
             let base = positions.len() as u32;
             for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 0.6), (0.0, 0.6)] {
-                positions.push([5.0 + k as f32 + size * (c * x - s * y), size * (s * x + c * y), 0.3 * k as f32]);
+                positions.push([
+                    5.0 + k as f32 + size * (c * x - s * y),
+                    size * (s * x + c * y),
+                    0.3 * k as f32,
+                ]);
             }
             indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
         }
@@ -786,18 +955,46 @@ mod tests {
             p[0] = x + (p[0] - x) * 2.0;
         }
         let attributes: Vec<u8> = (0..positions.len())
-            .flat_map(|v| helio_vg_format::VertexAttr { normal: [0.0; 3], tangent: [1.0, 0.0, 0.0], bitangent_sign: 1.0, uv0: [0.25; 2], uv1: [(v / 4) as f32 / 16.0; 2] }.encode())
+            .flat_map(|v| {
+                helio_vg_format::VertexAttr {
+                    normal: [0.0; 3],
+                    tangent: [1.0, 0.0, 0.0],
+                    bitangent_sign: 1.0,
+                    uv0: [0.25; 2],
+                    uv1: [(v / 4) as f32 / 16.0; 2],
+                }
+                .encode()
+            })
             .collect();
-        let mesh = MeshInput { positions: &positions, attributes: &attributes, attribute_stride: helio_vg_format::ATTR_STRIDE as usize, indices: &indices, tri_material: &[] };
-        assert_eq!(group_parts(&mesh, &PartsOptions::default()).instances.len(), 0);
+        let mesh = MeshInput {
+            positions: &positions,
+            attributes: &attributes,
+            attribute_stride: helio_vg_format::ATTR_STRIDE as usize,
+            indices: &indices,
+            tri_material: &[],
+        };
+        assert_eq!(
+            group_parts(&mesh, &PartsOptions::default()).instances.len(),
+            0
+        );
         let g = group_parts(&mesh, &PartsOptions::plant_source());
-        assert_eq!((g.protos.len(), g.instances.len(), g.stats.affine), (1, 5, 1), "{:?}", g.stats);
+        assert_eq!(
+            (g.protos.len(), g.instances.len(), g.stats.affine),
+            (1, 5, 1),
+            "{:?}",
+            g.stats
+        );
         for k in 0..5 {
             let m = g.placement(k);
             for corner in 0..4 {
                 let (leader, member) = (positions[4 + corner], positions[4 + 4 * k + corner]);
-                let placed: V3 = std::array::from_fn(|r| m[r][0] * leader[0] + m[r][1] * leader[1] + m[r][2] * leader[2] + m[r][3]);
-                assert!(dist(placed, member) < 2e-3, "leaf {k} corner {corner}: {placed:?} for {member:?}");
+                let placed: V3 = std::array::from_fn(|r| {
+                    m[r][0] * leader[0] + m[r][1] * leader[1] + m[r][2] * leader[2] + m[r][3]
+                });
+                assert!(
+                    dist(placed, member) < 2e-3,
+                    "leaf {k} corner {corner}: {placed:?} for {member:?}"
+                );
             }
         }
     }
@@ -808,19 +1005,45 @@ mod tests {
         let (positions, indices) = leaves(n);
         // No normals (zero records): the fit compares positions and uvs only.
         let attributes = vec![0u8; positions.len() * helio_vg_format::ATTR_STRIDE as usize];
-        let mesh = MeshInput { positions: &positions, attributes: &attributes, attribute_stride: helio_vg_format::ATTR_STRIDE as usize, indices: &indices, tri_material: &[] };
+        let mesh = MeshInput {
+            positions: &positions,
+            attributes: &attributes,
+            attribute_stride: helio_vg_format::ATTR_STRIDE as usize,
+            indices: &indices,
+            tri_material: &[],
+        };
         let g = group_parts(&mesh, &PartsOptions::default());
-        assert_eq!((g.protos.len(), g.instances.len(), g.remainder.len()), (1, n, 4), "{:?}", g.stats);
+        assert_eq!(
+            (g.protos.len(), g.instances.len(), g.remainder.len()),
+            (1, n, 4),
+            "{:?}",
+            g.stats
+        );
         assert_eq!(g.protos[0], vec![4, 5], "the first leaf leads");
-        assert_eq!(g.placement(0), [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]);
+        assert_eq!(
+            g.placement(0),
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0]
+            ]
+        );
         // Every triangle is the remainder's or stands behind one member.
-        assert_eq!(g.instances.len() * g.protos[0].len() + g.remainder.len(), indices.len() / 3);
+        assert_eq!(
+            g.instances.len() * g.protos[0].len() + g.remainder.len(),
+            indices.len() / 3
+        );
         for k in 0..n {
             let m = g.placement(k);
             for corner in 0..4 {
                 let (leader, member) = (positions[4 + corner], positions[4 + 4 * k + corner]);
-                let placed: V3 = std::array::from_fn(|r| m[r][0] * leader[0] + m[r][1] * leader[1] + m[r][2] * leader[2] + m[r][3]);
-                assert!(dist(placed, member) < 1e-3, "leaf {k} corner {corner}: {placed:?} for {member:?}");
+                let placed: V3 = std::array::from_fn(|r| {
+                    m[r][0] * leader[0] + m[r][1] * leader[1] + m[r][2] * leader[2] + m[r][3]
+                });
+                assert!(
+                    dist(placed, member) < 1e-3,
+                    "leaf {k} corner {corner}: {placed:?} for {member:?}"
+                );
             }
         }
     }
