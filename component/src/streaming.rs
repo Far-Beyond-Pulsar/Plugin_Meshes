@@ -18,9 +18,24 @@ pub fn static_mesh_reach(component: &dyn Any) -> Option<f32> {
     if component.foliage_ground {
         return None;
     }
+    radius(&asset_bounds(component)?)
+}
+
+/// The bounds the mesh's file states.
+fn asset_bounds(component: &StaticMeshComponent) -> Option<MeshLocalBounds> {
     let project = engine_state::get_project_path()?;
     let file = crate::components::mesh_source(&project, component.mesh_asset.as_str().trim());
-    radius(&bounds_of(Path::new(&file), LOOKED_AT)?)
+    bounds_of(Path::new(&file), LOOKED_AT)
+}
+
+/// The sphere around the bounds the mesh's file states, in the mesh's space:
+/// its centre and radius.
+#[cfg(feature = "gpu")]
+pub(crate) fn static_mesh_sphere(component: &StaticMeshComponent) -> Option<[f32; 4]> {
+    let bounds = asset_bounds(component).filter(|bounds| !bounds.is_empty)?;
+    let [min, max] = [bounds.min, bounds.max].map(glam::Vec3::from);
+    let radius = (max - min).length() * 0.5;
+    Some(((min + max) * 0.5).extend(radius).to_array())
 }
 
 fn radius(bounds: &MeshLocalBounds) -> Option<f32> {

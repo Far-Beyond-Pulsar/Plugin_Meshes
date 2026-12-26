@@ -22,6 +22,8 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.components()
         .class::<StaticMeshComponent>(ClassSpec {
             streams: Some(meshes_component::streaming::static_mesh_reach),
+            #[cfg(feature = "gpu")]
+            stand_ins: Some(meshes_component::stand_ins::static_mesh_stand_ins),
             ..ClassSpec::default()
         })
         .class::<SkeletalMeshComponent>(ClassSpec::default())

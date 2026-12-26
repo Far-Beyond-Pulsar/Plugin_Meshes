@@ -18,6 +18,7 @@ pub mod pass;
 mod runtime;
 mod settings;
 mod shadow;
+mod stand_ins;
 mod texels;
 mod tiles;
 pub mod traced;
@@ -35,6 +36,7 @@ pub use settings::{
     ImpostorBakeSettings, ImpostorCompute, ImpostorMarch, ImpostorSettings, IMPOSTORS,
 };
 pub use shadow::{shadow_snippets, shadow_source};
+pub use stand_ins::{stand_in_groups, StandInBuffers, StandIns};
 pub use texels::{
     coarsest_base, compressed_first_level, AtlasMap, AtlasTexels, TexelFormat, COARSE_SQUARE,
 };

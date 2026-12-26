@@ -110,18 +110,20 @@ impl Feature for ImpostorFeature {
                         .env
                         .shared(helio_mesh_api::ImpostorLateSources::default)
                         .clone();
+                    let mut pass = ImpostorCullPass::new(
+                        build.env.device,
+                        runtime,
+                        shared,
+                        switch,
+                        draw_distance_of(build.env),
+                        build.env.stats,
+                    )
+                    .with_near_hull(build.env.device, near_hull_of(build.env));
+                    if let Some(stand_ins) = build.env.setting::<crate::StandIns>() {
+                        pass = pass.with_stand_ins(build.env.device, stand_ins.clone(), &offered);
+                    }
                     build.graph.add_pass(Box::new(
-                        ImpostorCullPass::new(
-                            build.env.device,
-                            runtime,
-                            shared,
-                            switch,
-                            draw_distance_of(build.env),
-                            build.env.stats,
-                        )
-                        .with_near_hull(build.env.device, near_hull_of(build.env))
-                        .with_sources(offered)
-                        .with_sources((*late).clone()),
+                        pass.with_sources(offered).with_sources((*late).clone()),
                     ));
                     Ok(())
                 },

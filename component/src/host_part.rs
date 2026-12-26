@@ -75,6 +75,8 @@ pub struct MeshesHostPart {
     #[cfg(feature = "prepare")]
     loading: crate::loading_status::LoadingStatus,
     impostors: ImpostorHost,
+    /// The impostors of a streamed level's meshes that are out.
+    stand_ins: crate::stand_ins::StandInHost,
     /// The geometry of owners without mesh objects (stored foliage), held resident for them.
     owned_geometry: OwnedGeometryHost,
     /// The meshes placed from instance files.
@@ -128,6 +130,7 @@ impl MeshesHostPart {
             #[cfg(feature = "prepare")]
             loading: Default::default(),
             impostors: ImpostorHost::new(),
+            stand_ins: Default::default(),
             owned_geometry: OwnedGeometryHost::new(),
             instanced: InstancedMeshHost::new(),
             plants: Default::default(),
@@ -256,6 +259,7 @@ impl RenderHostPart for MeshesHostPart {
         let config = helio_pass_vg::with_virtual_geometry(config, self.virtual_geometry.runtime());
         let mut config =
             helio_pass_impostor::with_impostors(config, self.impostors.runtime(), impostor_settings());
+        config.features.insert(self.stand_ins.link());
         config.features.insert(transparency_settings());
         config.features.insert(self.owned_geometry.link());
         config.features.insert(self.instanced.link());
@@ -458,6 +462,16 @@ impl RenderHostPart for MeshesHostPart {
             profiling::profile_scope!("meshes publish: scene read lock");
             scene.read_traced()
         };
+        {
+            profiling::profile_scope!("stand_ins.sync");
+            self.stand_ins.sync(
+                &scene.world,
+                self.impostors.runtime(),
+                renderer.world_origin(),
+                &device,
+                &queue,
+            );
+        }
         let settings = {
             use engine_backend::subsystems::render::helio_renderer::project_settings;
             helio_pass_mesh_rays::RayTracingSettings::from_settings(&project_settings::resolved(
