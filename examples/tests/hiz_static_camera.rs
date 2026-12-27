@@ -104,6 +104,14 @@ impl Harness {
         ))
     }
 
+    /// Renders until `frames` frames drew with every pipeline they asked for.
+    fn settle(&mut self, scene_db: &SceneDb, frames: usize) {
+        settle(&self.device, frames, || {
+            flush_scene_db(scene_db, &self.queue);
+            self.renderer.render(&self.camera, &self.view).unwrap();
+        });
+    }
+
     /// Renders `frames` frames and returns the centre pixel's RGB.
     fn render(&mut self, scene_db: &SceneDb, frames: usize) -> [u8; 3] {
         for _ in 0..frames {
@@ -140,6 +148,12 @@ impl Harness {
     }
 }
 
+/// Radiance of the boxes: bright, and low enough that the camera's default
+/// tone curve (AgX punchy) keeps a saturated colour's hue. The curve washes
+/// bright colours out toward white: pure green comes out at (38, 210, 38) of
+/// 255 from 4, but at (129, 255, 129) from 20, on any machine.
+const EMISSIVE_STRENGTH: f32 = 4.0;
+
 fn spawn_emissive_box(
     scene_db: &mut SceneDb,
     color: [f32; 3],
@@ -148,7 +162,7 @@ fn spawn_emissive_box(
 ) -> pulsar_scenedb::Entity {
     let material = spawn_material(
         &mut scene_db.world,
-        make_material([1.0; 4], 1.0, 0.0, color, 20.0),
+        make_material([1.0; 4], 1.0, 0.0, color, EMISSIVE_STRENGTH),
     );
     let mesh = spawn_mesh(&mut scene_db.world, box_mesh([0.0; 3], half_extents));
     let radius = Vec3::from_array(half_extents).length();
@@ -174,10 +188,11 @@ fn objects_present_before_the_first_frame_are_drawn_under_a_static_camera() {
         return;
     };
 
-    let [r, g, b] = h.render(&scene_db, 12);
+    h.settle(&scene_db, 12);
+    let [r, g, b] = h.render(&scene_db, 1);
     assert!(
         r > 100 && g > 100 && b > 100,
-        "object not drawn after 12 frames: {r} {g} {b}"
+        "object not drawn once the frames settled: {r} {g} {b}"
     );
     // Long after the pyramid settled into reuse.
     let [r, g, b] = h.render(&scene_db, 48);
@@ -211,7 +226,8 @@ fn removing_an_occluder_under_a_static_camera_reveals_what_it_hid() {
     // long enough for the pyramid to settle into reuse. Colours are judged
     // by their dominant channel: the camera's tone curve shifts a saturated
     // emissive's hue (AgX lifts a bright red's green).
-    let [r, g, _] = h.render(&scene_db, 24);
+    h.settle(&scene_db, 24);
+    let [r, g, _] = h.render(&scene_db, 1);
     assert!(
         r > 100 && g < r / 2,
         "wall not drawn in front of the object: r {r} g {g}"

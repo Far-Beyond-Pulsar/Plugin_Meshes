@@ -21,6 +21,14 @@ use helio_mesh_host::{MeshComponent, StaticObjectComponent};
 const CASTERS: usize = 1500;
 /// Boxes among them that are movable: the dynamic layer's casters.
 const MOVABLES: usize = 40;
+/// The output. Small, as nothing here reads the picture: the frame is drawn for
+/// its shadow atlas, and the sun's cascades follow only the nearest and the
+/// farthest distance seen in it.
+const SIZE: [u32; 2] = [160, 90];
+/// Frames in a row in which neither the shadow views nor the atlas did anything
+/// before they count as at rest: longer than anything they wait for (a deferred
+/// residency solve runs within 8 frames, and is read back a few later).
+const QUIET: u32 = 20;
 
 struct Rng(u64);
 impl Rng {
@@ -43,6 +51,10 @@ struct Side {
     _scene: pulsar_scenedb::SceneDb,
     renderer: Renderer,
     target: wgpu::TextureView,
+    /// Reads a tile of an atlas (`tile_depth`).
+    depth_reader: wgpu::ComputePipeline,
+    /// Reads the published matrices (`published`).
+    matrix_reader: wgpu::ComputePipeline,
     /// Faces culled, and culled faces that kept fewer draws than there are
     /// casters, summed over the frames.
     culled: (usize, usize),
@@ -199,6 +211,41 @@ fn populate(world: &mut pulsar_scenedb::World) {
     }
 }
 
+const DEPTH_READER: &str = "
+@group(0) @binding(0) var atlas: texture_depth_2d_array;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@group(0) @binding(2) var<uniform> tile: vec4u;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) g: vec3u) {
+    if g.x >= tile.z || g.y >= tile.z { return; }
+    out[g.y * tile.z + g.x] = bitcast<u32>(textureLoad(atlas, tile.xy + g.xy, 0, 0));
+}
+";
+
+const MATRIX_READER: &str = "
+@group(0) @binding(0) var<storage, read> rows: array<u32>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) g: vec3u) {
+    if g.x < arrayLength(&out) { out[g.x] = rows[g.x]; }
+}
+";
+
+fn reader(device: &wgpu::Device, source: &str) -> wgpu::ComputePipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
 async fn side(adapter: &wgpu::Adapter, features: wgpu::Features, triangles: u32) -> Side {
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
@@ -210,11 +257,17 @@ async fn side(adapter: &wgpu::Adapter, features: wgpu::Features, triangles: u32)
         .expect("device");
     let (device, queue) = (Arc::new(device), Arc::new(queue));
     let scene = scene(&device, &queue);
-    let mut config = RendererConfig::new(640, 360, wgpu::TextureFormat::Rgba8Unorm);
+    let mut config = RendererConfig::new(SIZE[0], SIZE[1], wgpu::TextureFormat::Rgba8Unorm);
     let mut shadows = helio_light_api::ShadowSettings::default();
     shadows.budget.static_triangles_per_frame = triangles;
+    // Tiles of half the default side, with a quarter of the atlas and of the
+    // texels a frame redraws: as many faces fit, and are redrawn a frame, as by
+    // default.
+    shadows.budget.max_resolution = 512;
+    shadows.budget.memory_bytes /= 4;
+    shadows.budget.update_texels_per_frame /= 4;
     config.features.insert(shadows);
-    let renderer = RendererBuilder::new(
+    let mut renderer = RendererBuilder::new(
         config.clone(),
         scene.world.gpu_mirror().cloned().expect("mirror"),
     )
@@ -227,6 +280,8 @@ async fn side(adapter: &wgpu::Adapter, features: wgpu::Features, triangles: u32)
         config.height,
         config.surface_format,
     );
+    // A still camera is at rest only if no frame moves it by a part of a pixel.
+    renderer.set_jitter_enabled(false);
     let target = device
         .create_texture(&wgpu::TextureDescriptor {
             label: None,
@@ -244,12 +299,16 @@ async fn side(adapter: &wgpu::Adapter, features: wgpu::Features, triangles: u32)
             texture_binding_view_dimension: None,
         })
         .create_view(&Default::default());
+    let depth_reader = reader(&device, DEPTH_READER);
+    let matrix_reader = reader(&device, MATRIX_READER);
     Side {
         device,
         queue,
         _scene: scene,
         renderer,
         target,
+        depth_reader,
+        matrix_reader,
         culled: (0, 0),
     }
 }
@@ -283,27 +342,15 @@ fn tile_depth(side: &mut Side, [x, y, size]: [u32; 3], movables: bool) -> Vec<u3
             false => helio_light_api::STATIC_SHADOW_ATLAS,
         })
         .expect("atlas");
-    let source = format!(
-        "@group(0) @binding(0) var atlas: texture_depth_2d_array;\n\
-         @group(0) @binding(1) var<storage, read_write> out: array<u32>;\n\
-         @compute @workgroup_size(8, 8)\n\
-         fn main(@builtin(global_invocation_id) g: vec3u) {{\n\
-             if g.x >= {size}u || g.y >= {size}u {{ return; }}\n\
-             out[g.y * {size}u + g.x] = bitcast<u32>(textureLoad(atlas, vec2u({x}u, {y}u) + g.xy, 0, 0));\n\
-         }}\n"
-    );
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let tile = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        source: wgpu::ShaderSource::Wgsl(source.into()),
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
     });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: None,
-        layout: None,
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
+    side.queue
+        .write_buffer(&tile, 0, bytemuck::cast_slice(&[x, y, size, 0]));
+    let pipeline = &side.depth_reader;
     let out = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: u64::from(size * size) * 4,
@@ -322,12 +369,16 @@ fn tile_depth(side: &mut Side, [x, y, size]: [u32; 3], movables: bool) -> Vec<u3
                 binding: 1,
                 resource: out.as_entire_binding(),
             },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: tile.as_entire_binding(),
+            },
         ],
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     {
         let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
         pass.dispatch_workgroups(size.div_ceil(8), size.div_ceil(8), 1);
     }
@@ -354,6 +405,52 @@ fn frame(side: &mut Side, camera: &Camera) {
             .filter(|&&kept| kept > 0 && (kept as usize) < CASTERS)
             .count();
     }
+}
+
+/// What each shadow caster has of the atlas, and how far its maps are faded in,
+/// if the atlas redrew nothing in the last frame: nothing in place and no slice
+/// of a redraw spread over frames.
+fn idle(side: &Side) -> Option<Vec<(u32, u32, u32, [helio_light_api::ShadowTile; 6])>> {
+    let atlas = side
+        .renderer
+        .offered(helio_light_api::SHADOW_ATLAS_TARGET)?;
+    if atlas.spread.is_some() || !atlas.selected.is_empty() {
+        return None;
+    }
+    let residency = side
+        .renderer
+        .offered(helio_light_api::SHADOW_VIEWS)?
+        .residency
+        .clone()?;
+    let held = residency.residents.iter();
+    Some(
+        held.map(|r| (r.owner, r.target, r.strength.to_bits(), r.tiles))
+            .collect(),
+    )
+}
+
+/// Draws both sides from `camera`, frame by frame together, until they have
+/// been at rest for [`QUIET`] frames: at least `least` frames and at most `most`.
+/// What must hold at rest is the caller's to check: this gives up quietly.
+fn settle(a: &mut Side, b: &mut Side, camera: &Camera, least: u32, most: u32) {
+    let mut held = None;
+    let mut quiet = 0;
+    for drawn in 1..=most {
+        frame(a, camera);
+        frame(b, camera);
+        let now = idle(a).zip(idle(b));
+        quiet = if now.is_some() && now == held {
+            quiet + 1
+        } else {
+            0
+        };
+        held = now;
+        if quiet >= QUIET && drawn >= least {
+            eprintln!("at rest after {drawn} frames");
+            return;
+        }
+    }
+    eprintln!("not seen at rest in {most} frames");
 }
 
 fn camera(step: u32) -> Camera {
@@ -391,24 +488,7 @@ fn published(side: &mut Side, faces: &[(usize, [u32; 3])]) -> Vec<Vec<u32>> {
         .shadow_matrices
         .clone();
     let device = &side.device;
-    let source = "@group(0) @binding(0) var<storage, read> rows: array<u32>;\n\
-         @group(0) @binding(1) var<storage, read_write> out: array<u32>;\n\
-         @compute @workgroup_size(64)\n\
-         fn main(@builtin(global_invocation_id) g: vec3u) {\n\
-             if g.x < arrayLength(&out) { out[g.x] = rows[g.x]; }\n\
-         }\n";
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: None,
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: None,
-        layout: None,
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
+    let pipeline = &side.matrix_reader;
     let out = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: buffer.size(),
@@ -432,7 +512,7 @@ fn published(side: &mut Side, faces: &[(usize, [u32; 3])]) -> Vec<Vec<u32>> {
     let mut encoder = device.create_command_encoder(&Default::default());
     {
         let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
         pass.dispatch_workgroups((buffer.size() as u32 / 4).div_ceil(64), 1, 1);
     }
@@ -496,10 +576,7 @@ fn a_face_drawn_from_its_culled_list_has_the_depth_of_the_whole_list() {
         let mut culled = side(&adapter, features | counted, 0).await;
         let mut whole = side(&adapter, features, 0).await;
         // Every face built once from a still camera.
-        for _ in 0..60 {
-            frame(&mut culled, &camera(0));
-            frame(&mut whole, &camera(0));
-        }
+        settle(&mut culled, &mut whole, &camera(0), 60, 60);
         compare(&mut culled, &mut whole, "first build");
         let built = culled.culled;
         // The cascades follow the camera: faces the GPU finds moved are redrawn
@@ -509,10 +586,7 @@ fn a_face_drawn_from_its_culled_list_has_the_depth_of_the_whole_list() {
                 frame(&mut culled, &camera(step + 1));
                 frame(&mut whole, &camera(step + 1));
             }
-            for _ in 0..60 {
-                frame(&mut culled, &camera((leg + 1) * 25));
-                frame(&mut whole, &camera((leg + 1) * 25));
-            }
+            settle(&mut culled, &mut whole, &camera((leg + 1) * 25), 0, 60);
             compare(&mut culled, &mut whole, &format!("after leg {leg}"));
         }
         assert!(built.0 >= 16, "faces culled while building: {built:?}");
@@ -577,10 +651,7 @@ fn a_redraw_spread_over_frames_has_the_depth_of_a_whole_one() {
                 .offered(helio_light_api::SHADOW_ATLAS_TARGET)
                 .and_then(|atlas| atlas.spread.map(|job| (job.face, job.next, job.slices)))
         };
-        for _ in 0..200 {
-            frame(&mut spread, &camera(0));
-            frame(&mut whole, &camera(0));
-        }
+        settle(&mut spread, &mut whole, &camera(0), 60, 200);
         compare_all(&mut spread, &mut whole, "first build");
         let mut longest = 0;
         for leg in 0..3u32 {
@@ -633,10 +704,7 @@ fn a_redraw_spread_over_frames_has_the_depth_of_a_whole_one() {
                 }
             }
             assert!(watched.is_some(), "leg {leg}: nothing was spread");
-            for _ in 0..400 {
-                frame(&mut spread, &to);
-                frame(&mut whole, &to);
-            }
+            settle(&mut spread, &mut whole, &to, 0, 400);
             assert_eq!(
                 spreading(&mut spread),
                 None,
@@ -652,10 +720,7 @@ fn a_redraw_spread_over_frames_has_the_depth_of_a_whole_one() {
                 frame(&mut spread, &camera(step));
                 frame(&mut whole, &camera(step));
             }
-            for _ in 0..400 {
-                frame(&mut spread, &to);
-                frame(&mut whole, &to);
-            }
+            settle(&mut spread, &mut whole, &to, 0, 400);
             compare_all(
                 &mut spread,
                 &mut whole,

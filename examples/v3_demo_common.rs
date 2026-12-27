@@ -154,6 +154,49 @@ impl SceneRays {
     }
 }
 
+/// How long [`settle`] waits for pipelines before it calls them stuck. A
+/// software driver on a loaded machine takes tens of seconds for a renderer's.
+const SETTLE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Renders with `frame` until `frames` frames in a row have drawn with every
+/// pipeline they asked for, waiting for the GPU after each.
+///
+/// A material's pipeline compiles off the frame, and until it is ready its
+/// objects draw with the default material's, or not at all. How many frames
+/// that takes is the machine's speed, so a test that judges a picture after a
+/// fixed count judges the machine. The waits also deliver the readbacks the
+/// `frames` frames are there for (the object batch's material keys).
+///
+/// Compiles are counted for the process: with several tests in one, each also
+/// waits for the others'.
+pub fn settle(device: &wgpu::Device, frames: usize, mut frame: impl FnMut()) {
+    let begun = std::time::Instant::now();
+    let mut settled = 0;
+    while settled < frames {
+        while helio_core::compile::in_flight() > 0 {
+            assert!(
+                begun.elapsed() < SETTLE_PATIENCE,
+                "pipelines still compile after {SETTLE_PATIENCE:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let asked = helio_core::compile::started();
+        frame();
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("the GPU finishes the frame");
+        settled = if helio_core::compile::started() == asked {
+            settled + 1
+        } else {
+            0
+        };
+        assert!(
+            begun.elapsed() < SETTLE_PATIENCE,
+            "frames still ask for new pipelines after {SETTLE_PATIENCE:?}"
+        );
+    }
+}
+
 /// Frames captured for a render regression case (`HELIO_CAPTURE`): Helio's
 /// `helio_capture`, the one capture every plugin's examples share.
 pub use helio_capture::SurfaceCapture;

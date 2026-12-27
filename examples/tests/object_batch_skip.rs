@@ -122,7 +122,10 @@ fn moving_an_object_after_idle_frames_updates_the_image() {
     };
 
     // Many frames with nothing changing: the batch settles and skips.
-    let (centre, side) = render(&mut renderer, &scene_db, 12);
+    settle(&device, 12, || {
+        render(&mut renderer, &scene_db, 1);
+    });
+    let (centre, side) = render(&mut renderer, &scene_db, 1);
     assert!(
         centre > side + 60,
         "object not drawn at the centre: centre {centre}, side {side}"
