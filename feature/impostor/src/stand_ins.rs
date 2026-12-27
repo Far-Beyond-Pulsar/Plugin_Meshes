@@ -127,7 +127,8 @@ impl StandInCull {
     }
 
     /// Until [`Self::list`], nothing is listed. No geometry takes over from a
-    /// stand-in, so it is drawn however wide it is.
+    /// stand-in, so it is drawn however wide it is, and inside its bounding
+    /// sphere, where the cull takes it for wider than any switch (1e30 times).
     pub(crate) fn prepare(&self, ctx: &PrepareContext, slots: u32) {
         *lock(&self.listed.0) = None;
         if slots == 0 || lock(&self.stand_ins.0).is_none() {
@@ -135,7 +136,7 @@ impl StandInCull {
         }
         let always = ImpostorSwitch {
             size: helio_core::DisplayPixels(1e30),
-            dissolve_band: 0.0,
+            dissolve_band: f32::MAX,
         };
         let uniforms = cull_uniforms(ctx, always, slots);
         ctx.queue
