@@ -149,6 +149,7 @@ measured or looked at in the editor. The rest of the meshes' settings are descri
 | `clade.crown_normal_blend` | 0 (off) | 0 to 1 | Turns the shading of a near tree's leaves toward the shape of the whole crown as the tree gets small on screen, so it looks more like its distant stand-in |
 | `clade.broad_transmission` | off | on, off | Leaves of near trees that are small on screen let sunlight through as a whole crown does |
 | `clade.crown_starts_under` | 800 display px | 64 to 4000 | The two settings above start when a tree is narrower than this on the display and are full at a quarter of it |
+| `clade.dotted_leaf_edges` | off | on, off | Near trees cut their leaves against a hashed threshold, as the classic near drawer does by default, instead of the material's |
 | `impostors.fog_shadows` | off | on, off | Gives ray fog the distant trees' sun shadows from a small map, read without tracing. Shown when `impostors.traced_shadows` is on. Only where ray fog reads the shadow maps (no ray tracing) |
 | `impostors.fog_shadow_resolution` | 512 | 256 to 1024 | Texels along a side of that map. Double the size takes four times the memory and work. Shown when `fog_shadows` is on |
 | `impostors.fog_shadow_reach` | 512 m | 128 to 1024 m | How far each way from the camera fog sees the traced trees. Farther spreads the same texels over more ground, so shafts are softer. Shown when `fog_shadows` is on |

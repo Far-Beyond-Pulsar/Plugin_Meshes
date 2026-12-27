@@ -10,6 +10,7 @@ enable wgpu_binding_array;
 //!use texture_feedback
 //!use frame_surface
 //!use mesh_draw_rows
+//!use mesh_hashed_alpha
 //!use mesh_impostor_mean
 //!use mesh_representation
 //!use mesh_representation_debug
@@ -430,34 +431,14 @@ fn fs_occurrence_feedback(vertex: VertexOutput, @builtin(front_facing) front: bo
 // accepts, which can only over-ask (a hole in a card over a visible surface).
 var<private> mesh_keeps_cut_out: bool = false;
 
-fn mesh_hash2(v: vec2<f32>) -> f32 {
-    return fract(1.0e4 * sin(17.0 * v.x + 0.1 * v.y) * (0.1 + abs(sin(13.0 * v.y + v.x))));
-}
-
-// The threshold a cut-out's alpha must reach: the material's `fixed`, or (MESH_HASHED_ALPHA) a hash of
-// the texture coordinates at the scale of their derivative, blended between the two nearest scales
-// so it does not step (hashed alpha testing, Wyman and McGuire 2017; the web forest's `mesh.wgsl`
-// uses the same). Must be called in uniform control flow (it takes derivatives).
+// The threshold a cut-out's alpha must reach: the material's `fixed`, or (MESH_HASHED_ALPHA) the
+// hashed one (`//!use mesh_hashed_alpha`). Must be called in uniform control flow (it takes
+// derivatives).
 fn mesh_alpha_threshold(uv: vec2<f32>, fixed: f32) -> f32 {
     if MESH_HASHED_ALPHA < 0.5 {
         return fixed;
     }
-    let max_deriv = max(length(dpdx(uv)), length(dpdy(uv)));
-    let pix_scale = 1.0 / max(max_deriv, 1.0e-6);
-    let scales = vec2<f32>(exp2(floor(log2(pix_scale))), exp2(ceil(log2(pix_scale))));
-    let alpha = vec2<f32>(mesh_hash2(floor(scales.x * uv)), mesh_hash2(floor(scales.y * uv)));
-    let lerp_factor = fract(log2(pix_scale));
-    let x = (1.0 - lerp_factor) * alpha.x + lerp_factor * alpha.y;
-    let a = min(lerp_factor, 1.0 - lerp_factor);
-    let cases = vec3<f32>(x * x / (2.0 * a * (1.0 - a)), (x - 0.5 * a) / (1.0 - a), 1.0 - (1.0 - x) * (1.0 - x) / (2.0 * a * (1.0 - a)));
-    var threshold = cases.z;
-    if x < 1.0 - a {
-        threshold = cases.y;
-    }
-    if x < a {
-        threshold = cases.x;
-    }
-    return clamp(threshold, 1.0e-6, 1.0);
+    return mesh_hashed_threshold(uv, max(length(dpdx(uv)), length(dpdy(uv))));
 }
 
 // A fragment's cut-out test, which every program makes before any other

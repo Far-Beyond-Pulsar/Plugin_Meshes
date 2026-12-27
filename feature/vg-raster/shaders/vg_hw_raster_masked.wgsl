@@ -2,7 +2,10 @@
 // `vg_hw_raster.wgsl` plus the programmable part. The vertex stage also
 // decodes uv0 and the cluster's material row; the fragment stage samples the
 // base-color alpha with the interpolated uv and `discard`s below the cutoff,
-// otherwise it writes the same vis id. Back faces are discarded in the
+// otherwise it writes the same vis id. A composed plant of a table that asks for
+// it (`VG_COMPOSED_HASHED_CUT_OUT`) is cut at the hashed threshold instead of
+// the material's (`mesh_hashed_threshold`), as the classic near drawer's
+// hashed leaves are. Back faces are discarded in the
 // fragment stage for single-sided materials (the pipeline culls nothing, so
 // two-sided foliage keeps both faces).
 //
@@ -11,7 +14,8 @@
 // branches.
 //
 // Requires vg_format.wgsl, vg_bindings.wgsl (+ decode bindings), vg_decode.wgsl,
-// the vg_alpha bindings and vg_alpha.wgsl + vg_alpha_uv.wgsl.
+// the vg_alpha bindings, vg_alpha.wgsl + vg_alpha_uv.wgsl and the meshes'
+// `HASHED_ALPHA_WGSL`.
 
 struct MVsOut {
     @builtin(position) pos: vec4<f32>,
@@ -26,6 +30,8 @@ struct MVsOut {
     @location(5) @interpolate(flat) keep: u32,
     // The level fade word (`vg_level_fade`).
     @location(6) @interpolate(flat) fade: u32,
+    // 1: cut at the hashed threshold.
+    @location(7) @interpolate(flat) hashed: u32,
 }
 
 // Whether the pipeline draws a clipped view (`helio_frame_api::view::CLIP_CONSTANT`).
@@ -47,6 +53,7 @@ fn vs_masked(
     out.instance = 0u;
     out.keep = VG_COMPOSED_KEEP_ALL;
     out.fade = VG_LEVEL_FADE_ALL;
+    out.hashed = 0u;
 
     let vis = vg_visible[ii];
     let cs = vis.cluster_slot;
@@ -75,6 +82,7 @@ fn vs_masked(
     out.world = world.xyz;
     out.uv = vga_uv0(cs, blk, idx[corner]);
     out.material = vg_material_of(ctx, cl);
+    out.hashed = u32(vg_inst_composed(vg_instances[vis.instance]) && (vg_composed_parts.header.forced_level & VG_COMPOSED_HASHED_CUT_OUT) != 0u);
     return out;
 }
 
@@ -95,8 +103,14 @@ fn fs_masked(in: MVsOut, @builtin(front_facing) front: bool) -> @location(0) u32
     }
     // A surface that cuts nothing out comes here only with the cull's families off
     // (`fit_surface_bins`).
-    if (vga_is_masked(a) && vga_rejects(a, vga_alpha_grad(a, in.uv, dx, dy))) {
-        discard;
+    if (vga_is_masked(a)) {
+        var cut = a;
+        if (in.hashed != 0u) {
+            cut.cutoff = mesh_hashed_threshold(in.uv, max(length(dx), length(dy)));
+        }
+        if (vga_rejects(cut, vga_alpha_grad(a, in.uv, dx, dy))) {
+            discard;
+        }
     }
     return in.id;
 }

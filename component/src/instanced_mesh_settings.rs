@@ -18,7 +18,7 @@ pub static MESH_INSTANCES: Group = Group {
             "Shadows",
             (1.0, 200.0, 1.0),
             24.0,
-            "The most triangles, in millions, that mesh instances draw into one shadow map. Past it small instances share shadows. Higher keeps finer shadows; a shadow map is drawn again when the light, the camera's surroundings or the instances change, and takes longer then",
+            "The most triangles, in millions, that mesh instances draw into one shadow map. Past it small instances cast the shadows of boxes, then share shadows. Higher keeps finer shadows; a shadow map is drawn again when the light, the camera's surroundings or the instances change, and takes longer then",
         ))),
         advanced(live(toggle(
             "share_shadows",
@@ -26,6 +26,13 @@ pub static MESH_INSTANCES: Group = Group {
             "Shadows",
             true,
             "Past the shadow triangles, some small instances cast a larger shadow for the others, so the ground stays as dark. Off: the smallest cast none, and the ground gets lighter",
+        ))),
+        advanced(live(toggle(
+            "coarse_shadows",
+            "Coarse Shadows of Small Instances",
+            "Shadows",
+            true,
+            "Past the shadow triangles, an instance a few shadow texels wide whose mesh is near enough to a box casts the shadow of a box of 12 triangles, so that none has to be left out. Off: every caster is the mesh, and more are left out or share shadows",
         ))),
         advanced(live(integer(
             "max_instances",
@@ -91,6 +98,7 @@ pub(crate) fn limits(settings: &helio_settings::Resolved) -> MeshSetLimits {
     MeshSetLimits {
         shadow_triangles: units("shadow_triangles", 200.0),
         share_shadows: settings.bool("share_shadows"),
+        coarse_shadows: settings.bool("coarse_shadows"),
         instances: settings
             .number("max_instances")
             .clamp(65_536.0, 4_194_304.0) as u32,
@@ -156,6 +164,13 @@ mod tests {
             with("share_shadows", Value::Bool(false)).0,
             MeshSetLimits {
                 share_shadows: false,
+                ..shipped
+            }
+        );
+        assert_eq!(
+            with("coarse_shadows", Value::Bool(false)).0,
+            MeshSetLimits {
+                coarse_shadows: false,
                 ..shipped
             }
         );

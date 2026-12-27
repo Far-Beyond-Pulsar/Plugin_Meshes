@@ -45,6 +45,7 @@ use crate::clade_view::CladeView;
 use crate::components::{MeshAssetPath, StaticMeshComponent, StaticMeshDraw, key_words};
 use crate::mesh_materials::MeshMaterials;
 use crate::owned_composed_host::ComposedHolder;
+use crate::set_shadow_proxy::{ShadowProxy, shadow_proxy};
 use crate::virtual_geometry_instances::Output;
 
 const SECTION_ROW_BYTES: u64 = std::mem::size_of::<StaticObjectRow>() as u64;
@@ -104,6 +105,9 @@ fn wants_plant(clade_on: bool, wants: &[OwnedGeometryWant]) -> bool {
 struct ResolvedMesh {
     mesh: OwnedMesh,
     sections: Vec<Resolved>,
+    /// The box that stands for the mesh in a far or crowded shadow
+    /// ([`crate::set_shadow_proxy`]); none where a section cuts out or is not drawn.
+    proxy: Option<ShadowProxy>,
 }
 
 /// What is found once of a holder's mesh, from its vertices.
@@ -112,6 +116,8 @@ struct Extents {
     spheres: Vec<[f32; 4]>,
     min: [f32; 3],
     max: [f32; 3],
+    /// Its box, once asked for (the inner `None`: none stands for it).
+    proxy: Option<Option<ShadowProxy>>,
 }
 
 /// On an entity a host made in the scene (its holders, its wants): dead once that host is (its
@@ -283,6 +289,7 @@ fn resolve(
             spheres,
             min: min.to_array(),
             max: max.to_array(),
+            proxy: None,
         }
     });
     let mut out = Vec::with_capacity(sections.len());
@@ -338,7 +345,29 @@ fn resolve(
             bucket,
         });
     }
+    // A box has no uvs to cut leaves out by, and draws every part of the mesh or none.
+    let solid = out.iter().all(|section| {
+        section.bucket == ShadingBucket::Opaque
+            && section.template.index_count != 0
+            && (section.material_class >> 16) & helio_mats::FLAG_ALPHA_TEST == 0
+    });
+    let proxy = if solid {
+        *extents.proxy.get_or_insert_with(|| {
+            let drawn: Vec<u32> = sections
+                .iter()
+                .flat_map(|section| {
+                    let first = section.first_index as usize;
+                    &mesh.indices[first..first + section.index_count as usize]
+                })
+                .copied()
+                .collect();
+            shadow_proxy(&mesh.vertices, &drawn)
+        })
+    } else {
+        None
+    };
     Some(ResolvedMesh {
+        proxy,
         mesh: OwnedMesh {
             first_index: indices.offset,
             index_count: indices.count,
@@ -653,6 +682,7 @@ impl OwnedGeometryHost {
             let ResolvedMesh {
                 mesh,
                 sections: resolved,
+                ..
             } = holder.resolved.as_ref().expect("filtered above");
             let first = sections.len() as u32;
             // A resident plant: its placements (with their bounds) and its proxy, its materials onto the
@@ -797,6 +827,11 @@ impl OwnedGeometryHost {
             .flat_map(|mesh| mesh.sections.iter().map(|section| &section.template))
     }
 
+    /// The box that stands for a resolved mesh in shadows, where one does.
+    pub(crate) fn shadow_proxy(&self, key: u128) -> Option<ShadowProxy> {
+        self.holders.get(&key)?.resolved.as_ref()?.proxy
+    }
+
     /// How many distinct meshes owners hold (resident or not).
     pub fn holders(&self) -> usize {
         self.holders.len()
@@ -898,7 +933,12 @@ impl SceneDerivation for OwnedGeometryPublisher {
                     }
                     | table.clade.crown.flags()
                     | helio_vg_format::composed::shade_lift_flags(table.clade.shade_lift),
-                forced_level: table.clade.force_level,
+                forced_level: table.clade.force_level
+                    | if table.clade.dotted_leaf_edges {
+                        helio_vg_format::composed::HASHED_CUT_OUT
+                    } else {
+                        0
+                    },
                 highlight: table.highlight,
             };
             ctx.queue

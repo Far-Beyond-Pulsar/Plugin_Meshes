@@ -26,7 +26,7 @@ struct MeshSetRow {
     draw_first: u32,
     triangles: u32,
     group: u32,
-    _pad: u32,
+    proxy_texels: f32,
 }
 
 struct MeshSetDraw {

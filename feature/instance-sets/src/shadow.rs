@@ -18,8 +18,8 @@ use helio_light_api::{
 };
 use helio_mesh_api::{
     DrawSlots, MeshSetLimits, MeshSetLink, MeshSetTable, DRAW_INDEXED_INDIRECT_STRIDE,
-    MESH_INDICES, MESH_SETS, MESH_SET_CELLS, MESH_SET_DRAWS, MESH_SET_RECORDS, MESH_VERTICES,
-    OWNED_GEOMETRY_SECTIONS,
+    MESH_INDICES, MESH_SETS, MESH_SET_CELLS, MESH_SET_DRAWS, MESH_SET_PROXIES,
+    MESH_SET_PROXY_INDICES, MESH_SET_RECORDS, MESH_VERTICES, OWNED_GEOMETRY_SECTIONS,
 };
 use helio_pass_gbuffer::depth_material::{DepthMaterialBindings, DepthMaterialPorts};
 use std::sync::Arc;
@@ -67,7 +67,7 @@ pub struct Faces {
     pub min_texels: f32,
     pub min_texels_local: f32,
     pub share: u32,
-    pub _pad: u32,
+    pub coarse: u32,
     pub each: [FaceJob; FACES],
 }
 
@@ -94,6 +94,7 @@ mod word {
     pub const OVER_BUDGET: usize = 3;
     pub const LEFT_OUT: usize = 4;
     pub const CUT: usize = 5;
+    pub const COARSE_KEPT: usize = 7;
 }
 
 /// Bytes between two batches' parameters (the dynamic offset alignment's ceiling).
@@ -144,16 +145,18 @@ impl Buffers {
             draws,
             work: made(
                 "Mesh Set Casters Work",
-                (word::COUNT + FACES * word::CLASSES) as u32,
+                // Each face's sums, as drawn and with boxes.
+                (word::COUNT + 2 * FACES * word::CLASSES) as u32,
                 4,
             ),
             dispatch: made("Mesh Set Casters Dispatch", 8, 4),
             kept_cells: made("Mesh Set Casters Cells", cells, 4 * FACES as u64),
             kept: made("Mesh Set Casters Kept", instances, 16),
-            lists: made("Mesh Set Casters Ranges", groups, 16 * FACES as u64),
+            // A group's as its mesh and as boxes.
+            lists: made("Mesh Set Casters Ranges", groups, 2 * 16 * FACES as u64),
             out_draws: made(
                 "Mesh Set Casters Draws",
-                draws,
+                draws + groups,
                 DRAW_INDEXED_INDIRECT_STRIDE * FACES as u64,
             ),
             out_entries: made("Mesh Set Casters Entries", entries, 16),
@@ -185,6 +188,7 @@ pub struct MeshSetShadowPorts {
     records: Port<Buffer>,
     draws: Port<Buffer>,
     sections: Port<Buffer>,
+    proxies: Port<Buffer>,
     vertices: Port<Buffer>,
     indices: Port<Buffer>,
     views: Port<Value<ShadowMatricesFrameData>>,
@@ -203,6 +207,7 @@ impl Ports for MeshSetShadowPorts {
             records: io.scene(MESH_SET_RECORDS),
             draws: io.scene(MESH_SET_DRAWS),
             sections: io.scene(OWNED_GEOMETRY_SECTIONS),
+            proxies: io.scene(MESH_SET_PROXIES),
             vertices: io.scene(MESH_VERTICES),
             indices: io.scene(MESH_INDICES),
             views: io.read("shadow_views", SHADOW_VIEWS),
@@ -232,6 +237,8 @@ pub struct MeshSetShadowPass {
     groups: GpuCache,
     materials: DepthMaterialBindings,
     uniforms: wgpu::Buffer,
+    /// The index buffer of the boxes' draws ([`MESH_SET_PROXY_INDICES`]).
+    box_indices: wgpu::Buffer,
     /// Each batch's counters of the frame.
     totals: wgpu::Buffer,
     /// By shadow face: the class of widths it was last cut at.
@@ -280,7 +287,7 @@ impl MeshSetShadowPass {
             device,
             "Mesh Set Shadow BGL",
             wgpu::ShaderStages::VERTEX,
-            &[Uniform(true), Read, Read, Read, Read, Read],
+            &[Uniform(true), Read, Read, Read, Read, Read, Read],
         );
         let pipeline_layout = |label, groups: &[Option<&wgpu::BindGroupLayout>]| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -375,6 +382,14 @@ impl MeshSetShadowPass {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
+            box_indices: wgpu::util::DeviceExt::create_buffer_init(
+                device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("Mesh Set Box Indices"),
+                    contents: bytemuck::cast_slice(&MESH_SET_PROXY_INDICES),
+                    usage: wgpu::BufferUsages::INDEX,
+                },
+            ),
             totals: storage(
                 device,
                 "Mesh Set Casters Totals",
@@ -413,6 +428,7 @@ impl MeshSetShadowPass {
                     .shadow_lost
                     .max(words[word::LOST])
                     .max(words[word::OVER_BUDGET]);
+                report.shadow_coarse = report.shadow_coarse.max(words[word::COARSE_KEPT]);
                 if left_out > report.shadow_left_out {
                     (report.shadow_left_out, report.shadow_texels) =
                         (left_out, texels.ceil() as u32);
@@ -439,7 +455,8 @@ impl MeshSetShadowPass {
                 report.shadow_left_out,
                 report.shadow_texels,
                 report.shadow_triangles,
-            ) = (0, 0, 0, 0);
+                report.shadow_coarse,
+            ) = (0, 0, 0, 0, 0);
         });
     }
 
@@ -484,7 +501,13 @@ impl RenderPass for MeshSetShadowPass {
         // The last set left, or a change: the cached faces still hold what was.
         let revision = self.table.casts.then_some(self.table.shadow_revision);
         let limits = self.link.limits();
-        let shown = |limits: MeshSetLimits| (limits.shadow_triangles, limits.share_shadows);
+        let shown = |limits: MeshSetLimits| {
+            (
+                limits.shadow_triangles,
+                limits.share_shadows,
+                limits.coarse_shadows,
+            )
+        };
         let changed = (self.revision, shown(self.limits)) != (revision, shown(limits));
         (self.revision, self.limits) = (revision, limits);
         if changed {
@@ -585,10 +608,10 @@ impl RenderPass for MeshSetShadowPass {
         }
         let p = self.io;
         let held = [
-            p.cells, p.sets, p.records, p.draws, p.sections, p.vertices, p.indices,
+            p.cells, p.sets, p.records, p.draws, p.sections, p.proxies, p.vertices, p.indices,
         ]
         .map(|port| ctx.rows(port).map(|handle| handle.buffer));
-        let [Some(cells), Some(sets), Some(records), Some(draws), Some(sections), Some(vertices), Some(indices)] =
+        let [Some(cells), Some(sets), Some(records), Some(draws), Some(sections), Some(proxies), Some(vertices), Some(indices)] =
             held
         else {
             return Ok(());
@@ -610,6 +633,7 @@ impl RenderPass for MeshSetShadowPass {
                 min_texels: views.budget.min_caster_texels,
                 min_texels_local: LOCAL_MIN_TEXELS,
                 share: u32::from(self.limits.share_shadows),
+                coarse: u32::from(self.limits.coarse_shadows),
                 ..Default::default()
             };
             for (job, face) in jobs.iter().zip(&mut faces.each) {
@@ -666,7 +690,14 @@ impl RenderPass for MeshSetShadowPass {
             );
             let draw = bind(
                 &self.draw_bgl,
-                &[matrices, &sets, &records, &b.out_entries, &sections],
+                &[
+                    matrices,
+                    &sets,
+                    &records,
+                    &b.out_entries,
+                    &sections,
+                    &proxies,
+                ],
             );
             (list, draw)
         };
@@ -768,18 +799,24 @@ impl RenderPass for MeshSetShadowPass {
             pass.set_bind_group(1, materials, &[]);
             pass.set_vertex_buffer(0, vertices.slice(..));
             pass.set_vertex_buffer(1, slots.slice(..));
-            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
             for (at, job) in jobs.iter().enumerate() {
                 let [x, y, size] = job.tile.map(|v| v as f32);
                 pass.set_viewport(x, y, size, size, 0.0, 1.0);
-                let first = table.draws * at as u32;
-                helio_mesh_api::multi_draw_indexed_indirect(
-                    &mut pass,
-                    &b.out_draws,
-                    first,
-                    table.draws,
-                    None,
-                );
+                // The face's draws of the meshes, then those of their boxes.
+                let first = (table.draws + table.groups) * at as u32;
+                for (indices, first, count) in [
+                    (&indices, first, table.draws),
+                    (&self.box_indices, first + table.draws, table.groups),
+                ] {
+                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                    helio_mesh_api::multi_draw_indexed_indirect(
+                        &mut pass,
+                        &b.out_draws,
+                        first,
+                        count,
+                        None,
+                    );
+                }
             }
         }
         if !self

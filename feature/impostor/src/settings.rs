@@ -403,7 +403,7 @@ pub static IMPOSTORS: Group = Group {
             "Count Each Crown Once",
             SHADOWS,
             false,
-            "Let a traced shadow ray take a tree crown's coverage once instead of at every layer of its depth. On: more sun reaches the ground through crowns and onto neighbouring trees, close to what tracing the leaves gives; shade inside a crown has less depth",
+            "Let a traced shadow ray from inside a tree crown take the crown's coverage once instead of at every layer of its depth. On: more sun reaches the crown's own leaves; shade inside a crown has less depth. The ground and neighbouring trees take it once either way",
         ))),
         advanced(only_when("traced_shadows", "true", toggle(
             "traced_shadows_in_reflections",

@@ -142,6 +142,7 @@ fn rows_are_laid_out_as_they_are_written() {
             ("draw_first", offset_of!(MeshSetRow, draw_first)),
             ("triangles", offset_of!(MeshSetRow, triangles)),
             ("group", offset_of!(MeshSetRow, group)),
+            ("proxy_texels", offset_of!(MeshSetRow, proxy_texels)),
         ],
     );
     same(

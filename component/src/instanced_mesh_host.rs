@@ -10,7 +10,8 @@
 //! a set                gets a range of the records and one of the cells, then
 //!                      workers read both, BATCH_RECORDS at a time, one batch in
 //!                      flight, straight to the upload; no copy stays
-//! InstancedMeshPublisher   MESH_SET_RECORDS, MESH_SET_CELLS, MESH_SETS, MESH_SET_DRAWS
+//! InstancedMeshPublisher   MESH_SET_RECORDS, MESH_SET_CELLS, MESH_SETS, MESH_SET_DRAWS,
+//!                          MESH_SET_PROXIES
 //! MeshSetLink          the table the passes size their work by; their report back
 //! ```
 //!
@@ -170,6 +171,7 @@ struct Pending {
     cells: Vec<(u32, Vec<MeshSetCell>)>,
     sets: Option<Vec<MeshSetRow>>,
     draws: Option<Vec<MeshSetDraw>>,
+    proxies: Option<Vec<MeshSetProxy>>,
 }
 
 /// The sets of one renderer's scene. See the module doc.
@@ -276,6 +278,7 @@ impl InstancedMeshHost {
             u64::from(report.shadow_left_out),
         );
         stats.add_named(stats::SET_CASTER_TEXELS, u64::from(report.shadow_texels));
+        stats.add_named(stats::SET_CASTERS_COARSE, u64::from(report.shadow_coarse));
         let limits = self.link.limits();
         stats.add_named(
             stats::SET_SHADOW_TRIANGLES,
@@ -942,6 +945,8 @@ impl InstancedMeshHost {
     fn publish(&mut self, owned: &OwnedGeometryHost, slots: &HashMap<[u32; 4], u32>) {
         let mut rows = vec![MeshSetRow::default(); self.rows.len()];
         let mut draws: Vec<(Key, MeshSetDraw)> = Vec::new();
+        // By group.
+        let mut proxies: Vec<MeshSetProxy> = Vec::new();
         let mut table = MeshSetTable {
             cells: self.cells.capacity().min(self.most_cells),
             sets: rows.len() as u32,
@@ -1012,7 +1017,14 @@ impl InstancedMeshHost {
                         .iter()
                         .map(|(_, draw)| draw.index_count / 3)
                         .sum();
+                    let proxy = owned.shadow_proxy(set.want.key());
+                    proxies.push(
+                        proxy.map_or_else(MeshSetProxy::default, |proxy| MeshSetProxy {
+                            corners: proxy.corners.map(|[x, y, z]| [x, y, z, 0.0]),
+                        }),
+                    );
                     *empty.insert(Group {
+                        proxy_texels: proxy.map_or(0.0, |proxy| proxy.texels),
                         group: next,
                         draw_first: first as u32,
                         triangles,
@@ -1065,7 +1077,7 @@ impl InstancedMeshHost {
                 draw_first: group.draw_first,
                 triangles: group.triangles,
                 group: group.group,
-                _pad: 0,
+                proxy_texels: group.proxy_texels,
             };
             table.records += match &set.state {
                 Loading::Placed { placements, .. } => placements.count(),
@@ -1093,6 +1105,7 @@ impl InstancedMeshHost {
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         pending.sets = Some(rows);
         pending.draws = Some(draws);
+        pending.proxies = Some(proxies);
     }
 }
 
@@ -1147,6 +1160,7 @@ struct Group {
     group: u32,
     draw_first: u32,
     triangles: u32,
+    proxy_texels: f32,
 }
 
 enum Write {
@@ -1497,6 +1511,7 @@ pub(crate) struct InstancedMeshPublisher {
     cells: Output,
     sets: Output,
     draws: Output,
+    proxies: Output,
 }
 
 impl InstancedMeshPublisher {
@@ -1522,6 +1537,11 @@ impl InstancedMeshPublisher {
                 device,
                 "Mesh Set Draws",
                 std::mem::size_of::<MeshSetDraw>() as u64,
+            ),
+            proxies: Output::new(
+                device,
+                "Mesh Set Proxies",
+                std::mem::size_of::<MeshSetProxy>() as u64,
             ),
         }
     }
@@ -1602,12 +1622,17 @@ impl SceneDerivation for InstancedMeshPublisher {
             self.draws.ensure(ctx.device, draws.len() as u32);
             write_all(&mut self.draws, ctx.queue, vec![(0, draws)]);
         }
+        if let Some(proxies) = pending.proxies.take() {
+            self.proxies.ensure(ctx.device, proxies.len() as u32);
+            write_all(&mut self.proxies, ctx.queue, vec![(0, proxies)]);
+        }
         SceneDerivationOutput {
             buffers: vec![
                 (MESH_SET_RECORDS.key(), self.records.handle()),
                 (MESH_SET_CELLS.key(), self.cells.handle()),
                 (MESH_SETS.key(), self.sets.handle()),
                 (MESH_SET_DRAWS.key(), self.draws.handle()),
+                (MESH_SET_PROXIES.key(), self.proxies.handle()),
             ],
             flushed: Vec::new(),
             recorded,

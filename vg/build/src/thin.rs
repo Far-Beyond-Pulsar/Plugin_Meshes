@@ -13,6 +13,10 @@
 //! that stand for them, which is its error. The distance from a piece left out
 //! to what is left says little: it is that of the leaves from each other,
 //! whether one can see a single one or not.
+//!
+//! A level that simplification alone got small enough still leaves out its
+//! specks ([`thin_specks`]): a closed leaf stalk or twig cannot go below a few
+//! triangles, however far under a pixel it is, and a tree has tens of thousands.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -38,6 +42,22 @@ pub(crate) struct Thinned {
     pub pieces: Vec<Option<Option<Grown>>>,
     /// The error this makes.
     pub error: f32,
+}
+
+/// Leaves out most specks of `pieces`, those [`Candidate::is_speck`] tells: one of
+/// about [`MOST`] stays and covers what they did, so that even grown that much it
+/// is within the error. `before` is their surface before they were simplified.
+pub(crate) fn thin_specks(
+    pieces: &[Candidate],
+    before: &[[V3; 3]],
+    bounds: [V3; 2],
+) -> Option<Thinned> {
+    let total: usize = pieces.iter().map(|p| p.tris.len()).sum();
+    let widest = pieces.iter().map(|p| p.shape.size()).fold(0.0, f32::max);
+    // `thin` lets a piece go up to the limit over the root of the rate it has to
+    // thin by, here two: every speck may, and is sampled as finely as the widest.
+    let want = total.div_ceil(MOST as usize);
+    thin(pieces, before, want, 2.0 * SMALL * widest, bounds)
 }
 
 /// A piece that lies in the group alone, ready to be weighed against its neighbours.
@@ -218,16 +238,26 @@ impl Candidate {
         (pos, tris)
     }
 
+    /// Across the longest way, from its middle.
+    fn long(&self) -> f32 {
+        2.0 * self
+            .pos
+            .values()
+            .map(|&p| dist(p, self.shape.middle))
+            .fold(0.0, f32::max)
+    }
+
+    /// Too small to be seen at an error of `limit`: far narrower than it, and not
+    /// much longer. A long twig holds others up and stays while its length shows.
+    pub(crate) fn is_speck(&self, limit: f32) -> bool {
+        MOST * SMALL * self.shape.size() <= limit && self.long() <= MOST * limit
+    }
+
     /// Grows to cover `area` times what it does.
     fn grow(&self, area: f32, bounds: [V3; 2]) -> Grown {
         // A long piece grows away from its middle line until it is about as wide
         // as it is long, wherever it bends; a leaf as it is.
-        let long = 2.0
-            * self
-                .pos
-                .values()
-                .map(|&p| dist(p, self.shape.middle))
-                .fold(0.0, f32::max);
+        let long = self.long();
         let slim = long / self.shape.size().max(1e-30);
         let across = if slim > SLIM {
             area.min(slim / SLIM * 2.0)
