@@ -8,8 +8,8 @@ use helio_vg_stream::VgSettings;
 use crate::plant_instances::VgPlantInstancesPorts;
 use crate::portal_instances::VgPortalInstancesPorts;
 use crate::{
-    add_mesh_set_virtual_geometry_passes, add_portal_virtual_geometry_passes,
-    add_plant_virtual_geometry_passes, add_virtual_geometry_passes, RunNode,
+    add_mesh_set_virtual_geometry_passes, add_plant_virtual_geometry_passes,
+    add_portal_virtual_geometry_passes, add_virtual_geometry_passes, RunNode,
 };
 use helio_pass_vg_shade::VgShadeSources;
 use helio_vg_format::VgRun;
@@ -168,7 +168,7 @@ impl Feature for VgFeature {
             .with_run_ports(&VgRun::SETS)
             .drawer(Phase::GBuffer, SET_RUN_ORDER),
         );
-   
+
         registrar.node(
             pass_node(
                 "virtual_geometry_plants",
