@@ -193,8 +193,8 @@ impl Written {
         };
         let placed = self.placed.into_iter().map(placed);
         let placed = placed.collect::<Option<Vec<_>>>()?;
-        let want = |(mesh, materials, sphere)| {
-            (ImpostorWant::new::<String, String>(mesh, materials), sphere)
+        let want = |(mesh, materials, sphere): (String, String, _)| {
+            (ImpostorWant::new(mesh, materials), sphere)
         };
         let (wants, spheres) = self.wants.into_iter().map(want).unzip();
         Some(Made {
