@@ -1209,8 +1209,11 @@ mod tests {
         let (vs, tris) = leaves_and_specks(0.1);
         let result = halve(&vs, &tris);
         assert!(result.tris.len() * ACCEPT.1 <= tris.len() * ACCEPT.0);
-        // One of four stays, and no leaf goes.
-        assert_eq!(result.left_out.len(), LEAVES * 3 / 4);
+        // About one of four stays, and no leaf goes. The share is of triangles,
+        // rounded up: one more stays when the simplifier took an odd number of
+        // specks down to two triangles.
+        let stay = LEAVES - result.left_out.len();
+        assert!((LEAVES / 4..=LEAVES / 4 + 1).contains(&stay), "{stay}");
         assert!(result
             .left_out
             .iter()

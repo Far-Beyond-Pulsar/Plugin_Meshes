@@ -4166,7 +4166,7 @@ mod graph {
     }
 
     /// A mesh whose `Movability` says it does not deform keeps its BLAS when
-    /// its vertices change (the promise is not checked: no hash of its
+    /// its vertices are written in place (the promise is not checked: no hash of its
     /// vertices is taken), and marked `Dynamic` it is rebuilt from them.
     #[test]
     fn a_mesh_that_does_not_deform_keeps_its_blas_until_marked_dynamic() {
@@ -4187,18 +4187,39 @@ mod graph {
             "the static sheet"
         );
         let builds = projection.blas_counters().builds;
+        // An edit through the World moves the mesh's range: built again.
         edit_mesh(gpu, world, mesh, object, 20.0);
         assert!(
-            lets(through(&mut projection, world), 0.0),
-            "a static mesh traces the BLAS it built"
+            lets(through(&mut projection, world), 1.0),
+            "a static mesh whose range moved is rebuilt"
         );
-        assert_eq!(projection.blas_counters().builds, builds, "no rebuild");
-        world.insert(mesh, Movability::Dynamic);
+        let moved = projection.blas_counters().builds;
+        assert_eq!(moved, builds + 1);
+        // Written where it stands, back in the ray's way: not read again, even
+        // by a rescan (which the insert makes).
+        let mut vertices = world.get::<MeshComponent>(mesh).unwrap().vertices.clone();
+        for vertex in &mut vertices {
+            vertex.position[0] -= 20.0;
+        }
+        let store = world.gpu_mirror().cloned().unwrap();
+        let range = MeshComponent::vertices_gpu_handle(store.store(), mesh.index()).unwrap();
+        store
+            .store()
+            .var_len_pool::<helio_mesh_api::PackedVertex>(helio_mesh_api::MESH_VERTICES.key())
+            .unwrap()
+            .write_at_offset(&gpu.queue, range.offset, &vertices);
+        world.insert(mesh, Movability::Static);
         assert!(
             lets(through(&mut projection, world), 1.0),
+            "a static mesh traces the BLAS it built"
+        );
+        assert_eq!(projection.blas_counters().builds, moved, "no rebuild");
+        world.insert(mesh, Movability::Dynamic);
+        assert!(
+            lets(through(&mut projection, world), 0.0),
             "a dynamic mesh is rebuilt from its vertices"
         );
-        assert!(projection.blas_counters().builds > builds);
+        assert!(projection.blas_counters().builds > moved);
     }
 
     // ── One surface, two encodings ─────────────────────────────────────────
