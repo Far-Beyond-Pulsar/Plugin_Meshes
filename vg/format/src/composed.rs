@@ -54,6 +54,13 @@ pub const SHADE_LIFT_SHIFT: u32 = 2;
 /// The bits of the lift after the shift.
 pub const SHADE_LIFT_MASK: u32 = 0x3f;
 
+/// [`ComposedHeader::forced_level`]: the bits that hold the level (WGSL `VG_COMPOSED_FORCED_LEVEL_MASK`).
+/// The flags word is full, so a table-wide switch of the rasters sits above them.
+pub const FORCED_LEVEL_MASK: u32 = 0xff;
+/// [`ComposedHeader::forced_level`]: composed plants' cut-outs are tested against the hashed threshold
+/// (WGSL `VG_COMPOSED_HASHED_CUT_OUT`).
+pub const HASHED_CUT_OUT: u32 = 0x100;
+
 /// The header bits that lift `lift` (0..1) of the indirect light a plant hides from its own leaves and bark
 /// (`helio_mesh_api::pack_crown_sky`).
 pub fn shade_lift_flags(lift: f32) -> u32 {
@@ -129,6 +136,7 @@ pub struct ComposedHeader {
     pub flags: u32,
     /// 0: every piece picks its level by error (the cut); `n` > 0: the cull draws level `n - 1` of every piece
     /// (the coarsest it has, for a piece whose chain ends sooner). An editor's view of one level (`clade.force_level`).
+    /// The level is under [`FORCED_LEVEL_MASK`]; [`HASHED_CUT_OUT`] is the bit above.
     pub forced_level: u32,
     /// The prototype an editor highlights, as its first part row + 1; 0 none. Read only by the debug pass, in
     /// [`crate::debug_view::VgDebugView::PlantHighlight`].
@@ -519,6 +527,18 @@ mod tests {
 
     /// The WGSL validates with both object accessors and a pass's bindings, and its rows have the
     /// Rust sizes.
+    /// The rasters' switch shares a word with the forced level: neither reads the other's bits.
+    #[test]
+    fn the_hashed_cut_out_sits_above_every_level() {
+        assert_eq!(HASHED_CUT_OUT & FORCED_LEVEL_MASK, 0);
+        for (name, value) in [
+            ("VG_COMPOSED_HASHED_CUT_OUT", HASHED_CUT_OUT),
+            ("VG_COMPOSED_FORCED_LEVEL_MASK", FORCED_LEVEL_MASK),
+        ] {
+            assert!(WGSL.contains(&format!("const {name}: u32 = {value:#x}u;")));
+        }
+    }
+
     #[test]
     fn wgsl_validates_and_matches_the_rows() {
         assert_eq!(std::mem::size_of::<ComposedHeader>(), 48);

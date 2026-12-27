@@ -1136,7 +1136,7 @@ fn report_composed(ic: InstCtx, row: u32, first: VgComposedPart, triangles: u32)
 // level + 1); 0 for anything else.
 fn forced_level_of(flags: u32) -> u32 {
     if (flags & VG_INST_COMPOSED) == 0u { return 0u; }
-    return vg_composed_parts.header.forced_level;
+    return vg_composed_parts.header.forced_level & VG_COMPOSED_FORCED_LEVEL_MASK;
 }
 
 // With a level forced, a cluster draws when it is that level, or when it is the coarsest of a chain

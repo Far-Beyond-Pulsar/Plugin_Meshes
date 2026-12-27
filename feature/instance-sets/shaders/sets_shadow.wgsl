@@ -13,7 +13,9 @@
 //
 //   cs_cells -> cs_args -> cs_measure -> cs_cut -> cs_instances -> cs_args -> cs_layout -> cs_entries
 //
-// A face draws its `triangles` at most. Past that a width is found under which only
+// A face draws its `triangles` at most. Past that, casters whose mesh has a box that stands for it at their
+// size (`proxy_texels`) are drawn as that box, 12 triangles instead of the mesh's (`coarse`). Where the face
+// still does not fit, a width is found under which only
 // some casters are drawn: one half as wide as it with a chance of a quarter, as its
 // share of the area is, and as wide as that width when it is. The shade on the
 // ground stays what it was, of fewer and coarser casters. `cs_measure` adds the
@@ -49,7 +51,8 @@ struct Faces {
     min_texels_local: f32,
     // 0: a caster under the cut is left out by its width alone, and none is enlarged.
     share: u32,
-    _pad: u32,
+    // 0: casters are never drawn as their boxes.
+    coarse: u32,
     each: array<FaceJob, FACES>,
 }
 
@@ -74,11 +77,20 @@ const F_OVER_BUDGET: u32 = 3u;
 const F_LEFT_OUT: u32 = 4u;
 // The first class of widths that is drawn; 0: all are.
 const F_CUT: u32 = 5u;
+// 1: the face draws boxes where it may; and how many casters it draws so.
+const F_COARSE: u32 = 6u;
+const F_COARSE_KEPT: u32 = 7u;
 // Each face's triangles by class of widths, in units of `TRIANGLE_UNIT`, start here.
 const W_CLASSES: u32 = W_FACES + FACES * FACE_WORDS;
 
 // Classes of widths, eight an octave from 1/16 texel up.
 const CLASSES: u32 = 128u;
+// The same sums with every caster that may be its box counted as one.
+const W_COARSE: u32 = W_CLASSES + FACES * CLASSES;
+// A box's 12 triangles, in units of `TRIANGLE_UNIT`.
+const BOX_UNITS: u32 = 1u;
+// Set in `cuts`: the face drew boxes the last time.
+const DREW_COARSE: u32 = 256u;
 
 @group(0) @binding(0) var<uniform> params: Faces;
 @group(0) @binding(1) var<storage, read> shadow_matrices: array<LightMatrix>;
@@ -98,7 +110,7 @@ const CLASSES: u32 = 128u;
 // The record, its set over the face (3 bits) over the section (8 bits), and what
 // it is enlarged by (`f32`).
 @group(0) @binding(12) var<storage, read_write> entries: array<vec4<u32>>;
-// By face of the shadow views: its `F_CUT` the last time it was drawn.
+// By face of the shadow views: its `F_CUT` the last time it was drawn, with `DREW_COARSE`.
 @group(0) @binding(13) var<storage, read_write> cuts: array<u32>;
 
 fn counter(at: u32, which: u32) -> u32 {
@@ -204,6 +216,8 @@ struct Caster {
     texels: f32,
     // The class of the widest cut it is still drawn at.
     class_at: u32,
+    // Whether its box may stand for it on this face.
+    boxed: bool,
 }
 
 // A number above 0 and up to 1 that is the placement's own. From where it stands in its set, not from where its
@@ -235,20 +249,34 @@ fn caster(group: vec3<u32>, lane: u32) -> Caster {
     let widest = select(texels, texels / sqrt(lot(placed)), params.share != 0u);
     let octave = log2(clamp(widest, 0.0625, 4096.0)) + 4.0;
     return Caster(true, at, record, cell.owner, s.group, min(s.triangles / TRIANGLE_UNIT + 1u, 1u << 17u), texels,
-        min(u32(octave * 8.0), CLASSES - 1u));
+        min(u32(octave * 8.0), CLASSES - 1u),
+        params.coarse != 0u && s.triangles > 12u && texels <= s.proxy_texels);
 }
 
 @compute @workgroup_size(64)
 fn cs_measure(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let c = caster(group, lane);
-    if c.held { atomicAdd(&work[W_CLASSES + c.at * CLASSES + c.class_at], c.triangles); }
+    if !c.held { return; }
+    atomicAdd(&work[W_CLASSES + c.at * CLASSES + c.class_at], c.triangles);
+    atomicAdd(&work[W_COARSE + c.at * CLASSES + c.class_at], select(c.triangles, BOX_UNITS, c.boxed));
 }
 
-// The first class from which on `most` triangles are not passed.
-fn cut_for(at: u32, most: u32) -> u32 {
+// Whether the casters of a face, drawn as they are, pass `most` triangles.
+fn passes(at: u32, most: u32) -> bool {
+    var held = 0u;
+    for (var i = 0u; i < CLASSES; i++) {
+        let own = atomicLoad(&work[W_CLASSES + at * CLASSES + i]);
+        if own > most - held { return true; }
+        held += own;
+    }
+    return false;
+}
+
+// The first class from which on `most` triangles of the sums at `sums` are not passed.
+fn cut_for(sums: u32, at: u32, most: u32) -> u32 {
     var held = 0u;
     for (var i = CLASSES; i > 0u; i--) {
-        let own = atomicLoad(&work[W_CLASSES + at * CLASSES + i - 1u]);
+        let own = atomicLoad(&work[sums + at * CLASSES + i - 1u]);
         if own > most - held { return min(i, CLASSES - 1u); }
         held += own;
     }
@@ -261,10 +289,17 @@ fn cs_cut(@builtin(workgroup_id) group: vec3<u32>) {
     if !due(at) { return; }
     let face = params.each[at].face;
     let most = params.each[at].triangles;
-    var cut = cuts[face];
-    if cut < cut_for(at, most) || cut > cut_for(at, most / 4u * 3u) { cut = cut_for(at, most / 8u * 7u); }
-    cuts[face] = cut;
+    var cut = cuts[face] & (DREW_COARSE - 1u);
+    // Boxes once the whole does not fit, and until it leaves a quarter of the budget free.
+    let drew = (cuts[face] & DREW_COARSE) != 0u;
+    let boxes = params.coarse != 0u && passes(at, select(most, most / 4u * 3u, drew));
+    let sums = select(W_CLASSES, W_COARSE, boxes);
+    if cut < cut_for(sums, at, most) || cut > cut_for(sums, at, most / 4u * 3u) {
+        cut = cut_for(sums, at, most / 8u * 7u);
+    }
+    cuts[face] = cut | select(0u, DREW_COARSE, boxes);
     atomicStore(&work[counter(at, F_CUT)], cut);
+    atomicStore(&work[counter(at, F_COARSE)], u32(boxes));
 }
 
 @compute @workgroup_size(64)
@@ -278,8 +313,10 @@ fn cs_instances(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
     }
     // Counted before it is held against the budget: the sum of a face that fits is exact.
     let most = params.each[c.at].triangles;
+    let boxed = c.boxed && atomicLoad(&work[counter(c.at, F_COARSE)]) != 0u;
+    let cost = select(c.triangles, BOX_UNITS, boxed);
     if atomicLoad(&work[counter(c.at, F_TRIANGLES)]) >= most
-        || atomicAdd(&work[counter(c.at, F_TRIANGLES)], c.triangles) >= most {
+        || atomicAdd(&work[counter(c.at, F_TRIANGLES)], cost) >= most {
         atomicAdd(&work[counter(c.at, F_OVER_BUDGET)], 1u);
         return;
     }
@@ -289,9 +326,10 @@ fn cs_instances(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
         return;
     }
     let width = select(exp2(f32(first) / 8.0 - 4.0), 0.0, first == 0u || params.share == 0u);
-    kept[slot] = vec4<u32>(c.record, (c.owner << 3u) | c.at, bitcast<u32>(max(width / c.texels, 1.0)), 0u);
+    kept[slot] = vec4<u32>(c.record, (c.owner << 3u) | c.at, bitcast<u32>(max(width / c.texels, 1.0)), u32(boxed));
     atomicAdd(&work[counter(c.at, F_KEPT)], 1u);
-    let list = c.at * params.groups + c.group;
+    if boxed { atomicAdd(&work[counter(c.at, F_COARSE_KEPT)], 1u); }
+    let list = c.at * 2u * params.groups + select(0u, params.groups, boxed) + c.group;
     atomicAdd(&lists[list][0], 1u);
     atomicStore(&lists[list][3], c.owner);
 }
@@ -300,7 +338,10 @@ var<workgroup> scan: array<u32, 256>;
 
 @compute @workgroup_size(256)
 fn cs_layout(@builtin(local_invocation_index) lane: u32) {
-    let all = min(params.groups * params.faces, arrayLength(&lists));
+    // A face's lists: its groups drawn as their meshes, then the same as boxes. Its draws: one a section of
+    // a group, then one a group of boxes.
+    let all = min(2u * params.groups * params.faces, arrayLength(&lists));
+    let stride = params.draws + params.groups;
     var base = 0u;
     for (var start = 0u; start < all; start += 256u) {
         let list = start + lane;
@@ -310,7 +351,8 @@ fn cs_layout(@builtin(local_invocation_index) lane: u32) {
             count = atomicLoad(&lists[list][0]);
             if count > 0u { s = sets[atomicLoad(&lists[list][3])]; }
         }
-        let own = count * sections_of(s);
+        let boxed = list % max(2u * params.groups, 1u) >= params.groups;
+        let own = count * select(sections_of(s), 1u, boxed);
         scan[lane] = own;
         workgroupBarrier();
         for (var offset = 1u; offset < 256u; offset = offset << 1u) {
@@ -323,10 +365,15 @@ fn cs_layout(@builtin(local_invocation_index) lane: u32) {
         if count > 0u {
             let first = base + scan[lane] - own;
             atomicStore(&lists[list][1], first);
-            for (var i = 0u; i < sections_of(s); i++) {
+            let face = list / (2u * params.groups);
+            let out_box = face * stride + params.draws + list % params.groups;
+            if boxed && out_box < arrayLength(&out_draws) && first < params.entries {
+                out_draws[out_box] = DrawIndexedIndirect(36u, min(count, params.entries - first), 0u, 0, first);
+            }
+            for (var i = 0u; i < select(sections_of(s), 0u, boxed); i++) {
                 let start_at = first + i * count;
                 let row = s.draw_first + i;
-                let out = list / params.groups * params.draws + row;
+                let out = face * stride + row;
                 if row >= arrayLength(&draws) || out >= arrayLength(&out_draws) || start_at >= params.entries { break; }
                 let d = draws[row];
                 if d.index_count > 0u {
@@ -348,12 +395,14 @@ fn cs_entries(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation
     if at >= min(atomicLoad(&work[W_KEPT]), params.instances) { return; }
     let own = kept[at];
     let s = sets[own.y >> 3u];
-    let list = (own.y & 7u) * params.groups + s.group;
+    let boxed = own.w != 0u;
+    let list = (own.y & 7u) * 2u * params.groups + select(0u, params.groups, boxed) + s.group;
     let count = atomicLoad(&lists[list][0]);
     let first = atomicLoad(&lists[list][1]) + atomicAdd(&lists[list][2], 1u);
-    for (var i = 0u; i < sections_of(s); i++) {
+    // A box is drawn once, with the material of the first section: none of them cuts out.
+    for (var i = 0u; i < select(sections_of(s), 1u, boxed); i++) {
         let slot = first + i * count;
         if slot >= params.entries { return; }
-        entries[slot] = vec4<u32>(own.x, (own.y << 8u) | i, own.z, 0u);
+        entries[slot] = vec4<u32>(own.x, (own.y << 8u) | i, own.z, own.w);
     }
 }

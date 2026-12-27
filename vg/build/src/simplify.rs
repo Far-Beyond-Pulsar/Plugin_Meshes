@@ -20,7 +20,8 @@
 //!   only their outline holds them, within the group's error limit. Each is
 //!   simplified by itself, none is lost to it. Where that is not enough some are
 //!   left out, once they are about a pixel at that error, and others stand for
-//!   them (`thin`).
+//!   them (`thin`). Specks, far narrower than the error, are thinned also where
+//!   the group got small enough without it.
 //!
 //! Material sections are always simplified independently. Output references
 //! existing vertices where they did not move and [`NewVertex`]es where the
@@ -36,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::dag::ACCEPT;
 use crate::nearest::{Stack, TriSet};
-use crate::thin::{regain, thin, Candidate};
+use crate::thin::{regain, thin, thin_specks, Candidate};
 use crate::widen::Piece;
 
 /// A connected piece of the source with at most this many triangles is small:
@@ -455,8 +456,11 @@ pub fn simplify_group(
     if n_small > 0 {
         placed.regain(vs, tris, &small, &mut output);
     }
-    let (thinned, left_out) = if n_small > 0 && output.len() * ACCEPT.1 > tris.len() * ACCEPT.0 {
-        placed.thin(vs, tris, &small, &mut output, target, limit)
+    let (thinned, left_out) = if n_small > 0 {
+        // Only specks go where the group got small enough as it is.
+        let stalled = output.len() * ACCEPT.1 > tris.len() * ACCEPT.0;
+        let want = stalled.then_some(target);
+        placed.thin(vs, tris, &small, &mut output, want, limit)
     } else {
         (0.0, Vec::new())
     };
@@ -675,33 +679,40 @@ impl Placed {
     }
 
     /// Leaves out small pieces of `output`, made of `input`, until about `want`
-    /// triangles are left or `limit` lets no more go (`thin`). `small` says which
-    /// input triangles are of pieces that lie in this group alone. The error that
-    /// makes, and the pieces left out, sorted.
+    /// triangles are left or `limit` lets no more go (`thin`); without `want`, only
+    /// pieces too small to be seen (`thin_specks`). `small` says which input
+    /// triangles are of pieces that lie in this group alone. The error that makes,
+    /// and the pieces left out, sorted.
     fn thin(
         &mut self,
         vs: &VertexStore,
         input: &[Tri],
         small: &[bool],
         output: &mut Vec<([u32; 3], u32)>,
-        want: usize,
+        want: Option<usize>,
         limit: f32,
     ) -> (f32, Vec<u32>) {
-        let (by_piece, pieces) = self.pieces(vs, input, small, output);
+        let (mut by_piece, mut pieces) = self.pieces(vs, input, small, output);
+        if want.is_none() {
+            let mut is_speck = pieces.iter().map(|p| p.is_speck(limit));
+            by_piece.retain(|_, _| is_speck.next() == Some(true));
+            pieces.retain(|p| p.is_speck(limit));
+        }
         let others = output.len() - pieces.iter().map(|p| p.tris.len()).sum::<usize>();
         let before: Vec<[V3; 3]> = input
             .iter()
             .zip(small)
-            .filter(|x| *x.1)
+            .filter(|x| *x.1 && by_piece.contains_key(&vs.piece[x.0.v[0] as usize]))
             .map(|(t, _)| t.v.map(|v| vs.pos[v as usize]))
             .collect();
-        let Some(thinned) = thin(
-            &pieces,
-            &before,
-            want.saturating_sub(others).max(1),
-            limit,
-            vs.bounds,
-        ) else {
+        let thinned = match want {
+            Some(want) => {
+                let want = want.saturating_sub(others).max(1);
+                thin(&pieces, &before, want, limit, vs.bounds)
+            }
+            None => thin_specks(&pieces, &before, vs.bounds),
+        };
+        let Some(thinned) = thinned else {
             return (0.0, Vec::new());
         };
         let mut moved: HashMap<u32, V3> = HashMap::new();
@@ -1133,4 +1144,89 @@ fn simplify_anchored(
     // Malformed/non-manifold input must retain its geometry instead of
     // opening a crack between independently selected groups.
     (section.to_vec(), n_locked, ids.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::{mark_pieces, weld, MeshInput};
+
+    /// `LEAVES` flat leaves of 8 x 8 quads, 10 wide, each with a closed stalk end,
+    /// a tetrahedron of edge `speck`, beside it.
+    fn leaves_and_specks(speck: f32) -> (VertexStore, Vec<Tri>) {
+        let (mut p, mut idx): (Vec<[f32; 3]>, Vec<u32>) = (Vec::new(), Vec::new());
+        for leaf in 0..LEAVES {
+            let at = [(leaf % 8) as f32 * 20.0, (leaf / 8) as f32 * 20.0, 0.0];
+            let base = p.len() as u32;
+            for i in 0..=8u32 {
+                for j in 0..=8u32 {
+                    p.push(add(at, [i as f32 * 1.25, j as f32 * 1.25, 0.0]));
+                }
+            }
+            for i in 0..8u32 {
+                for j in 0..8u32 {
+                    let a = base + i * 9 + j;
+                    idx.extend([a, a + 9, a + 10, a, a + 10, a + 1]);
+                }
+            }
+            let base = p.len() as u32;
+            for c in [
+                [1.0, 1.0, 1.0],
+                [1.0, -1.0, -1.0],
+                [-1.0, 1.0, -1.0],
+                [-1.0, -1.0, 1.0],
+            ] {
+                p.push(add(
+                    add(at, [13.0, 5.0, 0.0]),
+                    scale(c, speck / 8f32.sqrt()),
+                ));
+            }
+            for t in [[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]] {
+                idx.extend(t.map(|v| base + v));
+            }
+        }
+        let attributes: Vec<u8> = p.iter().flatten().flat_map(|f| f.to_le_bytes()).collect();
+        let (mut vs, tris) = weld(&MeshInput {
+            positions: &p,
+            attributes: &attributes,
+            attribute_stride: 12,
+            indices: &idx,
+            tri_material: &[],
+        });
+        mark_pieces(&mut vs, &tris, SMALL_MAX_TRIS);
+        (vs, tris)
+    }
+
+    const LEAVES: usize = 64;
+
+    fn halve(vs: &VertexStore, tris: &[Tri]) -> SimplifyResult {
+        let half = tris.len() / 2;
+        simplify_group(vs, tris, half, 1.0, true, false, false, None, None)
+    }
+
+    #[test]
+    fn specks_go_from_a_group_that_simplified_well_enough() {
+        let (vs, tris) = leaves_and_specks(0.1);
+        let result = halve(&vs, &tris);
+        assert!(result.tris.len() * ACCEPT.1 <= tris.len() * ACCEPT.0);
+        // One of four stays, and no leaf goes.
+        assert_eq!(result.left_out.len(), LEAVES * 3 / 4);
+        assert!(result
+            .left_out
+            .iter()
+            .all(|&p| vs.pieces[p as usize].size < 1.0));
+        // Its error is that of the grown ones, within the limit.
+        assert!(
+            result.thinned > 0.0 && result.thinned <= 1.0,
+            "{}",
+            result.thinned
+        );
+    }
+
+    #[test]
+    fn what_shows_at_the_error_stays() {
+        // 0.54 of its edge wide: more than a quarter of the limit.
+        let (vs, tris) = leaves_and_specks(0.8);
+        assert!(halve(&vs, &tris).left_out.is_empty());
+    }
 }

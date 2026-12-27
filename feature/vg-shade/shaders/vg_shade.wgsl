@@ -226,9 +226,15 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
         material_dn_dx = -material_dn_dx;
         material_dn_dy = -material_dn_dy;
     }
+    // The mesh's own second uv set, as the classic drawer has it. A composed plant's cook writes
+    // none, so its graph reads the first set for both.
+    var tex_coords1 = a0.uv1 * b.x + a1.uv1 * b.y + a2.uv1 * b.z;
+    if vg_inst_composed(inst) {
+        tex_coords1 = input.tex_coords;
+    }
     var material_input = MaterialInput(
         input.clip_position, input.world_position, input.world_normal,
-        input.world_tangent, input.bitangent_sign, input.tex_coords, input.tex_coords,
+        input.world_tangent, input.bitangent_sign, input.tex_coords, tex_coords1,
         cam.position_near.xyz, globals.frame,
     );
     var content_to_drawn = mat3x3<f32>(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));

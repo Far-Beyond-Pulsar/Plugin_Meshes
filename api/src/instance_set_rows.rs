@@ -91,7 +91,9 @@ pub struct MeshSetRow {
     /// Its group: the sets of one mesh and materials, whose instances share draws. The
     /// lists of an instance's draw are counted a group.
     pub group: u32,
-    pub _pad: u32,
+    /// Shadow texels across up to which an instance may be drawn as its group's box
+    /// ([`MESH_SET_PROXIES`]) where a face would pass its budget; 0: it has none.
+    pub proxy_texels: f32,
 }
 
 /// One section of one group of sets, as a classic draw. 16 bytes.
@@ -106,7 +108,23 @@ pub struct MeshSetDraw {
     pub base_vertex: i32,
 }
 
+/// The coarse shape of one group's mesh, a box of 12 triangles in the mesh's own space,
+/// by [`MeshSetRow::group`]. 128 bytes; all zero for none.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct MeshSetProxy {
+    /// Bit 0, 1 and 2 of the place say which side of x, y and z; w unused.
+    pub corners: [[f32; 4]; 8],
+}
+
+/// The triangles of a [`MeshSetProxy`], as indices of its corners.
+pub const MESH_SET_PROXY_INDICES: [u32; 36] = [
+    0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5, 0, 1, 5, 0, 5, 4, 2, 6, 7, 2, 7, 3, 0, 2, 3, 0, 3, 1, 4, 5,
+    7, 4, 7, 6,
+];
+
 const _: () = {
+    assert!(std::mem::size_of::<MeshSetProxy>() == 128);
     assert!(std::mem::size_of::<MeshSetCell>() == 48);
     assert!(std::mem::size_of::<MeshSetRow>() == 160);
     assert!(std::mem::size_of::<MeshSetDraw>() == 16);
@@ -120,6 +138,8 @@ pub const MESH_SETS: helio_core::BufferContract<MeshSetRow> =
     helio_core::BufferContract::new("mesh_sets");
 pub const MESH_SET_DRAWS: helio_core::BufferContract<MeshSetDraw> =
     helio_core::BufferContract::new("mesh_set_draws");
+pub const MESH_SET_PROXIES: helio_core::BufferContract<MeshSetProxy> =
+    helio_core::BufferContract::new("mesh_set_proxies");
 
 /// The rows above in WGSL (`//!use mesh_instance_sets`) and the box of an
 /// instance. Goes after [`crate::MESH_INSTANCE_RECORD_SNIPPET`].
@@ -184,6 +204,8 @@ pub struct MeshSetReport {
     pub shadow_left_out: u32,
     /// The most triangles one face draws, in units of 64.
     pub shadow_triangles: u32,
+    /// The most casters one face draws as boxes to hold its budget.
+    pub shadow_coarse: u32,
 }
 
 /// What the sets may cost: the project's settings, as the passes read them.
@@ -193,6 +215,9 @@ pub struct MeshSetLimits {
     pub shadow_triangles: u32,
     /// Whether casters past that share shadows instead of losing them.
     pub share_shadows: bool,
+    /// Whether a face past its budget first draws small casters as boxes
+    /// ([`MESH_SET_PROXIES`]).
+    pub coarse_shadows: bool,
     /// The most instances (sections of them) drawn in a frame.
     pub instances: u32,
     /// The most triangles drawn in a frame without virtual geometry, in units of 64.
@@ -204,6 +229,7 @@ impl Default for MeshSetLimits {
         Self {
             shadow_triangles: 24_000_000 / 64,
             share_shadows: true,
+            coarse_shadows: true,
             instances: 1 << 20,
             classic_triangles: 64_000_000 / 64,
         }

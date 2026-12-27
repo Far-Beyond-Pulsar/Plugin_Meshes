@@ -71,6 +71,7 @@ fn drawn(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     sets: &[Vec<MeshInstanceRecord>],
+    proxy_texels: f32,
 ) -> (Vec<[u32; 4]>, u32) {
     let (mut cells, mut records) = (Vec::new(), Vec::new());
     for (owner, own) in sets.iter().enumerate() {
@@ -99,6 +100,7 @@ fn drawn(
         flags: MESH_SET_ENABLED | MESH_SET_CASTS_SHADOW,
         section_count: 1,
         triangles: MESH_TRIANGLES,
+        proxy_texels,
         ..Default::default()
     };
     let view = glam::camera::rh::view::look_at_mat4(Vec3::Y * 50.0, Vec3::ZERO, Vec3::Z);
@@ -116,6 +118,7 @@ fn drawn(
         instances: 1 << 16,
         entries: 1 << 16,
         share: 1,
+        coarse: 1,
         ..Default::default()
     };
     // In units of 64 triangles.
@@ -262,7 +265,7 @@ fn read<T: bytemuck::Pod>(
 fn the_casters_past_the_budget_do_not_depend_on_how_the_sets_are_split() {
     let Some((device, queue)) = gpu() else { return };
     let pieces = pieces();
-    let (one, left_out) = drawn(&device, &queue, std::slice::from_ref(&pieces));
+    let (one, left_out) = drawn(&device, &queue, std::slice::from_ref(&pieces), 0.0);
     println!("{} drawn, {left_out} left out", one.len());
     assert!(
         one.len() > 200 && left_out as usize + one.len() == pieces.len(),
@@ -271,11 +274,29 @@ fn the_casters_past_the_budget_do_not_depend_on_how_the_sets_are_split() {
     );
     let mut parts: Vec<Vec<MeshInstanceRecord>> = pieces.chunks(90).map(<[_]>::to_vec).collect();
     assert_eq!(
-        drawn(&device, &queue, &parts).0,
+        drawn(&device, &queue, &parts, 0.0).0,
         one,
         "in {} sets",
         parts.len()
     );
     parts.reverse();
-    assert_eq!(drawn(&device, &queue, &parts).0, one, "in another order");
+    assert_eq!(
+        drawn(&device, &queue, &parts, 0.0).0,
+        one,
+        "in another order"
+    );
+}
+
+/// Past the budget, casters whose box stands for them are drawn as their boxes: all of them, none
+/// enlarged, where as meshes most are left out.
+#[test]
+fn past_the_budget_boxes_are_drawn_before_any_caster_is_left_out() {
+    let Some((device, queue)) = gpu() else { return };
+    let pieces = pieces();
+    let (boxes, left_out) = drawn(&device, &queue, std::slice::from_ref(&pieces), 1e6);
+    assert_eq!((boxes.len(), left_out), (pieces.len(), 0));
+    assert!(
+        boxes.iter().all(|caster| f32::from_bits(caster[3]) == 1.0),
+        "none is drawn larger"
+    );
 }

@@ -82,6 +82,10 @@ const VG_COMPOSED_SHADE_LIFT_SHIFT: u32 = 2u;
 fn vg_composed_shade_kept(flags: u32) -> f32 {
     return 1.0 - f32((flags >> VG_COMPOSED_SHADE_LIFT_SHIFT) & 63u) / 63.0;
 }
+// `composed::FORCED_LEVEL_MASK` / `HASHED_CUT_OUT`: the level in `forced_level`, and the
+// rasters' hashed cut-out above it.
+const VG_COMPOSED_FORCED_LEVEL_MASK: u32 = 0xffu;
+const VG_COMPOSED_HASHED_CUT_OUT: u32 = 0x100u;
 // A keep word (`vg_composed_keep`) whose part keeps every pixel.
 const VG_COMPOSED_KEEP_ALL: u32 = 0xffffffffu;
 // The whole of a pixel in a keep word's level (`MESH_DISSOLVE_ONE`).

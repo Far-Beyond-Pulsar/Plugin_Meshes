@@ -110,6 +110,9 @@ pub const SET_CLUSTERS_IN_COMPUTE: &str = "meshes.set_clusters_in_compute";
 /// under which it draws only some, enlarged to stand for the rest.
 pub const SET_CASTERS_LEFT_OUT: &str = "meshes.set_casters_left_out";
 pub const SET_CASTER_TEXELS: &str = "meshes.set_caster_texels";
+/// The most casters one shadow face draws as boxes to hold its triangle budget
+/// (`mesh_instances.coarse_shadows`).
+pub const SET_CASTERS_COARSE: &str = "meshes.set_casters_coarse";
 /// The most triangles of the sets in one shadow face, and what one may hold
 /// (`mesh_instances.shadow_triangles`).
 pub const SET_SHADOW_TRIANGLES: &str = "meshes.set_shadow_triangles";

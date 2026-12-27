@@ -26,6 +26,7 @@ impl Feature for InstanceSetsFeature {
         registrar.consumes(helio_mesh_api::MESH_SETS);
         registrar.consumes(helio_mesh_api::MESH_SET_RECORDS);
         registrar.consumes(helio_mesh_api::MESH_SET_DRAWS);
+        registrar.consumes(helio_mesh_api::MESH_SET_PROXIES);
         registrar.consumes(helio_mesh_api::OWNED_GEOMETRY_SECTIONS);
         registrar.consumes(helio_mesh_api::MESH_VERTICES);
         registrar.consumes(helio_mesh_api::MESH_INDICES);

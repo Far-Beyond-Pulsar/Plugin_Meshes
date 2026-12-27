@@ -22,7 +22,10 @@ const TRACED_REFINE_STEPS: u32 = 5u;
 const TRACED_ALL: u32 = 0xffffu;
 // `impostors.traced_coverage_once`. A view's coverage is what its whole depth
 // covers, not one layer's: a march that decides again at every layer counts a
-// crown several times over, and lets far too little light through it.
+// crown several times over, and lets far too little light through it. A ray
+// that crosses a caster's whole box therefore always decides once; this is for
+// receivers inside the box (a crown's own), which have only part of that depth
+// towards the sun and keep the layers unless it is set.
 override TRACED_ONCE: bool = false;
 // Coverage below this is empty.
 const TRACED_EMPTY: f32 = 0.02;
@@ -97,9 +100,13 @@ fn traced_stopped(coverage: f32, offset: f32) -> u32 {
 // surface is not an occluder: seen from the sun's view a lit leaf is its own
 // front, and an atlas's views disagree on its depth by texels, so a march
 // that ran on to the receiver shadowed every sunlit crown. With
-// `TRACED_ONCE` the first decision is the crown's only one.
+// `TRACED_ONCE`, or a receiver outside the box, the first decision is the
+// crown's only one.
 fn traced_march(slot: u32, level: u32, origin: vec3<f32>, toward: vec3<f32>, skip: f32, xi: vec2<f32>, ray: ptr<function, TracedRay>) {
     var range = impostor_box_range(origin, toward);
+    // The whole box lies towards the sun: the ray crosses all the depth the
+    // view's coverage was taken over.
+    let once = TRACED_ONCE || range.x > skip;
     range.x = max(range.x, skip);
     if !(range.x < range.y) {
         return;
@@ -130,7 +137,7 @@ fn traced_march(slot: u32, level: u32, origin: vec3<f32>, toward: vec3<f32>, ski
         } else if inside || i == 0u {
             if solid && i == 0u {
                 next_layer = s.z - TRACED_LAYER;
-                if TRACED_ONCE {
+                if once {
                     coverage = at.x;
                 }
             }
@@ -162,7 +169,7 @@ fn traced_march(slot: u32, level: u32, origin: vec3<f32>, toward: vec3<f32>, ski
             }
             (*ray).mask |= traced_stopped(coverage, xi.y + layer * 0.6180339887);
             layer += 1.0;
-            if TRACED_ONCE || (*ray).mask == TRACED_ALL {
+            if once || (*ray).mask == TRACED_ALL {
                 return;
             }
         }

@@ -66,6 +66,14 @@ pub const RAY_OCCLUSION_SNIPPET: helio_core::shader::ShaderSnippet =
 pub const CANOPY_COVER_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_canopy_cover", "shaders/canopy_cover.wgsl");
 
+/// The hashed cut-out threshold (`//!use mesh_hashed_alpha`): `mesh_hashed_threshold`, the one test
+/// of the classic drawer and of the virtual-geometry rasters ([`HASHED_ALPHA_WGSL`], for a module
+/// built by concatenation).
+pub const HASHED_ALPHA_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_hashed_alpha", "shaders/hashed_alpha.wgsl");
+/// [`HASHED_ALPHA_SNIPPET`]'s source.
+pub const HASHED_ALPHA_WGSL: &str = include_str!("shaders/hashed_alpha.wgsl");
+
 /// The object batch's rows in WGSL (`//!use mesh_draw_rows`):
 /// [`GpuInstanceData`], [`GpuDrawCall`], [`DrawIndexedIndirectArgs`] (as
 /// `DrawIndexedIndirect`), the `INSTANCE_FLAG_*` bits and

@@ -117,6 +117,8 @@ pub(crate) struct Piece {
     /// Its open edges and their length.
     open: Vec<(u32, u32)>,
     rim: f32,
+    /// Of a sheet with a back face on each face, the length of its outline; 0 otherwise.
+    sheet_rim: f32,
     /// What it encloses, taken from its middle.
     volume: f32,
     /// Its area vectors added: near zero where every side has an opposite one.
@@ -191,6 +193,9 @@ impl Piece {
             let [a, b, c] = t.map(|p| sub(pos[&p], piece.middle));
             piece.volume += dot(a, cross(b, c)) / 6.0;
         }
+        if piece.open.is_empty() {
+            piece.sheet_rim = sheet_rim(&tris, pos);
+        }
         piece.tris = tris;
         piece
     }
@@ -264,12 +269,45 @@ impl Piece {
 
     /// About how wide it is: a tube by what it encloses, a sheet by its rim.
     fn width(&self) -> f32 {
-        if length(self.facing) < 0.25 * self.area {
+        if self.sheet_rim > 0.0 {
+            // Half its area is one side's: 2 * (area / 2) / rim.
+            self.area / self.sheet_rim
+        } else if length(self.facing) < 0.25 * self.area {
             4.0 * self.volume.abs() / self.area.max(1e-30)
         } else {
             2.0 * self.area / self.rim.max(1e-30)
         }
     }
+}
+
+/// The outline of a sheet made two-sided by a second face on the same corners, 0
+/// when `tris` are not one. It encloses nothing and has no open edge, so as a tube
+/// it would be no wide at all, and a large leaf would go like a speck.
+fn sheet_rim(tris: &[[u32; 3]], pos: &HashMap<u32, V3>) -> f32 {
+    let mut faces: Vec<[u32; 3]> = tris
+        .iter()
+        .map(|&t| {
+            let mut t = t;
+            t.sort_unstable();
+            t
+        })
+        .collect();
+    faces.sort_unstable();
+    if faces.chunk_by(|a, b| a == b).any(|c| c.len() != 2) {
+        return 0.0;
+    }
+    // Sorted, so that the sum does not depend on the order of a hash map.
+    let mut edges: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    for [a, b, c] in faces.iter().step_by(2).copied() {
+        for edge in [(a, b), (b, c), (a, c)] {
+            *edges.entry(edge).or_default() += 1;
+        }
+    }
+    edges
+        .into_iter()
+        .filter(|&(_, uses)| uses == 1)
+        .map(|((a, b), _)| dist(pos[&a], pos[&b]))
+        .sum()
 }
 
 /// New positions of vertices of `after`, the simplified `before`, that give its
@@ -393,6 +431,18 @@ mod tests {
         // A second layer covers nothing more.
         let twice = [square, square].concat();
         assert_eq!(covered(&twice, 0.05, &mut Vec::new()), is);
+    }
+
+    #[test]
+    fn a_two_sided_sheet_is_as_wide_as_one_side() {
+        let p = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let pos: HashMap<u32, V3> = (0u32..).zip(p.map(|[x, y]| [x, y, 0.0])).collect();
+        let front = vec![[0, 1, 2], [0, 2, 3]];
+        let mut both = front.clone();
+        both.extend(front.iter().map(|&[a, b, c]| [a, c, b]));
+        let size = |tris| Piece::of(tris, &pos, &|_| false).size();
+        assert!((size(front) - 10.0).abs() < 1e-4);
+        assert!((size(both) - 10.0).abs() < 1e-4);
     }
 
     #[test]

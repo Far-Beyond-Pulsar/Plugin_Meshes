@@ -13,7 +13,7 @@ category = "Rendering"
 world_registered = true
 own_gpu_columns = false
 owner = "meshes_component::components::instanced_mesh_component"
-disposition = "render, mesh instance sets (.agents/MESH_INSTANCE_SETS.md): one mesh, its materials and one set of a .meshinstances file, drawn at every record with no object or component an instance. crate::instanced_mesh_host reads the records onto the GPU and publishes mesh_set_records, mesh_set_cells, mesh_sets and mesh_set_draws; helio-pass-instance-sets culls and lists them for the virtual-geometry run (VgRun::SETS), the classic G-buffer drawer and the shadow atlas. Not declared unfinished (no tracking issue)"
+disposition = "render, mesh instance sets (.agents/MESH_INSTANCE_SETS.md): one mesh, its materials and one set of a .meshinstances file, drawn at every record with no object or component an instance. crate::instanced_mesh_host reads the records onto the GPU and publishes mesh_set_records, mesh_set_cells, mesh_sets, mesh_set_draws and mesh_set_proxies; helio-pass-instance-sets culls and lists them for the virtual-geometry run (VgRun::SETS), the classic G-buffer drawer and the shadow atlas. Not declared unfinished (no tracking issue)"
 target_contract = ".agents/MESH_INSTANCE_SETS.md"
 test = "plugins/installed/tests/mesh_instance_sets.rs; plugins/vendor/meshes/feature/instance-sets/tests/gpu.rs"
 status = "verified"
@@ -280,6 +280,16 @@ test = "plugins/vendor/meshes/feature/instance-sets/tests/gpu.rs; plugins/instal
 status = "verified"
 
 [[buffer]]
+key = "mesh_set_proxies"
+producers = []
+consumers = ["helio-pass-instance-sets", "meshes_component"]
+owner = "meshes_component::instanced_mesh_host (InstancedMeshPublisher scene derivation output)"
+disposition = "keep: one row a group of sets: the corners of the box its small shadow casters are drawn as past a face's budget (MeshSetProxy)"
+target_contract = ".agents/MESH_INSTANCE_SETS.md"
+test = "plugins/vendor/meshes/feature/instance-sets/tests/shadow_gpu.rs; plugins/installed/tests/mesh_instance_sets.rs"
+status = "verified"
+
+[[buffer]]
 key = "mesh_set_draws"
 producers = []
 consumers = ["helio-pass-instance-sets", "meshes_component"]
@@ -534,7 +544,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-instance-sets"
 in_default_graph = false
-reads = ["builtin_mesh_index", "builtin_mesh_vertex", "mesh_set_cells", "mesh_set_draws", "mesh_set_records", "mesh_sets", "owned_geometry_sections"]
+reads = ["builtin_mesh_index", "builtin_mesh_vertex", "mesh_set_cells", "mesh_set_draws", "mesh_set_proxies", "mesh_set_records", "mesh_sets", "owned_geometry_sections"]
 owner = "helio-pass-instance-sets (the feature registers its own nodes)"
 disposition = "keep: culls the cells and instances of the mesh instance sets for the view and for each shadow face, and lists what is left for the virtual-geometry run, the classic drawer and the shadow atlas (.agents/MESH_INSTANCE_SETS.md)"
 target_contract = ".agents/MESH_INSTANCE_SETS.md"

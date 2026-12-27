@@ -972,10 +972,11 @@ fn blocked(triangles: &[Vec3], from: Vec3, toward: Vec3) -> bool {
 
 /// The sun reaching the ground under an open crown, against the rays through
 /// its triangles. Deciding at every layer of the crown's depth counts the
-/// view's coverage, which is already the whole depth's, several times over;
-/// with `impostors.traced_coverage_once` it counts once.
+/// view's coverage, which is already the whole depth's, several times over: a
+/// ray that crosses the whole box counts it once, with or without
+/// `impostors.traced_coverage_once`, which is for receivers inside the crown.
 #[test]
-fn a_crown_counted_once_lets_the_sun_through_as_its_leaves_do() {
+fn a_crown_lets_the_sun_through_to_the_ground_as_its_leaves_do() {
     const SEED: u32 = 5;
     const TALL: f32 = 1.0;
     const COUNT: usize = 300;
@@ -1020,21 +1021,35 @@ fn a_crown_counted_once_lets_the_sun_through_as_its_leaves_do() {
     }
     through /= points.len() as f32;
 
-    let lit = |pipeline: &wgpu::ComputePipeline| {
-        let rows = rig.run(pipeline, &points);
+    let lit = |pipeline: &wgpu::ComputePipeline, points: &[[f32; 4]]| {
+        let rows = rig.run(pipeline, points);
         let open: u32 = rows.chunks_exact(4).map(|r| 16 - r[0].count_ones()).sum();
         let steps: u32 = rows.chunks_exact(4).map(|r| r[3] >> 1).sum();
         (open as f32 / (16 * points.len()) as f32, steps)
     };
-    let (layered, layered_steps) = lit(&rig.pipelines[1]);
-    let (once, once_steps) = lit(&rig.brute_once);
-    eprintln!("sun through the crown: rays {through:.3}, every layer {layered:.3}, once {once:.3}");
+    let (ground, ground_steps) = lit(&rig.pipelines[1], &points);
+    let (once, once_steps) = lit(&rig.brute_once, &points);
+    eprintln!("sun through the crown: rays {through:.3}, traced {ground:.3}, set once {once:.3}");
     assert!(through > 0.1 && through < 0.8, "an open crown: {through}");
-    assert!(layered < through, "{layered} {through}");
-    assert!(
-        (once - through).abs() < 0.5 * (layered - through).abs(),
-        "rays {through}, every layer {layered}, once {once}"
+    assert_eq!(
+        (ground, ground_steps),
+        (once, once_steps),
+        "from the ground"
     );
-    // A march ends at its first surface.
-    assert!(once_steps <= layered_steps, "{once_steps} {layered_steps}");
+    assert!(
+        (ground - through).abs() < 0.5 * through,
+        "rays {through}, traced {ground}"
+    );
+
+    // From inside the crown only part of its depth is towards the sun: the
+    // layers still shade, and the setting still takes them away.
+    let inside: Vec<[f32; 4]> = (0..256)
+        .map(|i| {
+            let across = |i: u32| (i as f32 + 0.5) / 16.0 - 0.5;
+            [across(i % 16), TALL, across(i / 16), 0.005]
+        })
+        .collect();
+    let (layered, _) = lit(&rig.pipelines[1], &inside);
+    let (counted_once, _) = lit(&rig.brute_once, &inside);
+    assert!(layered < counted_once, "inside: {layered} {counted_once}");
 }
