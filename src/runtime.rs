@@ -29,7 +29,10 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
             as_loaded: Some(meshes_component::streaming::static_mesh_as_loaded),
             ..ClassSpec::default()
         })
-        .class::<SkeletalMeshComponent>(ClassSpec::default())
+        .class::<SkeletalMeshComponent>(ClassSpec {
+            streams: Some(meshes_component::streaming::skeletal_mesh_reach),
+            ..ClassSpec::default()
+        })
         .class::<InstancedMeshComponent>(ClassSpec::default())
         // Editor data: what it bakes is shown by the static mesh placed with it.
         .class::<SplineMeshComponent>(ClassSpec {
