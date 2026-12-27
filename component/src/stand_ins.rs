@@ -12,25 +12,25 @@
 //! ```
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use engine_backend::scene::SceneWorldExt as _;
 use engine_backend::scene::level_streaming::stand_ins::{
     ObjectsOut, OutCursor, PlaceStandIns, StandInMaker, StandInObject, StandIns as ClassStandIns,
 };
+use engine_backend::scene::SceneWorldExt as _;
 use glam::{DVec3, Mat3, Mat4, Vec3};
 use helio_mesh_api::{
-    GpuDrawCall, GpuInstanceData, INSTANCE_FLAG_IMPOSTOR, INSTANCE_FLAG_IMPOSTOR_ALONE,
-    INSTANCE_FLAG_IMPOSTOR_READY, INSTANCE_FLAG_NO_DECALS, INSTANCE_FLAG_RECEIVES_SHADOW,
-    ImpostorWant, ImpostorWants, REPRESENTATION_IMPOSTOR_FIRST, REPRESENTATION_SLOT_SHIFT,
+    GpuDrawCall, GpuInstanceData, ImpostorWant, ImpostorWants, INSTANCE_FLAG_IMPOSTOR,
+    INSTANCE_FLAG_IMPOSTOR_ALONE, INSTANCE_FLAG_IMPOSTOR_READY, INSTANCE_FLAG_NO_DECALS,
+    INSTANCE_FLAG_RECEIVES_SHADOW, REPRESENTATION_IMPOSTOR_FIRST, REPRESENTATION_SLOT_SHIFT,
 };
-use helio_pass_impostor::{ImpostorRuntime, StandInBuffers, StandIns, stand_in_groups};
+use helio_pass_impostor::{stand_in_groups, ImpostorRuntime, StandInBuffers, StandIns};
 use pulsar_scene_model::attachments::enabled_components_of;
 use pulsar_scenedb::{Entity, World};
 
-use crate::StaticMeshComponent;
 use crate::streaming::static_mesh_sphere;
+use crate::StaticMeshComponent;
 
 /// The meshes' `ClassSpec::stand_ins`.
 pub const STATIC_MESH_STAND_INS: ClassStandIns = ClassStandIns {
@@ -350,8 +350,9 @@ impl Shown {
             }
         });
         // One that went again before it was drawn is no longer arriving.
-        for index in &touched {
-            arriving.retain(|arriving| arriving != index);
+        if !arriving.is_empty() && !touched.is_empty() {
+            let went: HashSet<usize> = touched.iter().copied().collect();
+            arriving.retain(|index| !went.contains(index));
         }
         arriving.retain(|&index| {
             let arrived = draws_itself(world, &placed[index].id);

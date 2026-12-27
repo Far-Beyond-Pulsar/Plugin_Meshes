@@ -597,12 +597,14 @@ impl RenderHostPart for MeshesHostPart {
     }
 
     /// Authored meshes: the ground's certified planes say nothing about
-    /// them, so a camera keeps its near plane while any is enabled.
+    /// them, nor about what stands in for those that are out, so a camera
+    /// keeps its near plane while there is any.
     fn keeps_near_plane(&self, world: &pulsar_scenedb::World) -> bool {
         use pulsar_scene_model::attachments::ComponentOwner;
         world
             .query::<(&crate::StaticMeshComponent, &ComponentOwner)>()
             .any(|(_, (_, owner))| owner.is_enabled())
+            || world.query::<&crate::stand_ins::MeshStandIns>().next().is_some()
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
