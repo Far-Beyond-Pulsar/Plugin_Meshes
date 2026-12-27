@@ -25,7 +25,10 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
             as_loaded: Some(meshes_component::streaming::static_mesh_as_loaded),
             ..ClassSpec::default()
         })
-        .class::<SkeletalMeshComponent>(ClassSpec::default())
+        .class::<SkeletalMeshComponent>(ClassSpec {
+            streams: Some(meshes_component::streaming::skeletal_mesh_reach),
+            ..ClassSpec::default()
+        })
         .class::<InstancedMeshComponent>(ClassSpec::default())
         // These two tune the object's mesh and reach no further than it.
         .class::<LODComponent>(ClassSpec {

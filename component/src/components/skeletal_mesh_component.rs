@@ -236,6 +236,11 @@ struct Posed {
 impl SkeletalMeshComponent {}
 
 impl SkeletalMeshComponent {
+    /// The project file of the mesh it names, through the file index.
+    pub(crate) fn mesh_file(&self) -> Option<PathBuf> {
+        path_for_ref(self.mesh.as_ref()?)
+    }
+
     /// Rebuild all resolved SceneDB references after a decode or authored edit.
     pub fn attach_assets(&mut self) {
         register_skeletal_mesh_assets();
@@ -569,6 +574,22 @@ fn load_skeletal_mesh(source: &str) -> Result<AssetPayload, String> {
         Arc::new(bounds),
         levels.into(),
     )))
+}
+
+/// How far the mesh in the file at `path` goes from its object's origin at
+/// rest, in the object's units. `None` where there is none to show.
+pub(crate) fn rest_radius(path: &Path) -> Option<f32> {
+    let bytes = engine_fs::virtual_fs::read_file(path).ok()?;
+    let mesh = skeletal_assets::skmesh::SkeletalMeshAsset::decode(&bytes).ok()?;
+    let mut shown = SkeletalMeshComponent {
+        rest_pose: Arc::new(rest_pose::RestPose::load(&mesh)),
+        skin_bounds: Arc::new(bounds::SkinBounds::new(&mesh)),
+        loaded_mesh: Some(Arc::new(mesh)),
+        ..Default::default()
+    };
+    shown.show_pose(Arc::from([]), Vec::new());
+    let [x, y, z, radius] = shown.skin_bounds.posed(&shown.bone_palette)?;
+    Some(glam::Vec3::new(x, y, z).length() + radius)
 }
 
 fn bind_skeletal_mesh(component: &mut SkeletalMeshComponent, view: &AssetView) {

@@ -155,6 +155,19 @@ mod tests {
     }
 
     #[test]
+    fn a_mesh_file_says_how_far_the_mesh_goes_at_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("person.skmesh");
+        engine_fs::virtual_fs::write_file(&path, &mesh().encode()).unwrap();
+        let reach = super::super::rest_radius(&path).expect("it has vertices");
+        assert!((reach - 200.0).abs() < 0.1, "{reach}");
+
+        let empty = SkeletalMeshAsset::new(None);
+        engine_fs::virtual_fs::write_file(&path, &empty.encode()).unwrap();
+        assert_eq!(super::super::rest_radius(&path), None);
+    }
+
+    #[test]
     fn a_bone_the_pose_does_not_cover_rests_where_the_skeleton_puts_it() {
         let asset = mesh();
         let rest = RestPose::new(&armature()).unwrap();
