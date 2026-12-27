@@ -479,6 +479,9 @@ impl RenderPass for ShadowDirtyPass {
             .set_has_transmissive(batch.readback_shadow_transmissive_draw_count > 0);
         self.control
             .set_spread_capable(batch.shadow_static_draws().0 > 0);
+        if batch.structure_changed {
+            self.control.notify_casters_changed();
+        }
 
         // Every movable draw the batch can produce this frame; the live count
         // is read on the GPU.

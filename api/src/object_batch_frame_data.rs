@@ -114,6 +114,9 @@ pub struct ObjectBatchFrameData {
     pub draw_counts: Option<wgpu::Buffer>,
     /// Capacity of one shading bucket's range-count region.
     pub range_slot_capacity: u32,
+    /// Whether objects came, went or changed group this frame. The CPU knows
+    /// it: it is not read back.
+    pub structure_changed: bool,
 }
 
 /// Indirect compute dispatch arguments: three `u32`s at `offset` in `buffer`.
