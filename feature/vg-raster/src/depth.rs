@@ -23,6 +23,9 @@ pub struct VgDepthInputs<'a> {
     pub visible: &'a wgpu::Buffer,
     pub vg_instances: &'a wgpu::Buffer,
     pub objects: &'a wgpu::Buffer,
+    /// `vg_published_objects` and `vg_composed_parts` of the instances an owner published
+    /// (`INST_PUBLISHED`, `INST_COMPOSED`: a plant's parts), as [`crate::VgRasterInputs`] has them.
+    pub published: Option<(&'a wgpu::Buffer, &'a wgpu::Buffer)>,
     pub contexts: &'a wgpu::Buffer,
     pub poses: Option<&'a wgpu::Buffer>,
     pub materials: &'a wgpu::Buffer,
@@ -45,7 +48,7 @@ pub struct VgDepthRaster {
     alpha: helio_core::gpu_cache::BindGroupSlot,
     scene: helio_core::gpu_cache::BindGroupSlot,
     params: wgpu::Buffer,
-    /// Bound as the composed rows and parts: no instance drawn here has them.
+    /// Bound as the composed rows and parts while none are published.
     no_objects: wgpu::Buffer,
     no_parts: wgpu::Buffer,
     no_poses: wgpu::Buffer,
@@ -168,6 +171,7 @@ impl VgDepthRaster {
 
     /// The bind groups of `i`, kept while its buffers and textures stay the same.
     pub fn groups(&self, device: &wgpu::Device, i: &VgDepthInputs<'_>) -> VgDepthGroups {
+        let (published_objects, parts) = i.published.unwrap_or((&self.no_objects, &self.no_parts));
         let scene = self.scene.get(
             device,
             &wgpu::BindGroupDescriptor {
@@ -181,8 +185,8 @@ impl VgDepthRaster {
                     bind(4, i.vg_instances),
                     bind(5, i.objects),
                     bind(6, &self.params),
-                    bind(7, &self.no_objects),
-                    bind(8, &self.no_parts),
+                    bind(7, published_objects),
+                    bind(8, parts),
                     bind(9, i.contexts),
                     bind(10, i.poses.unwrap_or(&self.no_poses)),
                 ],

@@ -9,6 +9,7 @@ use glam::{Mat4, Vec3};
 use helio_core::GpuCameraUniforms;
 use helio_mats::{MaterialBindingConfig, MaterialTextureBindings, BINDLESS_MATERIAL_FEATURES};
 use helio_pass_vg_raster::abi::*;
+use helio_pass_vg_raster::depth::{VgDepthInputs, VgDepthRaster, SHADOW_DEPTH_FORMAT};
 use helio_pass_vg_raster::stream::PagePool;
 use helio_pass_vg_raster::*;
 use helio_vg_format::composed::{ComposedHeader, ComposedPart, ROW_PARTS_WORD, ROW_RANK_WORD};
@@ -168,6 +169,8 @@ enum Tier {
     Atomic,
     /// The tiled software fallback (one-sided opaque surfaces only).
     Tiled,
+    /// The depth-only hardware raster of a shadow face.
+    Depth,
 }
 
 /// Covered pixels of the quad drawn through the hardware raster.
@@ -398,6 +401,48 @@ fn covered_by(
     let demand = helio_mats::create_demand_buffer(&g.device, 4);
     let feedback = helio_mats::create_feedback_buffer(&g.device);
 
+    if tier == Tier::Depth {
+        let textures = MaterialTextureBindings {
+            material_textures: &material_textures,
+            texture_views: &view_refs,
+            sampler: &sampler,
+            entries: &entries,
+            graph_textures: &graph_textures,
+            demand: &demand,
+            feedback: &feedback,
+            feedback_origin: [0, 0],
+            version: 0,
+        };
+        let contexts = buffer_init(
+            g,
+            "contexts",
+            &helio_vg_format::instance_context_stand_in(),
+            st,
+        );
+        let inputs = VgDepthInputs {
+            camera: &camera,
+            pages: &pages,
+            asset_quant: &quant,
+            visible: &visible,
+            vg_instances: &instances,
+            objects: &objects,
+            published: composed.then_some((&published_objects, &composed_parts)),
+            contexts: &contexts,
+            poses: None,
+            materials: &materials,
+            textures,
+        };
+        // The quad is flat and faces the eye: one depth everywhere.
+        let at_quad = proj * glam::Vec4::new(0.0, 0.0, -2.0, 1.0);
+        return Some(depth_covered(
+            g,
+            &inputs,
+            bin as u32,
+            first,
+            at_quad.z / at_quad.w,
+        ));
+    }
+
     let raster = VgRaster::new(
         &g.device,
         VgRasterConfig {
@@ -466,6 +511,74 @@ fn covered_by(
             .filter(|k| k[1] != 0 && helio_vg_format::vis_cluster(k[0]) == first)
             .count()
     })
+}
+
+/// Texels of a shadow face the hardware bin `bin` wrote, its rows from `first`; each holds `depth`.
+fn depth_covered(g: &Gpu, inputs: &VgDepthInputs<'_>, bin: u32, first: u32, depth: f32) -> usize {
+    let raster = VgDepthRaster::new(&g.device);
+    let map = g.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("shadow face"),
+        size: wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: SHADOW_DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = map.create_view(&Default::default());
+    // The cull's state: every hardware draw empty but `bin`'s, and its range word.
+    let args = helio_pass_vg_cull::hw_draw_args_offset(0, HW_DRAWS as u32 - 1) + 16;
+    let ranges = helio_pass_vg_cull::range_offset(0, HW_DRAWS as u32 - 1) + 8;
+    let mut state = vec![0u32; args.max(ranges) as usize / 4];
+    let at = helio_pass_vg_cull::hw_draw_args_offset(0, bin) as usize / 4;
+    state[at..at + 4].copy_from_slice(&[384, 1, 0, 0]);
+    state[helio_pass_vg_cull::range_offset(0, bin) as usize / 4] = first;
+    let state = buffer_init(
+        g,
+        "state",
+        &state,
+        wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::VERTEX,
+    );
+    let groups = raster.groups(&g.device, inputs);
+    let mut enc = g.device.create_command_encoder(&Default::default());
+    {
+        let mut commands = helio_core::CommandRecorder::from_encoder(&mut enc);
+        let mut pass = commands.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("shadow face"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        raster.draw(&mut pass, &groups, &state);
+    }
+    g.queue.submit([enc.finish()]);
+    let written: Vec<f32> = read_vis(g, &map)
+        .into_iter()
+        .map(f32::from_bits)
+        .filter(|d| *d != 1.0)
+        .collect();
+    for d in &written {
+        assert!(
+            (d - depth).abs() < 1e-5,
+            "depth {d}, the quad is at {depth}"
+        );
+    }
+    written.len()
 }
 
 fn read_keys(g: &Gpu, keys: &wgpu::Buffer) -> Vec<[u32; 2]> {
@@ -576,6 +689,31 @@ fn a_one_sided_leaf_is_drawn_from_its_front_only_through_the_software_rasters() 
                         assert!(n > full * 9 / 10, "{case}: only {n} of {full} pixels drawn");
                     }
                 }
+            }
+        }
+    }
+}
+
+/// A shadow face holds a composed instance's clusters where it holds a plain one's, in the opaque
+/// and the masked bin, from either side of the leaf (Plugin_Meshes#46). With the release flags, so
+/// on DX12 a bin whose rows do not start at 0 must keep its base.
+#[test]
+fn a_composed_instance_is_drawn_into_a_shadow_face_as_a_plain_one() {
+    let Some(g) = gpu() else { return };
+    let full = (W * H) as usize;
+    for masked in [true, false] {
+        for first in [0, 3 << 20] {
+            for back in [false, true] {
+                let sides = Sides { back, ..TWO_SIDED };
+                let [plain, composed] = [false, true].map(|composed| {
+                    covered_by(&g, Tier::Depth, composed, false, masked, first, sides).unwrap()
+                });
+                let case = format!("masked {masked}, first row {first}, back {back}");
+                assert!(
+                    plain > full * 9 / 10,
+                    "{case}: only {plain} of {full} texels"
+                );
+                assert_eq!(composed, plain, "{case}");
             }
         }
     }

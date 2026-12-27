@@ -641,6 +641,7 @@ fn a_depth_map_holds_the_cut_out_from_both_sides() {
                 visible: &visible,
                 vg_instances: &instances,
                 objects: &objects,
+                published: None,
                 contexts: &contexts,
                 poses: None,
                 materials: &alpha.materials,
