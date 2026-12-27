@@ -18,19 +18,21 @@ use v3_demo_common::*;
 const SIZE: u32 = 64;
 
 /// Two custom material graphs that only differ in their (fixed) colour, so a
-/// pixel says which pipeline drew it.
+/// pixel says which pipeline drew it. Dim enough (2) that the camera's default
+/// tone curve keeps the hue: AgX punchy lifts the dark channels of a pure
+/// green of 8 to 75 of 255, past what this test takes for the other graph.
 const RED_GRAPH: u64 = 0x5e9_0000_0000_0001;
 const GREEN_GRAPH: u64 = 0x5e9_0000_0000_0002;
 
 fn register_graphs() {
     helio_mats::register_graph_source(
         RED_GRAPH,
-        "    albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n    emissive = vec3<f32>(8.0, 0.0, 0.0);\n"
+        "    albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n    emissive = vec3<f32>(2.0, 0.0, 0.0);\n"
             .to_string(),
     );
     helio_mats::register_graph_source(
         GREEN_GRAPH,
-        "    albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n    emissive = vec3<f32>(0.0, 8.0, 0.0);\n"
+        "    albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n    emissive = vec3<f32>(0.0, 2.0, 0.0);\n"
             .to_string(),
     );
 }
@@ -192,12 +194,13 @@ fn objects_keep_their_material_while_other_objects_change_theirs() {
         [pixels[i], pixels[i + 1], pixels[i + 2]]
     };
 
-    // Both materials are known once the first readback lands.
-    let mut frame = 0;
-    for _ in 0..12 {
+    // Both materials are known once the first readback lands, and drawn with
+    // once their pipelines are compiled.
+    settle(&device, 12, || {
         render(&scene_db);
-        frame += 1;
-    }
+    });
+    // Counted from the settled picture.
+    let mut frame = 0;
     let pixel = render(&scene_db);
     assert!(
         pixel[own] > 100 && pixel[other] < 30,

@@ -448,9 +448,14 @@ fn the_page_pool_follows_its_settings_without_a_restart() {
     runtime.set_settings(settings(0, 16));
     assert!(step(200) > 2);
     assert_eq!(stats().resident_pages, PAGES);
+    // The automatic size, or what one binding of this device holds.
+    let limits = device.limits();
+    let most = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size);
     assert_eq!(
         stats().slot_limit,
-        (helio_vg_stream::pool_size::FLOOR / u64::from(PAGE_BYTES)) as u32
+        (helio_vg_stream::pool_size::FLOOR.min(most) / u64::from(PAGE_BYTES)) as u32
     );
     check();
 }

@@ -43,11 +43,14 @@ fn spawned_and_despawned_movable_casters_shadow_in_the_next_frame() {
     // so a box above the origin throws its shadow to the right of it.
     let ground = spawn_mesh(&mut scene_db.world, plane_mesh([0.0; 3], 8.0));
     spawn_object(&mut scene_db.world, ground, white, Mat4::IDENTITY, 12.0).unwrap();
+    // Bright enough that the lit ground is well over the test's 100 through
+    // the camera's default tone curve (AgX punchy): 61 a channel. At an
+    // intensity of 60 the same ground is 30 a channel, 90 in all.
     let mut light = spot_light(
         [-4.0, 6.0, 0.0],
         Vec3::new(4.0, -6.0, 0.0).normalize().to_array(),
         [1.0; 3],
-        60.0,
+        120.0,
         30.0,
         0.6,
         0.9,
@@ -131,10 +134,10 @@ fn spawned_and_despawned_movable_casters_shadow_in_the_next_frame() {
         pixels[i] as u32 + pixels[i + 1] as u32 + pixels[i + 2] as u32
     };
 
-    // Let the readback, the shadow atlas and its scheduler settle.
-    for _ in 0..12 {
+    // Let the readback, the pipelines, the shadow atlas and its scheduler settle.
+    settle(&device, 12, || {
         render(&scene_db);
-    }
+    });
     let lit = render(&scene_db);
     assert!(lit > 100, "the ground is not lit to begin with: {lit}");
 

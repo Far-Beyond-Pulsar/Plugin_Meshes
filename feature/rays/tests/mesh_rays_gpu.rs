@@ -1086,12 +1086,19 @@ fn nearest_hits_and_surfaces_match_the_cpu() {
 /// A stream past the widest dispatch along x (65,535 workgroups: 4,194,240
 /// rays) is answered whole: its header wraps into y, and the meshes' trace,
 /// hit binning and surface kernels read each row by `ray_stream_row`. Three
-/// rows of y, the last partly filled; every ray meets the quad.
+/// rows of y, the last partly filled; every ray meets the quad. A device that
+/// binds too little for that many rows gets what it can hold: two rows of y.
 #[test]
 fn a_stream_past_the_widest_dispatch_is_answered_whole() {
     let Some(gpu) = gpu() else { return };
-    let count = 2 * stream::ROW_GROUPS * stream::GROUP + 1000;
-    assert!(count > 65_535 * stream::GROUP);
+    let row = stream::ROW_GROUPS * stream::GROUP;
+    let wanted = 2 * row + 1000;
+    assert!(wanted > 65_535 * stream::GROUP);
+    // The surfaces are a stream's widest rows.
+    let bound = gpu.device.limits().max_storage_buffer_binding_size;
+    let held = bound / std::mem::size_of::<SceneSurface>() as u64;
+    let count = u64::from(wanted).min(held) as u32;
+    assert!(count > row, "the rows wrap into y");
     let quads = [Quad::default()];
     let rows = [material(0.5, 0.0)];
     let scene = scene(gpu, &quads);
@@ -3985,12 +3992,25 @@ mod graph {
         material
     }
 
-    /// Moves every vertex of `mesh` along x by `dx` (an edit in place).
-    fn edit_mesh(world: &mut pulsar_scenedb::World, mesh: pulsar_scenedb::Entity, dx: f32) {
-        let mut mesh = world.get_mut::<MeshComponent>(mesh).unwrap();
-        for vertex in &mut mesh.vertices {
+    /// Moves every vertex of `mesh` along x by `dx`. An edited mesh stands
+    /// elsewhere in the pools, so `object`, which draws it, is pointed there.
+    fn edit_mesh(
+        gpu: &Gpu,
+        world: &mut pulsar_scenedb::World,
+        mesh: pulsar_scenedb::Entity,
+        object: pulsar_scenedb::Entity,
+        dx: f32,
+    ) {
+        for vertex in &mut world.get_mut::<MeshComponent>(mesh).unwrap().vertices {
             vertex.position[0] += dx;
         }
+        world.flush_gpu_mirror(&gpu.queue);
+        let store = world.gpu_mirror().cloned().unwrap();
+        let vertices = MeshComponent::vertices_gpu_handle(store.store(), mesh.index()).unwrap();
+        let indices = MeshComponent::indices_gpu_handle(store.store(), mesh.index()).unwrap();
+        let mut row = world.get_mut::<StaticObjectComponent>(object).unwrap();
+        row.first_index = indices.offset;
+        row.vertex_offset = vertices.offset as i32;
     }
 
     /// What `projection` (prepared for `world` first) lets through along
@@ -4113,7 +4133,7 @@ mod graph {
             lets(through(&mut projection, world).unwrap(), 0.0),
             "opaque again"
         );
-        edit_mesh(world, mesh, 20.0);
+        edit_mesh(gpu, world, mesh, object, 20.0);
         assert!(
             lets(through(&mut projection, world).unwrap(), 1.0),
             "the mesh edited past the ray"
@@ -4157,7 +4177,7 @@ mod graph {
         let world = &mut scene.world;
         let mut projection = SceneDbRayTracing::new(gpu.device.clone(), queue.clone());
         let material = white(world);
-        let (mesh, _) = spawn_sheet(world, 5.0, material);
+        let (mesh, object) = spawn_sheet(world, 5.0, material);
         world.insert(mesh, Movability::Static);
         let through = |p: &mut SceneDbRayTracing, w: &mut pulsar_scenedb::World| {
             through_projection(gpu, p, w).unwrap()
@@ -4167,7 +4187,7 @@ mod graph {
             "the static sheet"
         );
         let builds = projection.blas_counters().builds;
-        edit_mesh(world, mesh, 20.0);
+        edit_mesh(gpu, world, mesh, object, 20.0);
         assert!(
             lets(through(&mut projection, world), 0.0),
             "a static mesh traces the BLAS it built"
