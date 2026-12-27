@@ -15,6 +15,7 @@ use helio_mesh_api::{ObjectBatchFrameData, OBJECT_BATCH};
 
 use crate::demand::{DemandList, DemandProbe};
 use crate::lazy::Lazy;
+use crate::stand_ins::{StandInCull, StandIns};
 use crate::views::{legend, painted_by_drawer, DrawDebug, DrawDebugKit, DRAWER_VIEWS};
 use crate::{
     frame_upload_budget, hull_layout, AtlasGpu, AtlasKey, HullBuilder, ImpostorAtlas,
@@ -524,6 +525,8 @@ pub struct ImpostorCullPass {
     stats: helio_core::stats::FrameStats,
     /// Instances other plugins offer, measured with the batch's.
     sources: Vec<helio_mesh_api::ImpostorSources>,
+    /// The meshes with no object in the world, culled as the batch's.
+    stand_ins: Option<StandInCull>,
     demand: DemandProbe,
     decls: Vec<PortDecl>,
     ports: ImpostorCullPorts,
@@ -592,6 +595,7 @@ impl ImpostorCullPass {
             hulls: None,
             stats: stats.clone(),
             sources: Vec::new(),
+            stand_ins: None,
             demand: DemandProbe::new(device),
             uniforms: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Impostor Cull Uniforms"),
@@ -611,6 +615,17 @@ impl ImpostorCullPass {
     /// The offers whose instances the frames' demand also measures.
     pub fn with_sources(mut self, sources: helio_mesh_api::ImpostorSources) -> Self {
         self.sources.push(sources);
+        self
+    }
+
+    /// Also lists `stand_ins`, for the drawer of `sources`.
+    pub fn with_stand_ins(
+        mut self,
+        device: &wgpu::Device,
+        stand_ins: StandIns,
+        sources: &helio_mesh_api::ImpostorSources,
+    ) -> Self {
+        self.stand_ins = Some(StandInCull::new(device, stand_ins, sources));
         self
     }
 }
@@ -642,10 +657,15 @@ impl RenderPass for ImpostorCullPass {
         let batch = ctx.ports.try_value(self.ports.batch);
         let used = self.switch.size.0 > 0.0 && draws.atlases.iter().any(Option::is_some);
         draws.slots = 0;
+        if batch.is_some() && used {
+            draws.slots = (draws.atlases.len() as u32).min(MAX_SLOTS);
+        }
+        if let Some(stand_ins) = &self.stand_ins {
+            stand_ins.prepare(ctx, draws.slots);
+        }
         let Some(batch) = batch.filter(|_| used) else {
             return Ok(());
         };
-        draws.slots = (draws.atlases.len() as u32).min(MAX_SLOTS);
         let rows = helio_mesh_api::DrawSlots::len_of(
             batch.instances.size(),
             std::mem::size_of::<helio_mesh_api::GpuInstanceData>() as u64,
@@ -715,6 +735,31 @@ impl RenderPass for ImpostorCullPass {
             ],
         );
         let slot_bytes = u64::from(draws.slots) * ARGS_BYTES;
+        // Before the demand below, which measures every offer's lists.
+        let stand_ins = self.stand_ins.as_mut().and_then(|stand_ins| {
+            stand_ins.list(
+                ctx.device,
+                draws.slots,
+                |[uniforms, instances, groups, representation, args, visible]| {
+                    bind(
+                        ctx.device,
+                        "Impostor Stand-In Cull",
+                        &self.layout,
+                        &[
+                            ctx.camera,
+                            uniforms,
+                            instances,
+                            groups,
+                            representation,
+                            &coords,
+                            args,
+                            visible,
+                            self.stats.buffer(),
+                        ],
+                    )
+                },
+            )
+        });
         // What the views sample of each atlas, while the host asks: the
         // batch's lists and every offer's.
         let mut lists = Vec::new();
@@ -744,6 +789,9 @@ impl RenderPass for ImpostorCullPass {
         let measured = self.demand.prepare(ctx, &lists, &coords);
         let mut cmds = ctx.graphics_cmds();
         cmds.clear_buffer(&args, 0, Some(slot_bytes));
+        if let Some(work) = &stand_ins {
+            cmds.clear_buffer(&work.args, 0, Some(slot_bytes));
+        }
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("ImpostorCull"),
             timestamp_writes: None,
@@ -765,6 +813,17 @@ impl RenderPass for ImpostorCullPass {
             &batch.group_dispatch.buffer,
             batch.group_dispatch.offset,
         );
+        if let Some(work) = &stand_ins {
+            pass.set_bind_group(0, &work.group, &[]);
+            for (pipeline, workgroups) in
+                self.pipelines
+                    .iter()
+                    .zip([work.workgroups, 1, work.workgroups])
+            {
+                pass.set_pipeline(pipeline);
+                pass.dispatch_workgroups(workgroups, 1, 1);
+            }
+        }
         self.demand.record(&mut pass, &measured);
         drop(pass);
         self.demand.copy(&mut cmds, &measured, ctx.frame_num);

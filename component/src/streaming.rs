@@ -19,9 +19,23 @@ pub fn static_mesh_reach(component: &dyn Any) -> Option<f32> {
     if component.foliage_ground {
         return None;
     }
+    reach_of(&mesh_file(component)?, LOOKED_AT, static_radius)
+}
+
+fn mesh_file(component: &StaticMeshComponent) -> Option<PathBuf> {
     let project = engine_state::get_project_path()?;
     let file = crate::components::mesh_source(&project, component.mesh_asset.as_str().trim());
-    reach_of(Path::new(&file), LOOKED_AT, static_radius)
+    Some(PathBuf::from(file))
+}
+
+/// The sphere around the bounds the mesh's file states, in the mesh's space:
+/// its centre and radius. Reads the file.
+#[cfg(feature = "gpu")]
+pub(crate) fn static_mesh_sphere(component: &StaticMeshComponent) -> Option<[f32; 4]> {
+    let bounds = read_local_bounds(&mesh_file(component)?).filter(|bounds| !bounds.is_empty)?;
+    let [min, max] = [bounds.min, bounds.max].map(glam::Vec3::from);
+    let radius = (max - min).length() * 0.5;
+    Some(((min + max) * 0.5).extend(radius).to_array())
 }
 
 /// How much further than at rest a skinned mesh is taken to go in a pose. One
