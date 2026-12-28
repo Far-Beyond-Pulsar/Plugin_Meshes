@@ -234,6 +234,10 @@
 //! * A group's clusters share their parent's sphere and error, so whether the
 //!   parent is refined is asked once a group (`parent_refines`), before any of
 //!   its clusters becomes a job.
+//! * The instance tree is entered at the nodes `START_LEVELS` below its root, one a thread of
+//!   `cs_seed`, so the first wave has work for as many workgroups as there are such nodes. The
+//!   nodes above are not tested: a wave tests 64 jobs as fast as one, and from the root the first
+//!   `START_LEVELS` waves of the dispatch would each hold a handful of jobs of one workgroup.
 //! * A run that seeds its instances writes no job an instance: the first slots
 //!   of its early queue stand for the live instance rows themselves
 //!   (`queue_seeds` in the shader) and take no room in it.
