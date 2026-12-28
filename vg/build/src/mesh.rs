@@ -6,13 +6,16 @@
 //! id* (`pid`). Topology (edge adjacency, crack checks) is decided on `pid`
 //! so a seam is still a closed surface, while simplification treats every
 //! seam vertex as locked so attribute discontinuities are never smeared.
+//! The joints that move a skinned mesh's vertex are told apart like its attributes.
 
 use std::collections::HashMap;
 use std::fmt;
 
+use helio_vg_format::skin::Influences;
 use rayon::prelude::*;
 
 use crate::math::{edge_key, pos_key, V3};
+use crate::skin::Skin;
 use crate::widen::Piece;
 
 /// Indexed triangle mesh handed to the builder.
@@ -50,6 +53,11 @@ pub enum BuildError {
     TooManyParts,
     /// Two parts index the same vertex (`crate::build_part_chains`: a vertex names one part).
     SharedPartVertex,
+    /// A skin without influences for each vertex, naming a joint it does not have, or whose
+    /// joints are their own ancestors.
+    BadSkin,
+    /// More joints move one cluster than it can list (`helio_vg_format::skin`).
+    TooManyJoints,
 }
 
 impl fmt::Display for BuildError {
@@ -134,6 +142,8 @@ pub struct VertexStore {
     /// into [`Self::pieces`] (see [`mark_pieces`]); follows it up the DAG.
     pub piece: Vec<u32>,
     pub pieces: Vec<PieceKind>,
+    /// The joints that move each vertex; empty when the mesh has no skin.
+    pub skin: Vec<Influences>,
     /// Bounds of the source: nothing a coarser level places lies outside.
     pub bounds: [V3; 2],
     pid_map: HashMap<[u32; 3], u32>,
@@ -152,6 +162,7 @@ impl VertexStore {
             seam: Vec::new(),
             piece: Vec::new(),
             pieces: Vec::new(),
+            skin: Vec::new(),
             bounds: [[f32::MIN; 3], [f32::MAX; 3]],
             pid_map: HashMap::new(),
             pid_first: Vec::new(),
@@ -214,9 +225,20 @@ impl VertexStore {
     }
 
     /// Append a vertex the builder placed, at position id `pid` (from
-    /// [`Self::new_pid`]); `seam` when the position has several wedges.
-    pub fn push_placed(&mut self, pos: V3, attr: u32, pid: u32, seam: bool, piece: u32) -> u32 {
+    /// [`Self::new_pid`]); `seam` when the position has several wedges, `skin` in a
+    /// skinned mesh.
+    pub fn push_placed(
+        &mut self,
+        pos: V3,
+        attr: u32,
+        pid: u32,
+        seam: bool,
+        piece: u32,
+        skin: Option<Influences>,
+    ) -> u32 {
         let id = self.pos.len() as u32;
+        self.skin.extend(skin);
+        debug_assert!(self.skin.is_empty() || self.skin.len() == self.pos.len() + 1);
         self.pos.push(pos);
         self.attr.push(attr);
         self.pid.push(pid);
@@ -237,6 +259,7 @@ impl VertexStore {
         self.pid.truncate(vertices);
         self.seam.truncate(vertices);
         self.piece.truncate(vertices);
+        self.skin.truncate(vertices);
         self.built.truncate(built);
         self.pid_first.truncate(pids);
     }
@@ -273,12 +296,13 @@ impl VertexStore {
     }
 }
 
-/// Weld identical (position, attribute) vertices, drop triangles that are
+/// Weld identical (position, attribute, influences) vertices, drop triangles that are
 /// degenerate in position, and return the unified store + triangle list.
-pub fn weld(mesh: &MeshInput) -> (VertexStore, Vec<Tri>) {
+pub(crate) fn weld(mesh: &MeshInput, skin: Option<&Skin>) -> (VertexStore, Vec<Tri>) {
     let n = mesh.positions.len();
     let stride = mesh.attribute_stride;
     let attr = |i: u32| &mesh.attributes[i as usize * stride..(i as usize + 1) * stride];
+    let moved = |i: u32| skin.map(|s| s.influences[i as usize]);
 
     let mut order: Vec<u32> = (0..n as u32).collect();
     // Index is the final tiebreak, so the sort is total and deterministic.
@@ -286,9 +310,10 @@ pub fn weld(mesh: &MeshInput) -> (VertexStore, Vec<Tri>) {
         pos_key(mesh.positions[a as usize])
             .cmp(&pos_key(mesh.positions[b as usize]))
             .then_with(|| attr(a).cmp(attr(b)))
+            .then_with(|| moved(a).cmp(&moved(b)))
             .then(a.cmp(&b))
     });
-    // rep[i] = smallest source index with identical (pos, attr).
+    // rep[i] = smallest source index with identical (pos, attr, influences).
     let mut rep = vec![0u32; n];
     let mut run_start = 0;
     for k in 0..n {
@@ -297,6 +322,7 @@ pub fn weld(mesh: &MeshInput) -> (VertexStore, Vec<Tri>) {
             let p = order[run_start];
             pos_key(mesh.positions[p as usize]) == pos_key(mesh.positions[i as usize])
                 && attr(p) == attr(i)
+                && moved(p) == moved(i)
         };
         if !same {
             run_start = k;
@@ -309,6 +335,7 @@ pub fn weld(mesh: &MeshInput) -> (VertexStore, Vec<Tri>) {
     for i in 0..n {
         if rep[i] as usize == i {
             unified[i] = store.push(mesh.positions[i], i as u32);
+            store.skin.extend(moved(i as u32));
         }
     }
     for i in 0..n {

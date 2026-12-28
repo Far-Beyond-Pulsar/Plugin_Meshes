@@ -783,7 +783,7 @@ fn uv_jacobian(p: [V3; 3], s: [&Shading; 3], ch: usize) -> Option<[V3; 2]> {
 }
 
 /// Percentile of the per-sample shading errors that becomes the group's shading error.
-const SHADING_PERCENTILE_PERCENT: usize = 99;
+pub(crate) const SHADING_PERCENTILE_PERCENT: usize = 99;
 /// Shading error is at most this many times the position error (plus a quarter mean edge).
 const SHADING_GAIN: f32 = 4.0;
 

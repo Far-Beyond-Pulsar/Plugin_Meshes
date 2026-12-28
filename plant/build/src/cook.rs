@@ -1880,7 +1880,15 @@ mod tests {
             placements: vec![Placement { proto: 0, m: at }; 2000],
             materials: vec![],
         };
-        let cooked = cook(&plant, &[true]);
+        // Untuned: the tuning would draw the whole pile, thousands deep, in every view.
+        let cooked = cook_with(
+            &plant,
+            &[true],
+            &CookOptions {
+                tune_plant: false,
+                ..CookOptions::DEFAULT
+            },
+        );
         assert!(cooked.shapes[0].needle_axis.is_some());
         let cam = Camera {
             eye: [0.0; 3],
@@ -1979,7 +1987,15 @@ mod tests {
                 .collect(),
             materials: vec![],
         };
-        let cooked = cook(&plant, &[false]);
+        // Untuned: the tuning would draw the whole pile, thousands deep, in every view.
+        let cooked = cook_with(
+            &plant,
+            &[false],
+            &CookOptions {
+                tune_plant: false,
+                ..CookOptions::DEFAULT
+            },
+        );
         let cam = Camera {
             eye: [0.0; 3],
             yaw: 0.0,

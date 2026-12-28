@@ -43,11 +43,14 @@ fn spawned_and_despawned_movable_casters_shadow_in_the_next_frame() {
     // so a box above the origin throws its shadow to the right of it.
     let ground = spawn_mesh(&mut scene_db.world, plane_mesh([0.0; 3], 8.0));
     spawn_object(&mut scene_db.world, ground, white, Mat4::IDENTITY, 12.0).unwrap();
+    // Bright enough that the lit ground is well over the test's 100 through
+    // the camera's default tone curve (AgX punchy): 61 a channel. At an
+    // intensity of 60 the same ground is 30 a channel, 90 in all.
     let mut light = spot_light(
         [-4.0, 6.0, 0.0],
         Vec3::new(4.0, -6.0, 0.0).normalize().to_array(),
         [1.0; 3],
-        60.0,
+        120.0,
         30.0,
         0.6,
         0.9,
@@ -91,6 +94,17 @@ fn spawned_and_despawned_movable_casters_shadow_in_the_next_frame() {
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let spawn_caster = |scene_db: &mut SceneDb| {
+        spawn_object_with_movability(
+            &mut scene_db.world,
+            box_mesh,
+            white,
+            Mat4::from_translation(Vec3::new(0.0, 1.5, 0.0)),
+            0.9,
+            Some(Movability::Movable),
+        )
+        .unwrap()
+    };
     // Straight down at the ground, +Z up the image.
     let camera = Camera::perspective_look_at(
         Vec3::new(0.0, 10.0, 0.0),
@@ -131,23 +145,31 @@ fn spawned_and_despawned_movable_casters_shadow_in_the_next_frame() {
         pixels[i] as u32 + pixels[i + 1] as u32 + pixels[i + 2] as u32
     };
 
-    // Let the readback, the shadow atlas and its scheduler settle.
-    for _ in 0..12 {
+    // Let the readback, the pipelines, the shadow atlas and its scheduler settle.
+    settle(&device, 12, || {
         render(&scene_db);
-    }
+    });
+    // The first movable caster of all asks for the pipelines that draw such
+    // casters, and they compile in the background: one comes and goes before
+    // the frames that are judged.
+    let first = spawn_caster(&mut scene_db);
+    settle(&device, 12, || {
+        render(&scene_db);
+    });
+    let shadowed = render(&scene_db);
+    scene_db.world.despawn(first);
+    settle(&device, 12, || {
+        render(&scene_db);
+    });
     let lit = render(&scene_db);
+    assert!(
+        shadowed * 3 < lit,
+        "a caster that stays has no shadow: {shadowed} (lit {lit})"
+    );
     assert!(lit > 100, "the ground is not lit to begin with: {lit}");
 
     for round in 0..3 {
-        let caster = spawn_object_with_movability(
-            &mut scene_db.world,
-            box_mesh,
-            white,
-            Mat4::from_translation(Vec3::new(0.0, 1.5, 0.0)),
-            0.9,
-            Some(Movability::Movable),
-        )
-        .unwrap();
+        let caster = spawn_caster(&mut scene_db);
         let shadowed = render(&scene_db);
         assert!(
             shadowed * 3 < lit,

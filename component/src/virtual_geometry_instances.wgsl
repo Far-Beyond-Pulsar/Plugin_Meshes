@@ -144,7 +144,7 @@ fn cs_classify(@builtin(global_invocation_id) gid: vec3<u32>) {
     if object.mesh_slot != row || object.mesh_generation == 0u {
         return;
     }
-    // The instance's own choice (the static mesh's `virtual_geometry`).
+    // The instance's own choice (its mesh component's `virtual_geometry`).
     if (object.flags & INSTANCE_FLAG_VIRTUAL_GEOMETRY) == 0u {
         return;
     }
@@ -166,7 +166,7 @@ fn cs_classify(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Only authored bits; derived ones are set below.
             flags = VG_INST_ENABLED | (authored.x
                 & ~(OVERRIDE_PRESENT | VG_INST_LOD_SUPPRESS | VG_INST_CONE_CULL
-                    | VG_INST_IMPOSTOR | VG_INST_COMPOSED | VG_INST_PUBLISHED
+                    | VG_INST_IMPOSTOR | VG_INST_COMPOSED | VG_INST_PUBLISHED | VG_INST_SKINNED
                     | (VG_INST_SECTION_MASK << VG_INST_SECTION_SHIFT)));
             scale = bitcast<f32>(authored.y);
         }
@@ -181,6 +181,10 @@ fn cs_classify(@builtin(global_invocation_id) gid: vec3<u32>) {
     // (`vg_cull.wgsl`, `cone_cull_allowed`), which it reads every frame. A
     // moved object then changes nothing derived here.
     flags = flags | VG_INST_CONE_CULL;
+    // Its clusters are placed by its pose (`SKIN_POSES`, by this row).
+    if (object.flags & INSTANCE_FLAG_SKINNED) != 0u {
+        flags = flags | VG_INST_SKINNED;
+    }
     candidates[row] = VgInstance(asset_ready[asset].asset_slot, flags, scale, draws.offset);
     if owner < arrayLength(&suppressed) {
         atomicStore(&suppressed[owner], 1u);

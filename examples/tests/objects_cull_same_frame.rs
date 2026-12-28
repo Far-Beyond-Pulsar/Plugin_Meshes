@@ -147,10 +147,10 @@ fn spawned_and_despawned_objects_show_in_the_next_frame() {
         (red(SIZE / 2), red(SIZE / 5))
     };
 
-    // Let the readback, the draw segments and Hi-Z settle.
-    for _ in 0..12 {
+    // Let the readback, the pipelines, the draw segments and Hi-Z settle.
+    settle(&device, 12, || {
         render(&scene_db);
-    }
+    });
     let (centre, left) = render(&scene_db);
     assert!(
         centre < 30 && left > 100,

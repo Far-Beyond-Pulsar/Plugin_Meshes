@@ -253,8 +253,8 @@
 //! # Required device limits
 //!
 //! The bind group has [`STORAGE_BUFFERS`] storage buffers (the material table,
-//! the composed object and part rows, then the instance contexts, are the last
-//! four) and two sampled textures, and every pipeline uses only it and a
+//! the composed object and part rows, the instance contexts, then the poses, are
+//! the last five) and two sampled textures, and every pipeline uses only it and a
 //! uniform group; request `max_storage_buffers_per_shader_stage >=
 //! STORAGE_BUFFERS` (native adapters report far more, WebGPU defaults do not
 //! suffice; VG is off where unavailable).
@@ -482,7 +482,7 @@ impl TileValveSample {
 pub const INF_ERROR: f32 = 1.0e30;
 /// Storage buffers of the cull's bind group: what a device must allow a shader stage
 /// (`max_storage_buffers_per_shader_stage`) for virtual geometry to run.
-pub const STORAGE_BUFFERS: u32 = 22;
+pub const STORAGE_BUFFERS: u32 = 23;
 /// The default of [`VgCullConfig::min_instance_px`]: an instance that is not composed and whose
 /// whole bound is narrower on screen than this, at its nearest point, draws nothing. What it
 /// could add to the image is under one pixel.
@@ -546,7 +546,7 @@ pub mod state {
     /// (cache-line aligned): this frame's visibility/hysteresis marks
     /// (`VgCullBuffers::history_words`), then the per-tile block
     /// ([`super::TILE_WORDS`] words per tile, `VgCullBuffers::tile_base`).
-    pub const HISTORY: u32 = 256;
+    pub const HISTORY: u32 = 272;
 }
 const _: () = assert!(state::WORDS <= state::HISTORY);
 const _: () = assert!(state::Q_AVAIL + 2 <= state::PHASE0_COUNTS);
@@ -631,7 +631,9 @@ pub mod stats_ext {
     /// Times the traversal read a tile whose overdraw valve coarsens (a scale above 1). Only used to
     /// keep a narrower [`helio_vg_format::VgCullScope`] from drawing what the full one does not.
     pub const VALVE_ACTED: u32 = 7;
-    pub const COUNT: u32 = 8;
+    /// Clusters drawn although the cut asks for finer ones, which are not in the pool.
+    pub const COARSER: u32 = 8;
+    pub const COUNT: u32 = 9;
 }
 
 /// A decoded stats sample (one to a few frames old: the async readback of
@@ -779,6 +781,8 @@ pub const FLAG_ONE_CUT_OUT_BIN: u32 = 512;
 /// Composed (Clade) instances and their pieces are not tested against depth
 /// ([`helio_vg_format::VgCullScope::Frustum`]); every other instance is.
 pub const FLAG_COMPOSED_NO_DEPTH: u32 = 128;
+/// No decision remembers last frame's ([`crate::VgCullConfig::history`] off).
+pub const FLAG_NO_HISTORY: u32 = 1024;
 
 // ── Shader assembly ────────────────────────────────────────────────────────
 
@@ -838,6 +842,7 @@ pub fn wgsl_constants() -> String {
     u("VGC_FLAG_REPORT", FLAG_REPORT);
     u("VGC_FLAG_ONE_CUT_OUT_BIN", FLAG_ONE_CUT_OUT_BIN);
     u("VGC_FLAG_COMPOSED_NO_DEPTH", FLAG_COMPOSED_NO_DEPTH);
+    u("VGC_FLAG_NO_HISTORY", FLAG_NO_HISTORY);
     u("VGC_ST_REPORT", state::REPORT);
     u("VGC_ST_STATX", state::STATS_EXT);
     u("VGC_WAVE_MAX", WAVE_MAX);
@@ -850,6 +855,7 @@ pub fn wgsl_constants() -> String {
         ("SW_TOO_LARGE", stats_ext::SW_TOO_LARGE),
         ("SPIN_CUT", stats_ext::SPIN_CUT),
         ("VALVE_ACTED", stats_ext::VALVE_ACTED),
+        ("COARSER", stats_ext::COARSER),
         ("COUNT", stats_ext::COUNT),
     ] {
         u(&format!("VGC_STATX_{name}"), v);
@@ -935,6 +941,7 @@ pub fn shader_source() -> String {
 {}
 {}
 {}
+{}
 {}",
         wgsl_constants(),
         // The material row's words and flags (the materials' snippet).
@@ -957,9 +964,22 @@ pub fn shader_source() -> String {
         helio_vg_stream::bindings_wgsl(0, 4, true),
         helio_vg_stream::WGSL,
         helio_vg_stream::WGSL_FEEDBACK,
+        // The poses of skinned instances and the joints of their clusters.
+        skin_wgsl(),
         helio_pass_vg_bvh::NODES_WGSL,
         bounds_wgsl(),
         shader_file("shaders/vg_cull.wgsl", VG_CULL_WGSL),
+    )
+}
+
+/// What the cull reads of skinned instances (`helio_vg_format::skin`), with the page decode it
+/// is written over and the binding of the poses.
+fn skin_wgsl() -> String {
+    format!(
+        "{}\n{}\n{}",
+        helio_vg_format::DECODE_WGSL,
+        helio_vg_format::skin::poses_binding_wgsl(0, 28),
+        helio_vg_format::skin::WGSL,
     )
 }
 
@@ -1043,7 +1063,7 @@ mod tests {
         // Budgets of the whole dispatch: nothing starts them over.
         assert!(!VG_CULL_WGSL.contains("*idle = 0u"));
         assert!(!VG_CULL_WGSL.contains("*worked = 0u"));
-        assert!(VG_CULL_WGSL.contains("edge_px <= VGC_SW_MAX_EDGE_PX"));
+        assert!(VG_CULL_WGSL.contains("longest * px_per_unit <= VGC_SW_MAX_EDGE_PX"));
         // No literal bound is left beside them.
         assert!(!VG_CULL_WGSL.contains("1048576u"));
         assert!(WAVE_MAX > 0);
