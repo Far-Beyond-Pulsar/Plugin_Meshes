@@ -1920,26 +1920,54 @@ fn a_ray_does_not_meet_the_copy_of_the_surface_it_leaves() {
         (from(300.0, 0.05, down), way(0.05)),
     ];
     let rays: Vec<SceneRay> = cases.iter().map(|(ray, _)| *ray).collect();
-    for class in [RayClass::Nearest, RayClass::Occlusion] {
-        let traced = trace(
-            gpu,
-            class,
-            &rays,
-            rays.len() as u32,
-            None,
-            None,
-            Some(&scene),
-            Some(&table),
-            1,
-        );
-        for (k, (_, stop)) in cases.iter().enumerate() {
-            let t = traced.hits[k].t;
-            match stop {
-                None => assert!(t <= 0.0, "ray {k} met its own surface's copy at {t}"),
-                Some(at) => assert!((t - at).abs() < 1e-3, "ray {k} stopped at {t}, not {at}"),
+    // Diagnosis (never merged): many rounds, and on a wrong row what the same
+    // scene and a new one say.
+    let run = |scene: &Scene, class| -> Vec<f32> {
+        let count = rays.len() as u32;
+        let (s, t) = (Some(scene), Some(&table));
+        let traced = trace(gpu, class, &rays, count, None, None, s, t, 1);
+        traced.hits[..rays.len()].iter().map(|h| h.t).collect()
+    };
+    let good = |ts: &[f32]| {
+        cases.iter().zip(ts).all(|((_, stop), t)| match stop {
+            None => *t <= 0.0,
+            Some(at) => (t - at).abs() < 1e-3,
+        })
+    };
+    let rounds = std::env::var("VGX_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let mut bad = 0;
+    let fresh = |k: usize| {
+        if k == 0 {
+            None
+        } else {
+            Some(self::scene(gpu, &quads))
+        }
+    };
+    for k in 0..rounds {
+        let made = fresh(k);
+        let scene = made.as_ref().unwrap_or(&scene);
+        for class in [RayClass::Nearest, RayClass::Occlusion] {
+            let ts = run(scene, class);
+            if good(&ts) {
+                continue;
+            }
+            bad += 1;
+            eprintln!("DIAG round {k} {class:?} wrong: {ts:?}");
+            for again in 0..3 {
+                let ts = run(scene, class);
+                eprintln!("DIAG   same scene, trace {again}: {} {ts:?}", good(&ts));
+            }
+            for again in 0..3 {
+                let ts = run(&self::scene(gpu, &quads), class);
+                eprintln!("DIAG   new scene {again}: {} {ts:?}", good(&ts));
             }
         }
     }
+    eprintln!("DIAG {bad} wrong of {} traces", rounds * 2);
+    assert_eq!(bad, 0);
 }
 
 /// The drawn surface of a virtual-geometry mesh is a cut of its own, off the mesh by up to
