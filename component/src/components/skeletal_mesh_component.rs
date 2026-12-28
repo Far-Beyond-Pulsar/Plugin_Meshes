@@ -279,7 +279,8 @@ impl SkeletalMeshComponent {
     /// A number for [`Self::binding`], without making it.
     pub fn bound(&self) -> u64 {
         use std::hash::{Hash, Hasher};
-        let mut hash = std::hash::DefaultHasher::new();
+        // Every animator asks in every phase.
+        let mut hash = rustc_hash::FxHasher::default();
         self.mesh.as_ref().map(|m| m.as_str()).hash(&mut hash);
         let skeleton = self.mesh_skeleton.as_ref();
         skeleton.map(|s| s.as_str()).hash(&mut hash);
