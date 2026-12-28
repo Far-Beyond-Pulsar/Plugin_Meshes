@@ -1,9 +1,11 @@
 //! Programs only some frames need (the traced sun shadows, the debug views):
-//! made on a task the first time they are asked for, inside the device's error
-//! scopes, so asking never stalls the frame and a rejected shader is an error
-//! in the log, never the graph's.
+//! compiled off the frame ([`helio_core::compile`]) the first time they are
+//! asked for, inside the device's error scopes, so asking never stalls the
+//! frame, who waits for the frame's compiles waits for them too, and a rejected
+//! shader is an error in the log, never the graph's.
 
-use std::sync::{Arc, Mutex};
+use helio_core::compile::Compiling;
+use std::sync::Mutex;
 
 /// Runs `make` inside the device's error scopes of this thread: a shader,
 /// layout or pipeline it rejects (or a panic while making one) is the error,
@@ -38,16 +40,16 @@ fn ready<F: std::future::Future>(future: F) -> Option<F::Output> {
     }
 }
 
-type Answer<T> = Arc<Mutex<Option<std::result::Result<T, String>>>>;
-
 enum Making<T> {
     Unasked,
-    Pending(Answer<T>),
+    /// Its compile, and in it what the first poll after takes out.
+    Pending(Compiling<Mutex<Option<Result<T, String>>>>),
     Ready(T),
     Failed,
 }
 
-/// Something made on a task the first time it is asked for ([`try_make`]).
+/// Something compiled off the frame ([`helio_core::compile`]) the first time
+/// it is asked for ([`try_make`]).
 pub(crate) struct Lazy<T>(Making<T>);
 
 impl<T: Send + 'static> Lazy<T> {
@@ -65,16 +67,14 @@ impl<T: Send + 'static> Lazy<T> {
         make: impl FnOnce(&wgpu::Device) -> T + Send + 'static,
     ) -> Option<&mut T> {
         if matches!(self.0, Making::Unasked) {
-            let answer = Answer::<T>::default();
-            let (to, device) = (answer.clone(), device.clone());
-            helio_tasks::submit(helio_tasks::JobSpec::new(what).owner("helio"), move |_| {
-                let made = try_make(&device, make);
-                *to.lock().unwrap_or_else(|p| p.into_inner()) = Some(made);
-            });
-            self.0 = Making::Pending(answer);
+            self.0 = Making::Pending(Compiling::start(device, what, |device| {
+                Mutex::new(Some(try_make(device, make)))
+            }));
         }
-        if let Making::Pending(answer) = &self.0 {
-            let made = answer.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Making::Pending(compiling) = &self.0 {
+            let made = compiling
+                .ready()
+                .and_then(|made| made.lock().unwrap_or_else(|p| p.into_inner()).take());
             match made {
                 Some(Ok(made)) => self.0 = Making::Ready(made),
                 Some(Err(error)) => {
@@ -101,36 +101,49 @@ impl<T: Send + 'static> Lazy<T> {
         matches!(self.0, Making::Failed)
     }
 
-    /// Whether its task still runs: only a drawn frame takes the result, so a
-    /// still view must keep drawing until then. Read from the task's answer,
-    /// not from the last poll, so a pass that stops asking does not hold the
-    /// view awake. A task dropped unrun (cancelled) no longer counts.
+    /// Whether its compile still runs: only a drawn frame takes the result, so
+    /// a still view must keep drawing until then. Read from the compile, not
+    /// from the last poll, so a pass that stops asking does not hold the view
+    /// awake.
     pub(crate) fn compiling(&self) -> bool {
-        match &self.0 {
-            Making::Pending(answer) => {
-                Arc::strong_count(answer) > 1
-                    && answer.lock().unwrap_or_else(|p| p.into_inner()).is_none()
-            }
-            _ => false,
-        }
+        matches!(&self.0, Making::Pending(compiling) if compiling.is_pending())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use helio_core::compile;
 
     #[test]
-    fn a_program_compiles_only_while_its_task_has_not_answered() {
-        assert!(!Lazy::<u32>::new().compiling(), "never asked for");
-        let answer = Answer::<u32>::default();
-        let task = answer.clone();
-        let lazy = Lazy(Making::Pending(answer));
+    fn a_program_is_a_counted_compile_until_it_is_made() {
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let Some((device, _queue)) =
+            pollster::block_on(instance.request_adapter(&Default::default()))
+                .ok()
+                .and_then(|a| pollster::block_on(a.request_device(&Default::default())).ok())
+        else {
+            return;
+        };
+        let mut lazy = Lazy::<u32>::new();
+        assert!(!lazy.compiling(), "never asked for");
+        let started = compile::started();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let poll = |lazy: &mut Lazy<u32>, wait: Option<std::sync::mpsc::Receiver<()>>| {
+            lazy.poll(&device, "a test program", "nothing", move |_| {
+                wait.expect("made once").recv().expect("let go");
+                1
+            })
+            .copied()
+        };
+        assert_eq!(poll(&mut lazy, Some(wait)), None);
         assert!(lazy.compiling());
-        *task.lock().unwrap() = Some(Ok(1));
-        assert!(!lazy.compiling(), "answered: the settle frame takes it");
-        *task.lock().unwrap() = None;
-        drop(task);
-        assert!(!lazy.compiling(), "the task was dropped unrun");
+        assert!(compile::started() > started, "who waits sees it asked for");
+        assert!(compile::in_flight() > 0, "who waits sees it is not there");
+        go.send(()).expect("the compile runs");
+        while lazy.compiling() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(poll(&mut lazy, None), Some(1), "the next frame takes it");
     }
 }
