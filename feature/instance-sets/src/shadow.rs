@@ -561,24 +561,18 @@ impl RenderPass for MeshSetShadowPass {
                 tile: [spread.tile.x, spread.tile.y, spread.tile.size],
             });
         let mut jobs: Vec<Job> = Vec::new();
-        if atlas.static_work {
-            for service in atlas.selected.iter() {
-                let light = &residency.residents[service.face / 6];
-                // A sun face is asked for whenever the static layer is open: the GPU marks a moved
-                // cascade this frame, `pending_bits` shows it only later. The gate skips a clean one.
-                let due = service.static_dirty
-                    || light.light_type == 0
-                    || atlas.pending_bits[service.face] & STATIC_BIT != 0;
-                if due && service.mode == ShadowFaceMode::InPlace && light.flags & SKIPS_STATIC == 0
-                {
-                    let tile = light.tiles[service.face % 6];
-                    let gate = if service.static_dirty { 0 } else { STATIC_BIT };
-                    jobs.push(Job {
-                        face: service.face,
-                        gate,
-                        tile: [tile.x, tile.y, tile.size],
-                    });
-                }
+        for service in atlas.selected.iter() {
+            let light = &residency.residents[service.face / 6];
+            // Only a face drawn in place has its static layer open. The gate skips one that the
+            // GPU finds clean.
+            if service.mode == ShadowFaceMode::InPlace && light.flags & SKIPS_STATIC == 0 {
+                let tile = light.tiles[service.face % 6];
+                let gate = if service.static_dirty { 0 } else { STATIC_BIT };
+                jobs.push(Job {
+                    face: service.face,
+                    gate,
+                    tile: [tile.x, tile.y, tile.size],
+                });
             }
         }
         if jobs.len() > MAX_FACES {
