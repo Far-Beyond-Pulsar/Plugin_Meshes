@@ -92,7 +92,7 @@ impl Default for VgRasterConfig {
 /// The hardware raster's one vertex buffer: its bin's `first` (a `u32` range word), the same
 /// for every instance of a draw (stride 0, instance rate; `@location(0)` in the shaders).
 const BIN_FIRST_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Uint32];
-const BIN_FIRST_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+pub(crate) const BIN_FIRST_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
     array_stride: 0,
     step_mode: wgpu::VertexStepMode::Instance,
     attributes: &BIN_FIRST_ATTRIBUTES,
@@ -132,6 +132,9 @@ pub struct VgRasterInputs<'a> {
     /// build the same context from the object rows
     /// (`helio_vg_format::instance_context_wgsl`).
     pub contexts: Option<&'a wgpu::Buffer>,
+    /// The pose table of skinned instances (`helio_vg_format::skin`); `None` binds a zero row,
+    /// and they are drawn at rest.
+    pub poses: Option<&'a wgpu::Buffer>,
     /// `abi::HW_DRAWS` x `DrawIndirectArgs`, at this byte offset, each with
     /// `first_instance` 0.
     pub hw_indirect: &'a wgpu::Buffer,
@@ -301,7 +304,7 @@ impl VgTargets {
     }
 }
 
-fn storage_entry(
+pub(crate) fn storage_entry(
     binding: u32,
     vis: wgpu::ShaderStages,
     read_only: bool,
@@ -317,7 +320,7 @@ fn storage_entry(
         count: None,
     }
 }
-fn uniform_entry(binding: u32, vis: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn uniform_entry(binding: u32, vis: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: vis,
@@ -341,7 +344,7 @@ fn depth_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         count: None,
     }
 }
-fn bgl(
+pub(crate) fn bgl(
     device: &wgpu::Device,
     label: &str,
     entries: &[wgpu::BindGroupLayoutEntry],
@@ -360,7 +363,7 @@ fn pipeline_layout(
 }
 /// `layouts` in groups 0.., then `clip` in group 3 (a run drawn through
 /// another space, [`VgChainClip`]).
-fn pipeline_layout_with_clip(
+pub(crate) fn pipeline_layout_with_clip(
     device: &wgpu::Device,
     label: &str,
     layouts: &[&wgpu::BindGroupLayout],
@@ -407,7 +410,7 @@ fn clip_layout(
         ],
     )
 }
-fn module(device: &wgpu::Device, label: &str, src: String) -> wgpu::ShaderModule {
+pub(crate) fn module(device: &wgpu::Device, label: &str, src: String) -> wgpu::ShaderModule {
     // Expands the prelude `vg_bindings.wgsl` opts into (the frame's camera),
     // and the portals' chain tests a chain-clipped run's kernels use.
     helio_core::shader::module_with(
@@ -507,7 +510,8 @@ pub struct VgRaster {
     /// Bound as the composed rows and parts while none are published.
     composed_stand_in: (wgpu::Buffer, wgpu::Buffer),
     /// Bound as the instance contexts while the run's cull publishes none
-    /// (`helio_vg_format::instance_context_stand_in`: one row, not written).
+    /// (`helio_vg_format::instance_context_stand_in`: one row, not written), and as the
+    /// poses while there are none (rows of the rest pose).
     context_stand_in: wgpu::Buffer,
 }
 
@@ -673,6 +677,8 @@ impl VgRaster {
             e.push(storage_entry(8, vis, true));
             // 9: the run's instance contexts.
             e.push(storage_entry(9, vis, true));
+            // 10: the poses of skinned instances.
+            e.push(storage_entry(10, vis, true));
             e
         };
         let bgl0_vertex = bgl(device, "VG Raster G0 (vertex)", &group0(v));
@@ -1082,6 +1088,7 @@ impl VgRaster {
             .published
             .unwrap_or((&self.composed_stand_in.0, &self.composed_stand_in.1));
         let contexts = i.contexts.unwrap_or(&self.context_stand_in);
+        let poses = i.poses.unwrap_or(&self.context_stand_in);
         let g0 = |layout: &wgpu::BindGroupLayout, params_buf: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("VG Raster G0"),
@@ -1097,6 +1104,7 @@ impl VgRaster {
                     bind(7, composed.0),
                     bind(8, composed.1),
                     bind(9, contexts),
+                    bind(10, poses),
                 ],
             })
         };
@@ -1329,7 +1337,7 @@ impl VgRaster {
     }
 }
 
-fn bind(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+pub(crate) fn bind(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
         resource: buffer.as_entire_binding(),

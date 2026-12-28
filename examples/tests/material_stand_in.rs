@@ -123,11 +123,12 @@ fn draw(
         0.1,
         100.0,
     );
-    // Settle: the object batch's readbacks land a few frames in.
-    for _ in 0..12 {
+    // The object batch's readbacks land a few frames in, and nothing is drawn
+    // before the default material's pipeline is compiled.
+    settle(device, 12, || {
         flush_scene_db(&scene_db, queue);
         renderer.render(&camera, &view).unwrap();
-    }
+    });
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: (SIZE * SIZE * 4) as u64,

@@ -809,7 +809,7 @@ pub fn cpu_ab(
         content_id: [1, 2],
         resident_levels: 2,
     };
-    let bytes = build_vgeo_observed(&mesh.input(), &options, keep, &mut |_| {}).unwrap();
+    let bytes = build_vgeo_observed(&mesh.input(), None, &options, keep, &mut |_| {}).unwrap();
     let r = VgeoReader::parse(&bytes).unwrap();
     let (c, rad) = mesh.bounds();
     let full = full_tris(mesh);
@@ -1589,7 +1589,7 @@ fn cpu_ladder_real_meshes() {
             resident_levels: 2,
         };
         let started = std::time::Instant::now();
-        let bytes = build_vgeo_observed(&mesh.input(), &options, keep, &mut |_| {}).unwrap();
+        let bytes = build_vgeo_observed(&mesh.input(), None, &options, keep, &mut |_| {}).unwrap();
         let took = started.elapsed().as_secs_f32();
         let r = VgeoReader::parse(&bytes).unwrap();
         let (c, rad) = mesh.bounds();

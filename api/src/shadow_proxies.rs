@@ -41,6 +41,11 @@ pub const SHADOW_PROXY_RULE_SNIPPET: helio_core::shader::ShaderSnippet = helio_c
     "shaders/shadow_proxy_rule.wgsl"
 );
 
+/// The pages of a shadow face a sphere can touch: what a moved caster dirties and which casters a
+/// redraw of the dirty pages needs.
+pub const SHADOW_PAGES_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_shadow_pages", "shaders/shadow_pages.wgsl");
+
 /// What a face's proxies are drawn from.
 pub struct ShadowProxyBuffers<'a> {
     /// The shadow views (`LightMatrix`), as the casters read them.
@@ -152,6 +157,64 @@ pub trait ShadowCasterSource: Send + Sync {
     ) -> Option<ShadowSourceLists>;
 }
 
+/// What the cluster drawer reads of the scene this frame.
+pub struct ClusterCasterFrame<'a> {
+    pub device: &'a wgpu::Device,
+    pub queue: &'a wgpu::Queue,
+    /// `GpuVgInstance` rows ([`crate::VG_INSTANCE_ROWS`]).
+    pub instances: &'a wgpu::Buffer,
+    /// [`crate::STATIC_OBJECTS`].
+    pub objects: &'a wgpu::Buffer,
+    /// [`crate::SKIN_POSES`]; `None`: nothing is skinned.
+    pub poses: Option<&'a wgpu::Buffer>,
+    /// The `materials` rows and the texture table the cut-outs are tested with.
+    pub materials: &'a wgpu::Buffer,
+    pub textures: helio_mats::MaterialTextureBindings<'a>,
+}
+
+/// One layer of one face, and which instances cast into it from their clusters.
+pub struct ClusterCasterFace<'a> {
+    /// The face's row in `matrices` (`LightMatrix`), the shadow views the layer is drawn with.
+    pub face: u32,
+    pub matrices: &'a wgpu::Buffer,
+    /// A word an object row: `bit` is set in the word of a section the face is to hold. An
+    /// instance casts when a section of it is.
+    pub casters: &'a wgpu::Buffer,
+    pub bit: u32,
+    /// The depth the face is drawn into (loaded), and its tile there: x, y, size.
+    pub view: &'a wgpu::TextureView,
+    pub tile: [u32; 3],
+    /// The face's layer of moving casters, not its static one.
+    pub moving: bool,
+    /// The layer is drawn whatever the face's dirty bits say.
+    pub rebuilt: bool,
+}
+
+/// Draws instances into shadow faces from their clusters (virtual geometry). The shadow drawer
+/// decides which instances (one rule for every representation, `caster_cull.wgsl`); the owner cuts
+/// their clusters for the face's texels and rasterises them.
+pub trait ClusterCasterDrawer: Send + Sync {
+    /// Whether this frame's faces may be drawn from clusters; if not, the instances cast their
+    /// classic geometry.
+    fn ready(&self) -> bool;
+
+    /// Moves when what the instances cast changes (cached faces are drawn again).
+    fn revision(&self) -> u64;
+
+    /// Faces that have more to draw than when they were drawn (geometry has streamed since): both
+    /// their layers are drawn again. Asked once a frame.
+    fn stale_faces(&self, stale: &mut dyn FnMut(usize));
+
+    /// Records `faces`, each a cull and a depth pass of its own. Called once a frame at most, with
+    /// the faces of every layer.
+    fn draw(
+        &self,
+        frame: &ClusterCasterFrame<'_>,
+        cmds: &mut helio_core::CommandRecorder<'_>,
+        faces: &[ClusterCasterFace<'_>],
+    );
+}
+
 /// Most cells along a side one traced caster may cover (`MESH_TRACED_GRID_SPAN`).
 pub const TRACED_GRID_SPAN: u32 = 32;
 /// The build counters' word the traced casters are counted in (`MESH_TRACED_COUNT_TREES`).
@@ -225,6 +288,7 @@ struct Offers {
     drawer: Option<Arc<dyn ShadowProxyDrawer>>,
     sources: Vec<(&'static str, Arc<dyn ShadowCasterSource>)>,
     traced: Vec<(&'static str, Arc<dyn TracedCasterSource>)>,
+    clusters: Option<Arc<dyn ClusterCasterDrawer>>,
 }
 
 /// The graph's offer of proxies: the offering feature sets it, the shadow
@@ -243,6 +307,14 @@ impl ShadowProxies {
 
     pub fn drawer(&self) -> Option<Arc<dyn ShadowProxyDrawer>> {
         self.offers().drawer.clone()
+    }
+
+    pub fn offer_clusters(&self, drawer: Arc<dyn ClusterCasterDrawer>) {
+        self.offers().clusters = Some(drawer);
+    }
+
+    pub fn clusters(&self) -> Option<Arc<dyn ClusterCasterDrawer>> {
+        self.offers().clusters.clone()
     }
 
     /// Offers `source` under `name`, replacing the offer of that name (a graph rebuilt offers

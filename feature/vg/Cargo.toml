@@ -29,6 +29,8 @@ helio-portal-api = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
+# The shadow drawer the clusters cast through, whose faces the tests read.
+helio-pass-shadow = { workspace = true }
 naga = { version = "31", features = ["wgsl-in"] }
 helio-mats = { workspace = true, features = ["host-rows"] }
 helio-light-host = { workspace = true }

@@ -57,7 +57,7 @@ pub(crate) struct DebugPipeline {
 /// The full `vg_debug` module source.
 pub fn debug_source() -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         // The material row's words (the materials' snippet), then the meshes'
         // impostor switch and representation view colours.
         format_args!(
@@ -79,6 +79,7 @@ pub fn debug_source() -> String {
         ),
         crate::common_wgsl(),
         crate::shared_decode(),
+        crate::posed_wgsl(19),
         crate::shader_texts().debug,
     )
 }
@@ -86,9 +87,9 @@ pub fn debug_source() -> String {
 impl DebugPipeline {
     fn new(device: &wgpu::Device) -> Self {
         let mut entries = vec![storage_entry(0, true), uniform_entry(1)];
-        // 17, 18: composed rows and part table.
+        // 17, 18: composed rows and part table; 19: the poses.
         entries.extend([2, 3, 4].map(|b| storage_entry(b, true)));
-        entries.extend((6..=18).map(|b| storage_entry(b, true)));
+        entries.extend((6..=19).map(|b| storage_entry(b, true)));
         let bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("VgShade debug 0"),
             entries: &entries,
@@ -244,6 +245,10 @@ impl VgShade {
                 wgpu::BindGroupEntry {
                     binding: 18,
                     resource: buf(self.composed_parts(inputs)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: buf(self.poses(inputs)),
                 },
             ],
         });

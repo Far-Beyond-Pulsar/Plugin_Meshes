@@ -185,6 +185,7 @@ impl Resources {
             remaps: None,
             published_objects: None,
             composed_parts: None,
+            poses: None,
             classic_while_compiling: false,
             first_seeded: self.instance_count,
             instance_count_words: None,
@@ -4263,9 +4264,7 @@ fn scoped_core(g: &Gpu, scope: VgCullScope) -> VgCullCore {
             ..Default::default()
         },
     );
-    if scope == VgCullScope::Plant {
-        core.wait_for_plant_pipeline(&g.device);
-    }
+    core.wait_for_pipelines(&g.device);
     core
 }
 

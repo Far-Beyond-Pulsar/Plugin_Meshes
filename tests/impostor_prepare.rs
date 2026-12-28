@@ -5,6 +5,8 @@
 //! Needs a GPU; skips without one. Run with `--features meshes_plugin/prepare`.
 #![cfg(feature = "prepare")]
 
+mod common;
+
 use std::path::Path;
 
 use meshes_component::{impostor_store, mesh_cache};
@@ -35,6 +37,7 @@ fn an_asset_is_prepared_once_without_a_renderer() {
     std::fs::copy(source, meshes.join("torus.fbx")).unwrap();
     engine_state::EngineContext::new().set_global();
     engine_state::set_project_path(project.path().display().to_string());
+    common::bake_small_impostors();
     let mesh = mesh_cache::import_model_to_native_default(&meshes.join("torus.fbx"), &meshes)
         .expect("import");
 

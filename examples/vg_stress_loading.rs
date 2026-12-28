@@ -926,7 +926,8 @@ impl Ctx<'_> {
     }
 }
 
-/// CPU reference cut of a cooked asset at 20/50/100 m, printed at startup.
+/// CPU reference cut of a cooked asset at 20/50/100 m, printed at startup with
+/// `VG_STRESS_LOD_REPORT=1`.
 fn lod_report(cache: &Path, asset: &str, parts: &[VgPart], tau: f32) -> Vec<String> {
     use helio_pass_vg_cull::reference::{select_clusters_ex, RefAsset, RefInstance, RefView};
     use helio_vg_build::VgeoReader;
@@ -1165,12 +1166,18 @@ fn run(
         );
         return;
     }
-    let lod_target = vg_assets
-        .iter()
-        .map(|(a, _)| a)
-        .find(|a| a.contains("pine_tree_01"))
-        .or_else(|| vg_assets.first().map(|(a, _)| a))
-        .cloned();
+    // It reads and decodes every page of the asset, on a loading thread: only when asked for.
+    let lod_target = std::env::var("VG_STRESS_LOD_REPORT")
+        .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "false"))
+        .then(|| {
+            vg_assets
+                .iter()
+                .map(|(a, _)| a)
+                .find(|a| a.contains("pine_tree_01"))
+                .or_else(|| vg_assets.first().map(|(a, _)| a))
+                .cloned()
+        })
+        .flatten();
     let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
     let threads = cook::cook_threads(
         std::env::var("VG_STRESS_COOK_THREADS").ok().as_deref(),

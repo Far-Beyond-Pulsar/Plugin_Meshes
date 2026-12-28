@@ -407,6 +407,7 @@ fn one(job: &Value, o: &Options) -> Result<Value, String> {
             let cpu = process::cpu_seconds();
             let file = helio_vg_build::build_vgeo_observed(
                 &input,
+                None,
                 &helio_vg_build::BuildOptions::default(),
                 true,
                 &mut |_| {},

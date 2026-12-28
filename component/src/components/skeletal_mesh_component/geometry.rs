@@ -78,6 +78,12 @@ impl Level {
             key,
         }
     }
+
+    /// Its vertices, indices and sections.
+    #[cfg(feature = "prepare")]
+    pub(super) fn geometry(&self) -> (&[PackedVertex], &[u32], &[MeshSection]) {
+        (&self.vertices, &self.indices, &self.sections)
+    }
 }
 
 impl SkeletalMeshComponent {

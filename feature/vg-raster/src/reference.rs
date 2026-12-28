@@ -339,8 +339,37 @@ mod tests {
         Some((l0 * s.z[0] + l1 * s.z[1] + l2 * s.z[2]).max(1e-30))
     }
 
+    /// Mirror of `vg_int_walk_span` (`vg_raster_common.wgsl`) for the row `py`.
+    fn walk_span(s: &TriSetup, py: i32) -> std::ops::RangeInclusive<i32> {
+        if s.px1 - s.px0 < 4 {
+            return s.px0..=s.px1;
+        }
+        let sg = if s.a2 < 0 { -1 } else { 1 };
+        let v = |i: usize| (s.x[i], s.y[i]);
+        let p = (s.px0 * 256 + 128, py * 256 + 128);
+        let e = [
+            edge_i(v(1), v(2), p),
+            edge_i(v(2), v(0), p),
+            edge_i(v(0), v(1), p),
+        ]
+        .map(|w| w * sg);
+        let dx = [-(s.y[2] - s.y[1]), -(s.y[0] - s.y[2]), -(s.y[1] - s.y[0])].map(|d| d * 256 * sg);
+        let width = (s.px1 - s.px0) as f32;
+        let (mut first, mut last) = (0.0f32, width);
+        for (e, dx) in e.into_iter().zip(dx) {
+            let at = -(e as f32) * (1.0 / dx as f32);
+            if dx > 0 {
+                first = first.max((at - 0.004).ceil());
+            } else if dx < 0 {
+                last = last.min((at + 0.004).floor());
+            }
+        }
+        s.px0 + first.min(width + 1.0) as i32..=s.px0 + last.max(-1.0) as i32
+    }
+
     /// The integer walk draws exactly the per-pixel evaluation's pixels and depths, for both
-    /// windings and under a mirrored transform, over many jittered small triangles.
+    /// windings and under a mirrored transform, over many jittered small triangles, and walks at
+    /// most a pixel more than it draws at each end of a row.
     #[test]
     fn the_incremental_integer_walk_equals_the_per_pixel_evaluation() {
         let mut seed = 0x2545_f491u32;
@@ -350,10 +379,10 @@ mod tests {
             seed ^= seed << 5;
             (seed >> 8) as f32 / (1u32 << 24) as f32
         };
-        let mut covered = 0;
+        let (mut covered, mut walked, mut boxed) = (0, 0, 0);
         for n in 0..600 {
             let o = [rnd() * 200.0, rnd() * 200.0];
-            let span = 1.0 + rnd() * 30.0;
+            let span = 1.0 + rnd() * 63.0;
             let z = [0.1 + rnd(), 0.1 + rnd(), 0.1 + rnd()];
             let mut v = |i: usize| [o[0] + rnd() * span, o[1] + rnd() * span, z[i], 1.0];
             let (va, vb, vc) = (v(0), v(1), v(2));
@@ -362,6 +391,22 @@ mod tests {
                 continue;
             }
             for py in s.py0..=s.py1 {
+                let span = walk_span(&s, py);
+                let drawn = (s.px0..=s.px1)
+                    .filter(|&px| depth_at(&s, px, py).is_some())
+                    .inspect(|px| {
+                        assert!(
+                            span.contains(px),
+                            "triangle {n} pixel {px},{py} outside {span:?}"
+                        )
+                    })
+                    .count();
+                assert!(
+                    s.px1 - s.px0 < 4 || span.clone().count() <= drawn + 2,
+                    "triangle {n} row {py}: {drawn} drawn of {span:?}"
+                );
+                walked += span.count();
+                boxed += (s.px0..=s.px1).count();
                 for px in s.px0..=s.px1 {
                     let (a, b) = (depth_at(&s, px, py), walk_depth(&s, px, py));
                     assert_eq!(
@@ -374,6 +419,11 @@ mod tests {
             }
         }
         assert!(covered > 1000, "{covered}");
+        // Half a box at most is covered; the spans are close to it.
+        assert!(
+            walked * 10 < boxed * 4,
+            "{covered} pixels drawn, {walked} walked of {boxed}"
+        );
     }
 
     #[test]

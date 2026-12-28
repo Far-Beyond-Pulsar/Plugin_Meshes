@@ -8,8 +8,8 @@ use helio_vg_stream::VgSettings;
 use crate::plant_instances::VgPlantInstancesPorts;
 use crate::portal_instances::VgPortalInstancesPorts;
 use crate::{
-    add_mesh_set_virtual_geometry_passes, add_portal_virtual_geometry_passes,
-    add_plant_virtual_geometry_passes, add_virtual_geometry_passes, RunNode,
+    add_mesh_set_virtual_geometry_passes, add_plant_virtual_geometry_passes,
+    add_portal_virtual_geometry_passes, add_virtual_geometry_passes, RunNode,
 };
 use helio_pass_vg_shade::VgShadeSources;
 use helio_vg_format::VgRun;
@@ -29,6 +29,20 @@ fn shade_sources(env: &mut BuildEnv<'_>) -> VgShadeSources {
         .0
         .get_or_insert_with(|| VgShadeSources::new(&device, &queue, templates, owned))
         .clone()
+}
+
+/// The runtime whose clusters cast into the frame's shadow atlas: on the frame's own view, which
+/// streams them, where the device supports them.
+fn cluster_casters(
+    env: &BuildEnv<'_>,
+    settings: &VgSettings,
+) -> Option<helio_vg_stream::runtime::VgRuntime> {
+    let runtime = settings
+        .runtime
+        .and_then(helio_vg_stream::runtime::VgRuntime::from_handle_id)?;
+    (helio_frame_api::view::view_of(env).is_primary()
+        && crate::virtual_geometry_supported(env.device))
+    .then_some(runtime)
 }
 
 /// Virtual geometry draws after the terrain (40), so its depth hides meshes and an owner's plants, and
@@ -60,6 +74,7 @@ impl Feature for VgFeature {
         registrar.consumes(helio_light_api::SCENE_LIGHTS);
         registrar.consumes(helio_mesh_api::VG_INSTANCE_ROWS);
         registrar.consumes(helio_mesh_api::STATIC_OBJECTS);
+        registrar.consumes(helio_mesh_api::SKIN_POSES);
         registrar.consumes(helio_mesh_api::OBJECTS_STRUCTURE);
         registrar.consumes(helio_mesh_api::MESH_PLANT_LIST);
         registrar.consumes(helio_mesh_api::MESH_PLANT_COUNT);
@@ -96,6 +111,14 @@ impl Feature for VgFeature {
                         offers.as_ref(),
                         &shade,
                     );
+                    // The same clusters cast into the lights' shadow atlas.
+                    if let Some(runtime) = cluster_casters(build.env, &settings) {
+                        let casters = crate::VgShadowCasters::new(build.env.device, runtime, &shade.cull);
+                        build
+                            .env
+                            .shared(helio_mesh_api::ShadowProxies::default)
+                            .offer_clusters(std::sync::Arc::new(casters));
+                    }
                     Ok(())
                 },
             )
@@ -168,7 +191,7 @@ impl Feature for VgFeature {
             .with_run_ports(&VgRun::SETS)
             .drawer(Phase::GBuffer, SET_RUN_ORDER),
         );
-   
+
         registrar.node(
             pass_node(
                 "virtual_geometry_plants",
