@@ -355,6 +355,16 @@ impl ClusterCasterDrawer for VgShadowCasters {
         faces: &[ClusterCasterFace<'_>],
     ) {
         let faces = &faces[..faces.len().min(MAX_FACES)];
+        {
+            // Experiment: faces a frame, every 60th frame that has any.
+            static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static SUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+            let sum = SUM.fetch_add(faces.len() as u64, Ordering::Relaxed) + faces.len() as u64;
+            if n % 60 == 0 {
+                eprintln!("VGX: {n} calls drew {sum} shadow faces");
+            }
+        }
         let rows = (frame.instances.size() / INSTANCE_BYTES) as u32;
         if faces.is_empty() || rows == 0 {
             return;
@@ -538,7 +548,16 @@ impl ClusterCasterDrawer for VgShadowCasters {
                 });
                 let [x, y, size] = face.tile.map(|v| v as f32);
                 pass.set_viewport(x, y, size, size, 0.0, 1.0);
-                self.raster.draw(&mut pass, &groups, &bins.state);
+                // Experiment: what is left without it is the cull's time.
+                static DRAWS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+                    let off = std::env::var("VGX_OFF")
+                        .is_ok_and(|v| v.split(',').any(|n| n == "shadowdraw"));
+                    eprintln!("VGX: shadow faces draw their clusters: {}", !off);
+                    !off
+                });
+                if *DRAWS {
+                    self.raster.draw(&mut pass, &groups, &bins.state);
+                }
             }
             let of = Judged {
                 layer: (face.face, face.moving),
