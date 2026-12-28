@@ -4,7 +4,7 @@
 use engine_backend::scene::game_hooks::{
     AssetChangedRegistration, AssetLinksChangedRegistration, ContentReportRegistration,
 };
-use engine_backend::scene::pick::PickRegistration;
+use engine_backend::scene::pick::{PickRegistration, SharedTrianglesRegistration};
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use helio_component::asset_component::{AssetComponentRegistration, AssetReloadRegistration};
 use helio_component::components::MovabilityRegistration;
@@ -45,6 +45,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         hit: Some(meshes_component::mesh_hit),
         triangles: Some(meshes_component::mesh_triangles),
         sub_objects: None,
+    });
+    p.add(SharedTrianglesRegistration {
+        origin: p.origin(),
+        name: "meshes",
+        triangles: meshes_component::shared_mesh_triangles,
     });
 
     // ── Scene ───────────────────────────────────────────────────────────────

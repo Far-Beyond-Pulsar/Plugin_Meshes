@@ -244,6 +244,42 @@ pub fn mesh_hit(
     })
 }
 
+/// The triangles of every enabled mesh of the objects `wanted` accepts, for a
+/// thread that may wait for the disk: this reads none of them.
+pub fn shared_mesh_triangles(
+    world: &World,
+    wanted: &dyn Fn(Entity) -> bool,
+    each: &mut dyn FnMut(Entity, engine_backend::scene::pick::SharedTriangles),
+) {
+    for (_, owner, mesh) in
+        pulsar_scene_model::attachments::enabled_components::<StaticMeshComponent>(world)
+    {
+        if mesh.source_indices().len() < 3 || !wanted(owner) {
+            continue;
+        }
+        let vertices = mesh.source_shared_vertices();
+        let indices = mesh.source_shared_indices();
+        each(
+            owner,
+            std::sync::Arc::new(move |visit| {
+                for triangle in indices.chunks_exact(3) {
+                    let corner = |index: u32| {
+                        let vertex = vertices.get(index as usize)?;
+                        Some(glam::Vec3::from_array(vertex.position))
+                    };
+                    let corners = [triangle[0], triangle[1], triangle[2]].map(corner);
+                    let [Some(a), Some(b), Some(c)] = corners else {
+                        continue;
+                    };
+                    if !visit([a, b, c]) {
+                        return;
+                    }
+                }
+            }),
+        );
+    }
+}
+
 /// Every enabled mesh triangle of the objects `wanted` accepts, in its owner's
 /// local space (each mesh's full geometry, which may be read from its file).
 pub fn mesh_triangles(
@@ -251,31 +287,15 @@ pub fn mesh_triangles(
     wanted: &dyn Fn(Entity) -> bool,
     visit: &mut dyn FnMut(Entity, [glam::Vec3; 3]) -> bool,
 ) {
-    for (_, owner, mesh) in
-        pulsar_scene_model::attachments::enabled_components::<StaticMeshComponent>(world)
-    {
-        if !wanted(owner) {
-            continue;
+    let mut going = true;
+    shared_mesh_triangles(world, wanted, &mut |owner, triangles| {
+        if going {
+            triangles(&mut |corners| {
+                going = visit(owner, corners);
+                going
+            });
         }
-        let vertices = mesh.source_vertices();
-        for triangle in mesh.source_indices().chunks_exact(3) {
-            let corner = |index: u32| {
-                vertices
-                    .get(index as usize)
-                    .map(|vertex| glam::Vec3::from_array(vertex.position))
-            };
-            let (Some(a), Some(b), Some(c)) = (
-                corner(triangle[0]),
-                corner(triangle[1]),
-                corner(triangle[2]),
-            ) else {
-                continue;
-            };
-            if !visit(owner, [a, b, c]) {
-                return;
-            }
-        }
-    }
+    });
 }
 
 // ── What the root registers for the engine's hooks ──────────────────────────

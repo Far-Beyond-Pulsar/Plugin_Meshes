@@ -43,6 +43,7 @@ fn radius(bounds: &MeshLocalBounds) -> Option<f32> {
 const LOOKED_AT: Duration = Duration::from_secs(1);
 
 /// A file's bounds, as of its size and time.
+#[derive(Clone, Copy)]
 struct Known {
     version: (Option<u128>, u64),
     bounds: Option<MeshLocalBounds>,
@@ -54,16 +55,15 @@ struct Known {
 /// at again. One entry per mesh file.
 fn bounds_of(path: &Path, lasts: Duration) -> Option<MeshLocalBounds> {
     static READ: Mutex<Option<HashMap<PathBuf, Known>>> = Mutex::new(None);
-    let mut read = READ.lock().unwrap_or_else(PoisonError::into_inner);
-    let read = read.get_or_insert_default();
-    if let Some(known) = read.get(path) {
-        if known.looked_at.elapsed() < lasts {
-            return known.bounds;
-        }
+    // Not held while a file is read: a frame may ask of one that is known.
+    let held = || READ.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = held().get_or_insert_default().get(path).copied();
+    if let Some(known) = known.filter(|known| known.looked_at.elapsed() < lasts) {
+        return known.bounds;
     }
     let file = engine_fs::virtual_fs::metadata(path).ok()?;
     let version = (file.modified_nanos(), file.size);
-    let bounds = match read.get(path) {
+    let bounds = match known {
         Some(known) if known.version == version => known.bounds,
         _ => read_local_bounds(path),
     };
@@ -72,7 +72,9 @@ fn bounds_of(path: &Path, lasts: Duration) -> Option<MeshLocalBounds> {
         bounds,
         looked_at: Instant::now(),
     };
-    read.insert(path.to_path_buf(), known);
+    held()
+        .get_or_insert_default()
+        .insert(path.to_path_buf(), known);
     bounds
 }
 
