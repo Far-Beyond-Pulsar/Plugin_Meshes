@@ -476,7 +476,7 @@ fn measure(stage: &mut Stage, scene: &str, movability: Movability) {
             stage
                 .device
                 .poll(wgpu::PollType::Wait {
-                    submission_index: submitted.pop_front(),
+                    submission_index: submitted.pop_front().flatten(),
                     timeout: None,
                 })
                 .expect("the GPU finishes the frame");
