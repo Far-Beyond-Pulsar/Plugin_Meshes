@@ -929,3 +929,106 @@ fn a_row_says_where_its_object_was_last_frame() {
     let (walker_at, other_at, _) = frame_at(&mut scene, 40.0);
     assert_eq!((walker_at, other_at), ([-35.0, -35.0], [12.0, 12.0]));
 }
+
+/// A pose moves an animated mesh's bounds every frame. That is a placement:
+/// its object rows follow, the structure the object batch and the virtual
+/// geometry sort and group by stays, and the moved list names the rows. The
+/// component is written whole, as an animation does: its unchanged columns do
+/// not count.
+#[test]
+fn posed_bounds_move_the_rows_and_not_the_structure() {
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let mut scene = SceneDb::new();
+    let (posed_object, posed) = mesh_on(&mut scene, None, at_x(3.0));
+    let (_, still) = mesh_on(&mut scene, None, at_x(5.0));
+    // Enough others that two rows are a small share of the scene.
+    for n in 0..16 {
+        mesh_on(&mut scene, None, at_x(100.0 + f64::from(n)));
+    }
+    engine_backend::scene::ensure_gpu_mirror(&mut scene, Arc::clone(&device), Arc::clone(&queue));
+    // As a loaded mesh has: what says that its geometry is the same one.
+    scene
+        .world
+        .get_mut::<StaticMeshComponent>(posed)
+        .unwrap()
+        .geometry_key = meshes_component::components::MeshGeometryKey(7);
+    let mut join = join_for(&device, &queue);
+    let generation = |out: &SceneBufferProjection, key: BufferKey| {
+        out.get(key).expect("published").content_generation
+    };
+    let structure = helio_mesh_api::OBJECTS_STRUCTURE.key();
+    let moved = helio_mesh_api::OBJECTS_MOVED.key();
+    let objects = helio_mesh_api::STATIC_OBJECTS.key();
+    let first = join.run(&mut scene);
+    let still_rows = |join: &Join, out: &SceneBufferProjection| {
+        join.mesh_rows(out, still)
+            .iter()
+            .map(|row| row.bounds)
+            .collect::<Vec<_>>()
+    };
+    let still_at = still_rows(&join, &first);
+
+    for frame in 1..=6u32 {
+        let pose = frame as f32;
+        scene
+            .world
+            .get_mut::<StaticMeshComponent>(posed)
+            .unwrap()
+            .bounds_local = [0.0, pose, 0.0, 1.0 + pose];
+        // On some frames the mesh also moves: its rows are listed once.
+        let x = if frame > 3 { 3.0 + pose } else { 3.0 };
+        if frame > 3 {
+            scene
+                .world
+                .get_mut::<Transform>(posed_object)
+                .unwrap()
+                .get_mut()
+                .position[0] = f64::from(x);
+        }
+        let out = join.run(&mut scene);
+        let rows = join.mesh_rows(&out, posed);
+        assert_eq!(rows.len(), 2, "two sections");
+        for row in rows {
+            assert_eq!(row.bounds, [x, pose, 0.0, 1.0 + pose], "frame {frame}");
+            assert_eq!(row.transform[3][0], x, "frame {frame}");
+        }
+        assert_eq!(
+            still_rows(&join, &out),
+            still_at,
+            "frame {frame}: untouched"
+        );
+        assert_eq!(
+            generation(&out, structure),
+            generation(&first, structure),
+            "frame {frame}: a pose is no structure"
+        );
+        assert_ne!(generation(&out, objects), generation(&first, objects));
+        // The first moved run follows a full join, which moved every row.
+        if frame > 1 {
+            assert_eq!(
+                generation(&out, moved),
+                generation(&out, objects),
+                "frame {frame}"
+            );
+            let list = join.read::<u32>(&out, helio_mesh_api::OBJECTS_MOVED.name());
+            assert_eq!(list[..2], [2, 2], "frame {frame}: its two sections, once");
+        }
+    }
+
+    // Another flag is a structure.
+    scene
+        .world
+        .get_mut::<StaticMeshComponent>(posed)
+        .unwrap()
+        .cut_away = true;
+    let out = join.run(&mut scene);
+    assert_ne!(generation(&out, structure), generation(&first, structure));
+
+    // A hidden or removed mesh's rows stay gone when its bounds are written.
+    scene.world.remove::<StaticMeshComponent>(posed);
+    let out = join.run(&mut scene);
+    assert!(join.mesh_rows(&out, posed).is_empty());
+}
