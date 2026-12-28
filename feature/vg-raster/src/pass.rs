@@ -2,6 +2,7 @@
 
 use crate::abi::{self, VgRasterParams, TILE_SIZE};
 use crate::shaders;
+use helio_core::compile::Compiling;
 use helio_core::CommandRecorder;
 
 /// Format of the visibility target: `vis_pack(visible_cluster, tri)` per pixel.
@@ -540,13 +541,8 @@ struct MaskedKey {
     software: bool,
 }
 
-#[derive(Default)]
-struct MaskedSlot {
-    started: std::sync::atomic::AtomicBool,
-    /// Empty until the compile lands; `None` inside: it failed (reported),
-    /// nothing masked draws.
-    built: std::sync::OnceLock<Option<MaskedPipelines>>,
-}
+/// Empty until asked for. `None` inside: the raster went before its compile ran.
+type MaskedSlot = std::sync::OnceLock<Compiling<Option<MaskedPipelines>>>;
 
 /// What the masked pipelines are built from, owned by the task that builds them.
 struct MaskedSpec {
@@ -918,7 +914,7 @@ impl VgRaster {
         } else {
             self.wait_for_pipelines();
         }
-        self.masked.built.get().and_then(Option::as_ref)
+        self.masked.get()?.ready()?.as_ref()
     }
 
     /// Whether the masked pipelines landed: what a run's gate watches
@@ -926,58 +922,39 @@ impl VgRaster {
     /// then.
     pub fn masked_probe(&self) -> impl Fn() -> bool + Send + Sync + 'static {
         let masked = std::sync::Arc::clone(&self.masked);
-        move || masked.built.get().is_some()
+        move || masked.get().is_some_and(|masked| !masked.is_pending())
     }
 
     /// Starts the masked compile if it was not, and blocks until it landed.
     fn wait_for_pipelines(&self) {
         self.start_masked_compile();
-        while self.masked.built.get().is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        // A failure is in the log; nothing masked draws then.
+        let _ = self.masked.get().map(Compiling::wait);
     }
 
-    /// Builds the masked pipelines on one registered task
-    /// ([`helio_tasks::submit`]), once: the masked kernels are long, and built
-    /// one after another on the frame at their first use they held it for most
-    /// of a second. While every instance is an owner's that draws it classic
-    /// meanwhile ([`Self::classic_while_compiling`]) no masked bin is drawn
-    /// until it landed; otherwise the first masked draw waits.
+    /// Compiles the masked pipelines off the frame ([`helio_core::compile`]),
+    /// once: the masked kernels are long, and built one after another on the
+    /// frame at their first use they held it for most of a second. While every
+    /// instance is an owner's that draws it classic meanwhile
+    /// ([`Self::classic_while_compiling`]) no masked bin is drawn until it
+    /// landed; otherwise the first masked draw waits.
     pub fn start_masked_compile(&self) {
-        if self
-            .masked
-            .started
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            return;
-        }
-        let device = &self.device;
-        let spec = MaskedSpec {
-            binding: self.binding,
-            config: self.config.clone(),
-            bgl0_vertex: self.bgl0_vertex.clone(),
-            bgl0_compute: self.bgl0_compute.clone(),
-            sw_bgl1: self.sw64.as_ref().map(|sw| sw.bgl1.clone()),
-            clip_bgl: self.clip_bgl.clone(),
-        };
-        let slot = std::sync::Arc::downgrade(&self.masked);
-        let device = device.clone();
-        helio_tasks::submit(
-            helio_tasks::JobSpec::new("Compile VG masked raster pipelines").owner("meshes"),
-            move |_| {
-                // A raster dropped before the task ran needs nothing built.
-                if slot.strong_count() == 0 {
-                    return;
-                }
-                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    helio_core::shader::batched(|| build_masked(&device, &spec))
-                }))
-                .ok();
-                if let Some(slot) = slot.upgrade() {
-                    let _ = slot.built.set(built);
-                }
-            },
-        );
+        self.masked.get_or_init(|| {
+            let spec = MaskedSpec {
+                binding: self.binding,
+                config: self.config.clone(),
+                bgl0_vertex: self.bgl0_vertex.clone(),
+                bgl0_compute: self.bgl0_compute.clone(),
+                sw_bgl1: self.sw64.as_ref().map(|sw| sw.bgl1.clone()),
+                clip_bgl: self.clip_bgl.clone(),
+            };
+            let slot = std::sync::Arc::downgrade(&self.masked);
+            Compiling::start(&self.device, "VG masked raster pipelines", move |device| {
+                // A raster dropped before the compile ran needs nothing built.
+                (slot.strong_count() > 0)
+                    .then(|| helio_core::shader::batched(|| build_masked(device, &spec)))
+            })
+        });
     }
 
     /// Record the whole raster for a single-phase frame: clears, Tier 1 draws,
