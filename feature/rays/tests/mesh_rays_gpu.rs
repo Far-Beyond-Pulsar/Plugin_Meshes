@@ -3680,7 +3680,8 @@ mod graph {
         else {
             return;
         };
-        let features = helio::required_wgpu_features(helio::usable_adapter_features(&adapter));
+        // Software Vulkan too, which runs these passes.
+        let features = helio::required_wgpu_features(adapter.features());
         if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
             eprintln!("no ray queries: skipped");
             return;
@@ -5057,7 +5058,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     ..Default::default()
                 }))
                 .ok()?;
-            let features = helio::required_wgpu_features(helio::usable_adapter_features(&adapter));
+            // Software Vulkan too: it runs these passes (`usable_adapter_features` is
+            // about the whole renderer's).
+            let features = helio::required_wgpu_features(adapter.features());
             if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
                 eprintln!("no ray queries: skipped");
                 return None;
@@ -5633,8 +5636,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             // buffers another stage was done with).
             assert!(held() <= Some(3), "a mesh emits");
             scene.world.despawn(panel);
-            // The graph's pool gives back what no pass took for 120 frames.
-            frames.run(140, &queue, &mut scene, &mut rays, &mut renderer);
+            // The graph's pool gives back what no pass took for a while.
+            let idle = helio_core::graph::IDLE_FRAMES as usize + 20;
+            frames.run(idle, &queue, &mut scene, &mut rays, &mut renderer);
             assert_eq!(held(), Some(0), "it is gone, and what was held for it");
         }
 
