@@ -65,10 +65,10 @@ impl RayTransform {
 /// (`SceneRay::space`) is traced with the cull mask of that space's group
 /// alone. An instance's TLAS mask is one bit, `1 << (2 * group + class)`,
 /// class 0 for casters that never move and 1 for those that may (the frame's
-/// `MASK_STATIC` / `MASK_MOVABLE` are group 0's bits): four groups of two
-/// classes fill the 8 bits a mask has. Group 0 is the world's (slot 0)
-/// alone; the other traced spaces take groups 1 to 3, one each while there
-/// are at most three, else sharing them (`RAY_SPACE_SHARED`): a ray of a
+/// `MASK_STATIC` / `MASK_MOVABLE` are group 0's bits): three groups of two
+/// classes, and one bit for the world's plant cards ([`RAY_CARD_MASK`]). Group 0 is the world's (slot 0)
+/// alone; the other traced spaces take groups 1 and 2, one each while there
+/// are at most two, else sharing them (`RAY_SPACE_SHARED`): a ray of a
 /// shared group's space has its candidates tested against each row's space
 /// ([`RayInstance::space`]), which costs it the any-hit loop, never the rays
 /// of another group. Absent (a projection that traces only the world): the
@@ -94,7 +94,10 @@ pub const RAY_SPACE_SHARED: u32 = 4;
 pub const RAY_SPACE_PRESENT: u32 = 8;
 
 /// Groups of the TLAS mask (two class bits each).
-pub const RAY_SPACE_MASK_GROUPS: u32 = 4;
+pub const RAY_SPACE_MASK_GROUPS: u32 = 3;
+/// The TLAS mask of the plants' cards ([`RAY_INSTANCE_CARD`]): the frame's bit for casters that are mostly
+/// air (`INSTANCE_PARTIAL`), so a ray that does not ask for them never has one for a candidate.
+pub const RAY_CARD_MASK: u8 = 0x40;
 
 /// The TLAS mask of an instance of group `group` (`RAY_SPACE_GROUPS`), of
 /// casters that may move (`movable`) or not.
@@ -104,8 +107,8 @@ pub const fn ray_instance_mask(group: u32, movable: bool) -> u8 {
 
 /// The space groups of the traced spaces `spaces` (slots, any order,
 /// duplicates allowed): the [`RAY_SPACE_GROUPS`] table. The world (slot 0)
-/// is group 0, present or not; the others take groups 1..=3 in slot order,
-/// shared past three (by slot, round robin).
+/// is group 0, present or not; the others take groups 1 and 2 in slot order,
+/// shared past two (by slot, round robin).
 pub fn ray_space_groups(spaces: impl IntoIterator<Item = u32>) -> [u32; RAY_SPACE_SLOTS] {
     let mut present = [false; RAY_SPACE_SLOTS];
     for space in spaces {
@@ -266,11 +269,13 @@ pub const RAY_INSTANCE_EMITS: u32 = 16;
 /// placement's ground queries meets these rows alone.
 pub const RAY_INSTANCE_GROUND: u32 = 32;
 
-/// [`RayInstance::flags`]: a coarse volume (`CanopyVolumes`): a closed box whose transmission is what a ray keeps
-/// crossing one of its faces. Only an occlusion ray that asks for volumes meets it (`RAY_MASK_VOLUMES`, a bounce's
-/// hit asking what light reaches it): a box holds air above the crowns, so in a pixel's own shadow it would be a
-/// large straight-edged one. There the canopy's cover grid ([`RAY_CANOPY_COVER`]) stands in for far crowns.
-pub const RAY_INSTANCE_VOLUME: u32 = 64;
+/// [`RayInstance::flags`]: plants as their cards ([`crate::RayPlants`]: masked triangles over pictures in the proxy
+/// pool, `ray_plants.rs`), always with [`RAY_INSTANCE_PROXY`], [`RAY_INSTANCE_MASKED`] and
+/// [`RAY_INSTANCE_TWO_SIDED`]. [`RayInstance::material`] is its pictures' first word, not a material row, and
+/// [`RayInstance::copy_error`] how far a plant reaches from its axis. Only a ray that asks for partial casters
+/// (`RAY_MASK_PARTIAL`) meets them: a pixel's own light rays do not, since the plants' sun shadows are traced
+/// through their atlases.
+pub const RAY_INSTANCE_CARD: u32 = 64;
 
 /// [`RayInstance::flags`]: what is drawn of the instance is a cut of its geometry chosen by size on screen (virtual
 /// geometry), up to [`RAY_DRAWN_ERROR`] off the full geometry, on top of the row's `copy_error`.
