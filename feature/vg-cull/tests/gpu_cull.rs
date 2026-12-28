@@ -1327,6 +1327,63 @@ fn redistributed_frontier_matches_reference_without_lost_or_duplicate_clusters()
     }
 }
 
+/// The traversal enters the instance tree below its root, one thread a path (`cs_seed`): whatever
+/// the tree's depth, and where a leaf is met above the last level, every instance is walked once.
+#[test]
+fn a_tree_of_any_size_is_entered_without_losing_or_repeating_an_instance() {
+    use helio_pass_vg_bvh::{BvhMode, VgBvhPass};
+    let Some(g) = gpu() else {
+        return;
+    };
+    let template = scene(false).instances[0];
+    let mut core = VgCullCore::new(
+        &g.device,
+        VgCullConfig {
+            two_phase_occlusion: false,
+            tau_px: 2.0,
+            initial_bin_capacity: 32768,
+            ..Default::default()
+        },
+    );
+    for count in [1u32, 2, 3, 5, 33, 64, 65, 150] {
+        let mut s = scene(false);
+        // Ever wider steps: a tree over them is far from balanced.
+        s.instances = (0..count)
+            .map(|i| {
+                let mut instance = template;
+                instance.matrix[12] = (i * i) as f32 * 0.002 - 20.0;
+                instance.inst.object_row = i;
+                instance
+            })
+            .collect();
+        let mut r = upload(&g, &s);
+        let mut bvh = VgBvhPass::new(&g.device);
+        bvh.run_for_testing(
+            &g.device,
+            &g.queue,
+            &r.instances,
+            &r.objects,
+            BvhMode::Rebuild,
+        );
+        r.bvh_nodes = bvh.nodes_buffer().clone();
+        r.bvh_header = bvh.header_buffer().clone();
+        r.bvh_items = bvh.items_buffer().clone();
+        let view = set_camera(&g, &r, [0.0, 0.0, 700.0]);
+        let (want, _) = expected(&s, &view, 2.0, VgMode::Auto);
+        r.reset_feedback(&g);
+        begin(&g, &mut core, &r);
+        run_phase(&g, &mut core, &r, 0);
+        let (out, _) = collect(&g, &core, &r, 0);
+        assert_eq!(out.items, want, "{count} instances");
+        assert_eq!(
+            statx(&out, stats_ext::INSTANCES_WALKED),
+            count,
+            "{count} instances"
+        );
+        assert_eq!(out.state[state::OUTSTANDING as usize], 0);
+    }
+}
+
 /// The two phases share the work through the deferred queue: their cuts are
 /// disjoint and together the reference, for any workgroup count and a
 /// minimum-size queue, and the queues are left clean for the next frame.

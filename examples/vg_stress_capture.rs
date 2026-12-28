@@ -1480,6 +1480,9 @@ impl Capture {
                 "selected_triangles": stats.map(|st| st.triangles),
                 "clusters_tested": stats.map(|st| st.clusters_tested),
                 "jobs": stats.map(|st| st.jobs),
+                "waves": stats.map(|st| serde_json::json!({
+                    "worked": st.waves[0], "idle": st.waves[1], "longest": st.waves[2],
+                })),
                 "root_shortcuts": stats.map(|st| st.root_shortcuts),
                 "clusters_emitted": stats.map(|st| st.emitted),
                 "tier_clusters": {"hw": hw, "sw": sw},
