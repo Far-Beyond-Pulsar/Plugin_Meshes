@@ -1904,27 +1904,52 @@ fn cs_tiles(@builtin(global_invocation_id) gid: vec3<u32>) {
     atomicStore(&state[tile_word(t, VGC_TW_STEP)], step);
 }
 
-// One thread, frame start: the traversal starts from the instance tree's root,
-// if the run has a tree, and from every live seeded instance (a spatial query's
-// result). The seeded ones are already in place: the queue starts with that many
-// slots taken, which stand for the rows themselves (`queue_seeds`), so nothing
-// is written or reserved an instance and its first read is its own job's. A
-// disabled row's job ends at its flags.
+// The levels of the instance tree the traversal starts below: a path a thread
+// (`WG` = 1 << 6). The smallest queue holds them all (256 entries, `VgCullCore`).
+const START_LEVELS: u32 = 6u;
+var<workgroup> wg_started: atomic<u32>;
+
+// Frame start: the traversal starts from the instance tree, if the run has one,
+// and from every live seeded instance (a spatial query's result). The seeded
+// ones are already in place: the queue starts with that many slots taken, which
+// stand for the rows themselves (`queue_seeds`), so nothing is written or
+// reserved an instance and its first read is its own job's. A disabled row's job
+// ends at its flags.
 //
 // The rows are the ones live this frame (`vg_seed.live`: what the instances'
 // producer wrote, never the buffer's capacity). A row past them is not read: it
 // may hold another frame's instance.
-@compute @workgroup_size(1)
-fn cs_seed() {
+//
+// Of the tree it queues the nodes `START_LEVELS` below the root, untested, one a
+// thread, and the leaves above them. A wave tests 64 jobs as fast as one, so
+// starting from the root would spend that many waves of the whole dispatch on
+// finding work for the first workgroup alone.
+@compute @workgroup_size(64)
+fn cs_seed(@builtin(local_invocation_index) lid: u32) {
     if params.mode == VGC_MODE_OFF { return; }
-    var n = queue_seeds(0u);
+    if lid == 0u { atomicStore(&wg_started, 0u); }
+    workgroupBarrier();
+    let seeds = queue_seeds(0u);
     if vg_gcbvh_header.node_count != 0u && vg_gcbvh_header.root_node != VG_BVH_INVALID && vg_seed.first != 0u {
-        queue_put(0u, n, vec2<u32>(0u, vg_gcbvh_header.root_node));
-        n += 1u;
+        var node = vg_gcbvh_header.root_node;
+        // The thread's path, a child a bit. A leaf above the last level is met by several
+        // threads: it belongs to the one with no bits left.
+        var path = lid;
+        for (var level = 0u; level < START_LEVELS; level++) {
+            let n = vg_gcbvh_nodes[node];
+            if vg_bvh_is_leaf(n) { break; }
+            node = vg_bvh_child(n, path & 1u);
+            path >>= 1u;
+        }
+        if path == 0u { queue_put(0u, seeds + atomicAdd(&wg_started, 1u), vec2<u32>(0u, node)); }
     }
-    atomicStore(&state[VGC_ST_Q_TAIL], n);
-    atomicStore(&state[VGC_ST_Q_AVAIL], n);
-    atomicStore(&state[VGC_ST_OUTSTANDING], n);
+    workgroupBarrier();
+    if lid == 0u {
+        let n = seeds + atomicLoad(&wg_started);
+        atomicStore(&state[VGC_ST_Q_TAIL], n);
+        atomicStore(&state[VGC_ST_Q_AVAIL], n);
+        atomicStore(&state[VGC_ST_OUTSTANDING], n);
+    }
 }
 
 // One thread, late phase start: the early phase's deferred jobs (queue 1) are
@@ -1946,7 +1971,7 @@ fn cs_phase_init() {
 // them, so a claim of one (a stock of one a workgroup) runs a whole wave for
 // one test; a claim is backlog / workgroups, so this is also about how many
 // jobs an idle workgroup gets when work is scarce.
-const SHARE_STOCK: u32 = 8u;
+const SHARE_STOCK: u32 = 32u;
 
 // Thread 0's plan for the next wave (see `Wave`). `holding` says this
 // workgroup is counted in `outstanding` (it holds work); `idle` and `worked`
@@ -1967,14 +1992,16 @@ fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>, wor
     if size > 0u {
         *worked += 1u;
         // Work sharing: while the queue is short of its stock (some workgroups
-        // may be starving), give away half of what exceeds one wave, no more
-        // than is missing, from the deque bottom: the oldest, coarsest jobs,
-        // whose subtrees are the largest (work stealing's split).
+        // may be starving), give away what exceeds one wave, no more than is
+        // missing, from the deque bottom: the oldest, coarsest jobs, whose
+        // subtrees are the largest. All of it: what this workgroup keeps beyond
+        // its next wave runs a wave later at the earliest, and any workgroup
+        // without work runs it sooner.
         if size > WG + 1u {
             let stock = params.max_groups * SHARE_STOCK;
             let backlog = queue_backlog(q);
             if backlog < stock {
-                let dst = queue_reserve(q, min((size - WG) / 2u, stock - backlog));
+                let dst = queue_reserve(q, min(size - WG, stock - backlog));
                 w.share_n = dst.y;
                 w.share_src = bot;
                 w.share_dst = dst.x;
@@ -2115,6 +2142,11 @@ fn cs_traverse(@builtin(local_invocation_index) lid: u32) {
         if lid == 0u { atomicStore(&wg_emit_n, 0u); }
         if lid < VGC_BIN_COUNT { atomicStore(&wg_bin_n[lid], 0u); }
         if lid < TILE_SLOTS { tile_flush(lid); }
+    }
+    if lid == 0u && (params.flags & VGC_FLAG_STATS) != 0u && rp.phase == 0u {
+        p_statx[VGC_STATX_WAVES_WORKED] = worked;
+        p_statx[VGC_STATX_WAVES_IDLE] = idle;
+        atomicMax(&state[VGC_ST_STATX + VGC_STATX_WAVES_LONGEST], worked + idle);
     }
     stats_flush();
 }
