@@ -69,6 +69,8 @@ pub mod quality;
 #[cfg(feature = "gpu")]
 mod ray_occluders;
 #[cfg(feature = "gpu")]
+mod ray_plants;
+#[cfg(feature = "gpu")]
 mod rays;
 #[cfg(feature = "gpu")]
 mod representation;
@@ -85,106 +87,113 @@ mod vg_columns;
 pub mod vg_cost;
 #[cfg(feature = "gpu")]
 pub use vg_columns::{
-    vg_published_instances, vg_run_instances, VgPublishedInstances, VgRunInstances,
+    VgPublishedInstances, VgRunInstances, vg_published_instances, vg_run_instances,
 };
 
 pub use asset_types::{MeshUpload, PackedVertex, SectionedMeshUpload, SkinVertex};
 #[cfg(feature = "gpu")]
-pub use canopy_volumes::{volume_within, CanopyVolume, CanopyVolumeSource, CanopyVolumes};
+pub(crate) use canopy_volumes::box_distance_squared;
+#[cfg(feature = "gpu")]
+pub use canopy_volumes::{CanopyVolume, CanopyVolumeSource, CanopyVolumes, volume_within};
 #[cfg(feature = "gpu")]
 pub use classic_sources::{ClassicInstanceSource, ClassicSourceBuffers, ClassicSources};
 #[cfg(feature = "gpu")]
 pub use crown_sky::{
-    crown_sky_light, crown_sky_plane, pack_crown_sky, unpack_crown_sky, CROWN_SKY_FLOOR,
-    CROWN_SKY_SNIPPET,
+    CROWN_SKY_FLOOR, CROWN_SKY_SNIPPET, crown_sky_light, crown_sky_plane, pack_crown_sky,
+    unpack_crown_sky,
 };
 #[cfg(feature = "gpu")]
-pub use culled_batch_frame_data::{CulledBatchFrameData, CULLED_BATCH};
+pub use culled_batch_frame_data::{CULLED_BATCH, CulledBatchFrameData};
 #[cfg(feature = "gpu")]
 pub use draw::*;
 #[cfg(feature = "gpu")]
 pub use draw_segments::{
-    front_face, DrawSegment, DrawSegments, ShadingBucket, RASTER_FLAG_REVERSED_WINDING,
+    DrawSegment, DrawSegments, RASTER_FLAG_REVERSED_WINDING, ShadingBucket, front_face,
 };
 #[cfg(feature = "gpu")]
 pub use draw_slots::{
-    draw_vertices, identity_buffer, DrawSlots, DRAW_SLOT_LAYOUT, DRAW_SLOT_LOCATION,
-    DRAW_VERTEX_LAYOUT, DRAW_VERTEX_LOCATION,
+    DRAW_SLOT_LAYOUT, DRAW_SLOT_LOCATION, DRAW_VERTEX_LAYOUT, DRAW_VERTEX_LOCATION, DrawSlots,
+    draw_vertices, identity_buffer,
 };
 #[cfg(feature = "gpu")]
 pub use emitters::{
-    EmitterShapeKey, EmitterTable, RayEmitter, RayEmitterShape, RayEmitters, RAY_EMITTERS,
-    RAY_EMITTER_LIVE, RAY_EMITTER_SPACE_SHIFT, RAY_EMITTER_TWO_SIDED,
+    EmitterShapeKey, EmitterTable, RAY_EMITTER_LIVE, RAY_EMITTER_SPACE_SHIFT,
+    RAY_EMITTER_TWO_SIDED, RAY_EMITTERS, RayEmitter, RayEmitterShape, RayEmitters,
 };
 #[cfg(feature = "gpu")]
 pub use impostor_mean::{
-    ImpostorMeanRow, ImpostorThumbTexel, IMPOSTOR_MEAN, IMPOSTOR_MEAN_ROW_BYTES,
-    IMPOSTOR_MEAN_SNIPPET, IMPOSTOR_THUMBS, IMPOSTOR_THUMB_TEXELS, IMPOSTOR_THUMB_TEXEL_BYTES,
-    IMPOSTOR_VIEW_MAPPING_SNIPPET,
+    IMPOSTOR_MEAN, IMPOSTOR_MEAN_ROW_BYTES, IMPOSTOR_MEAN_SNIPPET, IMPOSTOR_THUMB_TEXEL_BYTES,
+    IMPOSTOR_THUMB_TEXELS, IMPOSTOR_THUMBS, IMPOSTOR_VIEW_MAPPING_SNIPPET, ImpostorMeanRow,
+    ImpostorThumbTexel,
 };
 #[cfg(feature = "gpu")]
 pub use impostor_sources::{
-    ImpostorInstanceSource, ImpostorLateSources, ImpostorReadyRow, ImpostorSourceBuffers,
-    ImpostorSources, IMPOSTOR_ARGS_BYTES, IMPOSTOR_DRAWER_ORDER, IMPOSTOR_FAR_HEXAGON_VERTICES,
+    IMPOSTOR_ARGS_BYTES, IMPOSTOR_DRAWER_ORDER, IMPOSTOR_FAR_HEXAGON_VERTICES,
     IMPOSTOR_FAR_VERTICES, IMPOSTOR_LATE_DRAWER_ORDER, IMPOSTOR_MAX_BANDS, IMPOSTOR_MAX_SLOTS,
-    IMPOSTOR_READY, IMPOSTOR_READY_ROW_BYTES, IMPOSTOR_READY_SNIPPET,
+    IMPOSTOR_READY, IMPOSTOR_READY_ROW_BYTES, IMPOSTOR_READY_SNIPPET, ImpostorInstanceSource,
+    ImpostorLateSources, ImpostorReadyRow, ImpostorSourceBuffers, ImpostorSources,
 };
 #[cfg(feature = "gpu")]
 pub use impostor_wants::{ImpostorWant, ImpostorWants};
 #[cfg(feature = "gpu")]
-pub use indirect_draw::{multi_draw_indexed_indirect, GpuDrawCount, DRAW_INDEXED_INDIRECT_STRIDE};
+pub use indirect_draw::{DRAW_INDEXED_INDIRECT_STRIDE, GpuDrawCount, multi_draw_indexed_indirect};
 #[cfg(feature = "gpu")]
 pub use instance_record::MESH_INSTANCE_RECORD_SNIPPET;
-pub use instance_record::{random_of, MeshInstanceRecord};
+pub use instance_record::{MeshInstanceRecord, random_of};
 #[cfg(feature = "gpu")]
 pub use instance_set_rows::{
-    MeshSetCell, MeshSetDraw, MeshSetLimits, MeshSetLink, MeshSetProxy, MeshSetReport, MeshSetRow,
-    MeshSetRun, MeshSetTable, MESH_INSTANCE_SETS_SNIPPET, MESH_SETS, MESH_SET_CASTS_SHADOW,
-    MESH_SET_CELLS, MESH_SET_DRAWS, MESH_SET_ENABLED, MESH_SET_MAX_SECTIONS, MESH_SET_MOVING,
-    MESH_SET_NO_DECALS, MESH_SET_PROXIES, MESH_SET_PROXY_INDICES, MESH_SET_RECORDS,
-    MESH_SET_REVERSED_FACES, MESH_SET_VIRTUAL_GEOMETRY,
+    MESH_INSTANCE_SETS_SNIPPET, MESH_SET_CASTS_SHADOW, MESH_SET_CELLS, MESH_SET_DRAWS,
+    MESH_SET_ENABLED, MESH_SET_MAX_SECTIONS, MESH_SET_MOVING, MESH_SET_NO_DECALS, MESH_SET_PROXIES,
+    MESH_SET_PROXY_INDICES, MESH_SET_RECORDS, MESH_SET_REVERSED_FACES, MESH_SET_VIRTUAL_GEOMETRY,
+    MESH_SETS, MeshSetCell, MeshSetDraw, MeshSetLimits, MeshSetLink, MeshSetProxy, MeshSetReport,
+    MeshSetRow, MeshSetRun, MeshSetTable,
 };
 pub use instance_sets::{
-    sort_into_cells, write_mesh_instances, MeshInstanceCell, MeshInstanceIndex,
-    MESH_INSTANCES_EXTENSION,
+    MESH_INSTANCES_EXTENSION, MeshInstanceCell, MeshInstanceIndex, sort_into_cells,
+    write_mesh_instances,
 };
 #[cfg(feature = "gpu")]
 pub use mesh_outline::{MeshOutline, OUTLINE_BANDS};
 #[cfg(feature = "gpu")]
-pub use object_batch_frame_data::{IndirectDispatchArgs, ObjectBatchFrameData, OBJECT_BATCH};
+pub use object_batch_frame_data::{IndirectDispatchArgs, OBJECT_BATCH, ObjectBatchFrameData};
 #[cfg(feature = "gpu")]
 pub use owned_composed::{
-    OwnedComposedRow, OwnedPlacement, OWNED_COMPOSED, OWNED_COMPOSED_PARTS, OWNED_COMPOSED_SNIPPET,
-    OWNED_PLACEMENTS,
+    OWNED_COMPOSED, OWNED_COMPOSED_PARTS, OWNED_COMPOSED_SNIPPET, OWNED_PLACEMENTS,
+    OwnedComposedRow, OwnedPlacement,
 };
 #[cfg(feature = "gpu")]
 pub use owned_geometry::{
-    owned_geometry_key, GpuVgInstance, OwnedGeometryInfo, OwnedGeometryLink, OwnedGeometryRow,
-    OwnedGeometryWant, OwnedGeometryWants, OwnedMesh, OwnedSection, VgPublished, VgRun, VgRunGate,
-    VgRunOffers, INST_COMPOSED, INST_CONE_CULL, INST_ENABLED, INST_IMPOSTOR, INST_PUBLISHED,
+    GpuVgInstance, INST_COMPOSED, INST_CONE_CULL, INST_ENABLED, INST_IMPOSTOR, INST_PUBLISHED,
     INST_SECTION_MASK, INST_SECTION_SHIFT, OWNED_GEOMETRY, OWNED_GEOMETRY_NOT_READY,
-    OWNED_GEOMETRY_ROW_BYTES, OWNED_GEOMETRY_SECTIONS, OWNED_GEOMETRY_SNIPPET,
-    RASTER_FLAG_HASHED_ALPHA, VG_FORMAT_SNIPPET,
+    OWNED_GEOMETRY_ROW_BYTES, OWNED_GEOMETRY_SECTIONS, OWNED_GEOMETRY_SNIPPET, OwnedGeometryInfo,
+    OwnedGeometryLink, OwnedGeometryRow, OwnedGeometryWant, OwnedGeometryWants, OwnedMesh,
+    OwnedSection, RASTER_FLAG_HASHED_ALPHA, VG_FORMAT_SNIPPET, VgPublished, VgRun, VgRunGate,
+    VgRunOffers, owned_geometry_key,
 };
 #[cfg(feature = "gpu")]
 pub use plant_objects::{
-    vg_run_composed_parts, MeshPlantRow, MeshPlantRun, CLADE_FORM_SNIPPET, MESH_PLANT_COUNT,
-    MESH_PLANT_LIST, VG_PLANTS,
+    CLADE_FORM_SNIPPET, MESH_PLANT_COUNT, MESH_PLANT_LIST, MeshPlantRow, MeshPlantRun, VG_PLANTS,
+    vg_run_composed_parts,
 };
 #[cfg(feature = "gpu")]
-pub use portal_occurrence_frame_data::{PortalOccurrenceFrameData, PORTAL_OCCURRENCES};
+pub use portal_occurrence_frame_data::{PORTAL_OCCURRENCES, PortalOccurrenceFrameData};
 #[cfg(feature = "gpu")]
 pub use ray_occluders::{
-    OccluderAlpha, OccluderScene, RayOccluderPorts, RayOccluders, RAY_OCCLUDER_SNIPPETS,
+    OccluderAlpha, OccluderScene, RAY_OCCLUDER_SNIPPETS, RayOccluderPorts, RayOccluders,
+};
+#[cfg(feature = "gpu")]
+pub use ray_plants::{
+    CARD_HEADER_WORDS, CARD_TEXEL_WORDS, CARD_TRANSMISSION_SCALE, CARD_VIEWS, RayPlant,
+    RayPlantGroup, RayPlantSource, RayPlants,
 };
 #[cfg(feature = "gpu")]
 pub use representation::{
-    dissolve_level, dissolve_mask, impostor_switch_width, impostor_takes, ImpostorSwitch,
-    DISSOLVE_ONE, IMPOSTOR_DEBUG_CATEGORY, IMPOSTOR_SWITCH_FULL_RADIUS, REPRESENTATION_COLOURS,
-    REPRESENTATION_DEBUG_SNIPPET, REPRESENTATION_DEBUG_VIEW, REPRESENTATION_IMPOSTOR,
-    REPRESENTATION_IMPOSTOR_FIRST, REPRESENTATION_PORTAL_CLASSIC, REPRESENTATION_ROWS_SNIPPET,
-    REPRESENTATION_SLOT_SHIFT, REPRESENTATION_SNIPPET, REPRESENTATION_SUPPRESSED, SWITCH_BANDS,
-    SWITCH_BAND_DEBUG_VIEW,
+    DISSOLVE_ONE, IMPOSTOR_DEBUG_CATEGORY, IMPOSTOR_SWITCH_FULL_RADIUS, ImpostorSwitch,
+    REPRESENTATION_COLOURS, REPRESENTATION_DEBUG_SNIPPET, REPRESENTATION_DEBUG_VIEW,
+    REPRESENTATION_IMPOSTOR, REPRESENTATION_IMPOSTOR_FIRST, REPRESENTATION_PORTAL_CLASSIC,
+    REPRESENTATION_ROWS_SNIPPET, REPRESENTATION_SLOT_SHIFT, REPRESENTATION_SNIPPET,
+    REPRESENTATION_SUPPRESSED, SWITCH_BAND_DEBUG_VIEW, SWITCH_BANDS, dissolve_level, dissolve_mask,
+    impostor_switch_width, impostor_takes,
 };
 #[cfg(feature = "gpu")]
 pub use rows::{
@@ -204,7 +213,7 @@ pub use shadow_proxies::{
 };
 
 #[cfg(feature = "gpu")]
-pub use rows::{SkinReachEntry, SkinReachHeader, SKIN_SHADOW_REACH};
+pub use rows::{SKIN_SHADOW_REACH, SkinReachEntry, SkinReachHeader};
 
 #[cfg(feature = "gpu")]
 pub use rays::*;

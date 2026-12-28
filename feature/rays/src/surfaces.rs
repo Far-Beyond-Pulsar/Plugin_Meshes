@@ -34,7 +34,7 @@ use helio_mats::compute::{
 };
 use helio_mats::{MaterialTextureBindings, SharedTemplateRegistry};
 
-use crate::{storage, MeshPorts, StreamBindings};
+use crate::{MeshPorts, StreamBindings, storage};
 
 /// The meshes' hit program (`shaders/mesh_hit_surface.wgsl`): a template's
 /// surface function and a graph are composed after it.
@@ -51,6 +51,7 @@ pub const HIT_KERNEL: MaterialKernel = MaterialKernel {
         helio_mesh_api::RAY_ROWS_SNIPPET,
         helio_mesh_api::MESH_VERTEX_DECODE_SNIPPET,
         helio_mesh_api::RAY_SURFACE_SNIPPET,
+        helio_mesh_api::IMPOSTOR_MEAN_SNIPPET,
     ],
     points: include_str!("../shaders/mesh_hit_points.wgsl"),
     point_snippets: &[
@@ -544,14 +545,18 @@ mod shader_tests {
                     );
                 }
                 let module = validate(&template.name, &text);
-                assert!(module
-                    .entry_points
-                    .iter()
-                    .any(|e| e.name == "mesh_hit_surface"));
-                assert!(module
-                    .overrides
-                    .iter()
-                    .any(|(_, o)| o.name.as_deref() == Some("MATERIAL_SURFACE_DIFFUSE")));
+                assert!(
+                    module
+                        .entry_points
+                        .iter()
+                        .any(|e| e.name == "mesh_hit_surface")
+                );
+                assert!(
+                    module
+                        .overrides
+                        .iter()
+                        .any(|(_, o)| o.name.as_deref() == Some("MATERIAL_SURFACE_DIFFUSE"))
+                );
             }
         }
     }
