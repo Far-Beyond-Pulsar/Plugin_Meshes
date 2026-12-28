@@ -18,11 +18,11 @@ use helio_core::{
     BlasGeometry, BlasManager, BlasSegment, OpacityMicromaps, TlasInstanceInput, TlasManager,
 };
 use helio_frame_api::rays::stream::{
-    RayClass, SceneHit, SceneRay, Stream, StreamBuffers, TracerId, MASK_ALL,
+    MASK_ALL, RayClass, SceneHit, SceneRay, Stream, StreamBuffers, TracerId,
 };
-use helio_mats::{cut_out_opacity, CutOutAlpha, CutOutDetail, CutOutOpacity};
+use helio_mats::{CutOutAlpha, CutOutDetail, CutOutOpacity, cut_out_opacity};
 use helio_mesh_api::{
-    RayInstance, RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED,
+    RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED, RayInstance,
 };
 use helio_pass_mesh_rays::{MeshRayScene, MeshRayTracer, StreamBindings};
 use wgpu::util::DeviceExt;
@@ -139,11 +139,7 @@ fn twig() -> Alpha {
                 let (u, v) = (d.dot(way) / reach, d.perp_dot(way) / (reach * 0.36));
                 u * u + v * v < 1.0
             });
-            if stem || leaf {
-                255
-            } else {
-                0
-            }
+            if stem || leaf { 255 } else { 0 }
         })
         .collect();
     Alpha { size: N, texels }
@@ -650,6 +646,7 @@ impl Rays {
                 rays: &self.buffers.rays,
                 hits: &self.buffers.hits,
                 surfaces: self.buffers.surfaces.as_ref(),
+                origins: self.buffers.origins.as_ref(),
             },
             Some(scene.rays()),
             Some(materials.bindings(&views)),
@@ -918,11 +915,7 @@ fn cut_out_cost() {
                         let at = eye + way * (hit.t * 0.9995 - 0.002);
                         let dir = if bounce {
                             let d = lcg.unit();
-                            if d.dot(way) > 0.0 {
-                                -d
-                            } else {
-                                d
-                            }
+                            if d.dot(way) > 0.0 { -d } else { d }
                         } else {
                             sun
                         };

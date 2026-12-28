@@ -56,6 +56,9 @@ enable wgpu_ray_query;
 // The rows of a nearest-hit stream whose ray passed a sheet: how many, then
 // the rows (`mesh_rays_nearest` writes them, `mesh_rays_way` answers them).
 @group(0) @binding(13) var<storage, read_write> sheet_rows: array<atomic<u32>>;
+// What a nearest-hit stream's rays leave, a word a ray (`Stream::with_origins`;
+// zeroes where the stream has none: an occlusion row holds its own).
+@group(0) @binding(14) var<storage, read> ray_origins: array<u32>;
 // Group 1: the material rows and the texture table for cut-outs' alpha
 // (`helio_mats::vg_alpha`, spliced in before this file, from binding 1).
 // Group 2: the stream's surfaces, or the dispatch over `sheet_rows`.
@@ -82,11 +85,10 @@ fn is_sheet(i: u32) -> bool {
     return i < arrayLength(&instances) && any(instances[i].transmission > vec3<f32>(0.0));
 }
 
-// Whether row `i` is a sheet that tints a nearest-hit ray: glass. A coarse
-// volume (a far canopy's box) is passed without: it has no light of its own
-// to send back in place of what it stops, so what it dims would be lost.
+// Whether row `i` is a sheet that tints a nearest-hit ray: glass. A cut-out's
+// transmission is its leaves', which a ray meets or passes whole.
 fn tints_way(i: u32) -> bool {
-    return is_sheet(i) && (instances[i].flags & (RAY_INSTANCE_VOLUME | RAY_INSTANCE_MASKED)) == 0u;
+    return is_sheet(i) && (instances[i].flags & RAY_INSTANCE_MASKED) == 0u;
 }
 
 // Ray `index`'s seed this frame: the frame's, never the stream's, so two
@@ -101,10 +103,18 @@ fn drawn_error() -> f32 {
     return bitcast<f32>(trace.info.z);
 }
 
-// The same for occlusion row `row`, whose ray may leave a hit instead (it names
-// its surface): that is on the traced copy itself, not on a drawn surface.
-fn drawn_error_of(row: SceneHit) -> f32 {
-    return select(0.0, drawn_error(), scene_hit_origin(row) == SCENE_ORIGIN_SURFACE);
+// The same for a ray whose origin word is `origin`. It may leave a hit instead
+// (it names its surface): that is on the traced copy itself, not on a drawn
+// surface.
+fn drawn_error_from(origin: u32) -> f32 {
+    return select(MESH_RAY_LEAVES_NONE, drawn_error(), origin == SCENE_ORIGIN_SURFACE);
+}
+
+// The same for a nearest-hit row.
+fn drawn_error_at(row: u32) -> f32 {
+    var origin = 0u;
+    if row < arrayLength(&ray_origins) { origin = ray_origins[row]; }
+    return drawn_error_from(origin);
 }
 
 // What a nearest-hit ray met: its hit, and how far the nearest sheet it
@@ -165,8 +175,7 @@ fn mesh_rays_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
     if cull.x == 0u { return; }
     let reach = scene_hit_reach(ray, hits[row]);
     let seed = ray_seed(row);
-    // A nearest-hit row does not say what its ray leaves; most leave a pixel.
-    let drawn = drawn_error();
+    let drawn = drawn_error_at(row);
     var start = 0.0;
     var sheet = reach;
     for (var restart = 0u; start < reach; restart++) {
@@ -223,7 +232,7 @@ fn mesh_rays_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     if held.t > 0.0 { return; }
     let cull = mesh_ray_cull(ray);
     if cull.x == 0u { return; }
-    let res = mesh_ray_through_from(ray, ray_seed(row), cull, drawn_error_of(held));
+    let res = mesh_ray_through_from(ray, ray_seed(row), cull, drawn_error_from(scene_hit_origin(held)));
     if res.cut { count_cut(); }
     // Nothing of the meshes on the way: the row stays as it is.
     if all(res.through >= vec3<f32>(1.0)) { return; }
@@ -252,12 +261,13 @@ fn mesh_rays_way(@builtin(global_invocation_id) id: vec3<u32>) {
     let cull = mesh_ray_cull(ray);
     var q: ray_query;
     rayQueryInitialize(&q, acc_struct, RayDesc(MESH_RAY_CULL_OPAQUE, cull.x, 0.0, scene_hit_reach(ray, hit), ray.origin, ray.dir));
+    let drawn = drawn_error_at(row);
     var through = vec3<f32>(1.0);
     for (var candidates = 0u; candidates < MESH_RAY_CANDIDATES && rayQueryProceed(&q); candidates++) {
         let sheet = rayQueryGetCandidateIntersection(&q);
         let i = ray_row(sheet);
         if !tints_way(i) || (cull.y != 0u && mesh_ray_other_space(ray, i)) { continue; }
-        if mesh_ray_own_copy(ray, sheet, drawn_error()) { continue; }
+        if mesh_ray_own_copy(ray, sheet, drawn) { continue; }
         through *= instances[i].transmission;
     }
     if hit.t > 0.0 {

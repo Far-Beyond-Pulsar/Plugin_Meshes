@@ -209,6 +209,8 @@ pub(crate) struct Loaded {
     /// The mean look of the atlas, taken once when it loaded: it outlives the texels, so a host
     /// built after a renderer rebuild still has it.
     mean: Arc<crate::impostor_mean_reduce::AtlasMean>,
+    /// The plant as rays meet it, made once like the mean (`None`: the atlas shows nothing).
+    card: Option<Arc<crate::plant_cards::PlantCard>>,
     /// While any renderer still holds them.
     texels: Weak<AtlasTexels>,
 }
@@ -231,6 +233,7 @@ impl Loaded {
                 .collect(),
             origin,
             mean: Arc::new(crate::impostor_mean_reduce::reduce_mean(&texels)),
+            card: crate::plant_cards::plant_card(&texels).map(Arc::new),
             texels: Arc::downgrade(&texels),
             handover: Mutex::new(Some(texels)),
         }
@@ -878,6 +881,8 @@ pub struct ImpostorHost {
     runtime: ImpostorRuntime,
     /// The mean look of each resident atlas, published as `impostor_mean`.
     means: crate::impostor_mean_reduce::ImpostorMeans,
+    /// The card of each resident atlas, for the ray-traced scene.
+    cards: crate::plant_cards::PlantCards,
     /// The atlases owners without a mesh entity hold (`ImpostorWants`).
     owned: Owned,
     /// The instances that want an atlas, by key.
@@ -944,6 +949,7 @@ impl ImpostorHost {
                 forget(key, &wanted.atlas);
                 self.runtime.remove(key);
                 self.means.forget(key);
+                self.cards.forget(key);
             }
         } else if budget_changed {
             self.planned = None;
@@ -1100,6 +1106,11 @@ impl ImpostorHost {
         &self.runtime
     }
 
+    /// The cards of the resident atlases: each kind of plant as rays meet it.
+    pub fn plant_cards(&self) -> crate::plant_cards::PlantCards {
+        self.cards.clone()
+    }
+
     /// The `impostor_mean` publisher: one row a slot, from the means of the resident atlases.
     /// Install it next to [`Self::ready_derivation`].
     pub fn mean_derivation(
@@ -1151,6 +1162,7 @@ impl ImpostorHost {
             if !used && wanted.settled {
                 self.runtime.remove(*key);
                 self.means.forget(*key);
+                self.cards.forget(*key);
             }
             used
         });
@@ -1175,6 +1187,7 @@ impl ImpostorHost {
                     wanted.atlas.reduced.store(base > 0, Ordering::Relaxed);
                     self.runtime.set_name(key, &wanted.atlas.name);
                     self.means.set(key, loaded.mean.clone());
+                    self.cards.set(key, loaded.card.clone());
                     if self.runtime.insert(key, loaded.source(base)).is_none() {
                         tracing::warn!(
                             "impostor: every atlas slot is taken ({}); a mesh keeps its geometry",
@@ -1347,6 +1360,7 @@ impl ImpostorHost {
                 forget(*key, &wanted.atlas);
                 self.runtime.remove(*key);
                 self.means.forget(*key);
+                self.cards.forget(*key);
                 self.prepared.remove(key);
             }
         }
@@ -1368,6 +1382,7 @@ impl ImpostorHost {
                 forget(*key, &wanted.atlas);
                 self.runtime.remove(*key);
                 self.means.forget(*key);
+                self.cards.forget(*key);
             }
         }
         !starved.is_empty()
