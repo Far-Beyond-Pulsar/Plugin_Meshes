@@ -42,10 +42,10 @@ pub use graph::{VgShadePass, VgShadePorts, VgShadeSources};
 pub use helio_vg_format::debug_view as debug_views;
 
 use bytemuck::{Pod, Zeroable};
+use helio_core::compile::Compiling;
 use helio_mats::compute::{MaterialDispatch, MaterialKernel, MaterialKernels, MaterialPoints};
 use helio_mats::MaterialPrograms;
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Words per `static_objects` row (240 bytes).
@@ -382,10 +382,8 @@ struct KernelSlot {
     shade_layout: wgpu::BindGroupLayout,
     /// The binning's group 0 (`vg_shade_points.wgsl`).
     points_layout: wgpu::BindGroupLayout,
-    started: AtomicBool,
-    /// 1 while the worker builds them ([`VgShade::pipelines_probe`]).
-    pending: Arc<AtomicU32>,
-    built: Arc<Mutex<Option<Arc<MaterialKernels>>>>,
+    /// Empty until asked for.
+    built: Arc<OnceLock<Compiling<Arc<MaterialKernels>>>>,
 }
 
 impl VgShadeKernels {
@@ -445,71 +443,50 @@ impl VgShadeKernels {
             kernel: shader_source::kernel(decode),
             shade_layout,
             points_layout,
-            started: AtomicBool::new(false),
-            pending: Arc::new(AtomicU32::new(0)),
-            built: Arc::new(Mutex::new(None)),
+            built: Arc::default(),
         }))
     }
 
-    /// Starts building the kernels on a registered task
-    /// ([`helio_tasks::submit`]), once; later calls do nothing.
+    /// Starts compiling the kernels off the frame ([`helio_core::compile`]),
+    /// once; later calls do nothing. A rejected program leaves the pixels
+    /// unshaded (its reason is in the log) rather than a frame waiting forever.
     pub fn start(&self) {
-        if self.0.started.swap(true, Ordering::AcqRel) {
-            return;
-        }
         let slot = &self.0;
-        let (device, queue, templates, kernel) = (
-            slot.device.clone(),
-            slot.queue.clone(),
-            slot.templates.clone(),
-            slot.kernel,
-        );
-        let (shade_layout, points_layout) = (slot.shade_layout.clone(), slot.points_layout.clone());
-        let (pending, built) = (Arc::clone(&slot.pending), Arc::clone(&slot.built));
-        pending.fetch_add(1, Ordering::AcqRel);
-        helio_tasks::submit(
-            helio_tasks::JobSpec::new("Compile VG shade pipelines").owner("meshes"),
-            move |_| {
-                let kernels = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    MaterialKernels::new(
-                        &device,
-                        &queue,
-                        templates,
-                        kernel,
-                        &shade_layout,
-                        &points_layout,
-                    )
-                }));
-                // A rejected program leaves the pixels unshaded (the panic was
-                // reported) rather than a frame waiting forever.
-                *built.lock().unwrap_or_else(|e| e.into_inner()) = kernels.ok().map(Arc::new);
-                pending.fetch_sub(1, Ordering::AcqRel);
-            },
-        );
+        slot.built.get_or_init(|| {
+            let (queue, templates, kernel) =
+                (slot.queue.clone(), slot.templates.clone(), slot.kernel);
+            let (shade_layout, points_layout) =
+                (slot.shade_layout.clone(), slot.points_layout.clone());
+            Compiling::start(&slot.device, "VG shade pipelines", move |device| {
+                Arc::new(MaterialKernels::new(
+                    device,
+                    &queue,
+                    templates,
+                    kernel,
+                    &shade_layout,
+                    &points_layout,
+                ))
+            })
+        });
     }
 
     /// The kernels, once built.
     pub fn ready(&self) -> Option<Arc<MaterialKernels>> {
-        self.0
-            .built
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.0.built.get()?.ready().cloned()
     }
 
     /// Whether no build is running (started and landed, or not started).
     pub fn probe(&self) -> impl Fn() -> bool + Send + Sync + 'static {
-        let pending = Arc::clone(&self.0.pending);
-        move || pending.load(Ordering::Acquire) == 0
+        let built = Arc::clone(&self.0.built);
+        move || !built.get().is_some_and(Compiling::is_pending)
     }
 
     /// Starts the build if it is not and waits for it: for a run nothing
     /// else draws meanwhile, tests and tools.
     pub fn wait(&self) {
         self.start();
-        while self.0.pending.load(Ordering::Acquire) != 0 {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        // A failure is in the log; the pixels stay unshaded then.
+        let _ = self.0.built.get().map(Compiling::wait);
     }
 
     /// Blocks until every program asked for so far has compiled: tests and

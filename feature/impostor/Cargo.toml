@@ -15,7 +15,6 @@ helio-mesh-api = { workspace = true }
 pulsar_scenedb = { workspace = true }
 helio-light-api = { workspace = true }
 helio-settings = { workspace = true }
-helio-tasks = { workspace = true }
 log = { workspace = true }
 helio-impostor-format = { workspace = true }
 helio-impostor-bake = { workspace = true }

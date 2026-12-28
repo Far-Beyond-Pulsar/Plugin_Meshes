@@ -34,7 +34,7 @@ struct MeshJoinUniforms {
 @group(0) @binding(12) var<storage, read> material_keys: array<MaterialKey>;
 // Per-owner heads then per-instance links of a linked list of the placed
 // instances each owner carries (`head + 1`, 0 ends the list), rebuilt by every
-// full join so a later moved-owner join can find an owner's instances.
+// full join so a later moved join can find an owner's instances.
 @group(0) @binding(13) var<storage, read_write> link: array<atomic<u32>>;
 // Per object: the space (coordinate-space slot of its nearest rigid frame) it is
 // drawn in, zero for the world. Absent (a zero-length buffer) outside a hierarchy.
