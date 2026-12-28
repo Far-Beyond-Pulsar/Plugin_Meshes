@@ -197,6 +197,15 @@ impl RayTable {
         }
     }
 
+    /// The `count` rows from `first` read their vertices from `skinned_vertex`
+    /// of the skin cache now.
+    pub(crate) fn repose(&mut self, first: u32, count: usize, skinned_vertex: u32) {
+        for at in first as usize..first as usize + count {
+            self.rows[at].skinned_vertex = skinned_vertex;
+            self.changed_rows.push(at);
+        }
+    }
+
     /// The programs were renumbered ([`RayPrograms::release_unused`]): every
     /// row follows, `remap[old]` its new index.
     pub(crate) fn remap_programs(&mut self, remap: &[u32]) {

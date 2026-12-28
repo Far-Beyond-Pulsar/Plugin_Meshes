@@ -80,6 +80,11 @@ pub const RAY_INSTANCES_CULLED: &str = "meshes.ray_instances_culled";
 pub const RAY_STRUCTURES: &str = "meshes.ray_structures";
 pub const RAY_STRUCTURES_DROPPED: &str = "meshes.ray_structures_dropped";
 pub const RAY_INSTANCES_WAITING: &str = "meshes.ray_instances_waiting";
+/// Characters rays see in an earlier pose than the one drawn (their refits are
+/// over the project's Skinned Refit Budget), and how far the nearest of them
+/// is from the eye in centimetres, 0 for none: near ones shadow themselves.
+pub const RAY_POSES_LATE: &str = "meshes.ray_poses_late";
+pub const RAY_POSES_LATE_NEAREST_CM: &str = "meshes.ray_poses_late_nearest_cm";
 /// Ray structures built with the opacity micromaps of their cut-outs, and
 /// those whose micromaps are being made (the project's Cut-out Micromaps).
 pub const RAY_MICROMAPS: &str = "meshes.ray_micromaps";

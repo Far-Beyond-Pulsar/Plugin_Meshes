@@ -53,8 +53,8 @@ pub static RAY_TRACING: Group = Group {
             "Skinned Refit Budget (triangles)",
             "Ray Tracing",
             (1, 1 << 30),
-            1 << 18,
-            "Triangles of posed skinned meshes refit a frame, nearest first; the rest keep last frame's pose in rays",
+            1 << 20,
+            "Triangles of posed skinned meshes refit a frame, nearest first; the rest keep an earlier pose in rays, and may show dark patches where they moved since. Lower it only if a crowd costs the graphics card too much",
         )),
         live(integer(
             "build_triangles",
