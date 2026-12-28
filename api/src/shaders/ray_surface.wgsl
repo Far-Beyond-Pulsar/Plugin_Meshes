@@ -64,7 +64,11 @@ fn ray_triangle(instance: RayInstance, primitive: u32) -> RayTriangle {
     t.proxy = (instance.flags & RAY_INSTANCE_PROXY) != 0u;
     t.skinned = (instance.flags & RAY_INSTANCE_SKINNED) != 0u;
     if t.proxy {
-        t.vertices = vec3<u32>(proxy_indices[base], proxy_indices[base + 1u], proxy_indices[base + 2u]) + instance.base_vertex;
+        if (instance.flags & RAY_INSTANCE_CARD) != 0u {
+            t.vertices = instance.base_vertex + 3u * primitive + vec3<u32>(0u, 1u, 2u);
+        } else {
+            t.vertices = vec3<u32>(proxy_indices[base], proxy_indices[base + 1u], proxy_indices[base + 2u]) + instance.base_vertex;
+        }
         t.corners = array<vec3<f32>, 3>(ray_proxy_position(t.vertices.x), ray_proxy_position(t.vertices.y), ray_proxy_position(t.vertices.z));
         t.uv = array<vec2<f32>, 3>(ray_proxy_uv(t.vertices.x), ray_proxy_uv(t.vertices.y), ray_proxy_uv(t.vertices.z));
     } else {
@@ -165,4 +169,89 @@ fn mesh_ray_normals(instance: RayInstance, face_in: vec3<f32>, shading_in: vec3<
         flipped = !flipped;
     }
     return MeshRayNormals(face, shading, inside, flipped);
+}
+
+// ── Plant cards (`RAY_INSTANCE_CARD`, `helio_mesh_api` `ray_plants.rs`) ────
+
+// `helio_mesh_api::CARD_*`.
+const CARD_VIEWS: u32 = 3u;
+const CARD_HEADER_WORDS: u32 = 5u;
+const CARD_TEXEL_WORDS: u32 = 3u;
+const CARD_TRANSMISSION_SCALE: f32 = 8.0;
+
+// The first word of the texel of `instance`'s card that a hit on `primitive` at `uv` shows a ray whose
+// footprint there spans `width` metres, 0 for none (past the picture). `metres` is how much of the frame the
+// uv unit square covers, as a length across and up. The level's texel is as wide as the footprint: a level
+// more coverage a texel, read at one point, since a ray is one sample of its pixel or probe.
+fn plant_card_texel(instance: RayInstance, primitive: u32, uv: vec2<f32>, metres: vec2<f32>, width: f32) -> u32 {
+    if any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) { return 0u; }
+    let at = instance.material;
+    if at + CARD_HEADER_WORDS > arrayLength(&proxy_indices) { return 0u; }
+    var size = vec2<u32>(proxy_indices[at], proxy_indices[at + 1u]);
+    let levels = proxy_indices[at + 2u];
+    let texel = metres / vec2<f32>(max(size, vec2<u32>(1u)));
+    let level = min(u32(max(log2(width / max(min(texel.x, texel.y), 1e-20)) + 0.5, 0.0)), max(levels, 1u) - 1u);
+    var first = at + CARD_HEADER_WORDS;
+    for (var l = 0u; l < level; l++) {
+        first += size.x * size.y * CARD_VIEWS * CARD_TEXEL_WORDS;
+        size = max(size / 2u, vec2<u32>(1u));
+    }
+    let p = min(vec2<u32>(uv * vec2<f32>(size)), size - 1u);
+    return first + ((primitive % CARD_VIEWS) * size.x * size.y + p.y * size.x + p.x) * CARD_TEXEL_WORDS;
+}
+
+// The share of `instance`'s cards' triangles that is there, on average.
+fn plant_card_mean(instance: RayInstance) -> f32 {
+    let at = instance.material + 3u;
+    if at >= arrayLength(&proxy_indices) { return 0.0; }
+    return saturate(bitcast<f32>(proxy_indices[at]));
+}
+
+// The light `instance`'s plants let through beside their colour (`impostor_light_through` of
+// `//!use mesh_impostor_mean` unpacks it).
+fn plant_card_light_through(instance: RayInstance) -> u32 {
+    let at = instance.material + 4u;
+    if at >= arrayLength(&proxy_indices) { return 0u; }
+    return proxy_indices[at];
+}
+
+// How far one uv unit of triangle `t` reaches across and up, in the triangle's own space times `scale`.
+fn plant_card_metres(t: RayTriangle, scale: f32) -> vec2<f32> {
+    let e1 = t.corners[1] - t.corners[0];
+    let e2 = t.corners[2] - t.corners[0];
+    let d1 = t.uv[1] - t.uv[0];
+    let d2 = t.uv[2] - t.uv[0];
+    let det = d1.x * d2.y - d1.y * d2.x;
+    let r = select(1.0 / det, 0.0, abs(det) < 1e-20);
+    return vec2<f32>(length((e1 * d2.y - e2 * d1.y) * r), length((e2 * d1.x - e1 * d2.x) * r)) * scale;
+}
+
+// How much of the texel at word `texel` a plant covers.
+fn plant_card_coverage(texel: u32) -> f32 {
+    return f32(proxy_indices[texel] >> 24u) / 255.0;
+}
+
+// What a card's texel shows: `plant_card_look(texel)`. The normal is in the card's frame (right, up, towards the
+// viewer).
+struct PlantCardLook {
+    albedo: vec3<f32>,
+    normal: vec3<f32>,
+    roughness: f32,
+    transmission: f32,
+    occlusion: f32,
+    spread: f32,
+    metallic: f32,
+}
+
+fn plant_card_look(texel: u32) -> PlantCardLook {
+    let colour = unpack4x8unorm(proxy_indices[texel]);
+    let shape = unpack4x8unorm(proxy_indices[texel + 1u]);
+    let rest = unpack4x8unorm(proxy_indices[texel + 2u]);
+    // The octahedron about the viewer's axis (`oct_decode` of the sphere, z in place of y).
+    let o = shape.xy * 2.0 - 1.0;
+    var n = vec3<f32>(o, 1.0 - abs(o.x) - abs(o.y));
+    if n.z < 0.0 {
+        n = vec3<f32>((vec2<f32>(1.0) - abs(n.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), n.xy >= vec2<f32>(0.0)), n.z);
+    }
+    return PlantCardLook(colour.rgb * colour.rgb, normalize(n), shape.z, shape.w * CARD_TRANSMISSION_SCALE, rest.x, rest.y, rest.z);
 }

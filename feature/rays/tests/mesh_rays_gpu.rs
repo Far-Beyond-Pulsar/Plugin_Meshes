@@ -23,17 +23,17 @@ use helio_core::PortReads;
 use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput, TlasManager};
 use helio_frame_api::rays::stream::SurfaceDetail;
 use helio_frame_api::rays::stream::{
-    self, space_of_slot, way_through, RayClass, SceneHit, SceneRay, SceneSurface, Stream,
-    StreamBuffers, TracerId, MASK_ALL, MASK_MOVABLE, MASK_STATIC, MASK_SURFACES, SPACE_ANY,
+    self, MASK_ALL, MASK_MOVABLE, MASK_STATIC, RayClass, SPACE_ANY, SceneHit, SceneRay,
+    SceneSurface, Stream, StreamBuffers, TracerId, space_of_slot, way_through,
 };
 use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
-    RayInstance, RayTransform, RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED,
-    RAY_INSTANCE_VOLUME, RAY_SPACE_GROUP,
+    RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED, RAY_SPACE_GROUP, RayInstance,
+    RayTransform,
 };
 use helio_pass_mesh_rays::surfaces::MeshHitScene;
 use helio_pass_mesh_rays::{
-    payload, HitPrograms, MeshHitSurfaces, MeshRayScene, MeshRayTracer, StreamBindings,
+    HitPrograms, MeshHitSurfaces, MeshRayScene, MeshRayTracer, StreamBindings, payload,
 };
 use wgpu::util::DeviceExt;
 
@@ -582,6 +582,14 @@ fn textured_materials(
             contents: bytemuck::cast_slice(&metadata),
             usage: wgpu::BufferUsages::STORAGE,
         });
+    // Handle 0 is the texture at slot 1: slot 0 stands for a texture whose texels are not here.
+    let entries = gpu
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("texture entries"),
+            contents: bytemuck::cast_slice(&[1u32, 0]),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
     let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
         address_mode_u: wgpu::AddressMode::Repeat,
         address_mode_v: wgpu::AddressMode::Repeat,
@@ -684,7 +692,7 @@ fn trace_drawn(
         RayClass::Nearest => "mesh_rays_test_nearest",
         RayClass::Occlusion => "mesh_rays_test_occlusion",
     };
-    let stream = Stream::new(name, class, rays.len() as u32);
+    let stream = Stream::new(name, class, rays.len() as u32).with_origins();
     let buffers = StreamBuffers::new(&gpu.device, &stream);
     gpu.queue
         .write_buffer(&buffers.rays, 0, bytemuck::cast_slice(rays));
@@ -692,6 +700,12 @@ fn trace_drawn(
     if let Some(hits) = hits {
         gpu.queue
             .write_buffer(&buffers.hits, 0, bytemuck::cast_slice(hits));
+        // A nearest stream says what its rays leave beside its rows.
+        if let Some(origins) = &buffers.origins {
+            let words: Vec<u32> = hits.iter().map(|hit| hit.a).collect();
+            gpu.queue
+                .write_buffer(origins, 0, bytemuck::cast_slice(&words));
+        }
     }
     if let (Some(rows), Some(buffer)) = (surfaces, &buffers.surfaces) {
         gpu.queue
@@ -715,6 +729,7 @@ fn trace_drawn(
             rays: &buffers.rays,
             hits: &buffers.hits,
             surfaces: buffers.surfaces.as_ref(),
+            origins: buffers.origins.as_ref(),
         };
         tracer.record(
             &gpu.device,
@@ -1362,11 +1377,7 @@ fn cut_outs_stop_rays_only_where_their_alpha_passes() {
         gpu,
         64,
         |x, y| {
-            if (x / 8 + y / 8) % 2 == 0 {
-                255
-            } else {
-                0
-            }
+            if (x / 8 + y / 8) % 2 == 0 { 255 } else { 0 }
         },
     );
     let quads = [cut_out(20.0), floor];
@@ -1608,14 +1619,14 @@ fn occlusion_rows_multiply_what_the_meshes_let_through() {
 /// Nearest-hit rays pass sheets and their rows say what those let through
 /// of the light coming back: the sheets before the ray's hit alone, whichever
 /// tracer found it (another's tint kept), along the whole ray where it hit
-/// nothing (the sky through a window); a coarse volume tints none.
+/// nothing (the sky through a window).
 #[test]
 fn nearest_rows_say_what_the_glass_on_their_way_lets_through() {
     let Some(gpu) = gpu() else { return };
     let at = |x: f32, z: f32| Mat4::from_translation(Vec3::new(x, 0.0, z));
     let quads = [
-        // A pane at x 0, two at x 3, a coarse volume at x 6; opaque quads
-        // one metre behind the panes' and the volume's left halves.
+        // A pane at x 0, two at x 3; opaque quads one metre behind their left
+        // halves.
         Quad {
             transmission: SHEET_TINT,
             transform: at(0.0, 0.0),
@@ -1632,21 +1643,11 @@ fn nearest_rows_say_what_the_glass_on_their_way_lets_through() {
             ..Default::default()
         },
         Quad {
-            flags: RAY_INSTANCE_VOLUME | RAY_INSTANCE_TWO_SIDED,
-            transmission: SHEET_TINT,
-            transform: at(6.0, 0.0),
-            ..Default::default()
-        },
-        Quad {
             transform: at(-1.0, -1.0),
             ..Default::default()
         },
         Quad {
             transform: at(2.0, -1.0),
-            ..Default::default()
-        },
-        Quad {
-            transform: at(5.0, -1.0),
             ..Default::default()
         },
     ];
@@ -1691,10 +1692,8 @@ fn nearest_rows_say_what_the_glass_on_their_way_lets_through() {
             SHEET_TINT * left,
             2.5,
         ),
-        // It sees no static caster; the volume.
+        // It sees no static caster.
         (from(-0.5, 2.0, MASK_MOVABLE), clear, one, 0.0),
-        (from(5.5, 2.0, MASK_ALL), clear, one, 3.0),
-        (from(6.5, 2.0, MASK_ALL), clear, one, 0.0),
     ];
     let rays = cases.map(|case| case.0);
     let held = cases.map(|case| case.1);
@@ -1709,7 +1708,7 @@ fn nearest_rows_say_what_the_glass_on_their_way_lets_through() {
         &rays,
         rays.len() as u32,
         Some(&held),
-        Some(&[kept; 10]),
+        Some(&[kept; 8]),
         Some(&scene),
         Some(&table),
         1,
@@ -1727,43 +1726,6 @@ fn nearest_rows_say_what_the_glass_on_their_way_lets_through() {
             assert_eq!(surface.base_color, kept.base_color, "ray {k}");
         }
     }
-}
-
-/// A coarse volume (a far canopy's box) dims a ray that asks for volumes and
-/// is not there for one that asks for surfaces, which still meets what stands
-/// behind it.
-#[test]
-fn a_coarse_volume_dims_only_rays_that_ask_for_volumes() {
-    let Some(gpu) = gpu() else { return };
-    let quads = [
-        Quad {
-            flags: RAY_INSTANCE_VOLUME | RAY_INSTANCE_TWO_SIDED,
-            transmission: SHEET_TINT,
-            ..Default::default()
-        },
-        // An opaque quad behind its left half.
-        Quad {
-            transform: Mat4::from_translation(Vec3::new(-1.0, 0.0, -1.0)),
-            ..Default::default()
-        },
-    ];
-    let table = materials(gpu, &[material(0.5, 0.0)]);
-    let scene = scene(gpu, &quads);
-    let down = |x: f32, mask: u8| ray(Vec3::new(x, 0.1, 2.0), Vec3::NEG_Z, 10.0, 0.0, mask);
-    let rays = [
-        down(0.5, MASK_ALL),
-        down(0.5, MASK_SURFACES),
-        down(-0.5, MASK_SURFACES),
-    ];
-    let held = [SceneHit::default(); 3];
-    let hits = trace_occlusion(gpu, &scene, &table, &rays, &held).hits;
-    let dimmed = Vec3::from(hits[0].through());
-    assert!(
-        (dimmed - SHEET_TINT).abs().max_element() < 2.0 / 1023.0,
-        "{dimmed}"
-    );
-    assert_eq!(hits[1], held[1], "a shadow ray met the volume");
-    assert!(hits[2].t > 0.0, "the quad behind it: {:?}", hits[2]);
 }
 
 /// [`occlusion_scene`]'s rows asking about a light for a ray leaving a
@@ -1989,24 +1951,19 @@ fn a_pixel_s_ray_does_not_meet_the_mesh_its_cut_was_drawn_from() {
         })
         .collect();
     for class in [RayClass::Nearest, RayClass::Occlusion] {
-        let asked = (class == RayClass::Occlusion).then_some(asked.as_slice());
         let traced = trace_drawn(
             gpu,
             class,
             &rays,
             rays.len() as u32,
-            asked,
+            Some(&asked),
             None,
             Some(&scene),
             Some(&table),
             1,
             1.33,
         );
-        for (k, (_, origin, stop)) in cases.iter().enumerate() {
-            // A nearest-hit row does not say what its ray leaves.
-            if class == RayClass::Nearest && *origin == hit {
-                continue;
-            }
+        for (k, (_, _, stop)) in cases.iter().enumerate() {
             let t = traced.hits[k].t;
             match stop {
                 None => assert!(
@@ -2259,6 +2216,7 @@ fn trace_scene_as(
             rays: &buffers.rays,
             hits: &buffers.hits,
             surfaces: buffers.surfaces.as_ref(),
+            origins: buffers.origins.as_ref(),
         };
         tracer.record(
             &gpu.device,
@@ -2369,6 +2327,7 @@ fn trace_detail(
             rays: &buffers.rays,
             hits: &buffers.hits,
             surfaces: buffers.surfaces.as_ref(),
+            origins: buffers.origins.as_ref(),
         };
         tracer.record(
             &gpu.device,
@@ -2808,9 +2767,12 @@ fn hit_surface_cost() {
         rays: &buffers.rays,
         hits: &buffers.hits,
         surfaces: buffers.surfaces.as_ref(),
+        origins: buffers.origins.as_ref(),
     };
     let programs_shared = Arc::new(HitPrograms::new(&gpu.device, &gpu.queue, None));
-    println!("| Programs present | Bins | Count | Prefix | Scatter | Binning | Shading, Diffuse | Shading, Full |");
+    println!(
+        "| Programs present | Bins | Count | Prefix | Scatter | Binning | Shading, Diffuse | Shading, Full |"
+    );
     println!("|---|---|---|---|---|---|---|---|");
     // (what, programs present, program of quad k, programs present that
     // no quad uses).
@@ -3085,7 +3047,11 @@ fn hit_surface_cost() {
                     sorted[sorted.len() / 2],
                     sorted[sorted.len() - 1],
                     per_bin.iter().sum::<f64>(),
-                    per_bin.iter().take(8).map(|u| (u * 10.0).round() / 10.0).collect::<Vec<_>>()
+                    per_bin
+                        .iter()
+                        .take(8)
+                        .map(|u| (u * 10.0).round() / 10.0)
+                        .collect::<Vec<_>>()
                 );
             }
             let stages = [stage(0), stage(1), stage(2), stage(3)];
@@ -3146,9 +3112,9 @@ fn a_ray_meets_only_its_own_space() {
     let Some(gpu) = gpu() else { return };
     for (what, quads) in [
         ("a group each", overlapping(4, 0, &[])),
-        // Spaces 1 and 4 share group 1: the near quad (4) is a candidate of
+        // Spaces 1 and 5 share group 1: the near quad (5) is a candidate of
         // the far space's rays, passed by its row's space.
-        ("shared groups", overlapping(4, 1, &[2, 3, 5, 6])),
+        ("shared groups", overlapping(5, 1, &[2, 3, 4, 6])),
         ("the world nearer", overlapping(0, 9, &[2])),
     ] {
         let scene = scene(gpu, &quads);
@@ -3371,9 +3337,10 @@ fn without_ground_rows_every_query_misses() {
         .map(|i| down_from(Vec3::new(i as f32 * 0.2 - 7.0, 3.0, 1.0), 10.0))
         .collect();
     let hits = answer_ground(gpu, &scene, &queries);
-    assert!(hits
-        .iter()
-        .all(|h| *h == helio_foliage_api::GpuGroundHit::MISS));
+    assert!(
+        hits.iter()
+            .all(|h| *h == helio_foliage_api::GpuGroundHit::MISS)
+    );
 }
 
 // ── In a graph ──────────────────────────────────────────────────────────────
@@ -3382,7 +3349,7 @@ mod graph {
     use super::*;
     use helio_core::graph::ports::{Contract, Io, Port, PortDecl, Ports, Texture, Value};
     use helio_core::{PassContext, PassIo, PrepareContext, RenderPass, Result as HelioResult};
-    use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
+    use helio_feature_api::{Feature, FeatureRegistrar, pass_node};
     use helio_frame_api::{FrameNode, Slot};
     use helio_mats::host_rows::MaterialComponent;
     use helio_mesh_host::ray_tracing::SceneDbRayTracing;
@@ -4288,7 +4255,7 @@ mod graph {
 
     impl Ports for AtPixelsIo {
         fn declare(io: &mut Io) -> Self {
-            use helio_frame_api::gbuffer::{GBufferReads, EXTRA, SSS};
+            use helio_frame_api::gbuffer::{EXTRA, GBufferReads, SSS};
             Self {
                 material: GBufferReads::declare(io),
                 sss: io.read(SSS.name, SSS),
@@ -5498,11 +5465,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             let mut scene = scene_db(&device, &queue);
             // Bright where u < 1/2, dark past it.
             let texture = register_texture(&scene.world, &device, &queue, 64, |x, _| {
-                if x < 32 {
-                    [255; 4]
-                } else {
-                    [16, 16, 16, 255]
-                }
+                if x < 32 { [255; 4] } else { [16, 16, 16, 255] }
             });
             let (centre, normal, u_axis, side) = (Vec3::new(0.0, 2.0, 0.0), -Vec3::Y, Vec3::X, 1.0);
             spawn_square(
@@ -5705,10 +5668,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     "{what}: {e} against {reference} (se {se})"
                 );
                 let light = samples.iter().find(|s| s.found()).expect("a sample").light;
-                assert!(samples
-                    .iter()
-                    .filter(|s| s.found())
-                    .all(|s| s.light == light));
+                assert!(
+                    samples
+                        .iter()
+                        .filter(|s| s.found())
+                        .all(|s| s.light == light)
+                );
                 light
             };
             let culled = sample_at(
@@ -5885,6 +5850,7 @@ fn an_idle_stream_keeps_no_pool_that_grew() {
             rays: &buffers.rays,
             hits: &buffers.hits,
             surfaces: buffers.surfaces.as_ref(),
+            origins: buffers.origins.as_ref(),
         };
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
