@@ -170,60 +170,42 @@ fn read_buffer_u32(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Bu
     data
 }
 
-#[test]
-fn front_object_survives_behind_object_culled_always_visible_overrides() {
-    pollster::block_on(async {
-        let Some((device, queue)) = support::request_test_device("OcclusionCull Correctness").await
-        else {
-            eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: occlusion-cull correctness");
-            return;
-        };
-        let device = Arc::new(device);
-        let queue = Arc::new(queue);
+/// What a frame draws from: the instances, one draw each, and a depth the size of the screen. Its graph is
+/// the production pass pair, the pyramid's build and the cull.
+struct Rig {
+    queue: Arc<wgpu::Queue>,
+    device: Arc<wgpu::Device>,
+    scene_input: support::TestSceneInput,
+    graph: RenderGraph,
+    target: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    indirect: Vec<DrawIndexedIndirectArgs>,
+    indirect_buf: Arc<wgpu::Buffer>,
+}
 
-        let view = glam::camera::rh::view::look_at_mat4(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
-        let proj =
-            helio_core::depth::perspective(60f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 0.1);
-        let view_proj = proj * view;
-        let camera = helio_core::GpuCameraUniforms::new(
-            view,
-            proj,
-            Vec3::ZERO,
-            0.1,
-            1000.0,
-            0,
-            [0.0, 0.0],
-            view_proj,
-        );
-
+impl Rig {
+    /// The depth is `wall_depth` everywhere but at the pixels `gaps` (x, y, width, height), which are as far
+    /// as can be.
+    fn new(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        [width, height]: [u32; 2],
+        camera: helio_core::GpuCameraUniforms,
+        instances: &[GpuInstanceData],
+        wall_depth: f32,
+        gaps: &[[u32; 4]],
+    ) -> Self {
         let mut scene_input = support::TestSceneInput::new(Arc::clone(&device), Arc::clone(&queue));
         scene_input.set_camera(camera);
-
-        // Three draw-call groups, one instance each, all dead-center on
-        // screen: `front` (closer than the wall), `behind` (farther than
-        // the wall), `always_visible` (farther too, but flag-exempt).
-        let mut off_axis = make_instance(-5.21, 0);
-        off_axis.bounds = [3.9, 0.0, -5.21, 0.25];
-        let instances = [
-            make_instance(-FRONT_DIST, 0),
-            make_instance(-BEHIND_DIST, 0),
-            make_instance(-BEHIND_DIST, INSTANCE_FLAG_ALWAYS_VISIBLE),
-            off_axis,
-        ];
-        let draw_calls = [draw_call(0), draw_call(1), draw_call(2), draw_call(3)];
-        let indirect = [
-            indirect_args(0),
-            indirect_args(1),
-            indirect_args(2),
-            indirect_args(3),
-        ];
-        let compacted_indices: [u32; 4] = [0, 1, 2, 3];
+        let count = instances.len() as u32;
+        let draw_calls: Vec<_> = (0..count).map(draw_call).collect();
+        let indirect: Vec<_> = (0..count).map(indirect_args).collect();
+        let compacted_indices: Vec<u32> = (0..count).collect();
         let identity = Mat4::IDENTITY.to_cols_array();
-
         let instances_buf = Arc::new(device.create_buffer_init(
             &wgpu::util::BufferInitDescriptor {
                 label: Some("Test Instances"),
-                contents: bytemuck::cast_slice(&instances),
+                contents: bytemuck::cast_slice(instances),
                 usage: wgpu::BufferUsages::STORAGE,
             },
         ));
@@ -260,8 +242,8 @@ fn front_object_survives_behind_object_culled_always_visible_overrides() {
         let depth_texture = Arc::new(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Test Depth"),
             size: wgpu::Extent3d {
-                width: WIDTH,
-                height: HEIGHT,
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -275,16 +257,11 @@ fn front_object_survives_behind_object_culled_always_visible_overrides() {
             texture_binding_view_dimension: None,
         }));
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let wall_depth = ndc_depth_at_distance(view_proj, WALL_DIST);
-        assert!(
-            (0.0..=1.0).contains(&wall_depth),
-            "test setup bug: wall NDC depth {wall_depth} must be inside [0,1]"
-        );
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Seed Wall Depth"),
         });
         {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Seed Wall Depth Clear"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -299,12 +276,19 @@ fn front_object_survives_behind_object_culled_always_visible_overrides() {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if !gaps.is_empty() {
+                pass.set_pipeline(&far_pipeline(&device));
+                for &[x, y, w, h] in gaps {
+                    pass.set_scissor_rect(x, y, w, h);
+                    pass.draw(0..3, 0..1);
+                }
+            }
         }
         queue.submit(Some(encoder.finish()));
 
         let group_dispatch = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Test Group Dispatch"),
-            contents: bytemuck::cast_slice(&[4u32, 1, 1]),
+            contents: bytemuck::cast_slice(&[count, 1, 1]),
             usage: wgpu::BufferUsages::INDIRECT,
         });
         let unused = (*indirect_buf).clone();
@@ -314,13 +298,13 @@ fn front_object_survives_behind_object_culled_always_visible_overrides() {
             aabbs: (*instances_buf).clone(),
             draw_calls: (*draw_calls_buf).clone(),
             indirect: unused.clone(),
-            group_capacity: 4,
+            group_capacity: count,
             group_dispatch: IndirectDispatchArgs {
                 buffer: group_dispatch,
                 offset: 0,
             },
-            readback_draw_count: 4,
-            readback_instance_count: 4,
+            readback_draw_count: count,
+            readback_instance_count: count,
             opaque_ranges: Arc::from([]),
             transparent_ranges: Arc::from([]),
             forward_ranges: Arc::from([]),
@@ -354,73 +338,243 @@ fn front_object_survives_behind_object_culled_always_visible_overrides() {
             },
         };
 
-        let hiz_pass = HiZBuildPass::new(&device, &queue, WIDTH, HEIGHT);
+        let hiz_pass = HiZBuildPass::new(&device, &queue, width, height);
         let stats = helio_core::FrameStats::new(&device);
-        let occlusion_pass = OcclusionCullPass::new(&device, WIDTH, HEIGHT, &stats);
+        let occlusion_pass = OcclusionCullPass::new(&device, width, height, &stats);
 
         let mut graph = RenderGraph::new(&device, &queue);
         graph.add_pass(Box::new(injector));
         graph.add_pass(Box::new(hiz_pass));
         graph.add_pass(Box::new(occlusion_pass));
-        graph.lock(WIDTH, HEIGHT);
+        graph.lock(width, height);
         let spaces = graph.host(COORDINATE_SPACES).expect("the cull reads them");
         graph.set_buffer(spaces, &coordinate_spaces_buf);
 
-        // The frame's depth is the wall seeded above.
-        let (target, _) = support::frame_views(&device, WIDTH, HEIGHT);
-        let depth = depth_view;
+        let (target, _) = support::frame_views(&device, width, height);
+        Self {
+            queue,
+            device,
+            scene_input,
+            graph,
+            target,
+            depth: depth_view,
+            indirect,
+            indirect_buf,
+        }
+    }
 
-        // Frame 1: `hiz_warmed_up` bypass -- passes `compacted_indices`
-        // through unchanged, doesn't test anything yet.
-        graph
-            .execute(&scene_input, &target, &depth)
-            .expect("warm-up frame must execute");
-        // Frame 2: real Hi-Z test, against the pyramid built from the wall
-        // depth published above (constant across frames, so no genuine
-        // temporal lag in this synthetic setup).
-        graph
-            .execute(&scene_input, &target, &depth)
-            .expect("real occlusion-test frame must execute");
+    /// Runs a frame on every instance and says which are left.
+    fn frame(&mut self) -> Vec<bool> {
+        self.queue
+            .write_buffer(&self.indirect_buf, 0, bytemuck::cast_slice(&self.indirect));
+        self.graph
+            .execute(&self.scene_input, &self.target, &self.depth)
+            .expect("a frame must execute");
+        // The instance count is the second of a draw's five words.
+        let words = read_buffer_u32(&self.device, &self.queue, &self.indirect_buf);
+        words
+            .as_chunks::<5>()
+            .0
+            .iter()
+            .map(|draw| draw[1] != 0)
+            .collect()
+    }
+}
 
-        let words = read_buffer_u32(&device, &queue, &indirect_buf);
-        // DrawIndexedIndirectArgs is 5 u32s; instance_count is word 1 of each.
-        let instance_count = |slot: usize| words[slot * 5 + 1];
+/// Draws the farthest depth over everything the scissor leaves.
+fn far_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("Test Gap"),
+        source: wgpu::ShaderSource::Wgsl(
+            "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+            }"
+            .into(),
+        ),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Test Gap"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: None,
+        multiview_mask: None,
+        cache: None,
+    })
+}
 
-        assert_eq!(
-            instance_count(0),
-            1,
-            "front object (in front of the wall) must stay visible"
+/// A camera at the origin looking down -Z.
+fn camera([width, height]: [u32; 2]) -> (Mat4, helio_core::GpuCameraUniforms) {
+    let view = glam::camera::rh::view::look_at_mat4(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
+    let aspect = width as f32 / height as f32;
+    let proj = helio_core::depth::perspective(60f32.to_radians(), aspect, 0.1);
+    let view_proj = proj * view;
+    let uniforms = helio_core::GpuCameraUniforms::new(
+        view,
+        proj,
+        Vec3::ZERO,
+        0.1,
+        1000.0,
+        0,
+        [0.0, 0.0],
+        view_proj,
+    );
+    (view_proj, uniforms)
+}
+
+/// The test's device, or none with the marker the runs look for.
+async fn test_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+    let found = support::request_test_device("OcclusionCull Correctness").await;
+    if found.is_none() {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: occlusion-cull correctness");
+    }
+    found.map(|(device, queue)| (Arc::new(device), Arc::new(queue)))
+}
+
+#[test]
+fn front_object_survives_behind_object_culled_always_visible_overrides() {
+    pollster::block_on(async {
+        let Some((device, queue)) = test_device().await else {
+            return;
+        };
+        let (view_proj, camera) = camera([WIDTH, HEIGHT]);
+        // One draw each, all dead-center on screen but the last: `front` (closer than the wall), `behind`
+        // (farther than the wall), `always_visible` (farther too, but flag-exempt).
+        let mut off_axis = make_instance(-5.21, 0);
+        off_axis.bounds = [3.9, 0.0, -5.21, 0.25];
+        let instances = [
+            make_instance(-FRONT_DIST, 0),
+            make_instance(-BEHIND_DIST, 0),
+            make_instance(-BEHIND_DIST, INSTANCE_FLAG_ALWAYS_VISIBLE),
+            off_axis,
+        ];
+        let wall_depth = ndc_depth_at_distance(view_proj, WALL_DIST);
+        assert!(
+            (0.0..=1.0).contains(&wall_depth),
+            "test setup bug: wall NDC depth {wall_depth} must be inside [0,1]"
         );
-        assert_eq!(
-            instance_count(1),
-            0,
-            "behind object (behind the wall) must be culled"
+        let mut rig = Rig::new(
+            device,
+            queue,
+            [WIDTH, HEIGHT],
+            camera,
+            &instances,
+            wall_depth,
+            &[],
         );
-        assert_eq!(instance_count(3), 1, "off-axis sphere intersects the front of the wall: camera-ray near point must not falsely cull it");
-        assert_eq!(
-            instance_count(2),
-            1,
-            "ALWAYS_VISIBLE object behind the wall must stay visible (flag override)"
+        // Frame 1 passes everything through: no pyramid yet. Frame 2 is a real test, against the pyramid
+        // built from the wall's depth, which is the same in every frame.
+        rig.frame();
+        let left = rig.frame();
+        assert!(left[0], "an object in front of the wall must stay visible");
+        assert!(!left[1], "an object behind the wall must be culled");
+        assert!(
+            left[2],
+            "an ALWAYS_VISIBLE object behind the wall must stay visible"
         );
-        // A camera-generation change invalidates old depth. Reset the input
-        // survivors just as the real frustum pass does each frame.
-        scene_input.set_camera(camera);
-        queue.write_buffer(&indirect_buf, 0, bytemuck::cast_slice(&indirect));
-        graph.execute(&scene_input, &target, &depth).unwrap();
-        let words = read_buffer_u32(&device, &queue, &indirect_buf);
-        assert_eq!(
-            words[6], 1,
+        assert!(
+            left[3],
+            "an off-axis sphere reaches through the front of the wall: the point nearest the eye must not cull it"
+        );
+        // A camera-generation change invalidates old depth.
+        rig.scene_input.set_camera(camera);
+        assert!(
+            rig.frame()[1],
             "changed camera must not reject against stale history"
         );
         for _ in 0..8 {
-            queue.write_buffer(&indirect_buf, 0, bytemuck::cast_slice(&indirect));
-            graph.execute(&scene_input, &target, &depth).unwrap();
-            let words = read_buffer_u32(&device, &queue, &indirect_buf);
-            assert_eq!(words[6], 0, "stable camera resumes occlusion");
-            assert_eq!(
-                words[16], 1,
+            let left = rig.frame();
+            assert!(!left[1], "stable camera resumes occlusion");
+            assert!(
+                left[3],
                 "off-axis visible sphere must not alternate visibility"
             );
+        }
+    });
+}
+
+/// The wall has a gap one pixel wide, and spheres stand behind it all over the screen. One that shows through
+/// the gap must stay, wherever the gap is and whatever the screen's size: a level's last texel also covers the
+/// odd rest of the one below, so on an odd-sized screen a lookup by share of the screen reads the texel beside
+/// the gap's.
+#[test]
+fn a_gap_of_one_pixel_keeps_what_shows_through_it() {
+    const DIST: f32 = 10.0;
+    pollster::block_on(async {
+        let Some((device, queue)) = test_device().await else {
+            return;
+        };
+        for screen in [[95, 79], [64, 48]] {
+            let [width, height] = screen.map(|side| side as f32);
+            let (view_proj, camera) = camera(screen);
+            // What a pixel is wide at the spheres.
+            let pixel = 2.0 * DIST * 30f32.to_radians().tan() / height;
+            let mut spheres = Vec::new();
+            for radius in [1.0, 2.5, 6.0] {
+                for along in 0..screen[0].max(screen[1]) {
+                    // Across the screen in both directions, near its top and its left edge.
+                    let along = along as f32 + 0.5;
+                    spheres.push(([along, height * 0.12], radius));
+                    spheres.push(([width * 0.12, along], radius));
+                }
+            }
+            spheres.retain(|([x, y], _)| *x < width && *y < height);
+            let instances: Vec<_> = spheres
+                .iter()
+                .map(|&([x, y], radius)| {
+                    let mut instance = make_instance(-DIST, 0);
+                    instance.bounds = [
+                        (x - width * 0.5) * pixel,
+                        (height * 0.5 - y) * pixel,
+                        -DIST,
+                        radius * pixel,
+                    ];
+                    instance
+                })
+                .collect();
+            for share in [0.3, 0.55, 0.77, 0.9] {
+                let gap = [share * width, share * height].map(|at| at as u32);
+                let mut rig = Rig::new(
+                    Arc::clone(&device),
+                    Arc::clone(&queue),
+                    screen,
+                    camera,
+                    &instances,
+                    ndc_depth_at_distance(view_proj, WALL_DIST),
+                    &[[gap[0], 0, 1, screen[1]], [0, gap[1], screen[0], 1]],
+                );
+                rig.frame();
+                let left = rig.frame();
+                for (&(at, radius), &left) in spheres.iter().zip(&left) {
+                    let shows = (0..2).any(|axis| {
+                        let middle = gap[axis] as f32 + 0.5;
+                        (at[axis] - middle).abs() < radius
+                    });
+                    assert!(
+                        left || !shows,
+                        "{screen:?}: a sphere at {at:?}, {radius} pixels wide each way, shows through the gap at {gap:?}"
+                    );
+                }
+                let hidden = left.iter().filter(|left| !**left).count();
+                assert!(
+                    hidden * 10 > left.len(),
+                    "{screen:?}: only {hidden} of {} are hidden with the gap at {gap:?}",
+                    left.len()
+                );
+            }
         }
     });
 }

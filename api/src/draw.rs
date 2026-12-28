@@ -52,8 +52,9 @@ pub const INSTANCE_FLAG_MOVABLE: u32 = 1 << 3;
 
 /// Another renderer (virtual geometry) draws this instance in the main view:
 /// the main-view frustum cull (`indirect_dispatch.wgsl`) skips it. The row
-/// stays in the batch, so shadow passes still draw its classic geometry as the
-/// shadow proxy. Set by the object batch from the scene buffer
+/// stays in the batch, and is how the shadow drawer knows the instance: it
+/// casts from its clusters too ([`crate::ClusterCasterDrawer`]), or, where the
+/// device cannot cull casters by face, from its classic geometry. Set by the object batch from the scene buffer
 /// `classic_suppressed` (one `u32` per `static_objects` row).
 pub const INSTANCE_FLAG_CLASSIC_SUPPRESSED: u32 = 1 << 4;
 

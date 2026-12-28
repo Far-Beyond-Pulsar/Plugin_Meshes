@@ -151,24 +151,28 @@ fn instance_hiz_occluded(inst: GpuInstanceData, center: vec3<f32>) -> bool {
     if x.y < -1.0 || x.x > 1.0 || y.y < -1.0 || y.x > 1.0 { return false; }
     // Reversed Z: maximum projected depth is the nearest surface point.
     let near_z = clamp(z.y, 0.0, 1.0);
-    let size = vec2<f32>(textureDimensions(hiz_tex, 0));
-    // Cover subpixel jitter and rounding at rectangle boundaries.
-    let guard = vec2<f32>(2.0) / size;
-    let uv_lo = clamp(vec2<f32>(x.x * 0.5 + 0.5, 0.5 - y.y * 0.5) - guard, vec2<f32>(0.0), vec2<f32>(1.0));
-    let uv_hi = clamp(vec2<f32>(x.y * 0.5 + 0.5, 0.5 - y.x * 0.5) + guard, vec2<f32>(0.0), vec2<f32>(1.0));
-    let pixels = max((uv_hi - uv_lo) * size, vec2<f32>(1.0));
-    var mip = min(u32(ceil(log2(max(pixels.x, pixels.y)))), params.hiz_mip_count - 1u);
-    var lo = vec2<i32>(0);
-    var hi = vec2<i32>(0);
-    // NPOT mip dimensions need an explicit coverage check: the four taps
-    // must cover EVERY intersected texel, not just four chosen corners.
-    loop {
-        let dim = vec2<i32>(textureDimensions(hiz_tex, i32(mip)));
-        lo = clamp(vec2<i32>(floor(uv_lo * vec2<f32>(dim))), vec2<i32>(0), dim - vec2<i32>(1));
-        hi = clamp(vec2<i32>(floor(uv_hi * vec2<f32>(dim))), vec2<i32>(0), dim - vec2<i32>(1));
-        if all(hi - lo <= vec2<i32>(1)) || mip + 1u >= params.hiz_mip_count { break; }
-        mip += 1u;
+    let size = vec2<i32>(textureDimensions(hiz_tex, 0));
+    let screen = vec2<f32>(size);
+    // The pixels it touches, two wider each way: subpixel jitter, and rounding at the rectangle's edges.
+    let uv_lo = clamp(vec2<f32>(x.x * 0.5 + 0.5, 0.5 - y.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+    let uv_hi = clamp(vec2<f32>(x.y * 0.5 + 0.5, 0.5 - y.x * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+    let first = clamp(vec2<i32>(floor(uv_lo * screen)) - 2, vec2<i32>(0), size - 1);
+    let last = clamp(vec2<i32>(floor(uv_hi * screen)) + 2, vec2<i32>(0), size - 1);
+    // The finest level where they are two texels a side at most, so that the four taps below are all of
+    // them: `span` <= 2^mip, or one level finer when the rectangle happens to line up with it. Addressed
+    // by pixel: a level's size is rounded down and its last texel also covers the odd rest, so a texel is
+    // not where its share of the screen says (`hiz_build.wgsl`, `reduce`).
+    let span = u32(max(last.x - first.x, last.y - first.y));
+    var mip = 0u;
+    if span > 1u {
+        mip = firstLeadingBit(span - 1u) + 1u;
+        let finer = vec2<u32>(mip - 1u);
+        if all((last >> finer) - (first >> finer) <= vec2<i32>(1)) { mip -= 1u; }
     }
+    if mip >= params.hiz_mip_count { return false; }
+    let end = max(size >> vec2<u32>(mip), vec2<i32>(1)) - 1;
+    let lo = min(first >> vec2<u32>(mip), end);
+    let hi = min(last >> vec2<u32>(mip), end);
     let d00 = textureLoad(hiz_tex, lo, i32(mip)).r;
     let d01 = textureLoad(hiz_tex, vec2<i32>(hi.x, lo.y), i32(mip)).r;
     let d10 = textureLoad(hiz_tex, vec2<i32>(lo.x, hi.y), i32(mip)).r;

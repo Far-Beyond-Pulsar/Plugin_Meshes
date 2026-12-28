@@ -219,9 +219,10 @@ readiness changes, not every frame. The startup log prints the live counts
 
 `VG_STRESS_TAU=<px>` sets the VG error tolerance (default 1 px); `-` and `=`
 lower and raise it by 20% / 25% live (0.1-64). The title shows tau, scene
-triangles and VG selected triangles. Once the first pine (or first VG asset)
-is ready the console prints the CPU reference cut at 20/50/100 m
-(`[Museum LOD] ...`).
+triangles and VG selected triangles. With `VG_STRESS_LOD_REPORT=1`, once the
+first pine (or first VG asset) is ready the console prints the CPU reference cut
+at 20/50/100 m (`[Museum LOD] ...`); it reads every page of the asset, so the
+loading takes longer.
 
 Architectural dimensions are calibrated against the kit manifest. Each scan is
 displayed two metres tall; importer node transforms are included in the
@@ -558,7 +559,8 @@ $env:HELIO_VG_PROFILE = '1'; cargo run -p meshes-examples --features vg-stress -
 ```
 
 `VG_STRESS_PAGE_MB` sets the page-pool budget. `VG_STRESS_PLANT_DETAIL=<0.1..1>` is the
-Plant Detail setting (1: trees at their stored error). `VG_STRESS_TILE_DENSITY=<n>` sets the
+Plant Detail setting (1: trees at their stored error). `VG_STRESS_COMPUTE_EDGE=<px>` and
+`VG_STRESS_COMPUTE_EDGE_LEAVES=<px>` are the Small Triangles Up To settings, of solid surfaces and of leaves. `VG_STRESS_TILE_DENSITY=<n>` sets the
 overdraw valve's limit (triangles per covered pixel per 16x16 tile, 0 = off).
 
 There used to be a third tier for tiles many triangles deep (a depth peel, or ray

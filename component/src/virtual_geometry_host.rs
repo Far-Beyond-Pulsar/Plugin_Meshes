@@ -80,9 +80,16 @@
 //!
 //! Until an asset's root pages are resident its instances are not VG-active:
 //! they render classically and their authored LOD applies (plan section 3,
-//! item 7). Only static meshes take part; skinned meshes, voxels and foliage
-//! are other components and stay classic, as do deforming (`Dynamic`)
-//! static meshes: virtual geometry is for rigid geometry.
+//! item 7). Voxels and foliage are other components and stay classic, as do
+//! deforming (`Dynamic`) static meshes: clusters are built once, and what
+//! moves them afterwards is a transform or a skeleton's joints.
+//!
+//! **Skinned meshes** (`SkeletalMeshComponent::virtual_geometry`) take part
+//! with their finest level of detail and the joints that move it, kept in a
+//! file beside the mesh's (`hero.skmesh.vgeo`), and are posed as they are
+//! drawn (`crate::pose_table`). They have no fallback: shadows, rays and the
+//! drawing before their clusters are resident take the skin cache's vertices,
+//! whose level of detail follows the mesh's size on the screen.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -107,8 +114,8 @@ use pulsar_scenedb::{
 };
 
 use crate::components::{
-    FallbackCut, FullGeometry, LoadedMesh, MeshAssetPath, MeshGeometry, MeshGeometryKey,
-    StaticMeshComponent,
+    Clusters, FallbackCut, FullGeometry, LoadedMesh, MeshAssetPath, MeshGeometry, MeshGeometryKey,
+    SkeletalMeshComponent, StaticMeshComponent,
 };
 use crate::copy_budget::{
     Copy, CopyCuts, CopyMemory, CopySettings, choose, floor_error, ladder, level_of, scale_step,
@@ -217,6 +224,14 @@ impl Content {
     fn failed(&self) -> bool {
         matches!(self.asset, Some(HostAsset::Failed))
     }
+}
+
+/// One skinned mesh the host's instances use. It has no fallback: its own levels of detail,
+/// posed by the skin cache, are what shadows and rays read of it.
+struct Skinned {
+    asset: HostAsset,
+    /// The runtime was asked to stream it.
+    streaming: bool,
 }
 
 /// What every content's state follows besides its own instances: a change
@@ -376,6 +391,8 @@ pub struct VirtualGeometryHost {
     changed: HashSet<u128>,
     /// Contents with a load, a preparation or a cut running.
     busy: HashSet<u128>,
+    /// The skinned meshes in use, by content id.
+    skinned: HashMap<u128, Skinned>,
     /// A fallback or a scale changed since the copies were last settled
     /// ([`Self::settle_copies`]).
     copies_changed: bool,
@@ -411,6 +428,7 @@ impl VirtualGeometryHost {
             contents: HashMap::new(),
             changed: HashSet::new(),
             busy: HashSet::new(),
+            skinned: HashMap::new(),
             copies_changed: false,
             instances: HashMap::new(),
             dirty: HashSet::new(),
@@ -493,6 +511,7 @@ impl VirtualGeometryHost {
             control.set_enabled(on);
         }
         self.follow(world);
+        self.follow_skinned(world, on);
         self.collect();
         self.follow_scales(world);
 
@@ -559,6 +578,68 @@ impl VirtualGeometryHost {
         }
     }
 
+    /// Load, prepare and stream the cluster data of the skinned meshes that ask for it, and let
+    /// go of the others'. A pose is a write to the component, so its journal says nothing here:
+    /// each frame asks every skinned mesh, as the skin cache does.
+    fn follow_skinned(&mut self, world: &World, on: bool) {
+        let mut wanted: HashMap<u128, &SkeletalMeshComponent> = HashMap::new();
+        for (_, mesh) in world.query::<&SkeletalMeshComponent>() {
+            if let Some(clusters) = mesh.clusters() {
+                wanted.entry(clusters.content).or_insert(mesh);
+            }
+        }
+        let runtime = &self.runtime;
+        self.skinned.retain(|id, held| {
+            let keep = wanted.contains_key(id);
+            if !keep && held.streaming {
+                runtime.release_asset(*id);
+            }
+            keep
+        });
+        for (id, mesh) in wanted {
+            let Some(clusters) = mesh.clusters() else {
+                continue;
+            };
+            let Some(held) = self.skinned.get_mut(&id) else {
+                if on {
+                    let asset = HostAsset::Loading(spawn_load(Source::skinned(clusters)));
+                    self.skinned.insert(
+                        id,
+                        Skinned {
+                            asset,
+                            streaming: false,
+                        },
+                    );
+                }
+                continue;
+            };
+            if let Some(next) = held.asset.ended() {
+                held.asset = next;
+            }
+            match &held.asset {
+                HostAsset::NotPrepared if on => held.asset = prepare_skinned(clusters, mesh),
+                HostAsset::Ready(bytes) if !held.streaming => {
+                    held.streaming = true;
+                    self.runtime.request_asset(id, bytes.clone());
+                    let name = Source::skinned(clusters).name;
+                    self.runtime.report_asset(
+                        id,
+                        VgAssetReport {
+                            name,
+                            ..Default::default()
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether the renderer draws virtual geometry, as far as it has said.
+    pub fn draws(&self) -> bool {
+        self.asked.is_some_and(|asked| asked.on) && self.runtime.renderer_decision() != Some(false)
+    }
+
     /// Bring `id`'s state to what its instances ask for: load, prepare,
     /// stream and cut it while one wants it, let go of it when none does.
     fn look_at(&mut self, world: &World, id: u128, asked: Asked) {
@@ -588,11 +669,11 @@ impl VirtualGeometryHost {
         };
         match &content.asset {
             None if asked.on => {
-                content.asset = Some(HostAsset::Loading(spawn_load(id, mesh)));
+                content.asset = Some(HostAsset::Loading(spawn_load(Source::of(id, mesh))));
                 self.busy.insert(id);
             }
             Some(HostAsset::NotPrepared) if asked.on => {
-                content.asset = Some(prepare(id, mesh));
+                content.asset = Some(prepare_static(id, mesh));
                 if content.failed() {
                     self.dirty.extend(&content.entities);
                 } else {
@@ -626,6 +707,7 @@ impl VirtualGeometryHost {
         self.busy
             .iter()
             .filter_map(|id| self.contents.get(id)?.asset.as_ref())
+            .chain(self.skinned.values().map(|held| &held.asset))
             .filter(|asset| asset.is_running())
             .count()
     }
@@ -1479,11 +1561,11 @@ fn copies_finding(
     )
 }
 
-/// Where a mesh's `.vgeo` is kept: embedded in its native `.mesh`, or as
-/// derived data in the project cache (module doc).
+/// Where a mesh's `.vgeo` is kept: embedded in its native `.mesh`, or in a
+/// file of its own, beside a skinned mesh or in the project cache (module doc).
 enum Store {
     Embedded(PathBuf),
-    Cache(PathBuf),
+    File(PathBuf),
     /// No project to keep it in: built each run.
     None,
 }
@@ -1498,13 +1580,46 @@ fn store_for(mesh: &MeshAssetPath, content: u128) -> Store {
             return Store::Embedded(source);
         }
     }
-    Store::Cache(
+    Store::File(
         Path::new(&root)
             .join(".pulsar")
             .join("cache")
             .join("vgeo")
             .join(format!("{content:032x}.v{FORMAT_VERSION}.vgeo")),
     )
+}
+
+/// One mesh's cluster data: what it is of, what it is called and where it is kept.
+struct Source {
+    content: u128,
+    /// What tasks show.
+    name: String,
+    /// What reports know it by.
+    asset: String,
+    store: Store,
+}
+
+impl Source {
+    fn of(content: u128, mesh: &StaticMeshComponent) -> Self {
+        Self {
+            content,
+            name: display_name(&mesh.mesh_asset, content),
+            asset: asset_name(&mesh.mesh_asset, content),
+            store: store_for(&mesh.mesh_asset, content),
+        }
+    }
+
+    fn skinned(clusters: &Clusters) -> Self {
+        let file = clusters.mesh.file_name().unwrap_or_default();
+        let root = engine_state::get_project_path().unwrap_or_default();
+        let asset = clusters.mesh.strip_prefix(&root).unwrap_or(&clusters.mesh);
+        Self {
+            content: clusters.content,
+            name: file.to_string_lossy().into_owned(),
+            asset: asset.to_string_lossy().replace('\\', "/"),
+            store: Store::File(clusters.file()),
+        }
+    }
 }
 
 /// The name a build task shows for `mesh`.
@@ -1587,11 +1702,14 @@ fn failed_build(asset: &str, error: &str) -> Finding {
 }
 
 /// Read the mesh's stored `.vgeo` as a background task.
-fn spawn_load(content: u128, mesh: &StaticMeshComponent) -> mpsc::Receiver<Option<Arc<VgeoBytes>>> {
+fn spawn_load(source: Source) -> mpsc::Receiver<Option<Arc<VgeoBytes>>> {
     let (tx, rx) = mpsc::channel();
-    let store = store_for(&mesh.mesh_asset, content);
-    let name = display_name(&mesh.mesh_asset, content);
-    let asset = asset_name(&mesh.mesh_asset, content);
+    let Source {
+        content,
+        name,
+        asset,
+        store,
+    } = source;
     helio_tasks::submit(
         helio_tasks::JobSpec::new(format!("Load virtual geometry: {name}")).owner("meshes"),
         move |task| {
@@ -1606,27 +1724,31 @@ fn spawn_load(content: u128, mesh: &StaticMeshComponent) -> mpsc::Receiver<Optio
     rx
 }
 
-/// The cluster data to build of one mesh. The geometry is shared with the
-/// component, not copied.
+/// The cluster data to build of one mesh. A static mesh's geometry is shared
+/// with the component, not copied.
 #[cfg(feature = "prepare")]
 struct Build {
-    content: u128,
-    name: String,
-    asset: String,
-    store: Store,
+    source: Source,
     vertices: SharedSlice<PackedVertex>,
     indices: SharedSlice<u32>,
     sections: Vec<(u32, u32)>,
+    /// The joints that move a skinned mesh's vertices.
+    skin: Option<Joints>,
+}
+
+/// `helio_vg_build::Skin`, owned.
+#[cfg(feature = "prepare")]
+struct Joints {
+    influences: Vec<helio_vg_format::skin::Influences>,
+    parents: Vec<u32>,
+    pivots: Vec<[f32; 3]>,
 }
 
 #[cfg(feature = "prepare")]
 impl Build {
     fn of(content: u128, mesh: &StaticMeshComponent) -> Self {
         Self {
-            content,
-            name: display_name(&mesh.mesh_asset, content),
-            asset: asset_name(&mesh.mesh_asset, content),
-            store: store_for(&mesh.mesh_asset, content),
+            source: Source::of(content, mesh),
             vertices: mesh.source_shared_vertices(),
             indices: mesh.source_shared_indices(),
             sections: mesh
@@ -1634,7 +1756,23 @@ impl Build {
                 .iter()
                 .map(|s| (s.first_index, s.index_count))
                 .collect(),
+            skin: None,
         }
+    }
+
+    fn skinned(clusters: &Clusters, mesh: &SkeletalMeshComponent) -> Option<Self> {
+        let input = mesh.cluster_input()?;
+        Some(Self {
+            source: Source::skinned(clusters),
+            vertices: input.vertices.into(),
+            indices: input.indices.into(),
+            sections: input.sections,
+            skin: Some(Joints {
+                influences: input.influences,
+                parents: input.parents,
+                pivots: input.pivots,
+            }),
+        })
     }
 
     /// The preparation job, leaving what it built in `built`.
@@ -1642,18 +1780,21 @@ impl Build {
         let input =
             std::mem::size_of_val(&self.vertices[..]) + std::mem::size_of_val(&self.indices[..]);
         // A stored mesh is rewritten with the clusters in it.
-        let file = match &self.store {
+        let file = match &self.source.store {
             Store::Embedded(path) => Some(path.clone()),
             _ => None,
         };
         let job = asset_preparation::Job::new(
-            format!("vgeo:{:032x}", self.content),
-            format!("Prepare virtual geometry: {}", self.name),
+            format!("vgeo:{:032x}", self.source.content),
+            format!("Prepare virtual geometry: {}", self.source.name),
             move |task| {
                 let result = self.run(task);
                 // A cancelled build is not one that could not be made.
                 if !(result.is_err() && task.is_cancelled()) {
-                    report_build(&self.asset, result.as_ref().err().map(String::as_str));
+                    report_build(
+                        &self.source.asset,
+                        result.as_ref().err().map(String::as_str),
+                    );
                 }
                 let _ = built.set(result?);
                 Ok(())
@@ -1667,23 +1808,41 @@ impl Build {
     }
 }
 
-/// Has `mesh`'s cluster data prepared.
+/// Has cluster data prepared: what `build` gives.
 #[cfg(feature = "prepare")]
-fn prepare(content: u128, mesh: &StaticMeshComponent) -> HostAsset {
+fn prepare(build: Build) -> HostAsset {
     let built = Arc::new(std::sync::OnceLock::new());
-    let job = Build::of(content, mesh).job(built.clone());
+    let job = build.job(built.clone());
     HostAsset::Preparing(asset_preparation::request(job), built)
 }
 
 /// A game prepares nothing.
 #[cfg(not(feature = "prepare"))]
-fn prepare(content: u128, mesh: &StaticMeshComponent) -> HostAsset {
-    let name = display_name(&mesh.mesh_asset, content);
+fn refuse(source: Source) -> HostAsset {
     let reason =
         "no current cluster data came with this mesh; open it in the editor and package again";
-    tracing::error!("virtual geometry for {name}: {reason}");
-    report_build(&asset_name(&mesh.mesh_asset, content), Some(reason));
+    tracing::error!("virtual geometry for {}: {reason}", source.name);
+    report_build(&source.asset, Some(reason));
     HostAsset::Failed
+}
+
+/// Has the cluster data of a static mesh prepared, or refuses in a game.
+fn prepare_static(content: u128, mesh: &StaticMeshComponent) -> HostAsset {
+    #[cfg(feature = "prepare")]
+    return prepare(Build::of(content, mesh));
+    #[cfg(not(feature = "prepare"))]
+    refuse(Source::of(content, mesh))
+}
+
+/// The same of a skinned one.
+fn prepare_skinned(clusters: &Clusters, mesh: &SkeletalMeshComponent) -> HostAsset {
+    #[cfg(feature = "prepare")]
+    return Build::skinned(clusters, mesh).map_or(HostAsset::Failed, prepare);
+    #[cfg(not(feature = "prepare"))]
+    {
+        let _ = mesh;
+        refuse(Source::skinned(clusters))
+    }
 }
 
 /// What the `.mesh` file at `asset` of `project` needs: nothing unless its
@@ -1717,6 +1876,9 @@ pub fn placed_jobs(
     _project: &Path,
     placed: &asset_preparation::Placed,
 ) -> Result<Vec<asset_preparation::Job>, String> {
+    if placed.class_name == crate::components::SKELETAL_MESH_COMPONENT {
+        return skinned_jobs(task, placed);
+    }
     match crate::components::placed_static_mesh(placed, |mesh| mesh.virtual_geometry)? {
         Some(mesh) => mesh_jobs(task, mesh),
         None => Ok(Vec::new()),
@@ -1750,6 +1912,41 @@ fn mesh_jobs(
     Ok(vec![Build::of(content, mesh).job(Default::default())])
 }
 
+/// The cluster data a placed skinned mesh is missing.
+#[cfg(feature = "prepare")]
+fn skinned_jobs(
+    task: &asset_preparation::TaskContext,
+    placed: &asset_preparation::Placed,
+) -> Result<Vec<asset_preparation::Job>, String> {
+    let component = crate::components::placed_skeletal_mesh(placed)?;
+    // One without a mesh, or whose mesh is gone, is not this preparer's to report.
+    if !component.virtual_geometry || component.mesh_asset_id.is_zero() {
+        return Ok(Vec::new());
+    }
+    let name = component
+        .mesh
+        .as_ref()
+        .map_or_else(String::new, |mesh| mesh.as_str().to_owned());
+    task.set_phase(format!("{name}: loading the skinned mesh"));
+    let mut world = World::new();
+    let entity = world.spawn();
+    world.insert(entity, component);
+    if !world.resolve_assets_blocking(Duration::from_secs(120)) {
+        return Err(format!("the skinned mesh {name} did not load"));
+    }
+    let mesh = world
+        .get::<SkeletalMeshComponent>(entity)
+        .ok_or("the mesh left its world")?;
+    let missing = mesh.clusters().filter(|clusters| {
+        load_prepared(&Source::skinned(clusters).store, clusters.content).is_none()
+    });
+    let build = missing.and_then(|clusters| Build::skinned(clusters, mesh));
+    Ok(build
+        .into_iter()
+        .map(|build| build.job(Default::default()))
+        .collect())
+}
+
 /// The stored `.vgeo` for `content`, if it is current (same content id and
 /// cook revision).
 fn load_stored(store: &Store, content: u128) -> Option<VgeoBytes> {
@@ -1764,10 +1961,10 @@ fn load_stored(store: &Store, content: u128) -> Option<VgeoBytes> {
             let file = engine_fs::virtual_fs::read_file(path).ok()?;
             VgeoBytes::new(crate::mesh_cache::embedded_vgeo(&file)?.to_vec())
         }
-        Store::Cache(path) if streams(path) => {
+        Store::File(path) if streams(path) => {
             VgeoBytes::open_reader(engine_fs::virtual_fs::open_read(path).ok()?)
         }
-        Store::Cache(path) => VgeoBytes::new(engine_fs::virtual_fs::read_file(path).ok()?),
+        Store::File(path) => VgeoBytes::new(engine_fs::virtual_fs::read_file(path).ok()?),
         Store::None => return None,
     }
     .ok()?;
@@ -1794,14 +1991,13 @@ fn load_prepared(store: &Store, content: u128) -> Option<VgeoBytes> {
 impl Build {
     fn run(&self, task: &asset_preparation::TaskContext) -> Result<Arc<VgeoBytes>, String> {
         let Self {
-            content,
-            store,
+            source,
             vertices,
             indices,
             sections,
-            ..
+            skin,
         } = self;
-        let content = *content;
+        let (content, store) = (source.content, &source.store);
         task.set_phase("Reading stored cluster data");
         if let Some(loaded) = load_prepared(store, content) {
             tracing::info!("virtual geometry: using the stored cluster data");
@@ -1836,13 +2032,23 @@ impl Build {
             indices: &indices[..indices.len() / 3 * 3],
             tri_material: &tri_material,
         };
+        let skin = skin.as_ref().map(|joints| helio_vg_build::Skin {
+            influences: &joints.influences,
+            parents: &joints.parents,
+            pivots: &joints.pivots,
+        });
         let options = helio_vg_build::BuildOptions {
             content_id: content_words(content),
             resident_levels: 2,
         };
-        let bytes =
-            helio_vg_build::build_vgeo_observed(&input, &options, keep_thin_shapes(), &mut |_| {})
-                .map_err(|e| helio_vg_build::explain(&e, &input))?;
+        let bytes = helio_vg_build::build_vgeo_observed(
+            &input,
+            skin.as_ref(),
+            &options,
+            keep_thin_shapes(),
+            &mut |_| {},
+        )
+        .map_err(|e| helio_vg_build::explain(&e, &input))?;
         tracing::info!(
             "virtual geometry: built {} triangles into {} KiB in {:.1} s",
             indices.len() / 3,
@@ -1857,7 +2063,7 @@ impl Build {
             Store::Embedded(path) => crate::mesh_cache::write_embedded_vgeo(path, content, &bytes)
                 .map(|()| path.as_path()),
             // `write_file` creates the parent folders.
-            Store::Cache(path) => engine_fs::virtual_fs::write_file(path, &bytes)
+            Store::File(path) => engine_fs::virtual_fs::write_file(path, &bytes)
                 .map(|()| path.as_path())
                 .map_err(|e| e.to_string()),
             Store::None => Err("no project is open".into()),

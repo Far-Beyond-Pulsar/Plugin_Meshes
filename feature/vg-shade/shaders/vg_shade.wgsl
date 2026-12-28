@@ -71,6 +71,7 @@ struct VertexOutput {
 @group(0) @binding(21) var out_sss: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(22) var out_extra: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(23) var out_velocity: texture_storage_2d<rgba16float, write>;
+// Binding 24 (`vg_poses`) is declared by the text of `helio_vg_format::skin`.
 
 const FLAG_CONTENT_REMAPS: u32 = 32u;
 
@@ -130,12 +131,42 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
 
     let blk = vgd_pos_block(cs, cluster, inst.asset_slot);
     let tri = vgd_tri(cs, cluster, vg_vis_tri(vis_id));
-    let p0 = vgd_pos(blk, tri.x);
-    let p1 = vgd_pos(blk, tri.y);
-    let p2 = vgd_pos(blk, tri.z);
-    let a0 = vgd_attr(cs, blk, tri.x);
-    let a1 = vgd_attr(cs, blk, tri.y);
-    let a2 = vgd_attr(cs, blk, tri.z);
+    var p0 = vgd_pos(blk, tri.x);
+    var p1 = vgd_pos(blk, tri.y);
+    var p2 = vgd_pos(blk, tri.z);
+    var a0 = vgd_attr(cs, blk, tri.x);
+    var a1 = vgd_attr(cs, blk, tri.y);
+    var a2 = vgd_attr(cs, blk, tri.z);
+    // Where the asset had the corners last frame: only a pose moves them in it.
+    var before0 = p0;
+    var before1 = p1;
+    var before2 = p2;
+    let pose = vgs_pose(inst, row_word, cluster);
+    if pose.joints != 0u {
+        let skin = vgd_skin(cs, cluster);
+        let m0 = vg_skin_blend(skin, tri.x, pose.now, pose.joints);
+        let m1 = vg_skin_blend(skin, tri.y, pose.now, pose.joints);
+        let m2 = vg_skin_blend(skin, tri.z, pose.now, pose.joints);
+        if pose.before != pose.now {
+            before0 = vgs_moved(vg_skin_blend(skin, tri.x, pose.before, pose.joints), p0);
+            before1 = vgs_moved(vg_skin_blend(skin, tri.y, pose.before, pose.joints), p1);
+            before2 = vgs_moved(vg_skin_blend(skin, tri.z, pose.before, pose.joints), p2);
+        }
+        p0 = vgs_moved(m0, p0);
+        p1 = vgs_moved(m1, p1);
+        p2 = vgs_moved(m2, p2);
+        if pose.before == pose.now {
+            before0 = p0;
+            before1 = p1;
+            before2 = p2;
+        }
+        a0.normal = vgs_turned(m0, a0.normal);
+        a1.normal = vgs_turned(m1, a1.normal);
+        a2.normal = vgs_turned(m2, a2.normal);
+        a0.tangent = vgs_turned(m0, a0.tangent);
+        a1.tangent = vgs_turned(m1, a1.tangent);
+        a2.tangent = vgs_turned(m2, a2.tangent);
+    }
     let part_row = vgs_part_row(cs, cluster, tri.x);
 
     let cam = cameras[0];
@@ -202,14 +233,16 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     input.material_id = material_slot;
     input.lightmap_uv = GBUFFER_TAG_PLAIN;
     // The point in the asset, and where last frame had it, as the classic
-    // vertex stage derives it (the coordinate space's own previous transform
-    // included).
+    // vertex stage derives it (the pose shown then and the coordinate space's
+    // own previous transform included).
     let p = p0 * b.x + p1 * b.y + p2 * b.z;
-    input.prev_clip_position = cam.prev_view_proj * (space_prev * (prev_model * vec4<f32>(p, 1.0)));
+    let before = before0 * b.x + before1 * b.y + before2 * b.z;
+    input.prev_clip_position = cam.prev_view_proj * (space_prev * (prev_model * vec4<f32>(before, 1.0)));
     let moved = any(prev_model[0] != transform[0]) || any(prev_model[1] != transform[1])
         || any(prev_model[2] != transform[2]) || any(prev_model[3] != transform[3])
         || any(space_prev[0] != space[0]) || any(space_prev[1] != space[1])
-        || any(space_prev[2] != space[2]) || any(space_prev[3] != space[3]);
+        || any(space_prev[2] != space[2]) || any(space_prev[3] != space[3])
+        || pose.before != pose.now;
     input.marks = select(0u, MESH_MARK_MOVING, moved)
         | select(0u, MESH_MARK_NO_DECALS, (row_flags & VGS_OBJ_NO_DECALS) != 0u);
 

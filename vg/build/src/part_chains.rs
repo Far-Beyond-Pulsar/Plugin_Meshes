@@ -477,6 +477,7 @@ impl Build {
                 vs.pid[at],
                 vs.seam[at],
                 vs.piece[at],
+                None,
             )
         })
     }

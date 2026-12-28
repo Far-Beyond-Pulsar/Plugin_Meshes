@@ -174,7 +174,7 @@ fn cs_block_scan() {
 @group(0) @binding(0) var<uniform> gw_cfg: BuildCfg;
 @group(0) @binding(1) var<storage, read> gw_instances: array<BvhInstance>;
 @group(0) @binding(2) var<storage, read> gw_objects: array<StaticObjectRow>;
-@group(0) @binding(3) var<storage, read_write> gw_scene: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read> gw_scene: array<u32>;
 @group(0) @binding(4) var<storage, read_write> gw_rank: array<u32>;
 @group(0) @binding(5) var<storage, read_write> gw_base: array<u32>;
 @group(0) @binding(6) var<storage, read_write> gw_keys: array<u32>;
@@ -200,14 +200,14 @@ fn cs_gather_write(
     }
     let c = vec3<f32>(b[0], b[1], b[2]);
     let bmin = vec3<f32>(
-        u2f(0xffffffffu - atomicLoad(&gw_scene[0])),
-        u2f(0xffffffffu - atomicLoad(&gw_scene[1])),
-        u2f(0xffffffffu - atomicLoad(&gw_scene[2])),
+        u2f(0xffffffffu - gw_scene[0]),
+        u2f(0xffffffffu - gw_scene[1]),
+        u2f(0xffffffffu - gw_scene[2]),
     );
     let bmax = vec3<f32>(
-        u2f(atomicLoad(&gw_scene[3])),
-        u2f(atomicLoad(&gw_scene[4])),
-        u2f(atomicLoad(&gw_scene[5])),
+        u2f(gw_scene[3]),
+        u2f(gw_scene[4]),
+        u2f(gw_scene[5]),
     );
     let ext = max(bmax - bmin, vec3<f32>(1.0e-20));
     let n = clamp((c - bmin) / ext, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -650,22 +650,22 @@ fn cs_refit_leaves(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @group(0) @binding(0) var<storage, read_write> fi_header: VgBvhHeader;
 @group(0) @binding(1) var<storage, read_write> fi_nodes: array<VgBvhNode>;
-@group(0) @binding(2) var<storage, read_write> fi_rb: array<atomic<u32>>;
+@group(0) @binding(2) var<storage, read> fi_rb: array<u32>;
 
 fn fi_min(n: u32) -> vec3<f32> {
     let o = n * 8u;
     return vec3<f32>(
-        bitcast<f32>(atomicLoad(&fi_rb[o + 0u])),
-        bitcast<f32>(atomicLoad(&fi_rb[o + 1u])),
-        bitcast<f32>(atomicLoad(&fi_rb[o + 2u])),
+        bitcast<f32>(fi_rb[o + 0u]),
+        bitcast<f32>(fi_rb[o + 1u]),
+        bitcast<f32>(fi_rb[o + 2u]),
     );
 }
 fn fi_max(n: u32) -> vec3<f32> {
     let o = n * 8u;
     return vec3<f32>(
-        bitcast<f32>(atomicLoad(&fi_rb[o + 3u])),
-        bitcast<f32>(atomicLoad(&fi_rb[o + 4u])),
-        bitcast<f32>(atomicLoad(&fi_rb[o + 5u])),
+        bitcast<f32>(fi_rb[o + 3u]),
+        bitcast<f32>(fi_rb[o + 4u]),
+        bitcast<f32>(fi_rb[o + 5u]),
     );
 }
 

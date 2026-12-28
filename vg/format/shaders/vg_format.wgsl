@@ -26,6 +26,8 @@ const VG_INST_COMPOSED: u32 = 64u;
 const VG_INST_SWAYS: u32 = 1024u;
 // `INST_REVERSED_FACES`.
 const VG_INST_REVERSED_FACES: u32 = 2048u;
+// `INST_SKINNED`: joints move the instance's vertices (`vg_skin.wgsl`).
+const VG_INST_SKINNED: u32 = 4096u;
 // An owner published the instance: `object_row` indexes `vg_published_objects`
 // (`helio_vg_format::INST_PUBLISHED`).
 const VG_INST_PUBLISHED: u32 = 128u;
@@ -34,6 +36,8 @@ const VG_CLUSTER_PART_SHIFT: u32 = 8u;
 // `GpuCluster::FLAG_PARTS`: the cluster holds several parts, one byte a vertex
 // naming each vertex's (`vgd_vertex_part`).
 const VG_CLUSTER_FLAG_PARTS: u32 = 4u;
+// `GpuCluster::FLAG_SKINNED`: a skin block follows the attribute records.
+const VG_CLUSTER_FLAG_SKINNED: u32 = 8u;
 const VG_INST_TIER_SHIFT: u32 = 8u;
 const VG_INST_TIER_MASK: u32 = 3u;
 const VG_INST_SECTION_SHIFT: u32 = 16u;
@@ -168,7 +172,8 @@ struct VgInstanceContext {
     // The instance's first object row (`VgInstance::object_row`).
     object_row: u32,
     // A composed instance's first part row and thinning rank offset (the two
-    // words of its object row, `VgComposedRef(parts_base, rank_base)`); 0 for
+    // words of its object row, `VgComposedRef(parts_base, rank_base)`). A
+    // skinned instance's pose row in the first (`vg_context_pose_row`). 0 for
     // any other.
     parts_base: u32,
     rank_base: u32,
@@ -188,6 +193,9 @@ fn vg_context_matrix(c: VgInstanceContext) -> mat4x4<f32> {
         vec4<f32>(r[0].w, r[1].w, r[2].w, 1.0),
     );
 }
+
+// The row of the pose table a skinned instance's context names (`vg_pose_of`).
+fn vg_context_pose_row(c: VgInstanceContext) -> u32 { return c.parts_base; }
 
 // Columns this far from orthogonal (the largest of their dot products over the
 // longest column's squared length) make the model a shear.
@@ -217,10 +225,11 @@ fn vg_model_stretch(m: mat4x4<f32>) -> f32 {
     return vg_stretch_bound(m);
 }
 
-// The context of `inst` placed by the affine `m`, with its composed words (0, 0
-// for an instance that is not composed): what a cull writes before it sets
+// The context of `inst` placed by the affine `m`, with the words of its object
+// row that a composed instance uses (`parts_base`, `rank_base`) and a skinned
+// one does (`pose_row`, the mesh instance it is of): what a cull writes before it sets
 // `tau` and resolves the flags, and what a reader builds while none is written.
-fn vg_context_of(inst: VgInstance, m: mat4x4<f32>, parts_base: u32, rank_base: u32) -> VgInstanceContext {
+fn vg_context_of(inst: VgInstance, m: mat4x4<f32>, parts_base: u32, rank_base: u32, pose_row: u32) -> VgInstanceContext {
     var c: VgInstanceContext;
     c.model = array<vec4<f32>, 3>(
         vec4<f32>(m[0].x, m[1].x, m[2].x, m[3].x),
@@ -233,7 +242,7 @@ fn vg_context_of(inst: VgInstance, m: mat4x4<f32>, parts_base: u32, rank_base: u
     c.flags = inst.flags;
     c.asset_slot = inst.asset_slot;
     c.object_row = inst.object_row;
-    c.parts_base = select(0u, parts_base, vg_inst_composed(inst));
+    c.parts_base = select(select(0u, pose_row, (inst.flags & VG_INST_SKINNED) != 0u), parts_base, vg_inst_composed(inst));
     c.rank_base = select(0u, rank_base, vg_inst_composed(inst));
     return c;
 }

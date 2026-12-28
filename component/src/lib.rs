@@ -117,6 +117,8 @@ pub mod owned_geometry_host;
 #[cfg(feature = "gpu")]
 pub mod plant_objects_host;
 #[cfg(feature = "gpu")]
+mod pose_table;
+#[cfg(feature = "gpu")]
 pub mod ray_scene;
 mod ray_standins;
 #[cfg(feature = "gpu")]

@@ -169,6 +169,12 @@ pub const SKIN_CACHE: helio_core::BufferContract<SkinnedVertex> =
 pub const SKIN_CACHE_ROWS: helio_core::BufferContract<SkinCacheRow> =
     helio_core::BufferContract::new("skin_cache_rows");
 
+/// The poses of the skinned instances drawn as virtual geometry (`helio_vg_format::skin`: a
+/// row a mesh-instance entity row, then the joints' matrices). The skin cache's to write:
+/// one owner decides what pose an instance shows, whichever way it is drawn.
+pub const SKIN_POSES: helio_core::BufferContract<[u32; 4]> =
+    helio_core::BufferContract::new("skin_poses");
+
 /// The numbers of the mesh pool's vertices, `[0, 1, 2, …]` up to the end of the
 /// last mesh the skin cache holds: what tells a drawer which vertex of the pool
 /// it shades (`draw_slots`, [`crate::draw_vertices`]). A vertex past the end
@@ -233,7 +239,7 @@ pub const OBJECTS_MOVED: helio_core::BufferContract<()> =
 
 /// One `u32` per [`STATIC_OBJECTS`] row: non-zero = the row belongs to a
 /// virtual-geometry-active instance, so the main view's classic draw skips it
-/// (shadows keep the classic geometry as the proxy).
+/// and the shadow drawer casts it from its clusters.
 pub const CLASSIC_SUPPRESSED: helio_core::BufferContract<u32> =
     helio_core::BufferContract::new("classic_suppressed");
 
