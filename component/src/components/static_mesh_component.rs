@@ -460,9 +460,9 @@ pub fn mesh_source(project_root: &str, path: &str) -> String {
         found.get(project_root, path).cloned()
     };
     if let Some(known) = known {
-        let outranked = known
-            .outranked_by
-            .is_some_and(|file| engine_fs::virtual_fs::exists(&file).unwrap_or(false));
+        let mut goes_before = known.outranked_by.iter();
+        let outranked =
+            goes_before.any(|file| engine_fs::virtual_fs::exists(file).unwrap_or(false));
         if !outranked {
             return known.source.to_string();
         }
@@ -472,10 +472,14 @@ pub fn mesh_source(project_root: &str, path: &str) -> String {
         return file.to_string_lossy().into_owned();
     };
     let source = canonical.to_string_lossy().into_owned();
-    let of_project = root.join(path.replace('\\', "/"));
+    let name = path.replace('\\', "/");
+    let of_project = [root.join(&name), root.join("assets").join(&name)];
     let found = FoundSource {
         source: source.as_str().into(),
-        outranked_by: (file != of_project).then_some(of_project),
+        outranked_by: of_project
+            .into_iter()
+            .take_while(|it| *it != file)
+            .collect(),
     };
     FOUND
         .lock()
@@ -494,8 +498,9 @@ struct FoundSources {
 #[derive(Clone)]
 struct FoundSource {
     source: Arc<str>,
-    /// The file of the project that goes before this one, once it is there.
-    outranked_by: Option<std::path::PathBuf>,
+    /// The files of the project that go before this one, once they are there
+    /// ([`resolve_asset_path`]).
+    outranked_by: Vec<std::path::PathBuf>,
 }
 
 impl FoundSources {
@@ -2044,6 +2049,10 @@ mod tests {
         let engines = mesh_source(root, cube);
         assert!(!engines.starts_with(&mesh_source_for_file(project.path())));
         assert_eq!(mesh_source(root, cube), engines);
+        let in_assets = own(&format!("assets/{cube}"));
+        for _ in 0..2 {
+            assert_eq!(mesh_source(root, cube), in_assets);
+        }
         let projects = own(cube);
         for _ in 0..2 {
             assert_eq!(mesh_source(root, cube), projects);
