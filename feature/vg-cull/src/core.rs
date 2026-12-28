@@ -447,7 +447,10 @@ impl Default for VgCullConfig {
             mode: VgMode::Auto,
             scope: VgCullScope::Full,
             two_phase_occlusion: true,
-            max_groups: 512,
+            max_groups: std::env::var("VGX_GROUPS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(512),
             initial_bin_capacity: INITIAL_CAPACITY,
             initial_queue_capacity: INITIAL_CAPACITY,
             history_bits: 1 << 22,
@@ -1770,7 +1773,7 @@ impl VgCullCore {
                     device,
                     Traversal {
                         plant: true,
-                        poses: inputs.poses.is_some(),
+                        poses: inputs.poses.is_some() || crate::off("nopose"),
                     },
                 )
                 .is_some();
@@ -2037,8 +2040,20 @@ impl VgCullCore {
         // The whole traversal, one persistent dispatch (see the crate docs).
         let traversal = Traversal {
             plant: self.active == VgCullScope::Plant,
-            poses: inputs.poses.is_some(),
+            poses: inputs.poses.is_some() || crate::off("nopose"),
         };
+        {
+            static USED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let ready = self.traversal(device, traversal).is_some();
+            let bit = 1 << (traversal.index() * 2 + usize::from(ready));
+            if USED.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+                eprintln!(
+                    "VGX: {} {}",
+                    traversal.label(),
+                    if ready { "in use" } else { "not built yet" }
+                );
+            }
+        }
         pass.set_pipeline(
             self.traversal(device, traversal)
                 .unwrap_or(&self.kernels.pipelines.traverse),

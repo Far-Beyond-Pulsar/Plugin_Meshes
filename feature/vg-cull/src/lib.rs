@@ -947,7 +947,13 @@ const VGC_RP_ENLARGED_MORE: f32 = {:?};",
 pub fn shader_source() -> String {
     // The marker line must lead the module source for readability only; the
     // resolver looks for it anywhere.
-    format!(
+    let env = |n: &str, d: u32| {
+        std::env::var(n)
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(d)
+    };
+    let source = format!(
         "//!use helio_prelude
 {}
 {}
@@ -990,7 +996,82 @@ pub fn shader_source() -> String {
         helio_pass_vg_bvh::NODES_WGSL,
         bounds_wgsl(),
         shader_file("shaders/vg_cull.wgsl", VG_CULL_WGSL),
-    )
+    );
+    let mut source = source;
+    let mut swap = |from: &str, to: &str| {
+        assert!(source.contains(from), "experiment: no {from}");
+        source = source.replace(from, to);
+    };
+    swap(
+        "const SHARE_STOCK: u32 = 8u;",
+        &format!("const SHARE_STOCK: u32 = {}u;", env("VGX_STOCK", 8)),
+    );
+    swap(
+        "const START_LEVELS: u32 = 6u;",
+        &format!("const START_LEVELS: u32 = {}u;", env("VGX_START", 0)),
+    );
+    if env("VGX_ALL", 0) == 1 {
+        swap("(size - WG) / 2u", "(size - WG)");
+    }
+    if off("nopose") {
+        swap(
+            "override VGC_POSES: bool = true;",
+            "const VGC_POSES: bool = false;",
+        );
+    }
+    if off("longest") {
+        swap(
+            "!(longest * px_per_unit <= VGC_SW_MAX_EDGE_PX)",
+            "!(edge_px <= VGC_SW_MAX_EDGE_PX)",
+        );
+    }
+    if off("coarser") {
+        swap("if coarser { statx_add(VGC_STATX_COARSER); }", "");
+    }
+    if off("history") {
+        swap(
+            "if (params.flags & VGC_FLAG_NO_HISTORY) != 0u { return",
+            "if false { return",
+        );
+    }
+    if off("waves") {
+        swap(
+            "if lid == 0u && (params.flags & VGC_FLAG_STATS) != 0u && rp.phase == 0u {",
+            "if false {",
+        );
+    }
+    if off("flush") {
+        let from = source
+            .find("    for (var i = 0u; i < VGC_STAT_COUNT; i++) {")
+            .expect("flush");
+        let to = from + source[from..].find("\n}\n").expect("end of flush");
+        let mut lines = String::new();
+        for i in 0..stats::COUNT {
+            lines += &format!("    if p_stats[{i}] != 0u {{ atomicAdd(&state[VGC_ST_STATS + {i}u], p_stats[{i}]); }}\n");
+        }
+        for i in 0..stats_ext::COUNT {
+            lines += &format!("    if p_statx[{i}] != 0u {{ atomicAdd(&state[VGC_ST_STATX + {i}u], p_statx[{i}]); }}\n");
+        }
+        source.replace_range(from..to, &lines);
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let var = |n: &str| std::env::var(n).unwrap_or_default();
+        eprintln!(
+            "VGX: off=[{}] start=[{}] stock=[{}] all=[{}] groups=[{}]",
+            var("VGX_OFF"),
+            var("VGX_START"),
+            var("VGX_STOCK"),
+            var("VGX_ALL"),
+            var("VGX_GROUPS")
+        );
+    });
+    source
+}
+
+/// Experiment: whether `VGX_OFF` lists `name`.
+pub(crate) fn off(name: &str) -> bool {
+    std::env::var("VGX_OFF").is_ok_and(|v| v.split(',').any(|n| n == name))
 }
 
 /// What the cull reads of skinned instances (`helio_vg_format::skin`), with the page decode it
