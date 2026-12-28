@@ -692,6 +692,194 @@ fn frame_members_are_placed_in_their_frame_and_follow_the_table() {
     let _ = loose;
 }
 
+/// A rigid frame's and a sublevel's meshes stay where they are in the world while its origin
+/// follows the camera, a few kilometres out and on a planet: what the vertex shaders compute (the
+/// frame's matrix times the row) is the CPU's f64 place less the origin, and so are the bounds
+/// that the culls and the shadows place the same way.
+/// It covers the rows (last frame's transform is compared in the frame), not the motion drawn
+/// from them, which also takes the frame's own last matrix.
+#[test]
+fn frame_members_keep_their_place_far_from_the_worlds_origin() {
+    use engine_backend::scene::frames::{frame_table, make_frame, space_of};
+    use engine_backend::scene::hierarchy_transform::world_matrix_of;
+    use glam::{DVec3, Vec3};
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    for far in [3_000.0, 6_371_000.0] {
+        let eye = DVec3::new(-700.125, far + 0.371, 40.0);
+        let near = |x: f64, y: f64, z: f64| TransformValue {
+            position: (eye + DVec3::new(x, y, z)).to_array(),
+            ..TransformValue::default()
+        };
+        let mut scene = SceneDb::new();
+        let mut group = |parent: Option<Entity>, transform: TransformValue| {
+            let object = SpawnObject::new("group").with_parent(parent);
+            let object = object.with_transform(transform);
+            scene.world.spawn_object(object).unwrap()
+        };
+        let straight = group(None, near(4.0, 1.0, -6.0));
+        let mut turned = near(12.25, -2.0, -8.0);
+        turned.rotation = [0.0, 30.0, 0.0];
+        let ship = group(None, turned);
+        let room = group(
+            Some(ship),
+            TransformValue {
+                position: [0.0, 2.0, 5.0],
+                rotation: [15.0, 10.0, 0.0],
+                ..TransformValue::default()
+            },
+        );
+        let sublevel = group(None, near(-9.0, 3.0, 2.5));
+        let placement = pulsar_scene_model::SubLevelActorRow::new(1, glam::Mat4::IDENTITY);
+        scene.world.insert(sublevel, placement);
+        for frame in [straight, ship, room] {
+            make_frame(&mut scene.world, frame).unwrap();
+        }
+        let local = || {
+            Transform::new(TransformValue {
+                position: [3.0, 0.5, -1.0],
+                rotation: [0.0, 40.0, 0.0],
+                scale: [1.0, 2.0, 1.0],
+            })
+        };
+        let mut meshes: Vec<(Entity, Entity)> = [straight, ship, room, sublevel]
+            .into_iter()
+            .map(|frame| mesh_on(&mut scene, Some(frame), local()))
+            .collect();
+        for (object, _) in &meshes {
+            assert_ne!(space_of(&scene.world, *object), 0, "in a space");
+        }
+        meshes.push(mesh_on(
+            &mut scene,
+            None,
+            Transform::new(near(1.0, 0.0, 1.0)),
+        ));
+
+        engine_backend::scene::ensure_gpu_mirror(
+            &mut scene,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+        );
+        let mut join = join_for(&device, &queue);
+        // Runs a frame, checks every mesh and returns what was published.
+        let mut check = |scene: &mut SceneDb, origin: DVec3, what: &str| {
+            let out = join.run_at(scene, origin);
+            let table = frame_table(&scene.world, origin);
+            for (object, mesh) in &meshes {
+                let (_, space) = row_model(&join, &out, *mesh);
+                assert_eq!(space, space_of(&scene.world, *object), "{what}: space");
+                // A vertex of both sections.
+                let vertex = Vec3::Y;
+                let world = world_matrix_of(&scene.world, *object).unwrap();
+                let want = (world.transform_point3(vertex.as_dvec3()) - origin).as_vec3();
+                for row in join.mesh_rows(&out, *mesh) {
+                    let model = glam::Mat4::from_cols_array_2d(&row.transform);
+                    let drawn = table[space as usize] * (model * vertex.extend(1.0));
+                    let off = (drawn.truncate() - want).abs().max_element();
+                    assert!(
+                        off < 1e-3,
+                        "{what}, {far} m out, space {space}: drawn at {drawn}, stands at {want}"
+                    );
+                    let [x, y, z, radius] = row.bounds;
+                    let centre = table[space as usize].transform_point3(Vec3::new(x, y, z));
+                    assert!(
+                        centre.distance(want) < radius + 1e-3,
+                        "{what}, {far} m out, space {space}: the bounds miss the mesh"
+                    );
+                }
+            }
+            out
+        };
+        let origin = helio::follow_origin(None, eye);
+        assert_ne!(origin, DVec3::ZERO);
+        check(&mut scene, origin, "every row written");
+
+        // The moved-owner path writes the rows of what moved alone.
+        let mut moved_alone = false;
+        for _ in 0..4 {
+            for (object, _) in &meshes {
+                let mut transform = scene.world.get_mut::<Transform>(*object).unwrap();
+                transform.get_mut().position[1] += 0.001;
+            }
+            let out = check(&mut scene, origin, "moved");
+            moved_alone = out
+                .get(helio_pass_object_batch::scene_join::OBJECTS_MOVED_KEY)
+                .is_some_and(|list| list.content_generation != 0);
+        }
+        assert!(moved_alone, "the moved rows alone were written");
+        check(&mut scene, origin, "at rest");
+
+        // The camera leaves its cell and the origin steps: nothing moved in its own space.
+        let stepped = origin + DVec3::X * helio::WORLD_ORIGIN_CELL;
+        let out = check(&mut scene, stepped, "the origin stepped");
+        for (object, mesh) in &meshes {
+            for row in join.mesh_rows(&out, *mesh) {
+                let [now, before] =
+                    [row.transform, row.prev_transform].map(|m| Vec3::from_slice(&m[3][..3]));
+                assert!(
+                    (now - before).abs().max_element() < 1e-3,
+                    "{far} m out, space {}: at {now}, last frame at {before}",
+                    space_of(&scene.world, *object)
+                );
+            }
+        }
+    }
+}
+
+/// A mesh that goes to another rigid frame in the step that gives its old frame's slot to a new
+/// one: its last transform is relative to a frame no longer in that slot, so it has not moved.
+/// Where the new frame took the slot the mesh was in, the slot's last matrix is the old frame's,
+/// and the last transform is kept with it.
+#[test]
+fn a_mesh_changing_frames_as_a_slot_is_reused_keeps_no_transform_of_the_old_frame() {
+    use engine_backend::scene::frames::{clear_frame, make_frame, space_of};
+    use engine_backend::scene::hierarchy_transform::reparent_keeping_world;
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    for into_the_slot in [false, true] {
+        let mut scene = SceneDb::new();
+        let mut group = |x: f64| {
+            let object = SpawnObject::new("group").with_transform(at_x(x));
+            scene.world.spawn_object(object).unwrap()
+        };
+        let [old, other, new] = [group(10.0), group(20.0), group(40.0)];
+        make_frame(&mut scene.world, old).unwrap();
+        make_frame(&mut scene.world, other).unwrap();
+        let (object, mesh) = mesh_on(&mut scene, Some(old), at_x(1.0));
+        engine_backend::scene::ensure_gpu_mirror(
+            &mut scene,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+        );
+        let mut join = join_for(&device, &queue);
+        let mut row = |scene: &mut SceneDb| {
+            let out = join.run(scene);
+            let row = join.mesh_rows(&out, mesh)[0];
+            let space = helio_mesh_api::coordinate_space(row.flags);
+            (space, row.prev_transform[3][0], row.transform[3][0])
+        };
+        assert_eq!(row(&mut scene), (1, 1.0, 1.0));
+
+        let world = &mut scene.world;
+        clear_frame(world, old);
+        assert_eq!(make_frame(world, new).unwrap(), 1, "the slot is reused");
+        let parent = if into_the_slot { new } else { other };
+        reparent_keeping_world(world, object, Some(parent)).unwrap();
+        let space = space_of(world, object);
+        let want = if into_the_slot {
+            (1, 1.0, -29.0)
+        } else {
+            (2, -9.0, -9.0)
+        };
+        assert_eq!(space, want.0);
+        assert_eq!(row(&mut scene), want, "into the slot: {into_the_slot}");
+    }
+}
+
 /// A fixed (Static) mesh inside a rigid frame is fixed only relative to the
 /// frame, which moves: the join marks it movable so world-keyed caches (static
 /// shadow casters, ray-tracing instances) do not go stale. Outside a frame it

@@ -376,6 +376,9 @@ const LAMPS_FIRST_BINDING: u32 = 13;
 /// their frame, their records, then the light grid.
 const PROBES_FIRST_BINDING: u32 = 18;
 
+/// Where the coordinate spaces are in group 0 (`shaders/transparent.wgsl`).
+const SPACES_BINDING: u32 = 21;
+
 /// A uniform of the frame's (its sky, its probes), `size` bytes, at `binding` of group 0.
 fn sky_entry(binding: u32, size: u64) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
@@ -391,7 +394,7 @@ fn sky_entry(binding: u32, size: u64) -> wgpu::BindGroupLayoutEntry {
 }
 
 type TransparentBindGroup0Key = (
-    [wgpu::Buffer; 7],
+    [wgpu::Buffer; 8],
     [wgpu::TextureView; 4],
     Option<BoundLamps>,
     Option<([wgpu::Buffer; 2], wgpu::TextureView)>,
@@ -646,6 +649,16 @@ impl TransparentPass {
             ),
             // Terrain sun-occlusion clipmap frame uniform (`//!use sun_occlusion`).
             sky_entry(12, helio_light_api::SUN_OCCLUSION_FRAME_BYTES),
+            wgpu::BindGroupLayoutEntry {
+                binding: SPACES_BINDING,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ];
         if lamps.is_some() {
             scene_entries.extend(ForwardLamps::layout_entries(LAMPS_FIRST_BINDING));
@@ -2155,6 +2168,7 @@ impl TransparentPass {
             ctx.buffer(self.io.frame.sky_frame),
             ctx.buffer(self.io.frame.sky_table),
             ctx.buffer(self.io.frame.sun_frame),
+            ctx.buffer(self.io.spaces),
         ];
         // The glass back faces this pass draws, while the scene has glass (the
         // feedback role draws none).
@@ -2260,6 +2274,10 @@ impl TransparentPass {
                     wgpu::BindGroupEntry {
                         binding: 12,
                         resource: bg0_key.0[6].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: SPACES_BINDING,
+                        resource: bg0_key.0[7].as_entire_binding(),
                     },
                 ];
                 if let Some(lamps) = &bg0_key.2 {

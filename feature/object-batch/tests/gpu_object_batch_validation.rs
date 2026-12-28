@@ -949,6 +949,16 @@ fn instance_prev_transform_is_last_frames_transform() {
             (9.0, 9.0),
             "a reused row must not inherit motion"
         );
+        let in_a_frame = StaticObjectComponent {
+            flags: helio_mesh_api::set_coordinate_space(replacement.flags, 1),
+            transform: at(4.0),
+            ..replacement
+        };
+        assert_eq!(
+            frame(&in_a_frame),
+            (4.0, 4.0),
+            "transforms of two coordinate spaces are no motion"
+        );
     });
 }
 

@@ -1,6 +1,7 @@
 //! What each pass of the transparency declares ([`TransparentDrawPorts`],
 //! [`CompositePorts`]).
 
+use helio_core::frame_values::COORDINATE_SPACES;
 use helio_core::graph::ports::{
     Access, Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Texture, TextureType, Value,
 };
@@ -107,6 +108,7 @@ pub(crate) struct TransparentIo {
     pub(crate) pool_vertices: Port<Buffer>,
     pub(crate) skin: Port<Buffer>,
     pub(crate) skin_rows: Port<Buffer>,
+    pub(crate) spaces: Port<Buffer>,
     pub(crate) frame: FrameLight,
     pub(crate) lit: Option<LitIo>,
 }
@@ -120,6 +122,7 @@ impl TransparentIo {
         let pool_vertices = io.scene(helio_mesh_api::MESH_POOL_VERTICES);
         let skin = io.scene(helio_mesh_api::SKIN_CACHE);
         let skin_rows = io.scene(helio_mesh_api::SKIN_CACHE_ROWS);
+        let spaces = io.host(COORDINATE_SPACES.name, COORDINATE_SPACES);
         let frame = FrameLight {
             sun_frame: io.optional("sun_occlusion_frame", helio_light_api::SUN_OCCLUSION_FRAME),
             sky_frame: io.optional("sky_frame", SKY_FRAME),
@@ -164,6 +167,7 @@ impl TransparentIo {
             pool_vertices,
             skin,
             skin_rows,
+            spaces,
             frame,
             lit,
         }

@@ -112,6 +112,19 @@ impl Frames {
         }
     }
 
+    /// Puts every object in coordinate space `space`, its transform as it is.
+    fn enter_space(&self, space: u32) {
+        let flags = helio_mesh_api::set_coordinate_space(0, space);
+        for row in 0..u64::from(KEYS) {
+            self.queue.write_buffer(
+                &self.objects,
+                row * std::mem::size_of::<StaticObjectComponent>() as u64
+                    + std::mem::offset_of!(StaticObjectComponent, flags) as u64,
+                bytemuck::bytes_of(&flags),
+            );
+        }
+    }
+
     /// Where the first instance is, and was a frame ago.
     fn first_instance(&self, pass: &ObjectBatchPass) -> (glam::Vec3, glam::Vec3) {
         let bytes = std::mem::size_of::<GpuInstanceData>() as u64;
@@ -259,4 +272,17 @@ fn a_moved_world_origin_is_not_motion() {
     frames.frame(&mut pass);
     let (now, before) = frames.first_instance(&pass);
     assert_eq!(now - before, glam::Vec3::X);
+
+    // In a rigid frame the rows are relative to the frame: they stay as they are when the origin
+    // moves, and so does where they were.
+    frames.enter_space(1);
+    frames.frame(&mut pass);
+    frames.world_origin = glam::DVec3::ZERO;
+    assert_eq!(frames.frame(&mut pass), BatchRun::Placements);
+    let (still, before) = frames.first_instance(&pass);
+    assert_eq!(still, now, "the row did not change");
+    assert_eq!(
+        before, still,
+        "a frame's member that stands still has no motion"
+    );
 }

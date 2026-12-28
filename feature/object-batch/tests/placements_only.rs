@@ -524,4 +524,8 @@ fn a_moved_static_caster_raises_the_static_move_count() {
     rows[0].transform = translation(0.0, 0.0, 7.0);
     assert_eq!(run(&mut pass, &rows), 1, "a static one");
     assert_eq!(run(&mut pass, &rows), 1, "once a move");
+    // The same transform in another coordinate space is another place.
+    rows[0].flags = helio_mesh_api::set_coordinate_space(rows[0].flags, 1);
+    assert_eq!(run(&mut pass, &rows), 2, "a static one that changed frames");
+    assert_eq!(run(&mut pass, &rows), 2, "once a change");
 }

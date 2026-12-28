@@ -6,7 +6,8 @@
 // Three kernels, run in order on a change of any input:
 //   cs_scatter_overrides  per VG component row: by_owner[owner] = its override row
 //   cs_classify           per static-mesh instance row: candidate VgInstance
-//                         (flags == 0 when not VG-active) + lod_suppressed flag
+//                         (flags == 0 when not VG-active, as every instance in a
+//                         rigid frame is) + lod_suppressed flag
 //   cs_impostors          per static-mesh instance row: representation rows of
 //                         the instances with a resident impostor atlas
 //   cs_compact            one workgroup: ordered compaction of the active
@@ -148,6 +149,11 @@ fn cs_classify(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (object.flags & INSTANCE_FLAG_VIRTUAL_GEOMETRY) == 0u {
         return;
     }
+    // The clusters are culled and drawn by the row's transform alone: what is
+    // in a rigid frame draws classically.
+    if instance_coordinate_space(object.flags) != 0u {
+        return;
+    }
     // Asset readiness (root pages resident), found by the content id of the
     // instance's full geometry: whether it shows that geometry or its
     // fallback, the asset is the same.
@@ -245,11 +251,6 @@ fn cs_impostors(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     if virtualized {
-        // The cluster cull places an instance by its transform alone, so it
-        // can only ask the impostors' question in the root space.
-        if instance_coordinate_space(object.flags) != 0u {
-            return;
-        }
         candidates[row].flags = candidates[row].flags | VG_INST_IMPOSTOR;
     }
     for (var section = 0u; section < draws.count; section = section + 1u) {
@@ -313,6 +314,10 @@ fn cs_plants(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let object = objects[draws.offset];
     if object.mesh_slot != row || object.mesh_generation == 0u {
+        return;
+    }
+    // Drawn by clusters too (`cs_classify`).
+    if instance_coordinate_space(object.flags) != 0u {
         return;
     }
     // The list first: an object there is no room for stays as it was drawn.

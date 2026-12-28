@@ -69,18 +69,17 @@ fn cs_join_moved(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = transforms[owner];
     let rotation = object_rotation(t);
     let scale = object_scale(t);
-    let position = object_relative(t, u.origin_hi, u.origin_lo);
     let c0 = rotation[0] * scale.x;
     let c1 = rotation[1] * scale.y;
     let c2 = rotation[2] * scale.z;
     let n0 = rotation[0] * safe_inverse(scale.x);
     let n1 = rotation[1] * safe_inverse(scale.y);
     let n2 = rotation[2] * safe_inverse(scale.z);
-    let model = array<array<f32, 4>, 4>(
+    var model = array<array<f32, 4>, 4>(
         array<f32, 4>(c0.x, c0.y, c0.z, 0.0),
         array<f32, 4>(c1.x, c1.y, c1.z, 0.0),
         array<f32, 4>(c2.x, c2.y, c2.z, 0.0),
-        array<f32, 4>(position.x, position.y, position.z, 1.0),
+        array<f32, 4>(0.0, 0.0, 0.0, 1.0),
     );
     let normal_mat = array<array<f32, 4>, 3>(
         array<f32, 4>(n0.x, n0.y, n0.z, 0.0),
@@ -114,6 +113,10 @@ fn cs_join_moved(@builtin(global_invocation_id) gid: vec3<u32>) {
             if slot < arrayLength(&sections) && sections[slot].bounds[3] > 0.0 {
                 sphere = sections[slot].bounds;
             }
+            // The row's space is structure: the last full join wrote it.
+            let space = instance_coordinate_space(objects_out[slot].flags);
+            let position = row_position(t, space, u.origin_hi, u.origin_lo);
+            model[3] = array<f32, 4>(position.x, position.y, position.z, 1.0);
             let center = rotation * (vec3<f32>(sphere[0], sphere[1], sphere[2]) * scale) + position;
             let radius = max(sphere[3] * largest, 0.0);
             objects_out[slot].prev_transform = objects_out[slot].transform;

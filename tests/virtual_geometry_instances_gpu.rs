@@ -16,8 +16,9 @@ use helio_vg_format::{
 };
 use meshes_component::components::VgOverrideGpu;
 use meshes_component::virtual_geometry_instances::{
-    LOD_SUPPRESSED_KEY, VG_ASSET_READY_FLAG_READY, VG_ASSET_READY_KEY, VG_INSTANCE_COUNT_KEY,
-    VG_INSTANCES_KEY, VgAssetReadyRow, VgInstanceKeys, VirtualGeometryInstances,
+    LOD_SUPPRESSED_KEY, PlantTable, VG_ASSET_READY_FLAG_READY, VG_ASSET_READY_KEY,
+    VG_INSTANCE_COUNT_KEY, VG_INSTANCES_KEY, VgAssetReadyRow, VgInstanceKeys,
+    VirtualGeometryInstances,
 };
 use std::sync::Arc;
 
@@ -299,6 +300,36 @@ fn ready_placed_enabled_instances_become_active_with_derived_flags() {
         let expected = matches!(object, 10 | 11 | 13 | 16);
         assert_eq!(suppressed[object] != 0, expected, "object {object}");
     }
+}
+
+/// The clusters are placed by the row's transform alone, which in a rigid frame is relative to
+/// the frame: such an instance stays with the triangles, as does one named as a composed plant.
+#[test]
+fn an_instance_in_a_rigid_frame_keeps_its_triangles() {
+    let (device, queue) = gpu();
+    // Instance 0 is a plant and instance 1 virtual geometry, both in `space`.
+    let drawn = |space: u32| {
+        let mut derivation = VirtualGeometryInstances::new(&device, VgInstanceKeys::standard());
+        let plants = PlantTable::default();
+        plants.set(0, Some(([1, 2, 3, 4], A)));
+        derivation.set_plants(plants);
+        let mut scene = scene(&device, &queue, 1);
+        let mut objects: Vec<StaticObjectRow> =
+            (0..8).map(|i| object_row(i, 8, [1.0; 3])).collect();
+        for object in &mut objects[..2] {
+            object.flags = helio_mesh_api::set_coordinate_space(object.flags, space);
+        }
+        scene.projection.insert(
+            BufferKey::of("static_objects"),
+            upload(&device, &queue, &objects, 1),
+        );
+        let (rows, suppressed, _) = derive(&device, &queue, &mut derivation, &scene.projection);
+        let rows: Vec<u32> = rows.iter().map(|row| row.object_row).collect();
+        (rows, [suppressed[10] != 0, suppressed[11] != 0])
+    };
+    // 2: asset not ready, 5: asset unknown.
+    assert_eq!(drawn(0), (vec![1, 3, 4, 6, 7], [true, true]));
+    assert_eq!(drawn(3), (vec![3, 4, 6, 7], [false, false]));
 }
 
 #[test]

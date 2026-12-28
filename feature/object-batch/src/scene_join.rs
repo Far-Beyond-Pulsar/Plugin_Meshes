@@ -72,12 +72,14 @@ pub fn mesh_join_source() -> String {
     join_wgsl(include_str!("../shaders/scene_join_meshes.wgsl"))
 }
 
-/// A join shader as compiled: the shared join declarations and the object
-/// row (`helio_mesh_api::OBJECT_ROW_SNIPPET`).
+/// A join shader as compiled: the shared join declarations, the object row
+/// (`helio_mesh_api::OBJECT_ROW_SNIPPET`) and its flags
+/// (`helio_mesh_api::DRAW_ROWS_SNIPPET`).
 fn join_wgsl(source: &str) -> String {
     join_source(&format!(
-        "{}\n{}\n{source}",
+        "{}\n{}\n{}\n{source}",
         helio_mesh_api::OBJECT_ROW_SNIPPET.source,
+        helio_mesh_api::DRAW_ROWS_SNIPPET.source,
         helio_mesh_api::MESH_JOIN_ROWS_SNIPPET.source
     ))
 }
@@ -137,7 +139,8 @@ struct Uniforms {
     second: u32,
     _pad: [u32; 2],
     /// The frame's world origin as an f32 pair (`origin_hi + origin_lo`),
-    /// subtracted pair-wise from the world positions of the rows.
+    /// subtracted pair-wise from the positions of the rows in the world's
+    /// space (`row_position` in `mesh_join_rows.wgsl`).
     origin_hi: [f32; 4],
     origin_lo: [f32; 4],
 }
@@ -223,7 +226,7 @@ pub struct SceneJoin {
     moved: MovedJoin,
     motion: MotionKernels,
     unsettled: Unsettled,
-    /// The world origin the object rows are relative to.
+    /// The world origin the object rows of the world's space are relative to.
     origin: glam::DVec3,
 }
 

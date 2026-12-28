@@ -1,6 +1,7 @@
 //!use material_row
 //!use mesh_representation_rows
 //!use mesh_object_row
+//!use mesh_draw_rows
 //! GPU-driven object sort/group/batch pipeline.
 //!
 //! Turns every live `StaticObjectComponent` SceneDB row into the exact same
@@ -134,9 +135,19 @@ struct BatchUniforms {
 /// before its last edit there, after the object has stopped too.
 struct PrevRow {
     transform: array<array<f32, 4>, 4>,
-    /// (mesh_slot, mesh_generation, material_slot, material_generation);
-    /// all zero once the row is seen dead.
-    identity: vec4<u32>,
+    /// (mesh_slot, mesh_generation, material_slot, material_generation,
+    /// coordinate space); all zero once the row is seen dead.
+    identity: array<u32, 5>,
+}
+
+fn row_identity(row: StaticObjectRow) -> array<u32, 5> {
+    return array<u32, 5>(row.mesh_slot, row.mesh_generation, row.material_slot,
+        row.material_generation, instance_coordinate_space(row.flags));
+}
+
+/// Whether two identities are one object's, in whichever spaces.
+fn same_object(a: array<u32, 5>, b: array<u32, 5>) -> bool {
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
 }
 @group(0) @binding(5) var<storage, read_write> prev_rows: array<PrevRow>;
 
@@ -189,7 +200,7 @@ fn cs_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
     if row.mesh_generation == 0u {
         // Never written, or retired: a later object in this row must not
         // inherit the dead one's last transform.
-        prev_rows[i].identity = vec4<u32>(0u);
+        prev_rows[i].identity = array<u32, 5>();
         return; // Never written -- Zeroable default, not a live entity.
     }
     let slot = atomicAdd(&gather_count[1], 1u);
@@ -280,9 +291,6 @@ struct GpuInstanceAabbOut {
 // take it over. The row stays in the batch (shadows keep drawing it).
 @group(0) @binding(7) var<storage, read> classic_suppressed_fg: array<u32>;
 @group(0) @binding(8) var<uniform> batch_fg: BatchUniforms;
-const INSTANCE_FLAG_CLASSIC_SUPPRESSED: u32 = 1u << 4u; // mirrors helio_mesh_api
-const INSTANCE_FLAG_IMPOSTOR_READY: u32 = 1u << 7u; // mirrors helio_mesh_api
-const INSTANCE_FLAG_PORTAL_CLASSIC: u32 = 1u << 25u; // mirrors helio_mesh_api
 
 // Whether two transforms are the same, bit for bit.
 fn same_transform(a: array<array<f32, 4>, 4>, b: array<array<f32, 4>, 4>) -> bool {
@@ -299,9 +307,10 @@ fn gather_one(i: u32, src: u32) {
     let row = static_objects_fg[src];
     // Previous-frame transform for motion vectors: last frame's transform
     // of this same object, or this frame's (zero motion) when the row is
-    // new or was reused by another object. `sorted_indices_fg` is a
+    // new, was reused by another object or changed its coordinate space (the
+    // two transforms are relative to different things). `sorted_indices_fg` is a
     // permutation, so each row is read and written by one invocation.
-    let identity = vec4<u32>(row.mesh_slot, row.mesh_generation, row.material_slot, row.material_generation);
+    let identity = row_identity(row);
     let last = prev_rows_fg[src];
     var row_flags = row.flags;
     if src < arrayLength(&classic_suppressed_fg) {
@@ -317,17 +326,24 @@ fn gather_one(i: u32, src: u32) {
         }
     }
     var prev_transform = row.transform;
-    if all(last.identity == identity) {
-        prev_transform = last.transform;
-        for (var axis = 0u; axis < 3u; axis++) {
-            prev_transform[3][axis] += batch_fg.origin_from[axis];
+    if same_object(last.identity, identity) {
+        let same_space = last.identity[4] == identity[4];
+        if same_space {
+            prev_transform = last.transform;
+        }
+        // A rigid frame's member is relative to its frame, not to the origin.
+        if same_space && identity[4] == 0u {
+            for (var axis = 0u; axis < 3u; axis++) {
+                prev_transform[3][axis] += batch_fg.origin_from[axis];
+            }
         }
         // Mirrored or unmirrored since the draws were grouped: they are
         // grouped again.
         if object_transform_mirrors(last.transform) != object_row_mirrors(row) {
             atomicStore(&sorted_position_fg[arrayLength(&sorted_position_fg) - 2u], 1u);
         }
-        if (row.flags & INSTANCE_FLAG_MOVABLE) == 0u && !same_transform(last.transform, row.transform) {
+        if (row.flags & INSTANCE_FLAG_MOVABLE) == 0u
+            && !(same_space && same_transform(last.transform, row.transform)) {
             atomicAdd(&sorted_position_fg[arrayLength(&sorted_position_fg) - 1u], 1u);
         }
     }
@@ -854,8 +870,6 @@ fn cs_range_write(
 // Transmissive (transparent-only) static casters go to their own list: the
 // shadow pass renders them into the coloured transmittance layer instead of
 // the depth atlas, so light passes through glass tinted rather than blocked.
-
-const INSTANCE_FLAG_MOVABLE: u32 = 1u << 3u; // mirrors libhelio::INSTANCE_FLAG_MOVABLE
 
 @group(0) @binding(0) var<uniform> fu_sp: FrameUniform;
 @group(0) @binding(1) var<storage, read> sorted_indices_sp: array<u32>;
