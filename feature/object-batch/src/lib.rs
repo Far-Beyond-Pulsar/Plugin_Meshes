@@ -1541,6 +1541,12 @@ impl ObjectBatchPass {
         self.readback.shadow_static_generation()
     }
 
+    /// [`helio_mesh_api::ObjectBatchFrameData::structure_changed`] of the last
+    /// prepared frame.
+    pub fn structure_changed(&self) -> bool {
+        self.structure_changed
+    }
+
     /// Runs the full pipeline once, outside a `RenderGraph`, blocking until
     /// the GPU is done -- for integration tests that need to read back
     /// results without standing up a full graph + `PassContext`. Mirrors

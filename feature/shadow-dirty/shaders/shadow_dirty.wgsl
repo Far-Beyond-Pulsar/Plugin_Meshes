@@ -21,8 +21,10 @@ struct ShadowDirtyUniforms {
     face_count: u32,
     /// Non-zero: track the pages a moved caster touches. Zero: all pages.
     pages: u32,
-    _pad1: u32,
-    _pad2: u32,
+    /// Non-zero: the movable casters are drawn with a count read back late, and
+    /// that count changed.
+    late_count_changed: u32,
+    _pad: u32,
 }
 
 // ── Bindings ──────────────────────────────────────────────────────────────────
@@ -119,12 +121,14 @@ fn face_total() -> u32 { return min(uniforms.face_count, arrayLength(&shadow_mat
 /// One thread per light caster (six faces): a face whose matrix changed (its
 /// bit of the caster's word) is dirtied in both layers; a change in the movable caster count dirties every face's
 /// dynamic layer (a caster added or removed shifts every later draw's slot,
-/// and a removed one's silhouette must be erased).
+/// and a removed one's silhouette must be erased). Where the draws take a count
+/// read back late, they are dirtied again once that count has changed: a face
+/// drawn before then was drawn with the old one.
 @compute @workgroup_size(64)
 fn casters(@builtin(global_invocation_id) gid:vec3u) {
     let caster=gid.x;let count=face_total();
     if caster*6u>=count {return;}
-    let force_dirty_all=movable_count()!=last_movable_count[0];
+    let force_dirty_all=movable_count()!=last_movable_count[0] || uniforms.late_count_changed!=0u;
     let moved=atomicExchange(&light_dirty[caster],0u);
     for(var f=caster*6u;f<min(caster*6u+6u,count);f++) {
         if (moved&(1u<<(f-caster*6u)))!=0u {dirty_all(f);} else if force_dirty_all {dirty_dynamic(f);}

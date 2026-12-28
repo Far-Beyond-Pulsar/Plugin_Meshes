@@ -5,9 +5,7 @@
 use bytemuck::{Pod, Zeroable};
 use helio_core::frame_values::COORDINATE_SPACES;
 use helio_core::graph::ports::{Buffer, Io, Port, PortDecl, Ports, Value};
-use helio_core::{
-    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
-};
+use helio_core::{PassContext, PassIo, PortReads, RenderPass, Result as HelioResult};
 use helio_light_api::ShadowMatricesFrameData;
 use std::sync::Arc;
 
@@ -35,7 +33,10 @@ struct ShadowDirtyUniforms {
     /// Non-zero: track which pages of a face a moved caster touches
     /// (`ShadowBudget::page_invalidation`). Zero dirties every page.
     pages: u32,
-    _pad: [u32; 2],
+    /// Non-zero: the movable casters are drawn with a count read back late, and
+    /// that count changed.
+    late_count_changed: u32,
+    _pad: u32,
 }
 
 /// The pass's ports.
@@ -60,6 +61,13 @@ impl Ports for ShadowDirtyPorts {
             dirty: io.publish("shadow_dirty", helio_light_api::SHADOW_DIRTY),
         }
     }
+}
+
+/// Whether the count the movable casters are drawn with, read back late, is
+/// another than `last`, which becomes it. Never where the GPU counts the draws.
+fn late_count_changed(last: &mut u32, count: u32, on_gpu: bool) -> bool {
+    let late = if on_gpu { 0 } else { count };
+    std::mem::replace(last, late) != late
 }
 
 // ── Pass struct ───────────────────────────────────────────────────────────────
@@ -102,8 +110,9 @@ pub struct ShadowDirtyPass {
     /// `face_dirty_buf` until `ShadowPass` services the face.
     pub face_pages_buf: Arc<wgpu::Buffer>,
 
-    /// Whether to track pages (`ShadowBudget::page_invalidation`).
-    pages: bool,
+    /// The movable caster count the shadow drawer last drew with, on a device
+    /// without a GPU draw count (else 0).
+    late_movable_count: u32,
 
     /// Per-caster flags written by ShadowMatrixPass when a light matrix changes.
     light_dirty_buf: Arc<wgpu::Buffer>,
@@ -428,7 +437,7 @@ impl ShadowDirtyPass {
             face_dirty_buf,
             face_geom_count_buf,
             face_pages_buf,
-            pages: true,
+            late_movable_count: 0,
             light_dirty_buf,
             control,
             bind_group: None,
@@ -450,24 +459,6 @@ impl RenderPass for ShadowDirtyPass {
 
     fn publish(&self, ports: &mut PassIo<'_>) {
         ports.publish_buffer(self.ports.dirty, &self.face_dirty_buf);
-    }
-
-    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        helio_core::cpu_scope!("ShadowDirty: prepare");
-        let shadow = ctx.ports.value(self.ports.views);
-        let face_count = shadow.shadow_count.min(MAX_SHADOW_FACES as u32);
-        self.pages = shadow.budget.page_invalidation;
-
-        // The movable caster count, and whether it changed, are GPU-only:
-        // see `last_movable_count_buf`.
-        let u = ShadowDirtyUniforms {
-            face_count,
-            pages: u32::from(self.pages),
-            _pad: [0; 2],
-        };
-        ctx.queue
-            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
-        Ok(())
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
@@ -514,6 +505,21 @@ impl RenderPass for ShadowDirtyPass {
         if face_count == 0 {
             return Ok(());
         }
+        // The live movable caster count, and whether it changed, are GPU-only:
+        // see `last_movable_count_buf`.
+        let (count, on_gpu) = batch.shadow_movable_draws();
+        let late_count_changed =
+            late_count_changed(&mut self.late_movable_count, count, on_gpu.is_some());
+        ctx.write_buffer(
+            &self.uniform_buf,
+            0,
+            bytemuck::bytes_of(&ShadowDirtyUniforms {
+                face_count: face_count.min(MAX_SHADOW_FACES as u32),
+                pages: u32::from(shadow_data.budget.page_invalidation),
+                late_count_changed: u32::from(late_count_changed),
+                _pad: 0,
+            }),
+        );
         let matrices = shadow_data
             .desired_matrices
             .as_ref()
@@ -661,6 +667,24 @@ impl RenderPass for ShadowDirtyPass {
 
 #[cfg(test)]
 mod tests {
+    use super::late_count_changed;
+
+    #[test]
+    fn a_late_caster_count_dirties_the_faces_once_it_changes() {
+        let mut last = 0;
+        for (count, changed) in [(0, false), (2, true), (2, false), (1, true), (0, true)] {
+            assert_eq!(
+                late_count_changed(&mut last, count, false),
+                changed,
+                "{count}"
+            );
+        }
+        // The GPU's own count is never late.
+        for count in [3, 4, 0] {
+            assert!(!late_count_changed(&mut last, count, true));
+        }
+    }
+
     /// The pass's shader resolves and validates with the snippets it is
     /// built with (`ShadowDirtyPass::new`).
     #[test]

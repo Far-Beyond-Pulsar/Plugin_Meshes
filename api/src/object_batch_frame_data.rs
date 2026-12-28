@@ -114,8 +114,10 @@ pub struct ObjectBatchFrameData {
     pub draw_counts: Option<wgpu::Buffer>,
     /// Capacity of one shading bucket's range-count region.
     pub range_slot_capacity: u32,
-    /// Whether objects came, went or changed group this frame. The CPU knows
-    /// it: it is not read back.
+    /// Whether objects came, went or changed what they draw (mesh, material)
+    /// this frame. The CPU knows it: it is not read back. An object that a move
+    /// mirrored is not among them, though it changes its draw's group. Without
+    /// the scene join's marker every change counts, moves too.
     pub structure_changed: bool,
 }
 
