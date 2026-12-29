@@ -4307,21 +4307,19 @@ mod graph {
     }
 
     /// What the deferred lighting reads the surface from: the G-buffer's
-    /// albedo, normal, ORM, emissive, SSS and extra targets.
+    /// albedo, normal, ORM, emissive, lobes and specular targets.
     struct AtPixelsIo {
         material: helio_frame_api::gbuffer::GBufferReads,
-        sss: Port<Texture>,
-        extra: Port<Texture>,
+        emissive: Port<Texture>,
         surfaces: Port<Value<wgpu::Buffer>>,
     }
 
     impl Ports for AtPixelsIo {
         fn declare(io: &mut Io) -> Self {
-            use helio_frame_api::gbuffer::{GBufferReads, EXTRA, SSS};
+            use helio_frame_api::gbuffer::{GBufferReads, EMISSIVE};
             Self {
                 material: GBufferReads::declare(io),
-                sss: io.read(SSS.name, SSS),
-                extra: io.read(EXTRA.name, EXTRA),
+                emissive: io.read(EMISSIVE.name, EMISSIVE),
                 surfaces: io.offer("at_pixels", AT_PIXELS),
             }
         }
@@ -4346,11 +4344,11 @@ mod graph {
 //!use frame_surface
 //!use frame_ray_surface
 @group(0) @binding(0) var albedo: texture_2d<f32>;
-@group(0) @binding(1) var normal: texture_2d<f32>;
+@group(0) @binding(1) var normal: texture_2d<u32>;
 @group(0) @binding(2) var orm: texture_2d<f32>;
-@group(0) @binding(3) var emissive: texture_2d<f32>;
-@group(0) @binding(4) var sss: texture_2d<f32>;
-@group(0) @binding(5) var extra: texture_2d<f32>;
+@group(0) @binding(3) var emissive: texture_2d<u32>;
+@group(0) @binding(4) var lobes: texture_2d<u32>;
+@group(0) @binding(5) var specular: texture_2d<u32>;
 @group(0) @binding(6) var<storage, read> pixels: array<vec2<u32>>;
 @group(0) @binding(7) var<storage, read_write> surfaces: array<SceneSurface>;
 @compute @workgroup_size(64)
@@ -4359,8 +4357,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let dims = textureDimensions(albedo);
     let p = vec2<i32>(pixels[id.x] * dims / vec2<u32>(64u));
     let s = gbuffer_surface_at(GBufferSurfaceTexels(
-        textureLoad(albedo, p, 0), textureLoad(normal, p, 0), textureLoad(orm, p, 0),
-        textureLoad(emissive, p, 0), textureLoad(sss, p, 0), textureLoad(extra, p, 0)));
+        textureLoad(albedo, p, 0), textureLoad(normal, p, 0).x, textureLoad(orm, p, 0),
+        textureLoad(emissive, p, 0).x, textureLoad(lobes, p, 0).xy, textureLoad(specular, p, 0).x));
     surfaces[id.x] = scene_surface_pack(s, s.normal);
 }
 ";
@@ -4395,7 +4393,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                             binding,
                             visibility: wgpu::ShaderStages::COMPUTE,
                             ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                // Albedo and ORM are colours, the rest words.
+                                sample_type: if matches!(binding, 0 | 2) {
+                                    wgpu::TextureSampleType::Float { filterable: false }
+                                } else {
+                                    wgpu::TextureSampleType::Uint
+                                },
                                 view_dimension: wgpu::TextureViewDimension::D2,
                                 multisampled: false,
                             },
@@ -4564,9 +4567,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 material.albedo,
                 material.normal,
                 material.orm,
-                material.emissive,
-                self.io.sss,
-                self.io.extra,
+                self.io.emissive,
+                material.lobes,
+                material.specular,
             ]
             .map(|port| ctx.view(port));
             let mut entries: Vec<wgpu::BindGroupEntry<'_>> = views

@@ -422,8 +422,8 @@ impl VgShadeKernels {
             (18, G::NORMAL_FORMAT),
             (19, G::ORM_FORMAT),
             (20, G::EMISSIVE_FORMAT),
-            (21, G::SSS_FORMAT),
-            (22, G::EXTRA_FORMAT),
+            (21, G::LOBES_FORMAT),
+            (22, G::SPECULAR_FORMAT),
             (23, G::VELOCITY_FORMAT),
         ] {
             s0.push(storage_texture_entry(binding, format));
@@ -557,12 +557,12 @@ pub struct VgShadeInputs<'a> {
 /// pass declares today).
 pub struct VgShadeTargets<'a> {
     pub albedo: &'a wgpu::TextureView,      // Rgba8Unorm
-    pub normal: &'a wgpu::TextureView,      // Rgba16Float
+    pub normal: &'a wgpu::TextureView,      // R32Uint
     pub orm: &'a wgpu::TextureView,         // Rgba8Unorm
-    pub emissive: &'a wgpu::TextureView,    // Rgba16Float
+    pub emissive: &'a wgpu::TextureView,    // R32Uint
     pub surface_tag: &'a wgpu::TextureView, // Rg16Float, RENDER_ATTACHMENT only (written by the depth pass)
-    pub sss: &'a wgpu::TextureView,         // Rgba16Float
-    pub extra: &'a wgpu::TextureView,       // Rgba16Float
+    pub lobes: &'a wgpu::TextureView,       // Rg32Uint
+    pub specular: &'a wgpu::TextureView,    // R32Uint
     pub velocity: &'a wgpu::TextureView,    // Rgba16Float
     /// Depth32Float attachment the final depth pass writes (the classic depth).
     pub depth: &'a wgpu::TextureView,
@@ -1401,11 +1401,11 @@ impl VgShade {
                     },
                     wgpu::BindGroupEntry {
                         binding: 21,
-                        resource: res(targets.sss),
+                        resource: res(targets.lobes),
                     },
                     wgpu::BindGroupEntry {
                         binding: 22,
-                        resource: res(targets.extra),
+                        resource: res(targets.specular),
                     },
                     wgpu::BindGroupEntry {
                         binding: 23,

@@ -145,6 +145,7 @@ fn a_graph_material_shades_virtual_geometry_with_its_graph() {
     upload(&gpu, &hw_vis_tex, bytemuck::cast_slice(&hw_vis), 4);
     let hw_depth_tex = depth_texture(&gpu, "hw depth", &hw_depth);
     let scene_depth_tex = depth_texture(&gpu, "scene depth", &vec![0f32; (N * N) as usize]);
+    use helio_frame_api::gbuffer as G;
     use wgpu::TextureFormat as F;
     let target = |label: &str, format| {
         texture(
@@ -156,11 +157,11 @@ fn a_graph_material_shades_virtual_geometry_with_its_graph() {
     };
     let albedo = target("albedo", F::Rgba8Unorm);
     let others = [
-        target("normal", F::Rgba16Float),
+        target("normal", G::NORMAL_FORMAT),
         target("orm", F::Rgba8Unorm),
-        target("emissive", F::Rgba16Float),
-        target("sss", F::Rgba16Float),
-        target("extra", F::Rgba16Float),
+        target("emissive", G::EMISSIVE_FORMAT),
+        target("lobes", G::LOBES_FORMAT),
+        target("specular", G::SPECULAR_FORMAT),
         target("velocity", F::Rgba16Float),
     ];
     let surface_tag = texture(
@@ -230,8 +231,8 @@ fn a_graph_material_shades_virtual_geometry_with_its_graph() {
                 orm: &o[1],
                 emissive: &o[2],
                 surface_tag: &surface_v,
-                sss: &o[3],
-                extra: &o[4],
+                lobes: &o[3],
+                specular: &o[4],
                 velocity: &o[5],
                 depth: &scene_depth_v,
             },
