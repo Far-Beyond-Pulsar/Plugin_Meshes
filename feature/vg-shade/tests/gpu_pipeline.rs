@@ -152,7 +152,7 @@ fn resolve_bin_shade_and_final_depth() {
     }
     let inv = vp.inverse();
     let mut expect: Vec<Option<Expect>> = (0..N * N).map(|_| None).collect();
-    let mut hw_vis = vec![u32::MAX; (N * N) as usize];
+    let mut hw_vis = vec![0u32; (N * N) as usize];
     let mut hw_depth = vec![0f32; (N * N) as usize];
     let mut sw_keys = vec![0u32; (N * N * 2) as usize];
     let mut classic = vec![0f32; (N * N) as usize];

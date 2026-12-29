@@ -224,7 +224,7 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
     // each pixel (a visibility buffer holds back faces of two-sided surfaces
     // just as it holds front faces).
     let inv = vp.inverse();
-    let mut hw_vis = vec![u32::MAX; (N * N) as usize];
+    let mut hw_vis = vec![0u32; (N * N) as usize];
     let mut hw_depth = vec![0f32; (N * N) as usize];
     let mut owner = vec![usize::MAX; (N * N) as usize];
     for y in 0..N {

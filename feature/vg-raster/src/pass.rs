@@ -200,7 +200,7 @@ pub struct VgTargets {
     pub height: u32,
     pub tiles_x: u32,
     pub tiles_y: u32,
-    /// `R32Uint`, cleared to [`abi::VIS_EMPTY`]; Tier 1 `vis_pack` ids.
+    /// `R32Uint`; Tier 1 `vis_pack` ids, meaningful where [`Self::depth`] is not 0.
     pub vis: wgpu::Texture,
     pub vis_view: wgpu::TextureView,
     /// `Depth32Float`, cleared to 0 (reversed-Z); Tier 1 depth.
@@ -1140,12 +1140,7 @@ impl VgRaster {
                 }
                 let (color_load, depth_load) = if phase == 0 && at == 0 {
                     (
-                        wgpu::LoadOp::Clear(wgpu::Color {
-                            r: abi::VIS_EMPTY as f64,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 0.0,
-                        }),
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         wgpu::LoadOp::Clear(helio_core::depth::CLEAR),
                     )
                 } else {

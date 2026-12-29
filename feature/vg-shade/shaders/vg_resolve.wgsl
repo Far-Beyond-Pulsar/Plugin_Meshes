@@ -114,14 +114,12 @@ fn vis_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     var best_id = VGS_INVALID;
     var best_kind = VGS_SRC_NONE; // which candidate holds best_z (VGS_SRC_*)
 
-    let hv = textureLoad(hw_vis, ipx, 0).x;
-    if hv != VGS_INVALID {
-        let z = textureLoad(hw_depth, ipx, 0);
-        if z > best_z {
-            best_z = z;
-            best_id = hv;
-            best_kind = VGS_SRC_HW;
-        }
+    // The depth is 0 where the hardware raster drew nothing: no id says so.
+    let hz = textureLoad(hw_depth, ipx, 0);
+    if hz > best_z {
+        best_z = hz;
+        best_id = textureLoad(hw_vis, ipx, 0).x;
+        best_kind = VGS_SRC_HW;
     }
     if (params.flags & FLAG_SW) != 0u {
         let zbits = sw_keys[pidx * 2u + 1u];
@@ -134,8 +132,6 @@ fn vis_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Classic geometry nearer (or no VG at all): leave the pixel to it.
-    // When the HW raster shares the classic depth buffer the HW depth equals
-    // the scene depth bit for bit, which the >= keeps.
     if best_kind == VGS_SRC_NONE || best_z <= 0.0 || best_z < textureLoad(scene_depth, ipx, 0) {
         write_none(px);
         return;

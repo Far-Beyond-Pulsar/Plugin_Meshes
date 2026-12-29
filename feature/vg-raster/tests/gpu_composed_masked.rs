@@ -15,6 +15,8 @@ use helio_vg_format::composed::{ComposedHeader, ComposedPart, ROW_PARTS_WORD, RO
 use helio_vg_format::{GpuVgInstance, INST_COMPOSED, INST_ENABLED, INST_PUBLISHED};
 use wgpu::util::DeviceExt;
 
+mod common;
+
 const W: u32 = 64;
 const H: u32 = 64;
 
@@ -79,47 +81,6 @@ fn buffer_init<T: bytemuck::Pod>(
             contents: bytemuck::cast_slice(data),
             usage,
         })
-}
-
-fn read_vis(g: &Gpu, tex: &wgpu::Texture) -> Vec<u32> {
-    let bpr = W * 4;
-    let rb = g.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("vis readback"),
-        size: (bpr * H) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut enc = g.device.create_command_encoder(&Default::default());
-    enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &rb,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(bpr),
-                rows_per_image: Some(H),
-            },
-        },
-        wgpu::Extent3d {
-            width: W,
-            height: H,
-            depth_or_array_layers: 1,
-        },
-    );
-    g.queue.submit([enc.finish()]);
-    let (tx, rx) = std::sync::mpsc::channel();
-    rb.slice(..)
-        .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    rx.recv().unwrap().unwrap();
-    let v = rb.slice(..).get_mapped_range().unwrap().to_vec();
-    rb.unmap();
-    bytemuck::cast_slice(&v).to_vec()
 }
 
 /// A 4 x 4 grid across the view on plane z = -2, counter-clockwise from the camera, with uv.
@@ -204,9 +165,6 @@ fn covered_by(
     first: u32,
     sides: Sides,
 ) -> Option<usize> {
-    // Never row 0: DX12 clears the visibility target to 0 (the float clear cannot hold
-    // `VIS_EMPTY`), which names row 0, so an untouched pixel would count as covered.
-    let first = first.max(1);
     let binding = MaterialBindingConfig::for_device(&g.device);
     let white = g.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("white"),
@@ -456,9 +414,9 @@ fn covered_by(
     // Pixels whose id names the row at `first` (the zeroed rows before it hold the same cluster:
     // a draw that loses its base covers the same pixels under another row's id).
     Some(if tier == Tier::Hardware {
-        read_vis(g, &targets.vis)
+        common::tier1_ids(&g.device, &g.queue, &targets)
             .iter()
-            .filter(|v| **v != VIS_EMPTY && helio_vg_format::vis_cluster(**v) == first)
+            .filter(|v| v.is_some_and(|v| helio_vg_format::vis_cluster(v) == first))
             .count()
     } else {
         // A software key is `[id, depth bits]`; depth 0 is an untouched pixel.

@@ -105,7 +105,10 @@ fn sphere_asset() -> Vec<u8> {
     let mut attrs = Vec::new();
     for v in 0..pos.len() as u32 {
         for k in 0..16u32 {
-            attrs.push((v.wrapping_mul(31).wrapping_add(k * 17) & 0xff) as u8);
+            // The normal's and the tangent's bytes are signed, and no packer writes -128: a backend
+            // may give it as -128 / 127.
+            let byte = (v.wrapping_mul(31).wrapping_add(k * 17) & 0xff) as u8;
+            attrs.push(if k < 8 && byte == 0x80 { 0x81 } else { byte });
         }
     }
     let mats = vec![0u32; idx.len() / 3];
@@ -338,7 +341,13 @@ fn shared_gpu_decode_matches_the_builders_cpu_decoder_for_every_vertex() {
         for a in 0..3 {
             assert!(
                 (got_attr[i][a] - exp_attr[i][a]).abs() < 1e-6,
-                "normal {i}.{a}"
+                "normal {i}.{a}: {} vs {}, {} of {} differ",
+                got_attr[i][a],
+                exp_attr[i][a],
+                (0..exp_attr.len() * 3)
+                    .filter(|k| (got_attr[k / 3][k % 3] - exp_attr[k / 3][k % 3]).abs() >= 1e-6)
+                    .count(),
+                exp_attr.len() * 3
             );
         }
         assert!(

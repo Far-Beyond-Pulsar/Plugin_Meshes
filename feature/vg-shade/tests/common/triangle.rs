@@ -127,7 +127,7 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
     // ── the raster's result and what the shade must write, on the CPU ──
     let clips = t.world.map(|v| cpu_ref::clip(view, proj, v));
     let inv = vp.inverse();
-    let mut hw_vis = vec![u32::MAX; (N * N) as usize];
+    let mut hw_vis = vec![0u32; (N * N) as usize];
     let mut hw_depth = vec![0f32; (N * N) as usize];
     let mut want: Vec<Option<(Vec2, Vec3)>> = vec![None; (N * N) as usize];
     for y in 0..N {
