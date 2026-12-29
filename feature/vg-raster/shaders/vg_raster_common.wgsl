@@ -278,6 +278,48 @@ fn vg_int_walk_cover(s: VgTriSetup, w: VgIntWalk, e: vec3<i32>) -> vec4<f32> {
     return vec4<f32>(l0, l1, l2, max(l0 * s.z0 + l1 * s.z1 + l2 * s.z2, 1e-30));
 }
 
+// A thread's place in the pixel box of what it draws.
+//
+// The threads that share an instruction wait for each other at the end of a loop. With one loop over
+// rows and one over a row's pixels, each row takes as long as the slowest thread's, and each thread's
+// few covered pixels fall in other turns than its neighbours'. So a kernel walks a box in one loop,
+// whose body is a pixel that is drawn: before it, each thread steps past the pixels it misses, which
+// costs some integer adds. A box takes as many turns as the most pixels a thread draws.
+struct VgBoxWalk {
+    at: vec2<i32>,
+    // The last pixel of this row to look at; before `at.x` in a row with none.
+    last: i32,
+    // The triangle's edge values at the pixel (`VgIntWalk::e`); 0 for one that has none.
+    e: vec3<i32>,
+}
+
+// The first pixel of row `y` that `s` can cover.
+fn vg_box_row(s: VgTriSetup, w: VgIntWalk, y: i32) -> VgBoxWalk {
+    let e = w.e + w.dy * (y - s.py0);
+    var span = vec2<i32>(s.px0, s.px1);
+    if (s.kind == VG_TRI_INT) {
+        span = vg_int_walk_span(s, w, e);
+    }
+    return VgBoxWalk(vec2<i32>(span.x, y), span.y, e + w.dx * (span.x - s.px0));
+}
+
+// The pixel after this one, in its row or the next.
+fn vg_box_next(s: VgTriSetup, w: VgIntWalk, p: VgBoxWalk) -> VgBoxWalk {
+    if (p.at.x < p.last) {
+        return VgBoxWalk(p.at + vec2<i32>(1, 0), p.last, p.e + w.dx);
+    }
+    return vg_box_row(s, w, p.at.y + 1);
+}
+
+fn vg_box_done(s: VgTriSetup, p: VgBoxWalk) -> bool {
+    return p.at.y > s.py1;
+}
+
+// Whether the pixel is one of the box that no edge value excludes.
+fn vg_box_has(p: VgBoxWalk) -> bool {
+    return p.at.x <= p.last && (p.e.x | p.e.y | p.e.z) >= 0;
+}
+
 // Transform one cluster vertex to screen space (`m` its `vg_vertex_transform`).
 fn vg_screen_vertex(m: mat4x4<f32>, h: VgdPos, i: u32, size: vec2<f32>) -> vec4<f32> {
     return vg_to_screen(vg_placed_clip(vg_placed_point(m, h, i)), size);
