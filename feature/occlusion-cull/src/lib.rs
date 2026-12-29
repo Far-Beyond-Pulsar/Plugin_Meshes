@@ -20,7 +20,9 @@ use std::sync::Arc;
 pub mod feature;
 pub use feature::MeshCulling;
 mod portal_occurrences;
+mod recover;
 pub use portal_occurrences::{PortalOccurrencePass, PortalOccurrencePorts};
+pub use recover::{OcclusionRecoverPass, RecoverPorts, RECOVER_HIZ};
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::frame_values::{fold_depth_draws, COORDINATE_SPACES, DEPTH_DRAW_SIGNATURE};
@@ -49,7 +51,9 @@ struct CullParams {
     pvs_cell_size: f32,
     /// u32 words per source cell: the baker's u64 words × 2.
     pvs_words_per_cell: u32,
-    _pad: [u32; 3],
+    /// What the pyramid hides is tested again (`recover`).
+    two_pass: u32,
+    _pad: [u32; 2],
 }
 
 /// The baked PVS grid shape last uploaded, and the bitfield it came from.
@@ -85,6 +89,7 @@ pub struct OcclusionPorts {
     pvs: Opt<Value<Arc<helio_bake_api::BakedPvsData>>>,
     culled: Port<Value<CulledBatchFrameData>>,
     signature: Port<Value<u64>>,
+    rejected: Port<Value<recover::Rejected>>,
 }
 
 impl Ports for OcclusionPorts {
@@ -98,6 +103,7 @@ impl Ports for OcclusionPorts {
             pvs: io.maybe("baked_pvs", helio_bake_api::BAKED_PVS),
             culled: io.publish("culled_batch", helio_mesh_api::CULLED_BATCH),
             signature: io.contribute("depth_draw_signature", DEPTH_DRAW_SIGNATURE, Access::Cpu),
+            rejected: io.publish("occlusion_rejected", recover::REJECTED),
         }
     }
 }
@@ -453,96 +459,38 @@ fn create_segment_buf(
     })
 }
 
-pub struct OcclusionCullPass {
+/// One of the entry points of `occlusion_cull.wgsl`, and the group they share the shape of.
+pub(crate) struct CullProgram {
+    layout: wgpu::BindGroupLayout,
     pipeline: helio_core::shader::DeferredCompute,
-    bgl: wgpu::BindGroupLayout,
-    range_compaction: RangeCompaction,
-    range_compact_group: helio_core::CachedBindGroup,
-    segments: SegmentTable,
-    cull_params_buf: wgpu::Buffer,
-    decls: Vec<PortDecl>,
-    ports: OcclusionPorts,
-    /// The frame stats' counters (`FrameStats::buffer`) its shader adds to.
-    stats_buf: wgpu::Buffer,
-    /// This pass's own output -- no longer a central `GpuScene` field (see
-    /// `CulledBatchFrameData`'s doc, now in this crate): final (frustum +
-    /// occlusion) surviving instance slots, one `u32` per live instance
-    /// (worst case).
-    compacted_indices_2_buf: wgpu::Buffer,
-    /// Packed indirect records consumed by render passes after occlusion.
-    compacted_indirect_buf: wgpu::Buffer,
-    instance_capacity: u32,
-
-    /// The baked PVS bitfield on the GPU (Helio#256), uploaded once per bake
-    /// from the `baked_pvs` frame input. Four zero bytes when none is baked
-    /// (`pvs_available = 0` then keeps the shader from reading it).
-    pvs_buf: wgpu::Buffer,
-    pvs_grid: Option<PvsGrid>,
-
-    /// Cached bind group, invalidated when buffer pointers change.
-    bind_group: Option<wgpu::BindGroup>,
-    /// True once this pass has actually run its real Hi-Z test against a
-    /// depth buffer built from a frame that drew real geometry. `frame_num
-    /// == 0` is NOT an equivalent condition. The dispatches follow the GPU's
-    /// live group count, but only `ObjectBatchPass`'s async readback tells
-    /// the CPU that instances exist, frames later, so the bypass below runs
-    /// until `batch.readback_instance_count` is non-zero: by then the frames
-    /// the readback describes have drawn real geometry into depth.
-    ///
-    /// History: this pass used to early-out while the read-back draw count
-    /// was 0, which on frame 0 it always is. The bypass then never executed,
-    /// `compacted_indices_2_buf` stays zeroed, and the very first real
-    /// dispatch (frame 1) Hi-Z-tests against a pyramid built from frame 0's
-    /// EMPTY depth buffer (nothing was drawn, so nothing was written to
-    /// it) -- in reversed-Z that background clears to 0.0/far, so every
-    /// real object's near-depth reads as "closer than the empty
-    /// background" and gets marked occluded. Occlusion culling mutates
-    /// `indirect_dispatch.indirect` in place, so that zeroes every
-    /// instance count; the next frame's depth buffer is then ALSO empty
-    /// (nothing drew), and the cycle never recovers -- a permanent
-    /// deadlock, not a one-frame glitch. Gating the bypass on "have I ever
-    /// dispatched a real test" instead of "is this frame_num 0" fixes it:
-    /// the bypass now runs on whichever frame is actually first to see
-    /// `draw_count > 0`, guaranteeing real geometry lands in depth before
-    /// Hi-Z testing ever reads from it.
-    hiz_warmed_up: bool,
-    /// A single-phase temporal query is valid only against unchanged inputs.
-    /// Moving views need current-depth recovery before history may reject them.
-    history_inputs: Option<(u64, u64, u64, u32, u32)>,
-    /// ([camera, instances, draw_calls, indirect, pvs_buf, stats_buf,
-    /// compacted_indices, compacted_indices_2, coordinate_spaces], hiz_view,
-    /// hiz_sampler)
-    bind_group_key: Option<([wgpu::Buffer; 9], wgpu::TextureView, wgpu::Sampler)>,
-    screen_width: u32,
-    screen_height: u32,
+    group: helio_core::CachedBindGroup,
 }
 
-impl OcclusionCullPass {
-    /// Create the occlusion-cull pass.
-    ///
-    /// The HiZ pyramid and its sampler are the pass's `hiz` and
-    /// `hiz_sampler` inputs.
-    pub fn new(
-        device: &wgpu::Device,
-        screen_width: u32,
-        screen_height: u32,
-        stats: &helio_core::FrameStats,
-    ) -> Self {
+/// What [`CullProgram`] binds.
+pub(crate) struct CullInputs<'a> {
+    pub camera: &'a wgpu::Buffer,
+    pub params: &'a wgpu::Buffer,
+    pub instances: &'a wgpu::Buffer,
+    pub draw_calls: &'a wgpu::Buffer,
+    pub hiz: &'a wgpu::TextureView,
+    pub sampler: &'a wgpu::Sampler,
+    pub indirect: &'a wgpu::Buffer,
+    pub pvs: &'a wgpu::Buffer,
+    pub stats: &'a wgpu::Buffer,
+    pub frustum_survivors: &'a wgpu::Buffer,
+    pub survivors: &'a wgpu::Buffer,
+    pub spaces: &'a wgpu::Buffer,
+    pub rejected: &'a recover::Rejected,
+}
+
+impl CullProgram {
+    pub fn new(device: &wgpu::Device, stats: &helio_core::FrameStats, entry: &str) -> Self {
         let shader = helio_core::shader::module_with(
             device,
             "OcclusionCull Shader",
             helio_core::include_wgsl!("../shaders/occlusion_cull.wgsl"),
             &[helio_mesh_api::DRAW_ROWS_SNIPPET],
         );
-
-        let cull_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("OcclusionCull CullParams"),
-            size: std::mem::size_of::<CullParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let pvs_buf = create_pvs_buf(device, 4);
 
         // Bind group layout must match occlusion_cull.wgsl binding declarations.
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -665,6 +613,9 @@ impl OcclusionCullPass {
                     },
                     count: None,
                 },
+                // 13, 14: what the first test hid, and the draws found of it (read_write)
+                storage_layout_entry(13, false),
+                storage_layout_entry(14, false),
                 // 12: coordinate_spaces (read-only) — see occlusion_cull.wgsl
                 wgpu::BindGroupLayoutEntry {
                     binding: 12,
@@ -695,12 +646,12 @@ impl OcclusionCullPass {
             ("STAT_INSTANCES", INSTANCES),
         ]);
         let pipeline = helio_core::shader::create_compute_pipeline_deferred(
-            &device,
+            device,
             wgpu::ComputePipelineDescriptor {
                 label: Some("OcclusionCull Pipeline"),
                 layout: Some(&pl),
                 module: &shader,
-                entry_point: Some("main"),
+                entry_point: Some(entry),
                 compilation_options: wgpu::PipelineCompilationOptions {
                     constants: &constants,
                     ..Default::default()
@@ -708,7 +659,147 @@ impl OcclusionCullPass {
                 cache: None,
             },
         );
+        Self {
+            layout: bgl,
+            pipeline,
+            group: Default::default(),
+        }
+    }
 
+    /// One workgroup for each live draw-call group, counted on the GPU this frame.
+    pub fn dispatch(
+        &mut self,
+        ctx: &mut PassContext,
+        batch: &ObjectBatchFrameData,
+        of: &CullInputs,
+        label: &str,
+    ) {
+        let texture = |binding, view| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        };
+        let group = self.group.get_or_create(
+            ctx.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("OcclusionCull BG"),
+                layout: &self.layout,
+                entries: &[
+                    buffer_entry(0, of.camera),
+                    buffer_entry(1, of.params),
+                    buffer_entry(2, of.instances),
+                    buffer_entry(3, of.draw_calls),
+                    texture(4, of.hiz),
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Sampler(of.sampler),
+                    },
+                    buffer_entry(6, of.indirect),
+                    buffer_entry(7, of.pvs),
+                    buffer_entry(9, of.stats),
+                    buffer_entry(10, of.frustum_survivors),
+                    buffer_entry(11, of.survivors),
+                    buffer_entry(12, of.spaces),
+                    buffer_entry(13, &of.rejected.instances),
+                    buffer_entry(14, &of.rejected.draws),
+                ],
+            },
+        );
+        let mut cmds = ctx.graphics_cmds();
+        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, group, &[]);
+        pass.dispatch_workgroups_indirect(
+            &batch.group_dispatch.buffer,
+            batch.group_dispatch.offset,
+        );
+    }
+}
+
+pub struct OcclusionCullPass {
+    program: CullProgram,
+    range_compaction: RangeCompaction,
+    range_compact_group: helio_core::CachedBindGroup,
+    segments: SegmentTable,
+    cull_params_buf: wgpu::Buffer,
+    decls: Vec<PortDecl>,
+    ports: OcclusionPorts,
+    /// The frame stats' counters (`FrameStats::buffer`) its shader adds to.
+    stats_buf: wgpu::Buffer,
+    /// This pass's own output -- no longer a central `GpuScene` field (see
+    /// `CulledBatchFrameData`'s doc, now in this crate): final (frustum +
+    /// occlusion) surviving instance slots, one `u32` per live instance
+    /// (worst case).
+    compacted_indices_2_buf: wgpu::Buffer,
+    /// Packed indirect records consumed by render passes after occlusion.
+    compacted_indirect_buf: wgpu::Buffer,
+    instance_capacity: u32,
+
+    /// The baked PVS bitfield on the GPU (Helio#256), uploaded once per bake
+    /// from the `baked_pvs` frame input. Four zero bytes when none is baked
+    /// (`pvs_available = 0` then keeps the shader from reading it).
+    pvs_buf: wgpu::Buffer,
+    pvs_grid: Option<PvsGrid>,
+
+    /// What the test hides, for [`OcclusionRecoverPass`].
+    rejected: recover::Rejected,
+    /// Whether the graph has that pass and the draw of what it finds.
+    recovery: helio_mesh_api::Recovery,
+    /// True once this pass has actually run its real Hi-Z test against a
+    /// depth buffer built from a frame that drew real geometry. `frame_num
+    /// == 0` is NOT an equivalent condition. The dispatches follow the GPU's
+    /// live group count, but only `ObjectBatchPass`'s async readback tells
+    /// the CPU that instances exist, frames later, so the bypass below runs
+    /// until `batch.readback_instance_count` is non-zero: by then the frames
+    /// the readback describes have drawn real geometry into depth.
+    ///
+    /// History: this pass used to early-out while the read-back draw count
+    /// was 0, which on frame 0 it always is. The bypass then never executed,
+    /// `compacted_indices_2_buf` stays zeroed, and the very first real
+    /// dispatch (frame 1) Hi-Z-tests against a pyramid built from frame 0's
+    /// EMPTY depth buffer (nothing was drawn, so nothing was written to
+    /// it) -- in reversed-Z that background clears to 0.0/far, so every
+    /// real object's near-depth reads as "closer than the empty
+    /// background" and gets marked occluded. Occlusion culling mutates
+    /// `indirect_dispatch.indirect` in place, so that zeroes every
+    /// instance count; the next frame's depth buffer is then ALSO empty
+    /// (nothing drew), and the cycle never recovers -- a permanent
+    /// deadlock, not a one-frame glitch. Gating the bypass on "have I ever
+    /// dispatched a real test" instead of "is this frame_num 0" fixes it:
+    /// the bypass now runs on whichever frame is actually first to see
+    /// `draw_count > 0`, guaranteeing real geometry lands in depth before
+    /// Hi-Z testing ever reads from it.
+    hiz_warmed_up: bool,
+    /// A single-phase temporal query is valid only against unchanged inputs.
+    /// Moving views need current-depth recovery before history may reject them.
+    history_inputs: Option<(u64, u64, u64, u32, u32)>,
+    screen_width: u32,
+    screen_height: u32,
+}
+
+impl OcclusionCullPass {
+    /// Create the occlusion-cull pass.
+    ///
+    /// The HiZ pyramid and its sampler are the pass's `hiz` and
+    /// `hiz_sampler` inputs.
+    pub fn new(
+        device: &wgpu::Device,
+        screen_width: u32,
+        screen_height: u32,
+        stats: &helio_core::FrameStats,
+    ) -> Self {
+        let cull_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("OcclusionCull CullParams"),
+            size: std::mem::size_of::<CullParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let pvs_buf = create_pvs_buf(device, 4);
+
+        let program = CullProgram::new(device, stats, "main");
         let compacted_indices_2_buf = create_compacted_indices_2_buf(device, MIN_CAPACITY);
         let compacted_indirect_buf = create_compacted_indirect_buf(device, MIN_CAPACITY);
 
@@ -716,8 +807,7 @@ impl OcclusionCullPass {
         Self {
             decls,
             ports,
-            pipeline,
-            bgl,
+            program,
             range_compaction: RangeCompaction::new(device, "OcclusionCull RangeCompaction"),
             range_compact_group: helio_core::CachedBindGroup::default(),
             segments: SegmentTable::new(device),
@@ -728,13 +818,20 @@ impl OcclusionCullPass {
             instance_capacity: MIN_CAPACITY,
             pvs_buf,
             pvs_grid: None,
-            bind_group: None,
+            rejected: recover::Rejected::new(device, MIN_CAPACITY, stats),
+            recovery: Default::default(),
             hiz_warmed_up: false,
             history_inputs: None,
-            bind_group_key: None,
             screen_width,
             screen_height,
         }
+    }
+
+    /// Hides what last frame's depth hid in a moving view too, once `recovery` says that the graph
+    /// makes up for it.
+    pub fn with_recovery(mut self, recovery: helio_mesh_api::Recovery) -> Self {
+        self.recovery = recovery;
+        self
     }
 
     /// Grows `compacted_indices_2_buf` and `compacted_indirect_buf` to at
@@ -749,6 +846,7 @@ impl OcclusionCullPass {
         self.compacted_indices_2_buf =
             create_compacted_indices_2_buf(device, self.instance_capacity);
         self.compacted_indirect_buf = create_compacted_indirect_buf(device, self.instance_capacity);
+        self.rejected.fit(device, self.instance_capacity);
         true
     }
 
@@ -870,7 +968,9 @@ fn create_compacted_indices_2_buf(device: &wgpu::Device, capacity: u32) -> wgpu:
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("OcclusionCull CompactedIndices2"),
         size: (capacity as u64 * 4).max(4),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
 }
@@ -881,6 +981,7 @@ fn create_compacted_indirect_buf(device: &wgpu::Device, capacity: u32) -> wgpu::
         size: (capacity as u64 * 20).max(20),
         usage: wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::INDIRECT
+            | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
@@ -937,6 +1038,15 @@ impl RenderPass for OcclusionCullPass {
                 segments: self.segments.published(),
             },
         );
+        ports.publish(
+            self.ports.rejected,
+            recover::Rejected {
+                pvs: self.pvs_buf.clone(),
+                params: self.cull_params_buf.clone(),
+                segment_counts: self.segments.counts_buf.clone(),
+                ..self.rejected.clone()
+            },
+        );
         // Draws switch pipelines and offsets when the table changes, so
         // depth can change with it while nothing else does.
         let prior = if ports.read().written(self.ports.signature) {
@@ -988,7 +1098,8 @@ impl RenderPass for OcclusionCullPass {
             pvs_min: pvs.map_or([0.0; 3], |p| p.min),
             pvs_cell_size: pvs.map_or(1.0, |p| p.cell_size),
             pvs_words_per_cell: pvs.map_or(0, |p| p.words_per_cell),
-            _pad: [0; 3],
+            two_pass: self.recovery.complete() as u32,
+            _pad: [0; 2],
         };
         ctx.write_buffer(&self.cull_params_buf, 0, bytemuck::bytes_of(&p));
         Ok(())
@@ -1005,6 +1116,11 @@ impl RenderPass for OcclusionCullPass {
             cmds.clear_buffer(&self.segments.counts_buf, 0, None);
             cmds.clear_buffer(&self.segments.indirect_buf, 0, None);
         }
+        let two_pass = self.recovery.complete();
+        if two_pass {
+            ctx.graphics_cmds()
+                .clear_buffer(&self.rejected.draws, 0, None);
+        }
         // Temporal Hi-Z: the first frame with real instances has no valid
         // pyramid yet (see `hiz_warmed_up`'s doc for why this is NOT the
         // same as `frame_num == 0`) — skip real occlusion testing, but
@@ -1019,7 +1135,7 @@ impl RenderPass for OcclusionCullPass {
             self.screen_height,
         );
         let history_matches = self.history_inputs.replace(inputs) == Some(inputs);
-        if !self.hiz_warmed_up || !history_matches {
+        if !self.hiz_warmed_up || !(history_matches || two_pass) {
             // The live instance count is GPU-only: copy the whole list.
             let bytes = indirect_dispatch
                 .compacted_indices
@@ -1045,100 +1161,28 @@ impl RenderPass for OcclusionCullPass {
             return Ok(());
         }
 
-        // Lazy bind-group rebuild: rebuild whenever any buffer or the
-        // HiZ texture view changes (e.g. scene grows, graph reallocates on resize).
-        let hiz_view = ctx.view(self.ports.hiz);
-        let hiz_sampler = ctx.value(self.ports.hiz_sampler);
-
-        let key = (
-            [
-                ctx.camera.clone(),
-                batch.instances.clone(),
-                batch.draw_calls.clone(),
-                indirect_dispatch.indirect.clone(),
-                self.pvs_buf.clone(),
-                self.stats_buf.clone(),
-                indirect_dispatch.compacted_indices.clone(),
-                self.compacted_indices_2_buf.clone(),
-                coordinate_spaces.clone(),
-            ],
-            hiz_view.clone(),
-            (*hiz_sampler).clone(),
+        let hiz = ctx.view(self.ports.hiz);
+        let sampler = ctx.value(self.ports.hiz_sampler);
+        self.program.dispatch(
+            ctx,
+            &batch,
+            &CullInputs {
+                camera: &ctx.camera.clone(),
+                params: &self.cull_params_buf,
+                instances: &batch.instances,
+                draw_calls: &batch.draw_calls,
+                hiz: &hiz,
+                sampler: &sampler,
+                indirect: &indirect_dispatch.indirect,
+                pvs: &self.pvs_buf,
+                stats: &self.stats_buf,
+                frustum_survivors: &indirect_dispatch.compacted_indices,
+                survivors: &self.compacted_indices_2_buf,
+                spaces: &coordinate_spaces,
+                rejected: &self.rejected,
+            },
+            "OcclusionCull",
         );
-        if self.bind_group_key.as_ref() != Some(&key) {
-            self.bind_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("OcclusionCull BG"),
-                layout: &self.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: ctx.camera.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.cull_params_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: batch.instances.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: batch.draw_calls.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&hiz_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::Sampler(&hiz_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: indirect_dispatch.indirect.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: self.pvs_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 9,
-                        resource: self.stats_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 10,
-                        resource: indirect_dispatch.compacted_indices.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 11,
-                        resource: self.compacted_indices_2_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 12,
-                        resource: coordinate_spaces.as_entire_binding(),
-                    },
-                ],
-            }));
-            self.bind_group_key = Some(key);
-        }
-
-        // One workgroup per live draw-call group, counted on the GPU this
-        // frame — its 64 lanes cooperatively Hi-Z-test and compact that
-        // group's frustum survivors.
-        {
-            let mut cmds = ctx.graphics_cmds();
-            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("OcclusionCull"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[]);
-            pass.dispatch_workgroups_indirect(
-                &batch.group_dispatch.buffer,
-                batch.group_dispatch.offset,
-            );
-        }
         self.record_range_compaction(ctx, &batch, &indirect_dispatch.indirect);
         Ok(())
     }

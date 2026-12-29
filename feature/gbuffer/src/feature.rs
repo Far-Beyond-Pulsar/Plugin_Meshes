@@ -10,7 +10,7 @@ use crate::feedback_draws::{
     ClassicFeedbackDrawsPass, ClassicFeedbackDrawsPorts, FeedbackDrawsPass, FeedbackDrawsPorts,
 };
 use crate::selection::{SelectionMaskPorts, SelectionSelectPorts};
-use crate::{GBufferDrawPorts, GBufferPass, BATCH, CLASSIC, OCCURRENCES};
+use crate::{GBufferDrawPorts, GBufferPass, BATCH, CLASSIC, OCCURRENCES, RECOVERED};
 
 /// The materials' specular anti-aliasing in the graph being built.
 fn specular_aa(env: &helio_feature_api::BuildEnv<'_>) -> helio_mats::SpecularAa {
@@ -32,6 +32,21 @@ fn impostor_switch(env: &helio_feature_api::BuildEnv<'_>) -> helio_mesh_api::Imp
     env.setting::<helio_mesh_api::ImpostorSwitch>()
         .copied()
         .unwrap_or_default()
+}
+
+/// What draws the batch, as the graph being built is set.
+fn batch_pass(env: &helio_feature_api::BuildEnv<'_>) -> GBufferPass {
+    // Baked lighting asked for each object's lightmap UV as the G-buffer's surface payload.
+    let lightmap = helio_frame_api::gbuffer::payload(env) == Some(helio_bake_api::LIGHTMAP_UV);
+    let pass = GBufferPass::new(env.device)
+        .with_specular_aa(specular_aa(env))
+        .with_lightmap_payload(lightmap)
+        .with_impostor_switch(impostor_switch(env))
+        .with_view(helio_frame_api::view::view_of(env));
+    match env.setting::<helio_mats::MaterialTemplates>() {
+        Some(templates) => pass.with_template_registry(templates.opaque.clone()),
+        None => pass,
+    }
 }
 
 /// Where the offered instances draw among the G-buffer phase's drawers: after the batch (order
@@ -62,24 +77,32 @@ impl Feature for GBufferDrawers {
                 "Passes: Geometry",
                 "Opaque meshes into the GBuffer and the scene depth; opens the G-buffer phase.",
                 |build| {
-                    // Baked lighting asked for each object's lightmap UV as the
-                    // G-buffer's surface payload.
-                    let lightmap = helio_frame_api::gbuffer::payload(build.env)
-                        == Some(helio_bake_api::LIGHTMAP_UV);
-                    let mut pass = GBufferPass::new(build.env.device)
-                        .with_specular_aa(specular_aa(build.env))
-                        .with_lightmap_payload(lightmap)
-                        .with_impostor_switch(impostor_switch(build.env))
-                        .with_view(helio_frame_api::view::view_of(build.env));
-                    if let Some(templates) = build.env.setting::<helio_mats::MaterialTemplates>() {
-                        pass = pass.with_template_registry(templates.opaque.clone());
-                    }
+                    let pass = batch_pass(build.env);
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },
             )
             .with_ports::<GBufferDrawPorts<BATCH, false>>()
             .opens(Phase::GBuffer, 0),
+        );
+        registrar.node(
+            pass_node(
+                "gbuffer_recovered",
+                "Geometry: GBuffer Recovered",
+                "Passes: Geometry",
+                "The meshes that Culling: Recover Meshes finds, drawn after what was thought to hide them.",
+                |build| {
+                    let pass = batch_pass(build.env).recovered();
+                    build.graph.add_pass(Box::new(pass));
+                    build
+                        .env
+                        .shared(helio_mesh_api::Recovery::default)
+                        .draws();
+                    Ok(())
+                },
+            )
+            .with_ports::<GBufferDrawPorts<RECOVERED, false>>()
+            .drawer(Phase::GBuffer, helio_mesh_api::RECOVERED_DRAWER_ORDER),
         );
         registrar.node(
             pass_node(
