@@ -1,6 +1,7 @@
-// Clusters of volume cells (`GpuCluster::FLAG_CELLS`): one vertex a triangle, drawn as a square
-// that faces the view, on as many of its pixels as its cover says. What the stages that draw,
-// cut out and shade a cell agree on. Requires vg_format.wgsl and vg_decode.wgsl.
+// Clusters of volume cells (`GpuCluster::FLAG_CELLS`): one vertex a triangle, drawn as a rectangle
+// that faces the view, in the shape of what is in the cell, on as many of its pixels as its cover
+// says. What the stages that draw, cut out and shade a cell agree on. Requires vg_format.wgsl and
+// vg_decode.wgsl.
 
 fn vg_is_cells(cl: VgCluster) -> bool {
     return (cl.flags & VG_CLUSTER_FLAG_CELLS) != 0u;
@@ -21,10 +22,52 @@ fn vg_cell_scale(m: mat4x4<f32>) -> f32 {
     return pow(abs(dot(cross(m[0].xyz, m[1].xyz), m[2].xyz)), 1.0 / 3.0);
 }
 
-// The cell's normal, and the share of its square it covers.
-fn vg_cell_surface(cluster_slot: u32, p: VgdPos, v: u32) -> vec4<f32> {
-    let word = vg_page_pool[vgd_page_word(cluster_slot) + (p.attr_byte >> 2u) + v * (VGD_ATTR_STRIDE / 4u)];
-    return vec4<f32>(unpack4x8snorm(word).xyz, f32(word >> 24u) / 255.0);
+// A cell as stored (`helio_vg_format::cell_record`), asset space.
+struct VgCell {
+    normal: vec3<f32>,
+    // The share of its square it covers.
+    cover: f32,
+    // The way what is in it is longest, across the normal: its tangent.
+    axis: vec3<f32>,
+    // How long that is along the axis, and how wide across it, in cell sizes.
+    shape: vec2<f32>,
+}
+
+fn vg_cell_surface(cluster_slot: u32, p: VgdPos, v: u32) -> VgCell {
+    let at = vgd_page_word(cluster_slot) + (p.attr_byte >> 2u) + v * (VGD_ATTR_STRIDE / 4u);
+    let first = vg_page_pool[at];
+    let second = vg_page_pool[at + 1u];
+    let shape = vec2<f32>(f32((second >> 27u) & 15u), f32((second >> 24u) & 7u)) / VG_CELL_SHAPE_STEPS;
+    return VgCell(unpack4x8snorm(first).xyz, f32(first >> 24u) / 255.0, unpack4x8snorm(second).xyz, shape);
+}
+
+// The rectangle a cell is drawn as, in the plane of the view.
+struct VgCellFootprint {
+    // The way it is longest there.
+    along: vec2<f32>,
+    // Its length and width, in cell sizes.
+    size: vec2<f32>,
+    // The share of its pixels it keeps.
+    keep: f32,
+}
+
+// How a cell of `shape` that hides `seen` of its square is drawn where its axis looks like `on`,
+// which is as long as the axis is turned across the view (`helio_vg_format::cell_footprint`).
+//
+// It is what is in the cell, seen as a block: a twig is a strip, thinned no more than it has gaps.
+// Where the block is too small to hide as much, it is wider, then longer.
+fn vg_cell_footprint(on: vec2<f32>, shape: vec2<f32>, seen: f32) -> VgCellFootprint {
+    let seen_long = length(on);
+    let across = min(seen_long, 1.0);
+    var out: VgCellFootprint;
+    out.along = select(vec2<f32>(1.0, 0.0), on / max(seen_long, 1.0e-4), seen_long > 1.0e-4);
+    out.size = vec2<f32>(length(vec2<f32>(shape.x * across, shape.y * sqrt(1.0 - across * across))), shape.y);
+    if out.size.x * out.size.y < seen {
+        out.size.y = min(seen / max(out.size.x, 1.0e-4), 1.0);
+        out.size.x = max(out.size.x, seen / out.size.y);
+    }
+    out.keep = seen / max(out.size.x * out.size.y, 1.0e-6);
+    return out;
 }
 
 // How far the surface of asset-space normal `n` placed by `m` turns its front along `toward` (to

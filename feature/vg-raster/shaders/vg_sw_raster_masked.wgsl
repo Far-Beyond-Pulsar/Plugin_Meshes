@@ -21,7 +21,7 @@
 // texture is sampled only for a pixel the triangle could still win.
 //
 // A cluster of volume cells comes here whatever its material: its vertices are placed as any
-// other's, and each thread walks its cell's square instead of a triangle's box.
+// other's, and each thread walks the box of its cell's rectangle instead of a triangle's.
 //
 // Requires vg_format.wgsl, vg_bindings.wgsl, vg_decode.wgsl, vg_raster_common.wgsl,
 // vg_cluster_place.wgsl, vg_tile_count.wgsl, vg_cells.wgsl, vg_cell_place.wgsl, the vg_alpha
@@ -109,10 +109,14 @@ fn sw_raster_masked_main(
         // clip w of the swapped corners follow.
         var s = vg_tri_setup(va, vb, vc, size_i, cull_back, mirrored);
         let cells = vg_is_cells(cl);
+        var cell = VgCellDrawn();
+        // The cell's unit in pixels.
+        var unit = vec2<f32>(1.0);
         if (cells) {
             // Its three corners are the cell.
-            let reach = vg_cell_reach(cl, m) / max(va.w, 1.0e-30) * 0.5 * size_f;
-            s = vg_cell_setup(va, reach, size_i);
+            cell = vg_cell_drawn(cs, cl, h, m, ix.x, vec2<f32>(va.x, size_f.y - va.y) / size_f * 2.0 - 1.0);
+            unit = cell.unit / max(va.w, 1.0e-30) * 0.5 * size_f;
+            s = vg_cell_setup(va, vg_cell_extent(cell) * unit, size_i);
             if (cuts && vg_tri_draws(s) && vga_rejects(alpha_mat, vga_alpha_level(alpha_mat, uva, 0.0))) {
                 s.kind = VG_TRI_EMPTY;
             }
@@ -162,7 +166,7 @@ fn sw_raster_masked_main(
             // The share of pixels the triangle's thinned part, or the cell, keeps.
             var keep = VG_COMPOSED_KEEP_ALL;
             if (cells) {
-                keep = vg_cell_keep(cs, h, m, ix.x);
+                keep = cell.keep;
             } else {
                 keep = vg_part_keep(ctx, cs, cl, m, ix.x);
             }
@@ -185,6 +189,8 @@ fn sw_raster_masked_main(
                     if (is_int) {
                         c = vg_int_walk_cover(s, walk, row_e + walk.dx * (x - s.px0));
                     } else if (cells) {
+                        let q = vec2<f32>(f32(x) + 0.5 - va.x, va.y - f32(y) - 0.5) / unit;
+                        if (!vg_cell_has(cell, q)) { continue; }
                         c = vec4<f32>(1.0, 0.0, 0.0, s.z0);
                     } else {
                         c = vg_tri_cover_at(s, x, y);

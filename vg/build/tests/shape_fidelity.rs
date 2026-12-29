@@ -585,8 +585,8 @@ pub fn full_tris(m: &RawMesh) -> Vec<[Vert; 3]> {
         .collect()
 }
 
-/// What a cluster draws seen from `cam`: its triangles, or its cells as squares that face the
-/// view, as large as the share they cover.
+/// What a cluster draws seen from `cam`: its triangles, or its cells as the rectangles they are
+/// drawn as, smaller by the share of their pixels they keep.
 fn cluster_tris(r: &VgeoReader, s: &SelectedCluster, cam: &Cam) -> Vec<[Vert; 3]> {
     let d = r.decode(s).unwrap();
     let record = |i: u8| &d.attributes[i as usize * helio_vg_format::ATTR_STRIDE as usize..];
@@ -603,13 +603,21 @@ fn cluster_tris(r: &VgeoReader, s: &SelectedCluster, cam: &Cam) -> Vec<[Vert; 3]
     d.tris
         .iter()
         .flat_map(|t| {
-            let (cell, half) = (
-                vert(t[0]),
-                0.5 * size * helio_vg_format::cell_cover(record(t[0])).sqrt(),
+            let (cell, record) = (vert(t[0]), record(t[0]));
+            let axis = VertexAttr::decode(record).unwrap().tangent;
+            let drawn = helio_vg_format::cell_footprint(
+                [dot3(axis, right), dot3(axis, up)],
+                helio_vg_format::cell_shape(record),
+                helio_vg_format::cell_cover(record),
             );
-            let corner = |x: f32, y: f32| Vert {
-                p: [0, 1, 2].map(|k| cell.p[k] + half * (x * right[k] + y * up[k])),
-                n: cell.n,
+            let half = drawn.size.map(|s| 0.5 * size * s * drawn.keep.sqrt());
+            let corner = |x: f32, y: f32| {
+                let (x, y, [c, s]) = (x * half[0], y * half[1], drawn.along);
+                let (x, y) = (x * c - y * s, x * s + y * c);
+                Vert {
+                    p: [0, 1, 2].map(|k| cell.p[k] + x * right[k] + y * up[k]),
+                    n: cell.n,
+                }
             };
             let [a, b, c, d] = [
                 corner(-1.0, -1.0),

@@ -4,10 +4,10 @@
 //! triangles a leaf until leaves go missing, and ends as some huge triangles. A *cell* stands
 //! for whatever leaves are inside a cube of space: a point of one of them, picked at random by
 //! area (its position's mean, its normal, its uv), and how much of the cube's face they cover.
-//! It is drawn as a square of the cube's size, each pixel of it or not by that cover, so that
-//! many cells behind each other are as dense as the leaves were. More of it are drawn the more
-//! the leaf is turned to the eye (`vg_cell_seen`), so that what is seen of a crown is lit as its
-//! leaves are.
+//! It is drawn as a rectangle as long and wide as what is in the cube ([`Cell::shape`]), so that a
+//! twig stays a line, and each pixel of it or not by that cover, so that many cells behind each
+//! other are as dense as the leaves were. More of it are drawn the more the leaf is turned to the
+//! eye (`vg_cell_seen`), so that what is seen of a crown is lit as its leaves are.
 //!
 //! The error of a level is its cell size: measured against trees at 15 to 500 pixels, cells of
 //! a size look as far from the whole tree as triangles simplified to that error do. So the loose
@@ -25,7 +25,7 @@
 
 use std::collections::HashMap;
 
-use helio_vg_format::{VertexAttr, CLUSTER_MAX_TRIS};
+use helio_vg_format::{CellShape, VertexAttr, CLUSTER_MAX_TRIS};
 use rayon::prelude::*;
 
 use crate::dag::ClusterNode;
@@ -133,8 +133,8 @@ pub(crate) fn start(
 ///
 /// A leaf shares its cubes with others, so a crown goes at once. A twig runs through many alone,
 /// and stays the few triangles it is until it is hardly longer than a cell. A trunk wider than a
-/// cell has a straight edge, which a row of squares has not. One thinner than that is missed by
-/// as many pixels as triangles as it is as cells.
+/// cell has a straight edge, which a row of cells has not. One thinner than that is missed by
+/// as many pixels as triangles as it is as cells, each as wide as the trunk is ([`Cell::shape`]).
 ///
 /// A plane crosses as many cubes as faces its shadows along the three axes cover together,
 /// however it is turned. Those of a strip `w` cells wide lie in `w + 1` cubes across on average,
@@ -188,6 +188,8 @@ pub(crate) struct Cell {
     /// Sum and number of the points of the surface looked at.
     sum: [f64; 3],
     points: u32,
+    /// Sum of the products of their places in the cube, in its size: xx, yy, zz, xy, yz, zx.
+    products: [f64; 6],
     /// Sum of the surface's normals at them.
     facing: V3,
     /// The one of them it stands for: triangle and place on it.
@@ -214,6 +216,28 @@ impl Cell {
     fn normal(&self, picked: V3) -> V3 {
         let mean = scale(self.facing, 1.0 / self.points as f32);
         normalize(add(mean, scale(picked, 1.0 - length(mean).min(1.0))))
+    }
+
+    /// The way the surface in it is longest, and how long and wide it is: as a block over which
+    /// points spread as far from the middle as they do over the surface, as wide as it is thick.
+    fn shape(&self, size: f32) -> (V3, CellShape) {
+        let n = f64::from(self.points);
+        let middle: [f64; 3] =
+            std::array::from_fn(|k| self.sum[k] / n / f64::from(size) - f64::from(self.cube[k]));
+        let spread = |i: usize, a: usize, b: usize| self.products[i] / n - middle[a] * middle[b];
+        let (xy, yz, zx) = (spread(3, 0, 1), spread(4, 1, 2), spread(5, 2, 0));
+        let (along, axes) = eigen([
+            [spread(0, 0, 0), xy, zx],
+            [xy, spread(1, 1, 1), yz],
+            [zx, yz, spread(2, 2, 2)],
+        ]);
+        // Points all over a line of length 1 have a variance of a twelfth.
+        let length = |variance: f64| (12.0 * variance.max(0.0)).sqrt() as f32;
+        let shape = CellShape {
+            long: length(along[0]),
+            wide: length(0.5 * (along[1] + along[2])),
+        };
+        (axes[0], shape)
     }
 
     /// Where it is drawn: the middle of the surface in it.
@@ -274,6 +298,7 @@ pub(crate) fn cells_of(source: &Source, refs: &[u32], size: f32) -> Vec<Cell> {
                         seen: [0; 3],
                         sum: [0.0; 3],
                         points: 0,
+                        products: [0.0; 6],
                         facing: [0.0; 3],
                         of: (t, w),
                     });
@@ -282,6 +307,13 @@ pub(crate) fn cells_of(source: &Source, refs: &[u32], size: f32) -> Vec<Cell> {
                         *sum += f64::from(on);
                     }
                     cell.points += 1;
+                    let place: [f64; 3] = std::array::from_fn(|k| {
+                        f64::from(on[k]) / f64::from(size) - f64::from(cube[k])
+                    });
+                    for k in 0..3 {
+                        cell.products[k] += place[k] * place[k];
+                        cell.products[3 + k] += place[k] * place[(k + 1) % 3];
+                    }
                     cell.facing = add(cell.facing, facing);
                     // Each point so far is as likely to be the one.
                     let pick = hash([cube[0] as u32, cube[1] as u32, cube[2] as u32, cell.points]);
@@ -608,9 +640,11 @@ pub(crate) fn lay_out(
                     let corners = source.tris[t as usize];
                     let mut look = between(source, corners, w);
                     look.normal = cell.normal(look.normal);
+                    let (axis, shape) = cell.shape(size);
+                    look.tangent = axis;
                     Placed {
                         pos: source.vs.inside(cell.place()),
-                        record: helio_vg_format::cell_record(&look, covers[c as usize]),
+                        record: helio_vg_format::cell_record(&look, covers[c as usize], shape),
                         piece: source.vs.piece[corners[0] as usize],
                     }
                 })
@@ -690,4 +724,87 @@ fn middle_error(level: &[u32], clusters: &[ClusterNode]) -> f32 {
             so_far > half
         })
         .map_or(0.0, |x| x.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cells of one flat strip from `from` along `along`, `wide` across, in cubes of size 1.
+    fn strip(from: V3, along: V3, side: V3, long: f32, wide: f32) -> Vec<Cell> {
+        let mut vs = VertexStore::new(0, 0);
+        let corner = |l: f32, w: f32| {
+            add(
+                from,
+                add(scale(along, l * long), scale(side, (w - 0.5) * wide)),
+            )
+        };
+        let v = [
+            corner(0.0, 0.0),
+            corner(1.0, 0.0),
+            corner(1.0, 1.0),
+            corner(0.0, 1.0),
+        ]
+        .map(|p| vs.push(p, 0));
+        let source = Source {
+            vs: &vs,
+            tris: &[[v[0], v[1], v[2]], [v[0], v[2], v[3]]],
+            material: &[0, 0],
+            attr: &|_| None,
+        };
+        cells_of(&source, &[0, 1], 1.0)
+    }
+
+    /// A twig's cells are long along it and as thin as it is, whichever way it runs: a flat strip `w`
+    /// wide spreads its points as a block does that is `w / sqrt(2)` wide and as thick. A cell of
+    /// which it only cuts a corner has too few points to say.
+    #[test]
+    fn a_twigs_cells_lie_along_it() {
+        const WIDE: f32 = 0.2;
+        for along in [
+            [1.0, 0.0, 0.0],
+            [0.3, 0.9, 0.2],
+            [-0.5, 0.4, 0.7],
+            [1.0, 1.0, 1.0],
+        ] {
+            let along = normalize(along);
+            let side = normalize(cross(along, [0.2, 0.3, -0.9]));
+            let cells = strip([0.31, 0.47, 0.62], along, side, 12.0, WIDE);
+            let most = cells.iter().map(|c| c.points).max().unwrap();
+            let whole = cells.iter().filter(|c| 2 * c.points > most);
+            let mut seen = 0;
+            for cell in whole {
+                let (axis, shape) = cell.shape(1.0);
+                assert!(dot(axis, along).abs() > 0.98, "{along:?}: {axis:?}");
+                assert!(
+                    (shape.wide - WIDE * 0.5f32.sqrt()).abs() < 0.05,
+                    "{shape:?}"
+                );
+                assert!(shape.long > 3.0 * shape.wide && shape.long < 1.8);
+                seen += 1;
+            }
+            assert!(seen >= 5, "{seen} of {}", cells.len());
+        }
+    }
+
+    /// A surface all over its cell is stored as one, and is its whole square seen from the front.
+    /// (The points on the edge between its two triangles count twice, so they spread a little more.)
+    #[test]
+    fn a_sheets_cell_is_full() {
+        let cells = strip([0.0, 0.5, 0.5], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1.0, 1.0);
+        assert_eq!(cells.len(), 1);
+        let (axis, shape) = cells[0].shape(1.0);
+        let look = VertexAttr {
+            normal: [0.0, 0.0, 1.0],
+            tangent: axis,
+            bitangent_sign: 1.0,
+            uv0: [0.0; 2],
+            uv1: [0.0; 2],
+        };
+        let stored = helio_vg_format::cell_shape(&helio_vg_format::cell_record(&look, 1.0, shape));
+        assert_eq!(stored.long, 1.0, "{shape:?}");
+        let drawn = helio_vg_format::cell_footprint([1.0, 0.0], stored, 1.0);
+        assert_eq!(drawn.size, [1.0, 1.0]);
+        assert_eq!(drawn.keep, 1.0);
+    }
 }

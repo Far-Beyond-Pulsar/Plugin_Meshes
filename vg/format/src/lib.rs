@@ -363,7 +363,8 @@ pub const PAGE_MAGIC: [u8; 4] = *b"VGPG";
 /// 8: pages are stored coded (`helio-vg-codec`), found through the page directory;
 ///    a group says when all of its clusters are too coarse ([`GpuGroupRef::min_self_error`]).
 /// 10: clusters of volume cells ([`GpuCluster::FLAG_CELLS`]). 9 was never merged.
-pub const FORMAT_VERSION: u32 = 10;
+/// 11: a cell says how long and wide what is in it is ([`CellShape`]).
+pub const FORMAT_VERSION: u32 = 11;
 
 // ── Cluster ─────────────────────────────────────────────────────────────────
 
@@ -420,8 +421,8 @@ impl GpuCluster {
     /// which ([`skin`]). Set on every cluster of a skinned asset and on no other.
     pub const FLAG_SKINNED: u32 = 8;
     /// The cluster's vertices are volume cells, one a triangle (whose three corners it is): a
-    /// square of [`Self::cell_size`] around the vertex, drawn on as many of its pixels as its
-    /// cover says ([`cell_cover`]). Never with [`Self::FLAG_PARTS`] or [`Self::FLAG_SKINNED`].
+    /// rectangle around the vertex that hides its cover ([`cell_cover`]) of a square of
+    /// [`Self::cell_size`], in the shape of what is in it ([`CellShape`]). Never with [`Self::FLAG_PARTS`] or [`Self::FLAG_SKINNED`].
     pub const FLAG_CELLS: u32 = 16;
     /// `flags >> PART_SHIFT`: in an asset cooked from parts with their own
     /// level chains (`helio_vg_build::build_part_chains`), the first part row
@@ -528,12 +529,92 @@ impl GpuClusterBounds {
     }
 }
 
-/// The attribute record of a volume cell ([`GpuCluster::FLAG_CELLS`]) that looks like `attr`
-/// and covers `cover` of its square: the share in the byte after the normal.
-pub fn cell_record(attr: &VertexAttr, cover: f32) -> [u8; ATTR_STRIDE as usize] {
+/// How long what is in a volume cell is along the way it is longest, and how wide across it, in
+/// cell sizes: a twig is long and thin, leaves all over the cell are neither. The way it is longest
+/// is the tangent of the cell's record.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellShape {
+    pub long: f32,
+    pub wide: f32,
+}
+
+impl CellShape {
+    /// What fills its cell every way.
+    pub const FULL: Self = Self {
+        long: 1.0,
+        wide: 1.0,
+    };
+    /// Steps of a cell's size in the length, of which there are 15, and in the width, 7: a full
+    /// cell is exact.
+    const STEPS: [f32; 2] = [10.0, 7.0];
+
+    /// The nearest that can be stored of what is within a cube: turned to the view it stays in the
+    /// ball around the cell's cube, by which its cluster is culled.
+    fn code(self) -> [u8; 2] {
+        let long = (self.long * Self::STEPS[0]).round().clamp(0.0, 15.0);
+        let room = (3.0 - (long / Self::STEPS[0]).powi(2)).sqrt().min(1.0);
+        let wide = (self.wide * Self::STEPS[1]).round();
+        [
+            long as u8,
+            wide.clamp(0.0, (room * Self::STEPS[1]).floor()) as u8,
+        ]
+    }
+}
+
+/// The attribute record of a volume cell ([`GpuCluster::FLAG_CELLS`]) that looks like `attr`,
+/// whose tangent is the way what is in it is longest, is as large as `shape` says and covers
+/// `cover` of its square: the share in the byte after the normal, the shape below the sign in the
+/// byte after the tangent.
+pub fn cell_record(attr: &VertexAttr, cover: f32, shape: CellShape) -> [u8; ATTR_STRIDE as usize] {
     let mut out = attr.encode();
     out[3] = (cover.clamp(0.0, 1.0) * 255.0).round().max(1.0) as u8;
+    let [long, wide] = shape.code();
+    out[7] = (out[7] & 0x80) | long << 3 | wide;
     out
+}
+
+/// The shape of what is in a cell.
+pub fn cell_shape(record: &[u8]) -> CellShape {
+    let code = record.get(7).copied().unwrap_or(0);
+    CellShape {
+        long: f32::from(code >> 3 & 15) / CellShape::STEPS[0],
+        wide: f32::from(code & 7) / CellShape::STEPS[1],
+    }
+}
+
+/// The rectangle a cell is drawn as, in the plane of the view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellFootprint {
+    /// The way it is longest there.
+    pub along: [f32; 2],
+    /// Its length and width, in cell sizes.
+    pub size: [f32; 2],
+    /// The share of its pixels it keeps.
+    pub keep: f32,
+}
+
+/// How a cell of `shape` that hides `seen` of its square is drawn where its axis looks like `on`,
+/// which is as long as the axis is turned across the view: `vg_cell_footprint` of
+/// [`CELLS_WGSL`], in Rust.
+pub fn cell_footprint(on: [f32; 2], shape: CellShape, seen: f32) -> CellFootprint {
+    let length = on[0].hypot(on[1]);
+    let across = length.min(1.0);
+    let along = if length > 1e-4 {
+        on.map(|x| x / length)
+    } else {
+        [1.0, 0.0]
+    };
+    let mut long = (shape.long * across).hypot(shape.wide * (1.0 - across * across).sqrt());
+    let mut wide = shape.wide;
+    if long * wide < seen {
+        wide = (seen / long.max(1e-4)).min(1.0);
+        long = long.max(seen / wide);
+    }
+    CellFootprint {
+        along,
+        size: [long, wide],
+        keep: seen / (long * wide).max(1e-6),
+    }
 }
 
 /// The share of its square a cell covers, on average over the ways it is seen (`vg_cell_seen`).
@@ -1192,6 +1273,55 @@ mod tests {
         }
     }
 
+    /// A cell keeps its shape beside its cover and its uv's side, to half a step, and says nothing
+    /// a decoder of attributes would trip over. None is drawn out of the ball around its cube, and
+    /// every one hides what it is asked to.
+    #[test]
+    fn a_cells_shape_is_kept_and_hides_what_it_covers() {
+        let ball = 3.0f32.sqrt();
+        for side in [1.0, -1.0] {
+            for (long, wide) in (0..=17).flat_map(|l| (0..=10).map(move |w| (l, w))) {
+                let shape = CellShape {
+                    long: 0.1 * long as f32,
+                    wide: 0.1 * wide as f32,
+                };
+                let attr = VertexAttr {
+                    normal: [0.0, 0.0, 1.0],
+                    tangent: [0.6, 0.8, 0.0],
+                    bitangent_sign: side,
+                    uv0: [0.5, 0.25],
+                    uv1: [0.0; 2],
+                };
+                let record = cell_record(&attr, 0.4, shape);
+                let kept = cell_shape(&record);
+                if shape.long <= 1.5 && shape.long.hypot(shape.wide) < ball {
+                    assert!((kept.long - shape.long).abs() < 0.051, "{shape:?} {kept:?}");
+                    assert!(kept.wide - shape.wide < 0.072, "{shape:?} {kept:?}");
+                    assert!(shape.wide - kept.wide < 0.143, "{shape:?} {kept:?}");
+                }
+                let read = VertexAttr::decode(&record).unwrap();
+                assert_eq!(read.bitangent_sign, side);
+                assert!((read.tangent[0] - 0.6).abs() < 0.005);
+                assert!((cell_cover(&record) - 0.4).abs() < 0.002);
+                for turned in [0.0f32, 0.3, 1.0] {
+                    for seen in [0.004f32, 0.1, 0.5, 1.0] {
+                        let drawn = cell_footprint([0.0, turned], kept, seen);
+                        let [l, w] = drawn.size;
+                        assert!(l.hypot(w) <= ball * 1.0001, "{kept:?} {drawn:?}");
+                        assert!((drawn.keep * l * w - seen).abs() < 1e-3, "{drawn:?}");
+                        assert!(drawn.keep <= 1.0001, "{kept:?} {drawn:?}");
+                    }
+                }
+            }
+        }
+        let full = cell_shape(&cell_record(
+            &VertexAttr::decode(&[0; 16]).unwrap(),
+            1.0,
+            CellShape::FULL,
+        ));
+        assert_eq!(full, CellShape::FULL);
+    }
+
     #[test]
     fn root_leaves_follow_infinite_parent_error_slots() {
         let mut root = GpuHierarchyNode::default();
@@ -1607,6 +1737,11 @@ mod tests {
         assert!(WGSL.contains(&format!(
             "const VG_CELL_DENSITY_STEPS: f32 = {:?};",
             GpuCluster::CELL_DENSITY_STEPS
+        )));
+        assert!(WGSL.contains(&format!(
+            "const VG_CELL_SHAPE_STEPS: vec2<f32> = vec2<f32>({:?}, {:?});",
+            CellShape::STEPS[0],
+            CellShape::STEPS[1]
         )));
         let used = INST_ENABLED
             | INST_SHADOW_CASTER

@@ -87,7 +87,8 @@ pub use skin::Skin;
 /// Revision 26 (23 to 25 were never merged) goes on in volume cells where the loose pieces of a
 /// mesh take fewer of them, with trunks once they are thinner than a cell, and lets clusters
 /// that waited two levels move further.
-pub const COOK_REVISION: u32 = 26;
+/// Revision 27 stores how long and wide what is in a cell is, and which way.
+pub const COOK_REVISION: u32 = 27;
 
 pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {
     header.asset.flags >> 16 == COOK_REVISION
