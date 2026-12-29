@@ -16,7 +16,8 @@
 //
 // Per pixel an integer triangle steps its edge values by constants
 // (`vg_int_walk_begin`) over the span of each row it can cover
-// (`vg_int_walk_span`), and the tile counters are summed in workgroup memory
+// (`vg_int_walk_span`), in one loop whose turns are the pixels it draws
+// (`VgBoxWalk`), and the tile counters are summed in workgroup memory
 // (`vg_tile_count.wgsl`): see docs/public/docs/engine-dev/geometry/clade-performance.md, "As built, raster perf".
 //
 // Requires vg_format.wgsl, vg_bindings.wgsl, vg_decode.wgsl, vg_raster_common.wgsl,
@@ -129,44 +130,47 @@ fn sw_raster_main(
             // (`vg_int_walk_begin`); a float one evaluates each pixel.
             let walk = vg_int_walk_begin(s);
             let is_int = s.kind == VG_TRI_INT;
-            var run_tx = 0xffffffffu;
+            var run_tile = vec2<u32>(0xffffffffu);
             var run_hits = 0u;
-            for (var y = s.py0; y <= s.py1; y++) {
-                let row_e = walk.e + walk.dy * (y - s.py0);
-                let ty = u32(y) >> 4u;
-                var span = vec2<i32>(s.px0, s.px1);
-                if (is_int) {
-                    span = vg_int_walk_span(s, walk, row_e);
-                }
-                for (var x = span.x; x <= span.y; x++) {
-                    var d: f32;
-                    if (is_int) {
-                        d = vg_int_walk_cover(s, walk, row_e + walk.dx * (x - s.px0)).w;
-                    } else {
-                        d = vg_tri_depth_at(s, x, y);
-                    }
-                    if (d < 0.0) { continue; }
-                    if (d < textureLoad(hw_depth, vec2<i32>(x, y), 0)) { continue; }
-                    if (vg_level_faded_out(fade, vis.instance, vec2<i32>(x, y)) || vg_dithered_out(keep, vec2<i32>(x, y)) || vg_dissolved(vis.instance, vec2<i32>(x, y)) || vg_chain_clipped(vis.instance, vg_pixel_world(x, y, d), vec2<i32>(x, y))) { continue; }
-                    let key = (u64(bitcast<u32>(d)) << 32u) | u64(id);
-                    atomicMax(&sw_keys[u32(y) * vg_params.width + u32(x)], key);
-                    if (count_tiles) {
-                        let tx = u32(x) >> 4u;
-                        if (tx != run_tx) {
-                            if (run_hits != 0u) {
-                                vg_tc_add(run_tx, ty, anchor, 1u, run_hits);
-                            }
-                            run_tx = tx;
-                            run_hits = 0u;
+            var p = vg_box_row(s, walk, s.py0);
+            loop {
+                // To the next pixel it draws: covered, and not left out by its part's share.
+                var d = -1.0;
+                while (!vg_box_done(s, p)) {
+                    if (vg_box_has(p)) {
+                        if (is_int) {
+                            d = vg_int_walk_cover(s, walk, p.e).w;
+                        } else {
+                            d = vg_tri_depth_at(s, p.at.x, p.at.y);
                         }
-                        run_hits++;
+                        if (d >= 0.0 && !vg_dithered_out(keep, p.at)) { break; }
                     }
+                    p = vg_box_next(s, walk, p);
                 }
-                if (run_hits != 0u) {
-                    vg_tc_add(run_tx, ty, anchor, 1u, run_hits);
-                    run_hits = 0u;
+                if (vg_box_done(s, p)) { break; }
+
+                if (d < textureLoad(hw_depth, p.at, 0)) { continue; }
+                if (vg_level_faded_out(fade, vis.instance, p.at) || vg_dissolved(vis.instance, p.at) || vg_chain_clipped(vis.instance, vg_pixel_world(p.at.x, p.at.y, d), p.at)) { continue; }
+                let key = (u64(bitcast<u32>(d)) << 32u) | u64(id);
+                atomicMax(&sw_keys[u32(p.at.y) * vg_params.width + u32(p.at.x)], key);
+                if (count_tiles) {
+                    let tile = vec2<u32>(p.at) >> vec2<u32>(4u);
+                    if (any(tile != run_tile)) {
+                        if (run_hits != 0u) {
+                            vg_tc_add(run_tile.x, run_tile.y, anchor, 1u, run_hits);
+                        }
+                        run_tile = tile;
+                        run_hits = 0u;
+                    }
+                    run_hits++;
                 }
-                run_tx = 0xffffffffu;
+
+                continuing {
+                    p = vg_box_next(s, walk, p);
+                }
+            }
+            if (run_hits != 0u) {
+                vg_tc_add(run_tile.x, run_tile.y, anchor, 1u, run_hits);
             }
         }
     }

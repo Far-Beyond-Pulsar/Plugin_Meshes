@@ -171,81 +171,84 @@ fn sw_raster_masked_main(
             // (`vg_int_walk_begin`); a float one evaluates each pixel.
             let walk = vg_int_walk_begin(s);
             let is_int = s.kind == VG_TRI_INT;
-            var run_tx = 0xffffffffu;
+            var run_tile = vec2<u32>(0xffffffffu);
             var run_hits = 0u;
-            for (var y = s.py0; y <= s.py1; y++) {
-                let row_e = walk.e + walk.dy * (y - s.py0);
-                let ty = u32(y) >> 4u;
-                var span = vec2<i32>(s.px0, s.px1);
-                if (is_int) {
-                    span = vg_int_walk_span(s, walk, row_e);
-                }
-                for (var x = span.x; x <= span.y; x++) {
-                    var c: vec4<f32>;
-                    if (is_int) {
-                        c = vg_int_walk_cover(s, walk, row_e + walk.dx * (x - s.px0));
-                    } else if (cells) {
-                        c = vec4<f32>(1.0, 0.0, 0.0, s.z0);
-                    } else {
-                        c = vg_tri_cover_at(s, x, y);
-                    }
-                    let d = c.w;
-                    if (d < 0.0) { continue; }
-                    if (d < textureLoad(hw_depth, vec2<i32>(x, y), 0)) { continue; }
-                    if (vg_level_faded_out(fade, vis.instance, vec2<i32>(x, y)) || vg_dithered_out(keep, vec2<i32>(x, y)) || vg_dissolved(vis.instance, vec2<i32>(x, y)) || vg_chain_clipped(vis.instance, vg_pixel_world(x, y, d), vec2<i32>(x, y))) { continue; }
-                    if (cuts && !cells && !alpha_ready) {
-                        alpha_ready = true;
-                        iw = vec3<f32>(1.0 / va.w, 1.0 / vb.w, 1.0 / vc.w);
-                        let e1 = uvb - uva;
-                        let e2 = uvc - uva;
-                        let uv_area = 0.5 * abs(e1.x * e2.y - e1.y * e2.x);
-                        var px_area: f32;
+            var p = vg_box_row(s, walk, s.py0);
+            loop {
+                // To the next pixel it draws: covered, and not left out by its share.
+                var c = vec4<f32>(0.0, 0.0, 0.0, -1.0);
+                while (!vg_box_done(s, p)) {
+                    if (vg_box_has(p)) {
                         if (is_int) {
-                            px_area = 0.5 * abs(f32(s.a2)) / (VG_SNAP * VG_SNAP);
+                            c = vg_int_walk_cover(s, walk, p.e);
+                        } else if (cells) {
+                            c = vec4<f32>(1.0, 0.0, 0.0, s.z0);
                         } else {
-                            px_area = 0.5 * abs(bitcast<f32>(s.a2));
+                            c = vg_tri_cover_at(s, p.at.x, p.at.y);
                         }
-                        lod = vga_lod_for_area(alpha_mat, uv_area, px_area);
-                        if (hashed) {
-                            let a = vb.xy - va.xy;
-                            let b = vc.xy - va.xy;
-                            let det = a.x * b.y - a.y * b.x;
-                            if (abs(det) > 1.0e-12) {
-                                let across = (e1 * b.y - e2 * a.y) / det;
-                                let down = (e2 * a.x - e1 * b.x) / det;
-                                uv_change = max(length(across), length(down));
-                            }
-                        }
+                        if (c.w >= 0.0 && !vg_dithered_out(keep, p.at)) { break; }
                     }
-                    // Alpha test before the race.
-                    if (cuts && !cells) {
-                        let wgt = c.xyz * iw;
-                        let uv = (uva * wgt.x + uvb * wgt.y + uvc * wgt.z) / max(wgt.x + wgt.y + wgt.z, 1.0e-30);
-                        var cut = alpha_mat;
-                        if (hashed) {
-                            cut.cutoff = mesh_hashed_threshold(uv, uv_change);
-                        }
-                        if (vga_rejects(cut, vga_alpha_level(alpha_mat, uv, lod))) { continue; }
+                    p = vg_box_next(s, walk, p);
+                }
+                if (vg_box_done(s, p)) { break; }
+
+                let d = c.w;
+                if (d < textureLoad(hw_depth, p.at, 0)) { continue; }
+                if (vg_level_faded_out(fade, vis.instance, p.at) || vg_dissolved(vis.instance, p.at) || vg_chain_clipped(vis.instance, vg_pixel_world(p.at.x, p.at.y, d), p.at)) { continue; }
+                if (cuts && !cells && !alpha_ready) {
+                    alpha_ready = true;
+                    iw = vec3<f32>(1.0 / va.w, 1.0 / vb.w, 1.0 / vc.w);
+                    let e1 = uvb - uva;
+                    let e2 = uvc - uva;
+                    let uv_area = 0.5 * abs(e1.x * e2.y - e1.y * e2.x);
+                    var px_area: f32;
+                    if (is_int) {
+                        px_area = 0.5 * abs(f32(s.a2)) / (VG_SNAP * VG_SNAP);
+                    } else {
+                        px_area = 0.5 * abs(bitcast<f32>(s.a2));
                     }
-                    let key = (u64(bitcast<u32>(d)) << 32u) | u64(id);
-                    atomicMax(&sw_keys[u32(y) * vg_params.width + u32(x)], key);
-                    if (count_tiles) {
-                        let tx = u32(x) >> 4u;
-                        if (tx != run_tx) {
-                            if (run_hits != 0u) {
-                                vg_tc_add(run_tx, ty, anchor, 1u, run_hits);
-                            }
-                            run_tx = tx;
-                            run_hits = 0u;
+                    lod = vga_lod_for_area(alpha_mat, uv_area, px_area);
+                    if (hashed) {
+                        let a = vb.xy - va.xy;
+                        let b = vc.xy - va.xy;
+                        let det = a.x * b.y - a.y * b.x;
+                        if (abs(det) > 1.0e-12) {
+                            let across = (e1 * b.y - e2 * a.y) / det;
+                            let down = (e2 * a.x - e1 * b.x) / det;
+                            uv_change = max(length(across), length(down));
                         }
-                        run_hits++;
                     }
                 }
-                if (run_hits != 0u) {
-                    vg_tc_add(run_tx, ty, anchor, 1u, run_hits);
-                    run_hits = 0u;
+                // Alpha test before the race.
+                if (cuts && !cells) {
+                    let wgt = c.xyz * iw;
+                    let uv = (uva * wgt.x + uvb * wgt.y + uvc * wgt.z) / max(wgt.x + wgt.y + wgt.z, 1.0e-30);
+                    var cut = alpha_mat;
+                    if (hashed) {
+                        cut.cutoff = mesh_hashed_threshold(uv, uv_change);
+                    }
+                    if (vga_rejects(cut, vga_alpha_level(alpha_mat, uv, lod))) { continue; }
                 }
-                run_tx = 0xffffffffu;
+                let key = (u64(bitcast<u32>(d)) << 32u) | u64(id);
+                atomicMax(&sw_keys[u32(p.at.y) * vg_params.width + u32(p.at.x)], key);
+                if (count_tiles) {
+                    let tile = vec2<u32>(p.at) >> vec2<u32>(4u);
+                    if (any(tile != run_tile)) {
+                        if (run_hits != 0u) {
+                            vg_tc_add(run_tile.x, run_tile.y, anchor, 1u, run_hits);
+                        }
+                        run_tile = tile;
+                        run_hits = 0u;
+                    }
+                    run_hits++;
+                }
+
+                continuing {
+                    p = vg_box_next(s, walk, p);
+                }
+            }
+            if (run_hits != 0u) {
+                vg_tc_add(run_tile.x, run_tile.y, anchor, 1u, run_hits);
             }
         }
     }
