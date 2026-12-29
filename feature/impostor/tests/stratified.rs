@@ -9,7 +9,7 @@ const SIZE: u32 = 32;
 const FRAMES: u32 = 16;
 
 fn software() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         force_fallback_adapter: true,

@@ -14,7 +14,7 @@ use helio_pass_object_batch::scene_join::{
 use helio_pass_object_batch::scene_join::{SceneJoin, SceneJoinKeys};
 
 fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
     let limits = helio::required_wgpu_limits(adapter.limits());
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {

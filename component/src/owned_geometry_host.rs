@@ -981,7 +981,7 @@ mod tests {
     /// (2026-12-10, every editor of a project with Clade on and no Clade layer would have).
     #[test]
     fn the_composed_part_table_binds_at_its_smallest_size_with_no_plant_laid_out() {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: None,

@@ -95,7 +95,7 @@ fn mirrored(world: &mut World, device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Que
 }
 
 fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_limits: helio::required_wgpu_limits(adapter.limits()),

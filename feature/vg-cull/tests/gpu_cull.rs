@@ -37,7 +37,7 @@ struct Gpu {
 }
 
 fn gpu() -> Option<Gpu> {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let mut adapter = None;
     // `HELIO_TEST_FALLBACK_ADAPTER` set: the software adapter only.
     let order = if std::env::var_os("HELIO_TEST_FALLBACK_ADAPTER").is_some() {

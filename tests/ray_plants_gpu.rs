@@ -36,7 +36,7 @@ const CONTENT: u128 = 77;
 const ORIGIN: DVec3 = DVec3::new(990.0, 0.0, 0.0);
 
 fn gpu() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
     if !adapter
         .features()

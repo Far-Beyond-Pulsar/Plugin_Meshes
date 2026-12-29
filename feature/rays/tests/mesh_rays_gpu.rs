@@ -46,7 +46,7 @@ struct Gpu {
 fn gpu() -> Option<&'static Gpu> {
     static GPU: std::sync::OnceLock<Option<Gpu>> = std::sync::OnceLock::new();
     GPU.get_or_init(|| {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
         if !adapter
             .features()
@@ -2744,7 +2744,7 @@ fn a_glow_only_surface_is_dark_to_diffuse_hits_and_glows_at_full_detail() {
 #[test]
 #[ignore = "a measurement; run by hand"]
 fn hit_surface_cost() {
-    let mut descriptor = helio_core::wgpu_instance_descriptor();
+    let mut descriptor = helio_core::wgpu_instance_descriptor().with_env();
     // Measurement: wgpu's indirect-call validation (a dispatch and two
     // barriers before every indirect dispatch) off.
     if std::env::var_os("BENCH_NO_INDIRECT_VALIDATION").is_some() {
@@ -3700,7 +3700,7 @@ mod graph {
     /// ray's room face with its surface (the material table's roughness).
     #[test]
     fn a_stream_in_a_mesh_scene_s_graph_is_answered_by_the_meshes() {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let Ok(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -4676,7 +4676,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     /// box.
     #[test]
     fn a_hit_s_surface_is_the_g_buffer_s_at_the_same_pixel() {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let Ok(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -5083,7 +5083,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
         /// A device with ray queries (none: the test returns).
         fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
-            let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+            let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
             let adapter =
                 pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,

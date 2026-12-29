@@ -99,7 +99,7 @@ fn main() {
     let height: u32 = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(900);
     std::fs::create_dir_all(&out).expect("out dir");
 
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()

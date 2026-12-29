@@ -31,7 +31,7 @@ fn gpu() -> Option<Gpu> {
 
 /// A device that has `more`, where the adapter does.
 fn gpu_with(more: wgpu::Features) -> Option<Gpu> {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         // `HELIO_TEST_FALLBACK_ADAPTER` set: the software adapter.

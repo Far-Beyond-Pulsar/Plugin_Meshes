@@ -559,7 +559,7 @@ fn compare(culled: &mut Side, whole: &mut Side, when: &str) {
 #[test]
 fn a_face_drawn_from_its_culled_list_has_the_depth_of_the_whole_list() {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -628,7 +628,7 @@ fn compare_all(spread: &mut Side, whole: &mut Side, when: &str) {
 #[test]
 fn a_redraw_spread_over_frames_has_the_depth_of_a_whole_one() {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,

@@ -14,7 +14,7 @@ use crate::components::{show_own_pose, show_shared_pose, show_shared_poses};
 use crate::mesh_cache::MeshSection;
 
 fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
     let rays = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
     if !adapter.features().contains(rays) {
