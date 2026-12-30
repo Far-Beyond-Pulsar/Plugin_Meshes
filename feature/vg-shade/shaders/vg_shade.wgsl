@@ -65,11 +65,11 @@ struct VertexOutput {
 @group(0) @binding(16) var<storage, read> vg_composed_parts: VgComposedTable;
 // The frame's G-buffer targets, written as storage.
 @group(0) @binding(17) var out_albedo: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(18) var out_normal: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(18) var out_normal: texture_storage_2d<r32uint, write>;
 @group(0) @binding(19) var out_orm: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(20) var out_emissive: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(21) var out_sss: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(22) var out_extra: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(20) var out_emissive: texture_storage_2d<r32uint, write>;
+@group(0) @binding(21) var out_lobes: texture_storage_2d<rg32uint, write>;
+@group(0) @binding(22) var out_specular: texture_storage_2d<r32uint, write>;
 @group(0) @binding(23) var out_velocity: texture_storage_2d<rgba16float, write>;
 // Binding 24 (`vg_poses`) is declared by the text of `helio_vg_format::skin`.
 
@@ -345,10 +345,10 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // encoding of the surface (`gbuffer_surface_texels`, `//!use frame_surface`).
     let t = gbuffer_surface_texels(surface);
     textureStore(out_albedo, px, t.albedo);
-    textureStore(out_normal, px, t.normal);
+    textureStore(out_normal, px, vec4<u32>(t.normal, 0u, 0u, 0u));
     textureStore(out_orm, px, t.orm);
-    textureStore(out_emissive, px, t.emissive);
-    textureStore(out_sss, px, t.sss);
-    textureStore(out_extra, px, t.extra);
+    textureStore(out_emissive, px, vec4<u32>(t.emissive, 0u, 0u, 0u));
+    textureStore(out_lobes, px, vec4<u32>(t.lobes, 0u, 0u));
+    textureStore(out_specular, px, vec4<u32>(t.specular, 0u, 0u, 0u));
     textureStore(out_velocity, px, compute_velocity(input));
 }

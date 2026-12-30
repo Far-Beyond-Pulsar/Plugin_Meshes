@@ -365,11 +365,17 @@ impl AppState {
 
     fn spawn_groups(&mut self, a_mat: Entity, b_mat: Entity) {
         // Group A collides with group B and ground.
-        let g_a = InteractionGroups::new(0b0001u32.into(), (0b0010u32 | 0b0100u32).into());
+        let g_a = InteractionGroups::new(
+            0b0001u32.into(),
+            (0b0010u32 | 0b0100u32).into(),
+            InteractionTestMode::And,
+        );
         // Group B collides with group A only, so it will fall through the ground.
-        let g_b = InteractionGroups::new(0b0010u32.into(), 0b0001u32.into());
+        let g_b =
+            InteractionGroups::new(0b0010u32.into(), 0b0001u32.into(), InteractionTestMode::And);
         // Ground is group 0b0100 and only collides with group A.
-        let g_ground = InteractionGroups::new(0b0100u32.into(), 0b0001u32.into());
+        let g_ground =
+            InteractionGroups::new(0b0100u32.into(), 0b0001u32.into(), InteractionTestMode::And);
 
         for i in 0..64 {
             let x = (i % 8) as f32 * 2.0 - 7.0;
@@ -442,7 +448,7 @@ impl AppState {
         self.physics_integration.dt = dt;
         let gravity = Vector::new(0.0, -9.81, 0.0);
         PhysicsPipeline::new().step(
-            &gravity,
+            gravity,
             &self.physics_integration,
             &mut self.physics_forces,
             &mut self.physics_broad_phase,
@@ -452,7 +458,6 @@ impl AppState {
             &mut self.physics_impulse_joints,
             &mut self.physics_multibody_joint_set,
             &mut self.physics_ccd_solver,
-            None,
             &(),
             &(),
         );
@@ -465,9 +470,9 @@ impl AppState {
                 let translation =
                     glam::Vec3::new(pos.translation.x, pos.translation.y, pos.translation.z);
                 let rotation = glam::Quat::from_xyzw(
-                    pos.rotation.i,
-                    pos.rotation.j,
-                    pos.rotation.k,
+                    pos.rotation.x,
+                    pos.rotation.y,
+                    pos.rotation.z,
                     pos.rotation.w,
                 );
                 let transform =

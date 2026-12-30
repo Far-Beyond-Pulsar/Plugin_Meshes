@@ -64,6 +64,25 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 - **Its examples and GPU tests** draw whole scenes, so they also use the plugins for lights, materials, bake, view icons, GI and sky.
   The plugin itself does not need them.
 
+## Spline meshes
+
+`SplineMeshComponent` bends a source mesh along the spline on the same object. The editor bakes the result
+(`meshes_component::spline_mesh`) into `assets/spline_meshes/<object id>.mesh` and shows it with the object's
+`StaticMeshComponent`, so drawing, virtual geometry, shadows, ray tracing and collision need nothing new. It bakes on a
+property edit, and at a level save and at Play for a curve that changed. Splines is an optional requirement. The source
+is not subdivided, and roll is authored as a value at each end of the curve. It compiles; its tests and the editor flow have not been run.
+
+## Lights of a source file
+
+`helio-asset-compat` gives a source's lights as `ConvertedScene::lights`, one row for each visible node
+that has one: it stands where the node does and shines where the node points, in the scene's axes and
+at the import scale. `ConvertedScene::light_sources` names each by its nodes, the same on every read, and gives
+the range the source sets, if any.
+
+The importer hands them on as neutral `plugin_editor_api::SourceLamp`s (`import/placed.rs`), with the components
+that show its meshes. An import companion, such as the lights plugin's, makes components of the lamps, and the import
+writes a class that places everything (`asset_import::model_class`). This plugin names no light component.
+
 ## Animated models without a skin
 
 A `.glb` whose animations move plain nodes (hinges, doors, landing gear) imports as a static

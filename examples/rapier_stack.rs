@@ -426,7 +426,7 @@ impl AppState {
         self.physics_integration.dt = dt;
         let gravity = Vector::new(0.0, -9.81, 0.0);
         PhysicsPipeline::new().step(
-            &gravity,
+            gravity,
             &self.physics_integration,
             &mut self.physics_forces,
             &mut self.physics_broad_phase,
@@ -436,7 +436,6 @@ impl AppState {
             &mut self.physics_impulse_joints,
             &mut self.physics_multibody_joint_set,
             &mut self.physics_ccd_solver,
-            None,
             &(),
             &(),
         );
@@ -452,9 +451,9 @@ impl AppState {
                     position.translation.z,
                 );
                 let rot = glam::Quat::from_xyzw(
-                    position.rotation.i,
-                    position.rotation.j,
-                    position.rotation.k,
+                    position.rotation.x,
+                    position.rotation.y,
+                    position.rotation.z,
                     position.rotation.w,
                 );
                 let transform = glam::Mat4::from_translation(pos) * glam::Mat4::from_quat(rot); // no scale

@@ -12,6 +12,10 @@
 //! - **Unit.** The file does not say one. A person's height does.
 //! - **Keys.** A take has one per joint and frame. Those that lie on the line
 //!   between their neighbours, to less than anyone sees, are left out.
+//! - **Face.** The format has no face. A joint named `blend.` and a shape's
+//!   name, with one position channel and nothing below it, is the weight of a
+//!   morph target of that name and no bone: a motion capture take writes one
+//!   for each value of the face. The body has the targets, which move nothing.
 //! - **Body.** A spike from each joint to the next, to see the motion by until
 //!   it is on a character.
 
@@ -19,7 +23,8 @@ use solid_rs::builder::SceneBuilder;
 use solid_rs::geometry::{Primitive, SkinWeights, Transform, Vertex};
 use solid_rs::glam::{EulerRot, Mat4, Quat, Vec3};
 use solid_rs::scene::{
-    Animation, AnimationChannel, AnimationTarget, Interpolation, Mesh, NodeId, Scene, Skin,
+    Animation, AnimationChannel, AnimationTarget, Interpolation, Mesh, MorphTarget, NodeId, Scene,
+    Skin,
 };
 use solid_rs::traits::{FormatInfo, LoadOptions, Loader, ReadSeek};
 use solid_rs::SolidError;
@@ -35,6 +40,9 @@ const LONGEST: f32 = 1.0;
 /// Joints and frames a file may have: far more than a take, less than memory.
 const MOST_JOINTS: usize = 4096;
 const MOST_VALUES: usize = 200_000_000;
+
+/// What the name of a joint that is a weight of the face begins with.
+const FACE: &str = "blend.";
 
 static FORMAT: FormatInfo = FormatInfo {
     name: "Biovision Hierarchy",
@@ -82,6 +90,8 @@ struct Joint {
 struct Take {
     /// Parents come before their children.
     joints: Vec<Joint>,
+    /// The morph targets the face has, and where the weight of each is in a frame.
+    faces: Vec<(String, usize)>,
     /// Seconds from one frame to the next.
     step: f32,
     /// Values in a frame.
@@ -184,8 +194,10 @@ impl Take {
         if values.is_empty() {
             return Err("no motion".into());
         }
+        let faces = take_faces(&mut joints);
         let mut take = Self {
             joints,
+            faces,
             step,
             width,
             values,
@@ -324,7 +336,9 @@ impl Take {
         let shown = scene.add_root_node("body");
         scene.attach_mesh(shown, body);
         scene.attach_skin(shown, skin);
-        scene.push_animation(self.animation(root, &nodes));
+        let mut animation = self.animation(root, &nodes);
+        self.add_faces(&mut animation, shown);
+        scene.push_animation(animation);
         scene.build()
     }
 
@@ -368,6 +382,12 @@ impl Take {
             }
         }
         mesh.primitives.push(Primitive::triangles(indices, None));
+        mesh.morph_targets = (self.faces.iter())
+            .map(|(name, _)| MorphTarget {
+                name: name.clone(),
+                ..Default::default()
+            })
+            .collect();
         mesh.compute_bounds();
         mesh
     }
@@ -394,6 +414,23 @@ impl Take {
         }
         self.add_track(&mut animation, root, way);
         animation
+    }
+
+    /// The weights of the face, a key a frame.
+    fn add_faces(&self, animation: &mut Animation, body: NodeId) {
+        let times: Vec<f32> = (0..self.frames()).map(|f| f as f32 * self.step).collect();
+        for (target_index, (_, at)) in self.faces.iter().enumerate() {
+            let frames = self.values.chunks_exact(self.width);
+            animation.channels.push(AnimationChannel {
+                target: AnimationTarget::MorphWeight {
+                    node_id: body,
+                    target_index,
+                },
+                interpolation: Interpolation::Linear,
+                times: times.clone(),
+                values: frames.map(|frame| frame[*at]).collect(),
+            });
+        }
     }
 
     fn add_track(&self, animation: &mut Animation, node: NodeId, mut poses: Vec<(Vec3, Quat)>) {
@@ -460,6 +497,36 @@ impl Take {
         }
         kept
     }
+}
+
+/// Takes the weights of the face ([`FACE`]) out of `joints`: each one's name
+/// and where its value of a frame is.
+fn take_faces(joints: &mut Vec<Joint>) -> Vec<(String, usize)> {
+    let mut parents = vec![false; joints.len()];
+    for parent in joints.iter().filter_map(|joint| joint.parent) {
+        parents[parent] = true;
+    }
+    let mut faces = Vec::new();
+    // Where each joint is among those that stay.
+    let mut now = Vec::with_capacity(joints.len());
+    let mut stay = 0;
+    let mut parents = parents.into_iter();
+    joints.retain_mut(|joint| {
+        let above = parents.next().unwrap_or(false);
+        let shape = joint.name.strip_prefix(FACE).filter(|s| !s.is_empty());
+        let weight = matches!(joint.channels[..], [Channel::Move(_)]);
+        let face = shape.filter(|_| weight && !above && joint.parent.is_some());
+        now.push(face.is_none().then_some(stay));
+        if let Some(shape) = face {
+            faces.push((shape.to_string(), joint.first));
+            return false;
+        }
+        stay += 1;
+        // Its parent has a child, so it stayed.
+        joint.parent = joint.parent.and_then(|parent| now[parent]);
+        true
+    });
+    faces
 }
 
 fn channel(word: &str) -> Result<Channel, String> {
@@ -586,6 +653,39 @@ mod tests {
         let root = world("root", 3.0);
         assert!(root.transform_vector3(Vec3::Z).distance(Vec3::X) < 1e-3);
         assert!(root.w_axis.z.abs() < 0.01, "the sway is the body's");
+    }
+
+    /// Its face joints become curves with the shapes' names, in no unit.
+    #[test]
+    fn a_face_is_curves_and_no_bones() {
+        let face = "JOINT blend.Blink L\n{\nOFFSET 0 0 0\nCHANNELS 1 Xposition\n\
+                    End Site\n{\nOFFSET 0 0 0\n}\n}\nJOINT Left Knee";
+        let frames: Vec<String> = (0..11)
+            .map(|i| format!("0 120 0 0 0 0 {} 0 {} 0", i as f32 / 10.0, i * 3))
+            .collect();
+        let lines: Vec<&str> = frames.iter().map(String::as_str).collect();
+        let text = take(&lines).replace("JOINT Left Knee", face);
+        let read = Take::parse(&text).unwrap();
+        assert_eq!(read.faces, [("Blink L".to_string(), 6)]);
+        assert_eq!(read.joints[1].name, "Left Knee");
+        assert_eq!((read.joints[1].parent, read.joints[1].first), (Some(0), 7));
+
+        let config = crate::LoadConfig::default();
+        let rig = crate::extract_rigs(&read.scene(), &config)
+            .unwrap()
+            .remove(0);
+        assert!(rig.bones.iter().all(|bone| !bone.name.contains("blend")));
+        let clip = &rig.animations[0];
+        let [curve] = &clip.curves[..] else {
+            panic!("one curve: {:?}", clip.curves);
+        };
+        assert_eq!(curve.name, "Blink L");
+        // Straight up, so two keys say it.
+        let ends = [(0.0, 0.0), (1.0, 1.0)];
+        for (key, end) in curve.keys.iter().zip(ends) {
+            assert!((key.0 - end.0).abs() < 1e-4 && (key.1 - end.1).abs() < 1e-4);
+        }
+        assert_eq!(curve.keys.len(), 2, "{:?}", curve.keys);
     }
 
     #[test]

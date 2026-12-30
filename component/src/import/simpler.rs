@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 
 use glam::Vec3;
+use skeletal_assets::morph::MorphDelta;
 use skeletal_assets::skmesh::{Joint, MeshLod, MeshSection, SkinnedVertex};
 
 /// Triangles of a level for one of the level before.
@@ -28,7 +29,8 @@ const PIXELS: f32 = 1080.0;
 /// A level is shown from at most this part of the last one's size on.
 const APART: f32 = 0.7;
 /// What a normal turned around counts for, as a part of the mesh's size, and
-/// how much of its distance a vertex that moves to other joints does.
+/// how much of its distance a vertex that moves to other joints, or that morph
+/// targets move elsewhere, does.
 const NORMALS: f32 = 0.02;
 const JOINTS: f32 = 0.3;
 
@@ -62,8 +64,9 @@ pub fn levels(finest: &MeshLod, joints: &[Joint]) -> Vec<MeshLod> {
 /// What the simplifier reads of a mesh.
 struct Shape {
     positions: Vec<[f32; 3]>,
-    /// For each vertex its normal and where its joints are.
-    attributes: Vec<[f32; 6]>,
+    /// For each vertex its normal, where its joints are, and where all morph
+    /// targets together move it: lips that part are not one surface.
+    attributes: Vec<[f32; 9]>,
     /// Vertices on the edge between two sections: each is simplified on its
     /// own, and they stay closed because these stay.
     held: Vec<bool>,
@@ -93,7 +96,13 @@ impl Shape {
                     .unwrap_or_default()
             })
             .collect();
-        let attributes = mesh.vertices.iter().map(|v| {
+        let mut moved = vec![Vec3::ZERO; mesh.vertices.len()];
+        for delta in mesh.morphs.iter().flatten() {
+            if let Some(moved) = moved.get_mut(delta.vertex as usize) {
+                *moved += Vec3::from(delta.position);
+            }
+        }
+        let attributes = mesh.vertices.iter().zip(moved).map(|(v, moved)| {
             let normal = Vec3::from(v.normal).normalize_or_zero();
             let joint = |(joint, weight): (&u16, &f32)| {
                 at.get(usize::from(*joint)).copied().unwrap_or_default() * *weight
@@ -101,7 +110,8 @@ impl Shape {
             let joints: Vec3 = v.joints.iter().zip(&v.weights).map(joint).sum();
             let [a, b, c] = normal.to_array();
             let [d, e, f] = joints.to_array();
-            [a, b, c, d, e, f]
+            let [g, h, i] = moved.to_array();
+            [a, b, c, d, e, f, g, h, i]
         });
         Some(Self {
             attributes: attributes.collect(),
@@ -119,7 +129,8 @@ impl Shape {
         let vertices = meshopt::VertexDataAdapter::new(positions, 12, 0)
             .expect("three floats for every vertex");
         let normal = NORMALS * self.size;
-        let weights = [normal, normal, normal, JOINTS, JOINTS, JOINTS];
+        let n = normal;
+        let weights = [n, n, n, JOINTS, JOINTS, JOINTS, JOINTS, JOINTS, JOINTS];
         let mut moved = 0.0f32;
         let sections = mesh.sections.iter().map(|section| {
             let first = section.first_index as usize;
@@ -131,7 +142,7 @@ impl Shape {
                 &vertices,
                 self.attributes.as_flattened(),
                 &weights,
-                std::mem::size_of::<[f32; 6]>(),
+                std::mem::size_of::<[f32; 9]>(),
                 &self.held,
                 target,
                 f32::MAX,
@@ -195,6 +206,14 @@ fn level(finest: &MeshLod, sections: Vec<(u32, Vec<u32>)>, shown: f32) -> MeshLo
             level.indices.push(new);
         }
     }
+    let morphs = finest.morphs.iter().map(|deltas| {
+        let kept = deltas.iter().filter_map(|delta| {
+            let vertex = *at.get(&delta.vertex)?;
+            Some(MorphDelta { vertex, ..*delta })
+        });
+        kept.collect()
+    });
+    level.morphs = morphs.collect();
     level
 }
 
@@ -248,7 +267,15 @@ mod tests {
 
     #[test]
     fn levels_shrink_and_are_shown_where_they_look_the_same() {
-        let (mesh, joints) = tube(60, 64);
+        let (mut mesh, joints) = tube(60, 64);
+        // The upper half bends to the side.
+        let bent = (mesh.vertices.iter().zip(0..)).filter(|(v, _)| v.position[1] > 1.0);
+        let bent = bent.map(|(v, vertex)| MorphDelta {
+            vertex,
+            position: [v.position[1] - 1.0, 0.0, 0.0],
+            normal: [0.0; 3],
+        });
+        mesh.morphs = vec![Vec::new(), bent.collect()];
         let levels = levels(&mesh, &joints);
         assert!(levels.len() >= 3, "{} levels", levels.len());
         let mut before = &mesh;
@@ -268,6 +295,12 @@ mod tests {
                 let middle = (at(0) + at(1) + at(2)) / 3.0;
                 let off = 0.2 - Vec3::new(middle.x, 0.0, middle.z).length();
                 assert!(off < pixel * 1.5, "{off} m inside, a pixel is {pixel} m");
+            }
+            let upper = level.vertices.iter().filter(|v| v.position[1] > 1.0);
+            assert_eq!(level.morphs[1].len(), upper.count());
+            for delta in &level.morphs[1] {
+                let at = level.vertices[delta.vertex as usize].position;
+                assert_eq!(delta.position[0], at[1] - 1.0, "its own vertex's");
             }
             before = level;
         }
