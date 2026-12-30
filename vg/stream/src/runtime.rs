@@ -153,6 +153,8 @@ struct State {
     assets: BTreeMap<[u64; 2], AssetEntry>,
     /// Assets the store does not have yet.
     unregistered: Vec<[u64; 2]>,
+    /// The host has loads or preparations only a drawn frame takes in.
+    host_pending: bool,
     /// The pool's limit in bytes while no size is set, once the card's memory was read.
     automatic: Option<u64>,
 }
@@ -502,6 +504,21 @@ impl VgRuntime {
             .map_or(1.0, |px| px / settings.tau_px);
         let raise = store.core_mut().step_pressure(most);
         self.0.raise.store(raise.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The host says whether it has loads, preparations or swaps under way:
+    /// it looks only while frames are drawn.
+    pub fn set_host_pending(&self, pending: bool) {
+        lock(&self.0.state).host_pending = pending;
+    }
+
+    /// Whether the streaming step or the host has work left that only further
+    /// frames finish.
+    pub fn busy(&self) -> bool {
+        let state = lock(&self.0.state);
+        state.host_pending
+            || !state.unregistered.is_empty()
+            || state.store.as_ref().is_some_and(VgAssetStore::settling)
     }
 
     /// The card's memory as the system accounts it now (`None`: it cannot be

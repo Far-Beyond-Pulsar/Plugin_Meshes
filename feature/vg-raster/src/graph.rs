@@ -209,6 +209,12 @@ impl VgRasterShared {
         lock(&self.0).raster.masked_probe()
     }
 
+    /// Whether the masked pipelines are being built now
+    /// ([`VgRaster::masked_compiling`]).
+    pub fn compiling(&self) -> bool {
+        lock(&self.0).raster.masked_compiling()
+    }
+
     /// A virtual geometry debug view is active: its per-tile views read the
     /// software kernels' tile counters, which are written only then.
     pub fn set_debug_view(&self, on: bool) {
@@ -484,6 +490,11 @@ impl RenderPass for VgRasterEarlyPass {
 
     fn name(&self) -> &'static str {
         self.run.names.raster_early
+    }
+
+    /// Masked geometry is not drawn until its pipelines are built.
+    fn needs_frame(&self) -> bool {
+        self.shared.compiling()
     }
 
     /// The painted virtual geometry views read the tile counters.

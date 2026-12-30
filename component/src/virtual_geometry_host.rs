@@ -695,6 +695,12 @@ impl VirtualGeometryHost {
         }
     }
 
+    /// Whether a load, a preparation or a cut runs, or a swap waits: only the
+    /// next frame's sync and apply take it in.
+    pub(crate) fn pending(&self) -> bool {
+        !self.busy.is_empty() || self.has_swaps()
+    }
+
     /// Whether [`Self::apply`] has geometry to swap.
     pub fn has_swaps(&self) -> bool {
         !self.swaps.is_empty()

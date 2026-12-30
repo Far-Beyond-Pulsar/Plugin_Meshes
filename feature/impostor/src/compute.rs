@@ -548,6 +548,11 @@ impl ComputeMarch {
         made && resident <= self.length as usize
     }
 
+    /// Whether its programs are being made ([`Lazy::compiling`]).
+    pub(crate) fn compiling(&self) -> bool {
+        self.kit.compiling()
+    }
+
     /// Records the march over `sources` and its resolve into `targets`.
     pub(crate) fn record(
         &mut self,

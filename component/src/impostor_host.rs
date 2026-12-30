@@ -913,6 +913,9 @@ pub struct ImpostorHost {
     mip_bias: f32,
     /// When the atlases' resolutions were last planned.
     planned: Option<Instant>,
+    /// A level asked for changed since that plan: frames keep coming until the
+    /// next, which [`PLAN_INTERVAL`] may put off.
+    replan: bool,
     /// The atlases held softer than the views ask.
     softened: HashSet<u128>,
 }
@@ -1003,7 +1006,9 @@ impl ImpostorHost {
                 continue;
             };
             let level = residency::sampled_level(square, pixels, self.mip_bias);
+            let held = wanted.need.map(|(level, _)| level);
             residency::observe(&mut wanted.need, level, now);
+            self.replan |= budget != 0 && wanted.need.map(|(level, _)| level) != held;
         }
         if budget == 0 && self.wanted.values().all(|w| w.base == 0) && self.softened.is_empty() {
             return false;
@@ -1016,6 +1021,7 @@ impl ImpostorHost {
             return false;
         }
         self.planned = Some(now);
+        self.replan = false;
         let total = self.resident_bytes();
         let mut keys = Vec::new();
         let mut items = Vec::new();
@@ -1317,6 +1323,22 @@ impl ImpostorHost {
             loading += 1;
             self.wanted.insert(key, Wanted::new(atlas));
         }
+    }
+
+    /// Whether atlases are still being read or prepared, or wait for their
+    /// materials: only [`Self::sync`] takes them in.
+    pub(crate) fn pending(&self) -> bool {
+        (self.replan && self.bake.budget_bytes != 0)
+            || self
+                .wanted
+                .values()
+                .any(|wanted| !wanted.settled || wanted.loading.is_some())
+            || self
+                .loading_materials
+                .keys()
+                // One wanted meanwhile (an owner asked for the same atlas)
+                // no longer waits here: its entry is never taken out.
+                .any(|key| self.by_key.contains_key(key) && !self.wanted.contains_key(key))
     }
 
     /// The keys some mesh object or owner wants an atlas of.
@@ -1870,6 +1892,27 @@ mod tests {
             assert_eq!(other.materials, identity.materials);
             assert!(seen.insert(other.content), "{o:?} collides");
         }
+    }
+
+    #[test]
+    fn a_plan_put_off_keeps_frames_coming_only_under_a_budget() {
+        let mut host = ImpostorHost::new();
+        host.replan = true;
+        assert!(!host.pending(), "no budget: nothing is planned");
+        host.bake.budget_bytes = 1;
+        assert!(host.pending());
+    }
+
+    #[test]
+    fn an_atlas_under_way_keeps_frames_coming_until_it_settles() {
+        let mut host = ImpostorHost::new();
+        assert!(!host.pending());
+        let mut wanted = Wanted::new(Arc::new(Atlas::new("tree".into(), 9)));
+        wanted.settled = false;
+        host.wanted.insert(9, wanted);
+        assert!(host.pending());
+        host.wanted.get_mut(&9).unwrap().settled = true;
+        assert!(!host.pending());
     }
 
     #[test]

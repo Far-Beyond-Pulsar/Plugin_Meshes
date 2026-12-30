@@ -1343,6 +1343,12 @@ impl VgCullCore {
         self.narrower(device, traversal).ready()
     }
 
+    /// Whether a narrower traversal is being compiled now.
+    pub fn compiling(&self) -> bool {
+        let mut narrower = self.kernels.narrower.iter().filter_map(OnceLock::get);
+        narrower.any(Compiling::is_pending)
+    }
+
     /// The pipeline of a narrower `traversal`, its compile started on the first call.
     fn narrower(
         &self,

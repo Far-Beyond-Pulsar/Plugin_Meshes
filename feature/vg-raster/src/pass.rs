@@ -939,6 +939,11 @@ impl VgRaster {
         move || masked.get().is_some_and(|masked| !masked.is_pending())
     }
 
+    /// Whether the masked pipelines are being built now.
+    pub fn masked_compiling(&self) -> bool {
+        self.masked.get().is_some_and(Compiling::is_pending)
+    }
+
     /// Starts the masked compile if it was not, and blocks until it landed.
     fn wait_for_pipelines(&self) {
         self.start_masked_compile();
