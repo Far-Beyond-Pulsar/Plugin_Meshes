@@ -741,7 +741,7 @@ impl RenderPass for MeshShadowDrawer {
             slots: &slots,
             numbers: &numbers,
         };
-        self.draw_sun_pages(ctx, batch, &spaces, &mesh);
+        self.draw_sun_pages(ctx, &batch, &spaces, &mesh);
 
         let selected: &[_] = &atlas.selected;
         let serviced = selected.len() as u32;
