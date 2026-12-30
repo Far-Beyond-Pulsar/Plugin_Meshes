@@ -146,7 +146,7 @@ pub struct CanopySkyPorts {
     depth: Port<Texture>,
     normal: Port<Texture>,
     surface: Opt<Texture>,
-    extra: Opt<Texture>,
+    orm: Port<Texture>,
     cover: Opt<Buffer>,
     sky_frame: Opt<Buffer>,
     sky_table: Opt<Buffer>,
@@ -159,7 +159,7 @@ impl Ports for CanopySkyPorts {
             depth: io.read("depth", gbuffer::DEPTH),
             normal: io.read("gbuffer_normal", gbuffer::NORMAL),
             surface: io.maybe("gbuffer_surface", gbuffer::SURFACE),
-            extra: io.maybe("gbuffer_extra", gbuffer::EXTRA),
+            orm: io.read("gbuffer_orm", gbuffer::ORM),
             cover: io.host_maybe("ray_canopy_cover", helio_mesh_api::RAY_CANOPY_COVER),
             sky_frame: io.maybe("sky_frame", SKY_FRAME),
             sky_table: io.maybe("sky_table", SKY_TABLE),
@@ -184,21 +184,17 @@ pub struct CanopySkyPass {
     /// Zeros: no atmosphere, no suns.
     no_sky_frame: wgpu::Buffer,
     no_sky_table: wgpu::Buffer,
-    /// 1x1 zeros where the G-buffer has no surface or extra channel.
+    /// 1x1 zeros where the G-buffer has no surface channel.
     no_surface: wgpu::TextureView,
     cache: helio_core::gpu_cache::GpuCache,
 }
 
-fn texture_entry(binding: u32, depth: bool) -> wgpu::BindGroupLayoutEntry {
+fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
         ty: wgpu::BindingType::Texture {
-            sample_type: if depth {
-                wgpu::TextureSampleType::Depth
-            } else {
-                wgpu::TextureSampleType::Float { filterable: false }
-            },
+            sample_type,
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         },
@@ -235,15 +231,16 @@ impl CanopySkyPass {
     pub fn new(device: &wgpu::Device, optics: CanopyOptics) -> Self {
         let storage = wgpu::BufferBindingType::Storage { read_only: true };
         let uniform = wgpu::BufferBindingType::Uniform;
+        let float = wgpu::TextureSampleType::Float { filterable: false };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Canopy sky occlusion"),
             entries: &[
                 buffer_entry(0, uniform, None),
                 buffer_entry(1, storage, None),
-                texture_entry(2, true),
-                texture_entry(3, false),
-                texture_entry(4, false),
-                texture_entry(5, false),
+                texture_entry(2, wgpu::TextureSampleType::Depth),
+                texture_entry(3, wgpu::TextureSampleType::Uint),
+                texture_entry(4, float),
+                texture_entry(5, float),
                 buffer_entry(6, storage, None),
                 buffer_entry(7, uniform, Some(SKY_FRAME_BYTES)),
                 buffer_entry(8, uniform, Some(SKY_TABLE_BYTES)),
@@ -364,7 +361,7 @@ impl RenderPass for CanopySkyPass {
             let depth = ctx.view(ports.depth);
             let normal = ctx.view(ports.normal);
             let surface = ctx.try_view(ports.surface);
-            let extra = ctx.try_view(ports.extra);
+            let orm = ctx.view(ports.orm);
             let sky_frame = ctx.try_buffer(ports.sky_frame);
             let sky_table = ctx.try_buffer(ports.sky_table);
             self.cache.end_frame();
@@ -384,7 +381,7 @@ impl RenderPass for CanopySkyPass {
                         },
                         view_entry(2, &depth),
                         view_entry(3, &normal),
-                        view_entry(4, extra.as_ref().unwrap_or(&self.no_surface)),
+                        view_entry(4, &orm),
                         view_entry(5, surface.as_ref().unwrap_or(&self.no_surface)),
                         wgpu::BindGroupEntry {
                             binding: 6,
