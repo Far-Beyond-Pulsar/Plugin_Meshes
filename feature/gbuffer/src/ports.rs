@@ -16,6 +16,9 @@ pub const CLASSIC: u8 = 1;
 /// The batch's occurrences through the frame's portal chains.
 pub const OCCURRENCES: u8 = 2;
 
+/// The instances of the batch that last frame's depth hid and this frame's shows.
+pub const RECOVERED: u8 = 3;
+
 /// What the occurrence mode reads beside the batch.
 #[derive(Clone, Copy)]
 pub(crate) struct OccurrenceIo {
@@ -63,8 +66,11 @@ impl GBufferIo {
         };
         let batch =
             (source != CLASSIC).then(|| io.read("object_batch", helio_mesh_api::OBJECT_BATCH));
-        let culled =
-            (source == BATCH).then(|| io.read("culled_batch", helio_mesh_api::CULLED_BATCH));
+        let culled = match source {
+            BATCH => Some(io.read("culled_batch", helio_mesh_api::CULLED_BATCH)),
+            RECOVERED => Some(io.read("recovered_batch", helio_mesh_api::RECOVERED_BATCH)),
+            _ => None,
+        };
         let feedback_draws = (source == BATCH && role == ProgramRole::Feedback)
             .then(|| io.maybe("mesh_feedback_draws", crate::feedback_draws::FEEDBACK_DRAWS));
         let classic_feedback = (source == CLASSIC && role == ProgramRole::Feedback).then(|| {

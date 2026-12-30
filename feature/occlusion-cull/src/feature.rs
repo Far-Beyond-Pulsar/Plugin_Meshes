@@ -3,11 +3,15 @@
 //! and occlusion test against it after.
 
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
-use helio_frame_api::{FrameNode, Slot};
+use helio_frame_api::{FrameNode, Phase, Slot};
 use helio_pass_hiz::HiZBuildPass;
 use helio_pass_indirect_dispatch::{IndirectDispatchPass, IndirectDispatchPorts};
 
-use crate::{OcclusionCullPass, OcclusionPorts, PortalOccurrencePass, PortalOccurrencePorts};
+use crate::recover::RecoverNodePorts;
+use crate::{
+    OcclusionCullPass, OcclusionPorts, OcclusionRecoverPass, PortalOccurrencePass,
+    PortalOccurrencePorts, RECOVER_HIZ,
+};
 
 /// The meshes' culling nodes ([`crate`]).
 pub struct MeshCulling;
@@ -57,13 +61,46 @@ impl Feature for MeshCulling {
                 "Frustum and Hi-Z occlusion culling of the object batch.",
                 |build| {
                     let (iw, ih) = build.env.internal_size();
-                    let pass = OcclusionCullPass::new(build.env.device, iw, ih, build.env.stats);
+                    let recovery = build.env.shared(helio_mesh_api::Recovery::default).clone();
+                    let pass = OcclusionCullPass::new(build.env.device, iw, ih, build.env.stats)
+                        .with_recovery(recovery);
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },
             )
             .with_ports::<OcclusionPorts>()
             .in_slot(Slot::Visibility, 10),
+        );
+
+        registrar.node(
+            pass_node(
+                "occlusion_recover",
+                "Culling: Recover Meshes",
+                CATEGORY,
+                "Tests the meshes that last frame's depth hid again, against this frame's depth so far, and lists those it does not hide for Geometry: GBuffer Recovered. With both, meshes are culled by what hides them in a moving view too.",
+                |build| {
+                    let (width, height) = build.env.internal_size();
+                    build.graph.add_pass(Box::new(HiZBuildPass::mid_frame(
+                        build.env.device,
+                        build.env.queue,
+                        width,
+                        height,
+                        "RecoverHiZ",
+                        RECOVER_HIZ,
+                    )));
+                    build.graph.add_pass(Box::new(OcclusionRecoverPass::new(
+                        build.env.device,
+                        build.env.stats,
+                    )));
+                    build
+                        .env
+                        .shared(helio_mesh_api::Recovery::default)
+                        .tests_again();
+                    Ok(())
+                },
+            )
+            .with_ports::<RecoverNodePorts>()
+            .drawer(Phase::GBuffer, helio_mesh_api::RECOVER_ORDER),
         );
 
         registrar.node(

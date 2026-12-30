@@ -27,3 +27,36 @@ pub struct CulledBatchFrameData {
     /// what passes drawing one pipeline per material use.
     pub segments: crate::DrawSegments,
 }
+
+/// The instances last frame's depth hid and this frame's shows, as [`CULLED_BATCH`]: drawn after
+/// what hides them. Once found they are part of the frame's culled batch too, for the passes after.
+pub const RECOVERED_BATCH: Contract<Value<CulledBatchFrameData>> =
+    Contract::value("recovered_batch", "helio.meshes.recovered_batch");
+
+/// Whether the graph has both nodes that make up for a test against last frame's depth: the one
+/// that tests again and the one that draws what it finds. Without them the cull may only hide
+/// what cannot have changed. Shared between the nodes as they build.
+#[derive(Clone, Default)]
+pub struct Recovery(std::sync::Arc<[std::sync::atomic::AtomicBool; 2]>);
+
+impl Recovery {
+    pub fn tests_again(&self) {
+        self.0[0].store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn draws(&self) {
+        self.0[1].store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn complete(&self) -> bool {
+        self.0
+            .iter()
+            .all(|part| part.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// Where the hidden meshes are tested again among the G-buffer phase's drawers: after the terrain
+/// (40), so that what a hill hides stays hidden, and before virtual geometry, which they hide.
+pub const RECOVER_ORDER: i32 = 42;
+/// Where those found are drawn.
+pub const RECOVERED_DRAWER_ORDER: i32 = RECOVER_ORDER + 1;

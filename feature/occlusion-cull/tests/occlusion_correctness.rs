@@ -24,21 +24,25 @@
 //! field per draw slot -- the documented "occluded draws get
 //! instance_count=0" signal `OcclusionCullPass` mutates in place.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use glam::{Mat4, Vec3};
 use helio_core::frame_values::COORDINATE_SPACES;
 use helio_core::graph::ports::{Io, Port, PortDecl, Value};
 use helio_core::{
-    DescriptorContext, PassContext, PassIo, RenderGraph, RenderPass, Result as HelioResult,
+    DescriptorContext, PassContext, PassIo, PortReads, RenderGraph, RenderPass,
+    Result as HelioResult,
+};
+use helio_mesh_api::{
+    CulledBatchFrameData, IndirectDispatchArgs, ObjectBatchFrameData, Recovery, OBJECT_BATCH,
+    RECOVERED_BATCH,
 };
 use helio_mesh_api::{
     DrawIndexedIndirectArgs, GpuDrawCall, GpuInstanceData, INSTANCE_FLAG_ALWAYS_VISIBLE,
 };
-use helio_mesh_api::{IndirectDispatchArgs, ObjectBatchFrameData, OBJECT_BATCH};
 use helio_pass_hiz::HiZBuildPass;
 use helio_pass_indirect_dispatch::{IndirectDispatchFrameData, INDIRECT_DISPATCH};
-use helio_pass_occlusion_cull::OcclusionCullPass;
+use helio_pass_occlusion_cull::{OcclusionCullPass, OcclusionRecoverPass, RECOVER_HIZ};
 use wgpu::util::DeviceExt;
 
 mod support;
@@ -114,23 +118,101 @@ fn make_instance(center_z: f32, flags: u32) -> GpuInstanceData {
     }
 }
 
-fn draw_call(slot: u32) -> GpuDrawCall {
+fn draw_call(first_instance: u32, instance_count: u32) -> GpuDrawCall {
     GpuDrawCall {
         index_count: 3,
         first_index: 0,
         vertex_offset: 0,
-        first_instance: slot,
-        instance_count: 1,
+        first_instance,
+        instance_count,
     }
 }
 
-fn indirect_args(slot: u32) -> DrawIndexedIndirectArgs {
+/// With the frustum stage's survivor count, as `IndirectDispatchPass` would leave it.
+fn indirect_args(first_instance: u32, instance_count: u32) -> DrawIndexedIndirectArgs {
     DrawIndexedIndirectArgs {
         index_count: 3,
-        instance_count: 1, // frustum-stage survivor count, as IndirectDispatchPass would leave it
+        instance_count,
         first_index: 0,
         base_vertex: 0,
-        first_instance: slot,
+        first_instance,
+    }
+}
+
+/// What a frame draws between the two tests: the walls it has now.
+struct WallPass {
+    decls: Vec<PortDecl>,
+    depth: wgpu::TextureView,
+    now: Arc<Mutex<f32>>,
+}
+
+impl RenderPass for WallPass {
+    fn name(&self) -> &'static str {
+        "Wall"
+    }
+
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        let mut cmds = ctx.graphics_cmds();
+        clear_depth(&mut cmds, &self.depth, *self.now.lock().unwrap(), |_| ());
+        Ok(())
+    }
+}
+
+/// `depth` becomes `to` everywhere, and `then` is recorded over it.
+fn clear_depth(
+    cmds: &mut helio_core::CommandRecorder<'_>,
+    depth: &wgpu::TextureView,
+    to: f32,
+    then: impl FnOnce(helio_core::RenderCmds<'_>),
+) {
+    then(cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("Wall Depth"),
+        color_attachments: &[],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(to),
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    }));
+}
+
+/// Keeps what the frame draws: the records of what was recovered, and every instance list.
+struct CapturePass {
+    decls: Vec<PortDecl>,
+    recovered: Port<Value<CulledBatchFrameData>>,
+    records: wgpu::Buffer,
+    slots: wgpu::Buffer,
+}
+
+impl RenderPass for CapturePass {
+    fn name(&self) -> &'static str {
+        "Capture"
+    }
+
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        let recovered = ctx.value(self.recovered);
+        let mut cmds = ctx.graphics_cmds();
+        for (from, to) in [
+            (&recovered.indirect, &self.records),
+            (&recovered.compacted_indices, &self.slots),
+        ] {
+            cmds.copy_buffer_to_buffer(from, 0, to, 0, to.size());
+        }
+        Ok(())
     }
 }
 
@@ -181,6 +263,11 @@ struct Rig {
     depth: wgpu::TextureView,
     indirect: Vec<DrawIndexedIndirectArgs>,
     indirect_buf: Arc<wgpu::Buffer>,
+    /// The depth of the wall this frame draws.
+    wall: Arc<Mutex<f32>>,
+    /// [`CapturePass`]'s.
+    recovered: wgpu::Buffer,
+    slots: wgpu::Buffer,
 }
 
 impl Rig {
@@ -195,11 +282,44 @@ impl Rig {
         wall_depth: f32,
         gaps: &[[u32; 4]],
     ) -> Self {
+        Self::build(
+            device,
+            queue,
+            [width, height],
+            camera,
+            instances,
+            wall_depth,
+            gaps,
+            1,
+            false,
+        )
+    }
+
+    /// As [`Self::new`], `per_draw` instances to a draw, and with the second test when `recovers`: the wall
+    /// that is there by then is [`Self::wall`].
+    #[allow(clippy::too_many_arguments)] // what a scene is
+    fn build(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        [width, height]: [u32; 2],
+        camera: helio_core::GpuCameraUniforms,
+        instances: &[GpuInstanceData],
+        wall_depth: f32,
+        gaps: &[[u32; 4]],
+        per_draw: u32,
+        recovers: bool,
+    ) -> Self {
         let mut scene_input = support::TestSceneInput::new(Arc::clone(&device), Arc::clone(&queue));
         scene_input.set_camera(camera);
         let count = instances.len() as u32;
-        let draw_calls: Vec<_> = (0..count).map(draw_call).collect();
-        let indirect: Vec<_> = (0..count).map(indirect_args).collect();
+        let groups = (0..count).step_by(per_draw as usize);
+        let members = |first: u32| per_draw.min(count - first);
+        let draw_calls: Vec<_> = (groups.clone())
+            .map(|first| draw_call(first, members(first)))
+            .collect();
+        let indirect: Vec<_> = groups
+            .map(|first| indirect_args(first, members(first)))
+            .collect();
         let compacted_indices: Vec<u32> = (0..count).collect();
         let identity = Mat4::IDENTITY.to_cols_array();
         let instances_buf = Arc::new(device.create_buffer_init(
@@ -260,22 +380,8 @@ impl Rig {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Seed Wall Depth"),
         });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Seed Wall Depth Clear"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wall_depth),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+        let mut cmds = helio_core::CommandRecorder::from_encoder(&mut encoder);
+        clear_depth(&mut cmds, &depth_view, wall_depth, |mut pass| {
             if !gaps.is_empty() {
                 pass.set_pipeline(&far_pipeline(&device));
                 for &[x, y, w, h] in gaps {
@@ -283,12 +389,12 @@ impl Rig {
                     pass.draw(0..3, 0..1);
                 }
             }
-        }
+        });
         queue.submit(Some(encoder.finish()));
 
         let group_dispatch = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Test Group Dispatch"),
-            contents: bytemuck::cast_slice(&[count, 1, 1]),
+            contents: bytemuck::cast_slice(&[indirect.len() as u32, 1, 1]),
             usage: wgpu::BufferUsages::INDIRECT,
         });
         let unused = (*indirect_buf).clone();
@@ -298,7 +404,7 @@ impl Rig {
             aabbs: (*instances_buf).clone(),
             draw_calls: (*draw_calls_buf).clone(),
             indirect: unused.clone(),
-            group_capacity: count,
+            group_capacity: indirect.len() as u32,
             group_dispatch: IndirectDispatchArgs {
                 buffer: group_dispatch,
                 offset: 0,
@@ -339,12 +445,51 @@ impl Rig {
 
         let hiz_pass = HiZBuildPass::new(&device, &queue, width, height);
         let stats = helio_core::FrameStats::new(&device);
-        let occlusion_pass = OcclusionCullPass::new(&device, width, height, &stats);
+        let recovery = Recovery::default();
+        let occlusion_pass =
+            OcclusionCullPass::new(&device, width, height, &stats).with_recovery(recovery.clone());
 
         let mut graph = RenderGraph::new(&device, &queue);
         graph.add_pass(Box::new(injector));
         graph.add_pass(Box::new(hiz_pass));
         graph.add_pass(Box::new(occlusion_pass));
+        let wall = Arc::new(Mutex::new(wall_depth));
+        let kept = |size| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Test Captured"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        };
+        let recovered = kept(indirect.len() as u64 * 20);
+        let slots = kept(u64::from(count) * 4);
+        if recovers {
+            recovery.tests_again();
+            recovery.draws();
+            graph.add_pass(Box::new(WallPass {
+                decls: Vec::new(),
+                depth: depth_view.clone(),
+                now: Arc::clone(&wall),
+            }));
+            graph.add_pass(Box::new(HiZBuildPass::mid_frame(
+                &device,
+                &queue,
+                width,
+                height,
+                "RecoverHiZ",
+                RECOVER_HIZ,
+            )));
+            graph.add_pass(Box::new(OcclusionRecoverPass::new(&device, &stats)));
+            let mut io = Io::with_params(Vec::new());
+            let port = io.read("recovered_batch", RECOVERED_BATCH);
+            graph.add_pass(Box::new(CapturePass {
+                decls: io.into_ports(),
+                recovered: port,
+                records: recovered.clone(),
+                slots: slots.clone(),
+            }));
+        }
         graph.lock(width, height);
         let spaces = graph.host(COORDINATE_SPACES).expect("the cull reads them");
         graph.set_buffer(spaces, &coordinate_spaces_buf);
@@ -359,7 +504,41 @@ impl Rig {
             depth: depth_view,
             indirect,
             indirect_buf,
+            wall,
+            recovered,
+            slots,
         }
+    }
+
+    /// Runs a frame and gives, for each draw, the instances drawn before the second test and those drawn
+    /// after it.
+    fn drawn(&mut self) -> Vec<[Vec<u32>; 2]> {
+        self.frame();
+        let whole = read_buffer_u32(&self.device, &self.queue, &self.indirect_buf);
+        let recovered = read_buffer_u32(&self.device, &self.queue, &self.recovered);
+        let slots = read_buffer_u32(&self.device, &self.queue, &self.slots);
+        let list = |[_, count, _, _, first]: [u32; 5]| {
+            let mut list = slots[first as usize..][..count as usize].to_vec();
+            list.sort();
+            list
+        };
+        let whole = whole.as_chunks::<5>().0.iter();
+        whole
+            .zip(recovered.as_chunks::<5>().0)
+            .map(|(&whole, &late)| {
+                let mut early = whole;
+                early[1] -= late[1];
+                if late[1] > 0 {
+                    assert_eq!(
+                        late[4],
+                        early[4] + early[1],
+                        "the late ones follow the early"
+                    );
+                    assert_eq!([late[0], late[2], late[3]], [whole[0], whole[2], whole[3]]);
+                }
+                [list(early), list(late)]
+            })
+            .collect()
     }
 
     /// Runs a frame on every instance and says which are left.
@@ -575,5 +754,74 @@ fn a_gap_of_one_pixel_keeps_what_shows_through_it() {
                 );
             }
         }
+    });
+}
+
+/// In a view that moves every frame, what a wall hides is not drawn, and what it stops hiding is drawn in the
+/// same frame: when the wall goes, and when the eye does.
+#[test]
+fn a_moving_view_hides_and_nothing_comes_a_frame_late() {
+    pollster::block_on(async {
+        let Some((device, queue)) = test_device().await else {
+            return;
+        };
+        let (view_proj, camera) = camera([WIDTH, HEIGHT]);
+        // Draws of 100, more than a workgroup has lanes: every third in front of the wall, every seventh
+        // never hidden, the others behind it.
+        let ahead = |i: u32| i % 3 == 0;
+        let pinned = |i: u32| i % 7 == 0;
+        let instances: Vec<_> = (0..250)
+            .map(|i| {
+                let distance = if ahead(i) { FRONT_DIST } else { BEHIND_DIST };
+                make_instance(
+                    -distance,
+                    if pinned(i) {
+                        INSTANCE_FLAG_ALWAYS_VISIBLE
+                    } else {
+                        0
+                    },
+                )
+            })
+            .collect();
+        let wall = ndc_depth_at_distance(view_proj, WALL_DIST);
+        let mut rig = Rig::build(
+            device,
+            queue,
+            [WIDTH, HEIGHT],
+            camera,
+            &instances,
+            wall,
+            &[],
+            100,
+            true,
+        );
+        let expect = |rig: &mut Rig, when: &str, late_ones: bool| {
+            // What a view's change does: the history of a still view is gone.
+            rig.scene_input.set_camera(camera);
+            for (draw, [early, late]) in rig.drawn().into_iter().enumerate() {
+                let all = (draw as u32 * 100..250).take(100);
+                let (shown, hidden): (Vec<_>, Vec<_>) = all.partition(|&i| ahead(i) || pinned(i));
+                assert_eq!(early, shown, "{when}: draw {draw}, before the second test");
+                let hidden = if late_ones { hidden } else { Vec::new() };
+                assert_eq!(late, hidden, "{when}: draw {draw}, after it");
+            }
+        };
+        rig.frame();
+        for _ in 0..3 {
+            expect(&mut rig, "behind the wall", false);
+        }
+        *rig.wall.lock().unwrap() = 0.0;
+        expect(&mut rig, "the wall is gone", true);
+        *rig.wall.lock().unwrap() = wall;
+        rig.scene_input.set_camera(camera);
+        for (draw, [early, late]) in rig.drawn().into_iter().enumerate() {
+            assert_eq!(
+                early.len(),
+                if draw == 2 { 50 } else { 100 },
+                "nothing hid them last frame"
+            );
+            assert!(late.is_empty());
+        }
+        expect(&mut rig, "the wall is back", false);
     });
 }

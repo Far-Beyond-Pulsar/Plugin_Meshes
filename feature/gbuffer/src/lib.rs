@@ -50,7 +50,7 @@ use helio_mesh_api::{
     multi_draw_indexed_indirect, DrawSlots, DRAW_SLOT_LAYOUT, DRAW_VERTEX_LAYOUT,
 };
 use ports::GBufferIo;
-pub use ports::{GBufferDrawPorts, BATCH, CLASSIC, OCCURRENCES};
+pub use ports::{GBufferDrawPorts, BATCH, CLASSIC, OCCURRENCES, RECOVERED};
 
 /// Debug mode id of the wireframe view (needs `POLYGON_MODE_LINE`).
 const WIREFRAME_DEBUG_MODE: u32 = 40;
@@ -114,6 +114,8 @@ pub struct GBufferPass {
     /// batch's: loads the G-buffer the phase's opener cleared. A member only while an offered
     /// source is live.
     classic: Option<helio_mesh_api::ClassicSources>,
+    /// [`Self::recovered`].
+    recovered: bool,
     /// The materials' opaque templates (`helio_mats::MaterialTemplates`),
     /// shared, never deep-cloned (see `SharedTemplateRegistry`). `None`: the
     /// built-in templates.
@@ -276,6 +278,14 @@ impl GBufferPass {
     pub fn classic_sources(mut self, sources: helio_mesh_api::ClassicSources) -> Self {
         (self.decls, self.io) = ports::declare(self.role, CLASSIC);
         self.classic = Some(sources);
+        self
+    }
+
+    /// Draws what the second occlusion test finds (`helio_mesh_api::RECOVERED_BATCH`) into the open
+    /// G-buffer, as the batch.
+    pub fn recovered(mut self) -> Self {
+        (self.decls, self.io) = ports::declare(self.role, ports::RECOVERED);
+        self.recovered = true;
         self
     }
 
@@ -482,6 +492,7 @@ impl GBufferPass {
             view: helio_core::ViewDescription::PRIMARY,
             occurrences: None,
             classic: None,
+            recovered: false,
             template_registry: None,
             pipeline_layout,
             bind_group_layout_0,
@@ -557,6 +568,7 @@ impl RenderPass for GBufferPass {
                 "GBufferClassicSourcesFeedback"
             }
             (helio_mats::ProgramRole::Shading, true) => "GBufferPortalOccurrences",
+            (helio_mats::ProgramRole::Shading, false) if self.recovered => "GBufferRecovered",
             (helio_mats::ProgramRole::Shading, false) => "GBuffer",
             (helio_mats::ProgramRole::Feedback, true) => "GBufferPortalOccurrencesFeedback",
             (helio_mats::ProgramRole::Feedback, false) => "GBufferFeedback",
@@ -643,6 +655,8 @@ impl RenderPass for GBufferPass {
                 "GBuffer Classic Sources"
             } else if self.occurrences.is_some() {
                 "GBuffer Portal Occurrences"
+            } else if self.recovered {
+                "GBuffer Recovered"
             } else {
                 "GBuffer"
             }),

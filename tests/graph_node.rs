@@ -42,6 +42,16 @@ const NODES: &[(&str, &str, Option<&str>)] = &[
         "helio.mesh.gbuffer",
         Some("GBufferPass"),
     ),
+    (
+        "helio.pass.occlusion_recover",
+        "helio.mesh.cull",
+        Some("OcclusionRecoverPass"),
+    ),
+    (
+        "helio.pass.gbuffer_recovered",
+        "helio.mesh.gbuffer",
+        Some("GBufferPass"),
+    ),
     ("helio.pass.forward_lit", "helio.mesh.forward", None),
     (
         "helio.pass.transparent",
@@ -169,7 +179,8 @@ fn every_mesh_pass_is_a_registered_node() {
 
 /// The meshes' nodes in the default deferred graph, in execution order: the
 /// batches first, the G-buffer's visibility (dispatch arguments, then culling
-/// around the depth pyramid) before the G-buffer, virtual geometry after it,
+/// around the depth pyramid) before the G-buffer, what the culling hid and this
+/// frame shows after it, then virtual geometry,
 /// transparency over the colour. The shadow faces read only the object batch and
 /// the shadow matrices (`ShadowDirtyPass` and `ShadowPass` declare nothing the
 /// culling writes), so the graph's stable topological order places them right
@@ -205,7 +216,15 @@ fn the_default_graph_keeps_the_pass_order() {
     assert!(before("helio.pass.shadow_dirty", "helio.pass.shadow"));
     assert!(before("helio.pass.occlusion_cull", "helio.pass.gbuffer"));
     assert!(before("helio.pass.shadow", "helio.pass.gbuffer"));
-    assert!(before("helio.pass.gbuffer", "helio.pass.virtual_geometry"));
+    assert!(before("helio.pass.gbuffer", "helio.pass.occlusion_recover"));
+    assert!(before(
+        "helio.pass.occlusion_recover",
+        "helio.pass.gbuffer_recovered"
+    ));
+    assert!(before(
+        "helio.pass.gbuffer_recovered",
+        "helio.pass.virtual_geometry"
+    ));
     assert!(before(
         "helio.pass.virtual_geometry",
         "helio.pass.transparent"

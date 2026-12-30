@@ -103,7 +103,10 @@ pub use crown_sky::{
     CROWN_SKY_SNIPPET,
 };
 #[cfg(feature = "gpu")]
-pub use culled_batch_frame_data::{CulledBatchFrameData, CULLED_BATCH};
+pub use culled_batch_frame_data::{
+    CulledBatchFrameData, Recovery, CULLED_BATCH, RECOVERED_BATCH, RECOVERED_DRAWER_ORDER,
+    RECOVER_ORDER,
+};
 #[cfg(feature = "gpu")]
 pub use draw::*;
 #[cfg(feature = "gpu")]
