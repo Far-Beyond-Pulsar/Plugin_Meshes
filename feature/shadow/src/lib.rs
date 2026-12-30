@@ -8,6 +8,7 @@
 
 mod caster_cull;
 pub mod feature;
+mod sun_pages;
 mod transmittance;
 pub use feature::ShadowDrawers;
 pub use transmittance::TRANSMITTANCE_FORMAT;
@@ -136,6 +137,8 @@ pub struct MeshShadowPorts {
     objects: Port<Buffer>,
     poses: Port<Buffer>,
     caster_cull: Port<Value<CasterCullReport>>,
+    /// The lights' directional lights, for the sun's pages.
+    directional: Port<Buffer>,
 }
 
 impl Ports for MeshShadowPorts {
@@ -160,6 +163,7 @@ impl Ports for MeshShadowPorts {
             objects: io.scene(helio_mesh_api::STATIC_OBJECTS),
             poses: io.scene(helio_mesh_api::SKIN_POSES),
             caster_cull: io.offer("caster_cull_report", CASTER_CULL),
+            directional: io.scene(helio_light_api::DIRECTIONAL_LIGHTS_ROW),
         }
     }
 }
@@ -196,11 +200,26 @@ pub struct MeshShadowDrawer {
     proxy_key: Option<(helio_mesh_api::ShadowProxyState, [u32; 3], u64)>,
     sources_cast: bool,
     scratch: Scratch,
+    /// The sun's pages, where the graph reads the sun from shadow maps.
+    sun_pages: Option<(sun_pages::SunPageFiller, Option<caster_cull::CasterCull>)>,
 }
 
 impl MeshShadowDrawer {
     pub fn with_proxies(mut self, proxies: helio_mesh_api::ShadowProxies) -> Self {
         self.proxies = proxies;
+        self
+    }
+
+    /// Draws the static casters into the sun's pages of `slot` too.
+    pub fn with_sun_pages(
+        mut self,
+        device: &wgpu::Device,
+        slot: helio_light_api::SunPagesSlot,
+    ) -> Self {
+        let culls = self.caster_cull.is_some();
+        let cull =
+            culls.then(|| caster_cull::CasterCull::new(device, caster_cull::CULL_REGIONS, false));
+        self.sun_pages = Some((sun_pages::SunPageFiller::new(device, slot), cull));
         self
     }
 
@@ -365,6 +384,193 @@ impl MeshShadowDrawer {
             proxy_key: None,
             sources_cast: false,
             scratch: Scratch::default(),
+            sun_pages: None,
+        }
+    }
+}
+
+/// The buffers every caster draw reads.
+struct MeshBuffers<'a> {
+    vertices: &'a wgpu::Buffer,
+    indices: &'a wgpu::Buffer,
+    slots: &'a wgpu::Buffer,
+    numbers: &'a wgpu::Buffer,
+}
+
+impl MeshShadowDrawer {
+    /// The caster program's bind group for faces whose matrices are `matrices`.
+    fn face_group(
+        &self,
+        device: &wgpu::Device,
+        matrices: &wgpu::Buffer,
+        instances: &wgpu::Buffer,
+        spaces: &wgpu::Buffer,
+        skin: &wgpu::Buffer,
+        skin_rows: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        let face = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.face_idx_buf,
+            offset: 0,
+            size: std::num::NonZeroU64::new(16),
+        });
+        let entries = [
+            matrices.as_entire_binding(),
+            instances.as_entire_binding(),
+            face,
+            spaces.as_entire_binding(),
+            self.dirty_buffers.face_dirty.as_entire_binding(),
+            skin.as_entire_binding(),
+            skin_rows.as_entire_binding(),
+            self.dirty_buffers.face_pages.as_entire_binding(),
+        ];
+        let entries: Vec<_> = entries
+            .into_iter()
+            .enumerate()
+            .map(|(binding, resource)| wgpu::BindGroupEntry {
+                binding: binding as u32,
+                resource,
+            })
+            .collect();
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("MeshShadow tiles"),
+            layout: &self.bgl_0,
+            entries: &entries,
+        })
+    }
+
+    /// The static casters into the pages of the sun planned this frame
+    /// ([`sun_pages`]).
+    fn draw_sun_pages(
+        &mut self,
+        ctx: &mut PassContext,
+        batch: &ObjectBatchFrameData,
+        spaces: &wgpu::Buffer,
+        mesh: &MeshBuffers<'_>,
+    ) {
+        let Some((mut filler, mut cull)) = self.sun_pages.take() else {
+            return;
+        };
+        if let Some(directional) = ctx.rows(self.ports.directional) {
+            helio_core::cpu_scope!("MeshShadow: sun pages");
+            let mut cmds = ctx.graphics_cmds();
+            let views = filler.plan(
+                ctx,
+                &mut cmds,
+                sun_pages::SunPageFrame {
+                    batch,
+                    directional: &directional.buffer,
+                    sources: !self.proxies.sources().is_empty(),
+                },
+            );
+            if let Some(layer) = filler.layer().filter(|_| !views.is_empty()) {
+                ctx.begin_gpu_scope(&mut cmds, "MeshShadow: sun pages");
+                self.draw_views(
+                    ctx, &mut cmds, batch, spaces, mesh, &filler, &mut cull, &views, &layer,
+                );
+                ctx.end_gpu_scope(&mut cmds, "MeshShadow: sun pages");
+            }
+            filler.finish(ctx, &mut cmds);
+        }
+        self.sun_pages = Some((filler, cull));
+    }
+
+    #[allow(clippy::too_many_arguments)] // one frame's inputs of one private step
+    fn draw_views(
+        &self,
+        ctx: &mut PassContext,
+        cmds: &mut helio_core::CommandRecorder,
+        batch: &ObjectBatchFrameData,
+        spaces: &wgpu::Buffer,
+        mesh: &MeshBuffers<'_>,
+        filler: &sun_pages::SunPageFiller,
+        cull: &mut Option<caster_cull::CasterCull>,
+        views: &[helio_light_api::SunPageDraw],
+        layer: &wgpu::TextureView,
+    ) {
+        if let Some(cull) = cull.as_mut() {
+            cull.proxies(None);
+            cull.prepare(
+                ctx,
+                caster_cull::CullInputs {
+                    shadow_matrices: filler.matrices(),
+                    instances: &batch.instances,
+                    coordinate_spaces: spaces,
+                    casters: &batch.shadow_static_indirect,
+                    batch_counts: &batch.draw_counts_gpu,
+                    face_dirty: &self.dirty_buffers.face_dirty,
+                    face_pages: &self.dirty_buffers.face_pages,
+                    camera: ctx.camera,
+                    representation: None,
+                    display_height: ctx.display[1],
+                    min_texels: 0.0,
+                    live: LIVE_STATIC,
+                    cluster_rows: 0,
+                },
+                (0..views.len()).map(|face| caster_cull::CullFace {
+                    face,
+                    gate: 0,
+                    slice: (0, 1),
+                }),
+            );
+            cull.record(ctx.device, cmds);
+        }
+        let group = self.face_group(
+            ctx.device,
+            filler.matrices(),
+            &batch.instances,
+            spaces,
+            &ctx.buffer(self.ports.skin),
+            &ctx.buffer(self.ports.skin_rows),
+        );
+        let (max_draws, count) = batch.shadow_static_draws();
+        for (face, view) in views.iter().enumerate() {
+            {
+                let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("MeshShadow: sun page view"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: filler.drawn(),
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &group, &[face_idx_offset(face, true, true)]);
+                pass.set_bind_group(1, self.depth_materials.group.as_ref().unwrap(), &[]);
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                pass.set_vertex_buffer(1, mesh.slots.slice(..));
+                pass.set_vertex_buffer(2, mesh.numbers.slice(..));
+                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                match cull.as_ref().and_then(|cull| cull.list(face)) {
+                    Some(list) => helio_mesh_api::multi_draw_indexed_indirect(
+                        &mut pass,
+                        list.indirect,
+                        list.first,
+                        list.capacity,
+                        Some(list.count),
+                    ),
+                    None => helio_mesh_api::multi_draw_indexed_indirect(
+                        &mut pass,
+                        &batch.shadow_static_indirect,
+                        0,
+                        max_draws,
+                        count,
+                    ),
+                }
+            }
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("MeshShadow: sun page resolve"),
+                timestamp_writes: None,
+            });
+            filler
+                .resolve()
+                .record(ctx.device, &mut pass, view, filler.drawn(), layer);
         }
     }
 }
@@ -447,52 +653,21 @@ impl RenderPass for MeshShadowDrawer {
         ];
         if self.bg_0_key.as_ref() != Some(&key) {
             let tiles = |matrices: &wgpu::Buffer| {
-                ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("MeshShadow tiles"),
-                    layout: &self.bgl_0,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: matrices.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: batch.instances.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &self.face_idx_buf,
-                                offset: 0,
-                                size: std::num::NonZeroU64::new(16),
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: spaces.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: self.dirty_buffers.face_dirty.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: key[3].as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: key[4].as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 7,
-                            resource: self.dirty_buffers.face_pages.as_entire_binding(),
-                        },
-                    ],
-                })
+                self.face_group(
+                    ctx.device,
+                    matrices,
+                    &batch.instances,
+                    &spaces,
+                    &key[3],
+                    &key[4],
+                )
             };
-            self.bg_0 = Some(tiles(desired));
-            self.bg_drawn = Some(tiles(&self.drawn_matrices));
-            self.bg_spread = atlas.spread_matrices.as_ref().map(tiles);
+            let desired_group = tiles(desired);
+            let drawn_group = tiles(&self.drawn_matrices);
+            let spread_group = atlas.spread_matrices.as_ref().map(tiles);
+            self.bg_0 = Some(desired_group);
+            self.bg_drawn = Some(drawn_group);
+            self.bg_spread = spread_group;
             self.bg_0_key = Some(key);
         }
 
@@ -543,12 +718,6 @@ impl RenderPass for MeshShadowDrawer {
             cull.proxies(proxy_drawer.as_deref().filter(|_| representation.is_some()));
         }
 
-        let selected: &[_] = &atlas.selected;
-        let serviced = selected.len() as u32;
-        if serviced == 0 && atlas.spread.is_none() {
-            return Ok(());
-        }
-
         let slots = self
             .draw_slots
             .buffer(
@@ -566,6 +735,19 @@ impl RenderPass for MeshShadowDrawer {
             &slots,
         )
         .clone();
+        let mesh = MeshBuffers {
+            vertices: &vertices.buffer,
+            indices: &indices.buffer,
+            slots: &slots,
+            numbers: &numbers,
+        };
+        self.draw_sun_pages(ctx, batch, &spaces, &mesh);
+
+        let selected: &[_] = &atlas.selected;
+        let serviced = selected.len() as u32;
+        if serviced == 0 && atlas.spread.is_none() {
+            return Ok(());
+        }
         let bg = self.bg_0.as_ref().unwrap();
         let bg_drawn = self.bg_drawn.as_ref().unwrap();
         let static_bit = FACE_REGION_GATES[2];
