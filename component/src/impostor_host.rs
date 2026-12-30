@@ -489,7 +489,10 @@ impl Source {
                 .iter()
                 .map(|v| unpack_normal(v.tangent).extend(v.bitangent_sign()))
                 .collect(),
-            colors: if vertices.iter().all(|v| v.color == PackedVertex::WHITE) {
+            colors: if vertices
+                .iter()
+                .all(|v| v.color == helio_mesh_api::PackedVertex::WHITE)
+            {
                 Vec::new()
             } else {
                 vertices.iter().map(|v| v.linear_color().into()).collect()

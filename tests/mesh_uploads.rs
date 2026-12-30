@@ -78,14 +78,15 @@ fn gpu_mesh_upload_preserves_uv0_uv1_normals_and_stride() {
         std::mem::offset_of!(helio_mesh_api::PackedVertex, normal),
         24
     );
+    let bytes = std::mem::size_of_val(vertices.as_slice()) as u64;
     let staging = context.device().create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: 96,
+        size: bytes,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut encoder = context.device().create_command_encoder(&Default::default());
-    pool.with_buffer(&mut |b| encoder.copy_buffer_to_buffer(b, 0, &staging, 0, 96));
+    pool.with_buffer(&mut |b| encoder.copy_buffer_to_buffer(b, 0, &staging, 0, bytes));
     context.queue().submit([encoder.finish()]);
     staging
         .slice(..)

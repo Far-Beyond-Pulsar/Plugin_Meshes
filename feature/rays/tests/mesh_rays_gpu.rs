@@ -105,6 +105,8 @@ struct Quad {
     space: u32,
     /// Its row's `RayInstance::copy_error`.
     copy_error: f32,
+    /// Its vertices' colour.
+    color: [f32; 4],
 }
 
 impl Default for Quad {
@@ -125,6 +127,7 @@ impl Default for Quad {
             mask: MASK_STATIC,
             space: 0,
             copy_error: 0.0,
+            color: [1.0; 4],
         }
     }
 }
@@ -203,6 +206,17 @@ const VERTEX_WORDS: usize = std::mem::size_of::<helio_mesh_api::PackedVertex>() 
 /// A mesh pool vertex with a positive bitangent sign and these packed normal
 /// and tangent words, as the pool holds it.
 fn vertex_words(position: Vec3, uv: [f32; 2], normal: u32, tangent: u32) -> [u32; VERTEX_WORDS] {
+    painted_words(position, uv, normal, tangent, [1.0; 4])
+}
+
+/// [`vertex_words`] in a colour.
+fn painted_words(
+    position: Vec3,
+    uv: [f32; 2],
+    normal: u32,
+    tangent: u32,
+    color: [f32; 4],
+) -> [u32; VERTEX_WORDS] {
     let mut vertex = helio_mesh_api::PackedVertex {
         position: position.to_array(),
         tex_coords0: uv,
@@ -210,6 +224,7 @@ fn vertex_words(position: Vec3, uv: [f32; 2], normal: u32, tangent: u32) -> [u32
         tangent,
         ..Default::default()
     };
+    vertex.set_linear_color(color);
     vertex.set_bitangent_sign(1.0);
     bytemuck::cast(vertex)
 }
@@ -237,11 +252,12 @@ fn scene(gpu: &Gpu, quads: &[Quad]) -> Scene {
         } else {
             let at = (indices.len() as u32, (vertices.len() / VERTEX_WORDS) as u32);
             for (p, [s, t]) in q.corners().into_iter().zip(uvs) {
-                vertices.extend_from_slice(&vertex_words(
+                vertices.extend_from_slice(&painted_words(
                     p,
                     [s, t],
                     q.normal.map_or(0, snorm8),
                     snorm8(q.u.normalize()),
+                    q.color,
                 ));
             }
             indices.extend_from_slice(&QUAD_INDICES);
@@ -2523,6 +2539,39 @@ fn hits_are_shaded_by_their_material_program() {
                     check_hit(&quads, &rows, k, r, hit, surface);
                 }
             }
+        }
+    }
+}
+
+/// A hit's base colour is multiplied by its mesh's vertex colours where its
+/// material says so, and by nothing where it does not.
+#[test]
+fn a_hit_is_tinted_by_the_vertex_colours_its_material_asks_for() {
+    let Some(gpu) = gpu() else { return };
+    let mut quads = side_by_side(&[MaterialProgram::TABLE; 2]);
+    let color = [0.5, 0.2, 0.8, 1.0];
+    for quad in &mut quads {
+        quad.color = color;
+    }
+    quads[1].material = 1;
+    let mut tinted = material(0.5, 0.0);
+    tinted.flags |= helio_mats::FLAG_VERTEX_COLOR;
+    let rows = [material(0.5, 0.0), tinted];
+    let scene = scene(gpu, &quads);
+    let table = materials(gpu, &quad_rows(&quads, &rows));
+    let rays = rays_onto(quads.len(), 16, 0.0);
+    for detail in [SurfaceDetail::Full, SurfaceDetail::Diffuse] {
+        let (traced, _) = trace_detail(gpu, &rays, &scene, &table, detail);
+        for (k, surface) in traced.surfaces.iter().take(rays.len()).enumerate() {
+            let quad = k / 16;
+            let tint = [Vec3::ONE, Vec3::from_slice(&color[..3])][quad];
+            let want = quads[quad].base_color * tint;
+            let [red, green, blue, _] = surface.base_color();
+            let got = Vec3::new(red, green, blue);
+            assert!(
+                (got - want).abs().max_element() <= 2.0 / 255.0,
+                "{detail:?} ray {k}: {got} want {want}"
+            );
         }
     }
 }
