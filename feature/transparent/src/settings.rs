@@ -4,6 +4,7 @@
 //! changed by any of them: refraction and the blur levels act only where glass
 //! is drawn, and the blur levels are made only while the scene has glass.
 
+use helio_settings::{following, quality_preset};
 use helio_settings::{integer, live, toggle, Group, Resolved};
 
 const QUALITY: &str = "Quality";
@@ -22,14 +23,14 @@ pub static TRANSPARENCY: Group = Group {
             true,
             "Glass and liquids bend the scene behind them by their index of refraction and thickness (read from the opaque scene on screen; where the bent view leaves the screen into the sky, the sky). Off: the scene shows straight through, still tinted and reflected. Changing it rebuilds the renderer",
         ),
-        integer(
+        following(quality_preset!(Number: 3.0, 4.0, 6.0, 6.0), integer(
             "blur_levels",
             "Rough Glass Blur Levels",
             QUALITY,
             (0, 8),
             6,
             "Rough glass (frosted, ground) blurs the scene behind it by its roughness and the distance to what is behind: these many halvings of a copy of the opaque scene, made only while the scene has glass (6 reaches a blur 64 pixels wide; each level a quarter of the one before, 6 cost about a third of a half-resolution image). 0: rough glass is as sharp as clear glass, and no copy is made. Changing it rebuilds the renderer",
-        ),
+        )),
         toggle(
             "concave_glass",
             "Concave Glass Absorption",
@@ -44,14 +45,14 @@ pub static TRANSPARENCY: Group = Group {
             false,
             "With global illumination on, glass, mist cards and other see-through surfaces take the indirect light that reaches their place, so they stay dark under a roof or a canopy; past the light probes' reach they take the open sky. Glass reads the probes at each covered pixel and layer, everything else a coarse grid of the view (64 x 36 x 48 cells, 3.5 MB) filled once a frame while transparent surfaces are drawn. Off, or without global illumination: the open sky's light everywhere. Changing it rebuilds the renderer",
         ),
-        integer(
+        following(quality_preset!(Number: 1.0, 2.0, 4.0, 8.0), integer(
             "shadow_rays",
             "Lamp Shadow Rays",
             SHADOWS,
             (1, 8),
             4,
             "Where the renderer traces shadows with rays and draws no shadow maps: the rays toward lamps each visible glass pixel traces at most (the sun has its own). A pixel lit by no more lamps than this traces every one, exactly; one lit by more picks this many by how bright each is, right on average but grainy. More: cleaner glass under many lamps, at a ray each. Changing it rebuilds the renderer",
-        ),
+        )),
         live(toggle(
             "opaque_shadows",
             "Opaque Glass Sun Shadows",
