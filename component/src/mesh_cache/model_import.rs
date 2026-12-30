@@ -547,8 +547,13 @@ pub fn load_import_scene(
     // copy that does not (the base material is their fallback).
     let document = crate::import::gltf_extras::GltfDocument::read(source);
     let load = crate::import::gltf_extras::loadable(source, document.as_ref());
-    helio_asset_compat::load_scene_file_with_values(load.path(), &ov)
-        .map_err(|e| format!("import conversion failed: {e}"))
+    let mut scene = helio_asset_compat::load_scene_file_with_values(load.path(), &ov)
+        .map_err(|e| format!("import conversion failed: {e}"))?;
+    let materials = scene.material_sources.iter_mut();
+    for image in materials.flat_map(|material| &mut material.images) {
+        image.path = load.source_of(&image.path);
+    }
+    Ok(scene)
 }
 
 /// Write the static geometry of a converted scene as the native `.mesh` at
