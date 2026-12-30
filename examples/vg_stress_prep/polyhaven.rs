@@ -62,7 +62,10 @@ impl Api {
         for attempt in 1..=4u32 {
             match agent.get(&url).call() {
                 Ok(mut resp) => {
-                    let text = resp.body_mut().read_to_string().map_err(|e| format!("{url}: {e}"))?;
+                    let text = resp
+                        .body_mut()
+                        .read_to_string()
+                        .map_err(|e| format!("{url}: {e}"))?;
                     return serde_json::from_str(&text)
                         .map_err(|e| format!("{url}: bad JSON: {e}"));
                 }

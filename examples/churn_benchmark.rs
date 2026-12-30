@@ -568,11 +568,8 @@ impl AppState {
         for variant in &self.dynamic_objects {
             if let Some(body) = self.physics_bodies.get(variant.body_handle) {
                 let pos = body.position();
-                let translation = glam::Vec3::new(
-                    pos.translation.x,
-                    pos.translation.y,
-                    pos.translation.z,
-                );
+                let translation =
+                    glam::Vec3::new(pos.translation.x, pos.translation.y, pos.translation.z);
                 let rotation = glam::Quat::from_xyzw(
                     pos.rotation.x,
                     pos.rotation.y,

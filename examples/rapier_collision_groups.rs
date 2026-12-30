@@ -365,11 +365,17 @@ impl AppState {
 
     fn spawn_groups(&mut self, a_mat: Entity, b_mat: Entity) {
         // Group A collides with group B and ground.
-        let g_a = InteractionGroups::new(0b0001u32.into(), (0b0010u32 | 0b0100u32).into(), InteractionTestMode::And);
+        let g_a = InteractionGroups::new(
+            0b0001u32.into(),
+            (0b0010u32 | 0b0100u32).into(),
+            InteractionTestMode::And,
+        );
         // Group B collides with group A only, so it will fall through the ground.
-        let g_b = InteractionGroups::new(0b0010u32.into(), 0b0001u32.into(), InteractionTestMode::And);
+        let g_b =
+            InteractionGroups::new(0b0010u32.into(), 0b0001u32.into(), InteractionTestMode::And);
         // Ground is group 0b0100 and only collides with group A.
-        let g_ground = InteractionGroups::new(0b0100u32.into(), 0b0001u32.into(), InteractionTestMode::And);
+        let g_ground =
+            InteractionGroups::new(0b0100u32.into(), 0b0001u32.into(), InteractionTestMode::And);
 
         for i in 0..64 {
             let x = (i % 8) as f32 * 2.0 - 7.0;

@@ -297,7 +297,12 @@ fn physics_thread(shared_state: Arc<PhysicsSharedState>, particle_radius: f32) {
                 max_latency = max_latency.max(spawn_latency);
                 total_spawned += positions.len();
 
-                let mut fluid = Fluid::new(positions, particle_radius, 1000.0, InteractionGroups::default());
+                let mut fluid = Fluid::new(
+                    positions,
+                    particle_radius,
+                    1000.0,
+                    InteractionGroups::default(),
+                );
                 fluid
                     .nonpressure_forces
                     .push(Box::new(XSPHViscosity::new(0.5, 0.0)));
