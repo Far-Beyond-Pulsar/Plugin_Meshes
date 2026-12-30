@@ -215,6 +215,25 @@ impl<K: Clone + Eq + Hash> RayBudget<K> {
             choose(&of, limit, Order::Largest),
             choose(&of, limit, Order::ForMemory),
         );
+        // COMPARISON ONLY, never merged: PULSAR_RAY_DUMP=1 prints each new plan.
+        if std::env::var_os("PULSAR_RAY_DUMP").is_some() {
+            println!(
+                "RAYPLAN limit {limit} largest {:.3} for_memory {:.3}",
+                largest.1, for_memory.1
+            );
+            for (at, one) in of.iter().enumerate() {
+                println!(
+                    "RAYONE {at},{:.4},{:.4},{},{},{},{},{}",
+                    one.want.importance,
+                    one.worth,
+                    one.want.triangles,
+                    one.takes,
+                    one.bytes.is_some(),
+                    largest.0[at],
+                    for_memory.0[at]
+                );
+            }
+        }
         let kept = if for_memory.1 > largest.1 {
             for_memory.0
         } else {
