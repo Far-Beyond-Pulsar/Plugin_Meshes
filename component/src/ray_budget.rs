@@ -42,7 +42,15 @@ pub(crate) struct Want {
 /// its angle) for each triangle. Of triangles, not bytes: those are known before it is built, so the
 /// order does not change while a level loads.
 fn rank(want: Want) -> f64 {
-    want.importance * want.importance / want.triangles.max(1) as f64
+    // COMPARISON ONLY, never merged: PULSAR_RAY_RANK = angle | linear | square.
+    static ORDER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let order = ORDER.get_or_init(|| std::env::var("PULSAR_RAY_RANK").unwrap_or_default());
+    let triangles = want.triangles.max(1) as f64;
+    match order.as_str() {
+        "angle" => want.importance,
+        "linear" => want.importance / triangles,
+        _ => want.importance * want.importance / triangles,
+    }
 }
 
 struct Planned {
