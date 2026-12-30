@@ -26,10 +26,15 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         .class::<StaticMeshComponent>(ClassSpec {
             streams: Some(meshes_component::streaming::static_mesh_reach),
             scenery: true,
+            reach_assets: Some(meshes_component::streaming::static_mesh_assets),
             as_loaded: Some(meshes_component::streaming::static_mesh_as_loaded),
             ..ClassSpec::default()
         })
-        .class::<SkeletalMeshComponent>(ClassSpec::default())
+        .class::<SkeletalMeshComponent>(ClassSpec {
+            streams: Some(meshes_component::streaming::skeletal_mesh_reach),
+            reach_assets: Some(meshes_component::streaming::skeletal_mesh_assets),
+            ..ClassSpec::default()
+        })
         .class::<InstancedMeshComponent>(ClassSpec::default())
         // Editor data: what it bakes is shown by the static mesh placed with it.
         .class::<SplineMeshComponent>(ClassSpec {
