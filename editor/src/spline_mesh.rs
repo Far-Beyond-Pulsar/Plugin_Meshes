@@ -124,7 +124,7 @@ fn rebake(
     if content_id_for_path(&path) != Some(content) {
         let folder = path.parent().ok_or("the baked mesh has no folder")?;
         engine_fs::virtual_fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-        engine_fs::virtual_fs::write_file(&path, &encode_asset(&baked, content))
+        engine_fs::virtual_fs::save_file(&path, &encode_asset(&baked, content))
             .map_err(|e| e.to_string())?;
         prime_content_id_cache(&path, content);
         // Meshes showing the file load it again. Done on the world held here, not

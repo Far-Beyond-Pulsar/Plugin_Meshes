@@ -51,20 +51,23 @@ impl RestPose {
     /// The rest pose of `mesh`'s skeleton, found through the file index. Reads
     /// the skeleton file: for the loader's thread.
     pub(super) fn load(mesh: &SkeletalMeshAsset) -> Self {
-        let Some(path) = mesh
-            .skeleton
+        mesh.skeleton
             .as_ref()
             .and_then(|skeleton| path_for_ref(&skeleton.to_ref()))
-        else {
-            return Self::default();
-        };
-        skeletal_assets::assets::load_skeleton_asset(&path)
+            .and_then(|path| Self::read(&path))
+            .unwrap_or_default()
+    }
+
+    /// The rest pose of the skeleton in the file at `path`; `None` when it
+    /// cannot be read.
+    pub(super) fn read(path: &std::path::Path) -> Option<Self> {
+        skeletal_assets::assets::load_skeleton_asset(path)
             .map_err(|error| error.to_string())
             .and_then(|asset| Self::new(&asset.skeleton()))
-            .unwrap_or_else(|error| {
+            .inspect_err(|error| {
                 tracing::warn!(%error, path = %path.display(), "could not read the mesh's rest pose");
-                Self::default()
             })
+            .ok()
     }
 }
 
@@ -82,7 +85,10 @@ pub fn skeleton_file_changed(world: &mut World, path: &std::path::Path) -> usize
     let path = engine_fs::virtual_fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let resting: Vec<Entity> = world
         .query::<&SkeletalMeshComponent>()
-        .filter(|(_, component)| component.skeleton_file.as_ref() == Some(&path))
+        .filter(|(_, component)| {
+            let skeleton = component.skeleton_file.as_ref();
+            skeleton.is_some_and(|file| file.path == path)
+        })
         .map(|(entity, _)| entity)
         .collect();
     reload_meshes(world, &resting)
@@ -106,6 +112,7 @@ pub(super) fn reload_meshes(world: &mut World, entities: &[Entity]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ProjectFile;
     use super::super::bounds::SkinBounds;
     use super::*;
     use skeletal_assets::math::{Transform, Vec3};
@@ -153,6 +160,90 @@ mod tests {
             morphs: Vec::new(),
         }];
         mesh
+    }
+
+    #[test]
+    fn a_mesh_file_says_how_far_the_mesh_goes_at_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("person.skmesh");
+        let write = |mesh: &SkeletalMeshAsset| {
+            engine_fs::virtual_fs::write_file(&path, &mesh.encode()).unwrap();
+        };
+        let mut person = SkeletalMeshComponent {
+            mesh_file: Some(ProjectFile {
+                path: path.clone(),
+                name: "person.skmesh".into(),
+            }),
+            ..Default::default()
+        };
+        write(&mesh());
+        let reach = person.rest_radius().expect("it has vertices");
+        assert!((reach - 200.0).abs() < 0.1, "{reach}");
+
+        // Bound to a skeleton since the component read its header.
+        let skeleton = skeletal_assets::ids::SkeletonId::new();
+        let mut bound = mesh();
+        bound.skeleton = Some(skeleton.clone());
+        write(&bound);
+        assert_eq!(person.rest_radius(), None);
+        person.mesh_skeleton = Some(skeleton.to_ref());
+        assert_eq!(person.rest_radius(), Some(reach));
+        person.mesh_skeleton = Some(skeletal_assets::ids::SkeletonId::new().to_ref());
+        assert_eq!(person.rest_radius(), None);
+
+        person.mesh_skeleton = None;
+        write(&SkeletalMeshAsset::new(None));
+        assert_eq!(person.rest_radius(), None);
+    }
+
+    /// The armature makes the mesh a hundredth of what its file holds.
+    #[test]
+    fn a_mesh_whose_skeleton_cannot_be_read_has_no_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &[u8]| {
+            let path = dir.path().join(name);
+            engine_fs::virtual_fs::write_file(&path, text).unwrap();
+            let name = name.into();
+            Some(ProjectFile { path, name })
+        };
+        let skeleton = skeletal_assets::assets::SkeletonAsset::new(armature());
+        let mut bound = mesh();
+        bound.skeleton = Some(skeleton.id.clone());
+        let person = SkeletalMeshComponent {
+            mesh_file: file("person.skmesh", &bound.encode()),
+            mesh_skeleton: Some(skeleton.id.to_ref()),
+            skeleton_file: file("person.skeleton", b"not a skeleton"),
+            ..Default::default()
+        };
+        assert_eq!(person.rest_radius(), None);
+        file("person.skeleton", skeleton.to_text().as_bytes());
+        let reach = person.rest_radius().expect("both can be read");
+        assert!((reach - 2.0).abs() < 1e-3, "{reach}");
+    }
+
+    /// What is remembered of the one is not said of the other.
+    #[test]
+    fn a_mesh_without_a_skeleton_is_not_one_whose_skeleton_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("person.skmesh");
+        engine_fs::virtual_fs::write_file(&path, &mesh().encode()).unwrap();
+        // Long enough ago to be remembered.
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(at).unwrap();
+        let free = SkeletalMeshComponent {
+            mesh_file: Some(ProjectFile {
+                path,
+                name: "person.skmesh".into(),
+            }),
+            ..Default::default()
+        };
+        let mut bound = free.clone();
+        bound.mesh_skeleton = Some(skeletal_assets::ids::SkeletonId::new().to_ref());
+        let reach = crate::streaming::skeletal_mesh_reach;
+        assert!(reach(&free).is_some());
+        assert_eq!(reach(&bound), None, "its file names no skeleton");
+        assert!(reach(&free).is_some());
     }
 
     #[test]

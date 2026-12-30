@@ -38,6 +38,8 @@ pub use scene_converter::{
     convert_scene, ConvertedMesh, ConvertedMeshSection, ConvertedScene, ConvertedSectionedMesh,
     LightSource, MaterialCoverage, MaterialFactors, MaterialImage, MaterialSource, MeshInstance,
 };
+/// Which files a glTF may name.
+pub use solid_gltf::uri as gltf_uri;
 pub use tangents::{corner_tangents, Corner, CornerTangent};
 pub use texture_loader::TextureSemantic;
 
