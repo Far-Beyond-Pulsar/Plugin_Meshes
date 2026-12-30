@@ -595,7 +595,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-shadow"
 in_default_graph = false
-reads = ["builtin_mesh_index", "builtin_mesh_vertex", "classic_suppressed", "materials", "mesh_pool_vertices", "skin_cache", "skin_cache_rows", "skin_poses", "static_objects", "vg_instances"]
+reads = ["builtin_mesh_index", "builtin_mesh_vertex", "classic_suppressed", "directional_lights", "materials", "mesh_pool_vertices", "skin_cache", "skin_cache_rows", "skin_poses", "static_objects", "vg_instances"]
 owner = "helio-presets (mapping); helio-pass-shadow (algorithm)"
 disposition = "keep: draws the casters of the joined lights into their shadow maps: from the authored mesh pools, and from clusters where the virtual geometry offers a drawer (ShadowProxies::offer_clusters), whose instances it reads to cull them for each face"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
