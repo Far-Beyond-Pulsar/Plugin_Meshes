@@ -10,7 +10,8 @@
 //!   what quantising it adds;
 //! - a layer that was drawn before its detail streamed is drawn again when it has;
 //! - a redraw spread over several frames casts them once and loses none;
-//! - what moves casts into the dynamic layer from its clusters, where it moved to.
+//! - what moves casts into the dynamic layer from its clusters, where it moved to, by its own row or
+//!   by the rigid frame that carries it.
 //!
 //! The dynamic layer is also held against the mesh drawn by the test itself, through the view the
 //! face shows (the published one), which is what a shaded surface looks it up with:
@@ -212,6 +213,14 @@ fn lamp(at: Vec3) -> LightComponent {
     }))
 }
 
+/// The rigid frame that carries the moving ball: with the ball's row still, the ball is where
+/// [`placed`] puts it.
+fn carrier(step: u32) -> Mat4 {
+    let still =
+        Mat4::from_rotation_translation(Quat::from_rotation_y(0.8), Vec3::new(400.0, -30.0, 90.0));
+    placed(BALLS - 1, step) * placed(BALLS - 1, 0).inverse() * still
+}
+
 /// The rows that virtualise objects, as the meshes' host derives them.
 struct Virtualised {
     instances: wgpu::Buffer,
@@ -250,6 +259,14 @@ impl helio_core::SceneDerivation for Virtualised {
     }
 }
 
+/// [`carrier`] as the host hands it to the renderer (slot 1).
+fn carrier_space(step: u32) -> helio::CoordinateSpace {
+    helio::CoordinateSpace {
+        matrix: carrier(step),
+        owner: Some(7),
+    }
+}
+
 /// What a run draws the balls from.
 #[derive(Clone, Copy)]
 enum Draw<'a> {
@@ -262,6 +279,8 @@ enum Draw<'a> {
         file: &'a [u8],
         detail: f32,
         triangles: Option<u32>,
+        /// The moving ball's row is relative to [`carrier`], which moves in its place.
+        carried: bool,
     },
     /// Clusters told to cast no shadow.
     Unshadowed {
@@ -277,6 +296,7 @@ struct Side {
     lamp: pulsar_scenedb::Entity,
     renderer: Renderer,
     runtime: Option<VgRuntime>,
+    carried: bool,
     target: wgpu::TextureView,
     /// Whether the asset and the pipelines have been waited for.
     ready: bool,
@@ -296,6 +316,7 @@ impl Side {
             Draw::Unshadowed { file } => Some((file, 1.0)),
             _ => None,
         };
+        let carried = matches!(draw, Draw::Clusters { carried: true, .. });
         let mut scene = pulsar_scenedb::SceneDb::new();
         let store = SceneGpuStore::new(
             &EngineGpuContext::new(device.clone(), queue.clone()),
@@ -381,8 +402,16 @@ impl Side {
             } else {
                 0
             };
+            let (at, flags) = if moves && carried {
+                (
+                    carrier(0).inverse() * placed(ball, 0),
+                    helio_mesh_api::set_coordinate_space(flags, 1),
+                )
+            } else {
+                (placed(ball, 0), flags)
+            };
             let entity = world.spawn();
-            let component = object(balls, placed(ball, 0), 1.1, flags);
+            let component = object(balls, at, 1.1, flags);
             world.insert(entity, component);
             if moves {
                 movers.push((entity, component));
@@ -459,7 +488,7 @@ impl Side {
                 suppressed: init("test suppressed", bytemuck::cast_slice(&suppressed)),
             }));
         }
-        let renderer = builder
+        let mut renderer = builder
             .with_external_device()
             .with_pass_build_context(Box::new(helio_mesh_host::presets::deferred))
             .build(
@@ -469,6 +498,9 @@ impl Side {
                 180,
                 config.surface_format,
             );
+        if carried {
+            renderer.set_coordinate_spaces(&[carrier_space(0)]);
+        }
         Self {
             device: Arc::clone(device),
             queue: Arc::clone(queue),
@@ -477,6 +509,7 @@ impl Side {
             lamp: lit,
             renderer,
             runtime,
+            carried,
             target: common::target(device),
             ready: false,
             classic: BTreeMap::new(),
@@ -585,6 +618,10 @@ impl Side {
     }
 
     fn move_to(&mut self, step: u32) {
+        if self.carried {
+            self.renderer.set_coordinate_spaces(&[carrier_space(step)]);
+            return;
+        }
         for (entity, component) in &mut self.movers {
             place(component, placed(BALLS - 1, step));
             self.scene.world.insert(*entity, *component);
@@ -1063,10 +1100,11 @@ fn clusters_cast_the_shadow_of_the_mesh_they_are_cut_from() {
     // Frames for the views to be placed, the detail to stream and what waited for it to be drawn again.
     ground.settle(48);
     whole.settle(48);
-    for (name, detail, triangles) in [
-        ("finest", FINEST, None),
-        ("spread", FINEST, Some(32)),
-        ("default", 1.0, None),
+    for (name, detail, triangles, carried) in [
+        ("finest", FINEST, None, false),
+        ("in a rigid frame", FINEST, None, true),
+        ("spread", FINEST, Some(32), false),
+        ("default", 1.0, None, false),
     ] {
         let mut clusters = Side::new(
             &device,
@@ -1076,6 +1114,7 @@ fn clusters_cast_the_shadow_of_the_mesh_they_are_cut_from() {
                 file: &file,
                 detail,
                 triangles,
+                carried,
             },
         );
         clusters.settle(48);

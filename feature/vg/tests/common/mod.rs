@@ -21,7 +21,7 @@ pub fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
 /// they are shadowed from the atlas.
 pub fn device_with(rays: bool) -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = instance.request_adapter(&Default::default()).await.ok()?;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {

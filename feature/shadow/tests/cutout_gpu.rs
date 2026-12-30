@@ -5,7 +5,7 @@ use wgpu::util::DeviceExt;
 #[test]
 fn leaf_opacity_casts_identical_cutout_shadows_from_both_sides() {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = instance
             .request_adapter(&Default::default())
             .await

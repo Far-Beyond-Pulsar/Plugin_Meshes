@@ -66,7 +66,7 @@ struct Previous { bounds:vec4f, hash:vec4u }
 @group(0) @binding(15) var<storage, read> skin_cache: array<SkinnedVertex>;
 
 /// The skinned casters a shadow can reach (`SKIN_SHADOW_REACH`): listed by
-/// `detect` while the skin cache asks, marked by `faces`, read back by the
+/// `detect` while the skin cache asks, marked by `reach`, read back by the
 /// cache. A stand-in of one entry (never asked) without skinned meshes.
 @group(0) @binding(16) var<storage, read_write> skin_reach: SkinReach;
 
@@ -107,16 +107,16 @@ fn dirty_all(face:u32) {
 }
 
 /// A movable draw whose instances changed this frame: the bounds it has now
-/// and the ones it had, kept for `faces` to test against every face's frustum.
+/// and the ones it had, kept for `touch` to test against every face's frustum.
 struct Changed { bounds: vec4f, previous: vec4f, has_previous: vec4u }
 @group(0) @binding(12) var<storage, read_write> changed: array<Changed>;
 @group(0) @binding(13) var<storage, read_write> changed_count: array<atomic<u32>>;
 
 fn face_total() -> u32 { return min(uniforms.face_count, arrayLength(&shadow_matrices)); }
 
-// The work is four small dispatches in this order, so no thread loops over
-// every face or every caster alone:
-//   casters -> detect -> faces -> finish
+// The work is seven small dispatches in this order, so no thread loops over
+// every face or every caster:
+//   casters -> detect -> faces -> pairs -> touch -> reach -> finish
 
 /// One thread per light caster (six faces): a face whose matrix changed (its
 /// bit of the caster's word) is dirtied in both layers; a change in the movable caster count dirties every face's
@@ -151,9 +151,9 @@ fn detect(@builtin(global_invocation_id) gid:vec3u) {
         if (inst.flags&INSTANCE_FLAG_SKINNED)!=0u && inst.mesh_id<arrayLength(&skin_cache_rows) {
             hash=(hash^skin_cache_rows[inst.mesh_id].pose)*16777619u;
         }
-        // Bounds are world-relative to the instance's coordinate space.
-        let center=(space*vec4f(inst.bounds.xyz,1)).xyz;
-        let radius=inst.bounds.w*max(length(space[0].xyz),max(length(space[1].xyz),length(space[2].xyz)));
+        let sphere=placed_sphere(space,inst.bounds);
+        let center=sphere.xyz;
+        let radius=sphere.w;
         lo=min(lo,center-vec3f(radius));hi=max(hi,center+vec3f(radius));
         // Listed whether it changed or not: a still caster a face reaches
         // must stay skinned.
@@ -179,9 +179,7 @@ fn detect(@builtin(global_invocation_id) gid:vec3u) {
 }
 
 /// One thread per face: keep a face that was dirtied earlier and deferred by
-/// the shadow budget drawing to this frame's counts, then test every changed
-/// draw against the face's frustum. Test both positions: moving OUT of a tile
-/// must erase the old silhouette.
+/// the shadow budget drawing to this frame's counts.
 @compute @workgroup_size(64)
 fn faces(@builtin(global_invocation_id) gid:vec3u) {
     let f=gid.x;
@@ -194,37 +192,90 @@ fn faces(@builtin(global_invocation_id) gid:vec3u) {
         atomicStore(&face_geom_count[MAX_FACES+f],static_count());
         atomicStore(&face_geom_count[2u*MAX_FACES+f],transmissive_count());
     }
-    let n=min(atomicLoad(&changed_count[0]),arrayLength(&changed));
-    let casters_listed=min(atomicLoad(&skin_reach.count),arrayLength(&skin_reach.entries));
-    if (n==0u && casters_listed==0u) || shadow_matrices[f].atlas.z==0.0 {return;}
+}
+
+fn changed_total()->u32 {return min(atomicLoad(&changed_count[0]),arrayLength(&changed));}
+fn listed_total()->u32 {return min(atomicLoad(&skin_reach.count),arrayLength(&skin_reach.entries));}
+
+/// Casters and faces of one workgroup of `touch` and `reach`: 64 pairs.
+const PAIR_CASTERS: u32 = 8u;
+const PAIR_FACES: u32 = 8u;
+/// The most workgroups a dispatch takes along one axis (WebGPU's limit): more
+/// casters than that goes on along z.
+const AXIS_GROUPS: u32 = 65535u;
+
+/// Indirect dispatch arguments of `touch`, then of `reach`. Bound by `pairs`
+/// alone, since a dispatch cannot write the arguments it reads.
+@group(1) @binding(0) var<storage, read_write> pair_args: array<u32>;
+
+fn write_pairs(at:u32,casters:u32) {
+    let groups=(casters+PAIR_CASTERS-1u)/PAIR_CASTERS;
+    pair_args[at]=min(groups,AXIS_GROUPS);
+    pair_args[at+1u]=(face_total()+PAIR_FACES-1u)/PAIR_FACES;
+    pair_args[at+2u]=(groups+AXIS_GROUPS-1u)/AXIS_GROUPS;
+}
+
+@compute @workgroup_size(1)
+fn pairs() {
+    write_pairs(0u,changed_total());
+    write_pairs(3u,listed_total());
+}
+
+/// The caster a thread of `touch` or `reach` tests.
+fn pair_caster(group:vec3u,local:vec3u)->u32 {
+    return (group.z*AXIS_GROUPS+group.x)*PAIR_CASTERS+local.x;
+}
+
+/// One thread per changed draw and face: dirty the pages of the face the draw
+/// touches. Test both positions: moving OUT of a page must erase the old
+/// silhouette there. Anything else in the face keeps its cached depth.
+@compute @workgroup_size(PAIR_CASTERS,PAIR_FACES)
+fn touch(
+    @builtin(workgroup_id) group:vec3u,
+    @builtin(local_invocation_id) local:vec3u,
+    @builtin(global_invocation_id) gid:vec3u,
+) {
+    let i=pair_caster(group,local);let f=gid.y;
+    if i>=changed_total() || f>=face_total() || shadow_matrices[f].atlas.z==0.0 {return;}
+    // Nothing is left to add to a face that is redrawn whole.
+    if face_has(f,ALL_PAGES) {return;}
+    let c=changed[i];
+    let has_previous=c.has_previous.x!=0u;
     let m=shadow_matrices[f].mat;
     let planes=extract_frustum_planes(m);
-    // Which skinned casters this face draws: their shadows are on screen.
-    for(var i=0u;i<casters_listed;i++) {
-        if atomicLoad(&skin_reach.entries[i].hit)!=0u {continue;}
-        let sphere=skin_reach.entries[i].sphere;
-        if sphere_vs_frustum(sphere.xyz,sphere.w,planes) {atomicStore(&skin_reach.entries[i].hit,1u);}
+    let now=sphere_vs_frustum(c.bounds.xyz,c.bounds.w,planes);
+    let before=has_previous && sphere_vs_frustum(c.previous.xyz,c.previous.w,planes);
+    if !(now || before) {return;}
+    var pages=ALL_PAGES;
+    if uniforms.pages!=0u {
+        pages=sphere_pages(m,c.bounds.xyz,c.bounds.w);
+        if has_previous {pages|=sphere_pages(m,c.previous.xyz,c.previous.w);}
     }
-    var pages=vec2u(0u);
-    var touched=false;
-    for(var i=0u;i<n;i++) {
-        let c=changed[i];
-        let has_previous=c.has_previous.x!=0u;
-        let now=sphere_vs_frustum(c.bounds.xyz,c.bounds.w,planes);
-        let before=has_previous && sphere_vs_frustum(c.previous.xyz,c.previous.w,planes);
-        if !(now || before) {continue;}
-        touched=true;
-        // The pages both the old and the new bounds touch: moving out of a
-        // page must erase the old silhouette there. Anything else in the face
-        // keeps its cached depth.
-        if uniforms.pages!=0u {
-            pages|=sphere_pages(m,c.bounds.xyz,c.bounds.w);
-            if has_previous {pages|=sphere_pages(m,c.previous.xyz,c.previous.w);}
-        } else {
-            pages=ALL_PAGES;
-        }
+    // A crowd dirties the same few pages: only the first of it writes them.
+    if !face_has(f,pages) {dirty_dynamic_pages(f,pages);}
+}
+
+/// Whether the face's dynamic layer is already dirty in all of `pages`.
+fn face_has(face:u32,pages:vec2u)->bool {
+    let held=vec2u(atomicLoad(&face_pages[face*2u]),atomicLoad(&face_pages[face*2u+1u]));
+    return (atomicLoad(&face_dirty[face])&DIRTY_DYNAMIC)!=0u && all((held&pages)==pages);
+}
+
+/// One thread per listed skinned caster and face: mark the casters a face
+/// draws, whose shadows are on screen.
+@compute @workgroup_size(PAIR_CASTERS,PAIR_FACES)
+fn reach(
+    @builtin(workgroup_id) group:vec3u,
+    @builtin(local_invocation_id) local:vec3u,
+    @builtin(global_invocation_id) gid:vec3u,
+) {
+    let i=pair_caster(group,local);let f=gid.y;
+    if i>=listed_total() || f>=face_total() || shadow_matrices[f].atlas.z==0.0 {return;}
+    if atomicLoad(&skin_reach.entries[i].hit)!=0u {return;}
+    let sphere=skin_reach.entries[i].sphere;
+    if sphere_vs_frustum(sphere.xyz,sphere.w,extract_frustum_planes(shadow_matrices[f].mat)) {
+        atomicStore(&skin_reach.entries[i].hit,1u);
     }
-    if touched {dirty_dynamic_pages(f,pages);}
 }
 
 /// After every other thread has read the last count: remember this frame's.

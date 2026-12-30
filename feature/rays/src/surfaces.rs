@@ -34,7 +34,7 @@ use helio_mats::compute::{
 };
 use helio_mats::{MaterialTextureBindings, SharedTemplateRegistry};
 
-use crate::{MeshPorts, StreamBindings, storage};
+use crate::{storage, MeshPorts, StreamBindings};
 
 /// The meshes' hit program (`shaders/mesh_hit_surface.wgsl`): a template's
 /// surface function and a graph are composed after it.
@@ -545,18 +545,14 @@ mod shader_tests {
                     );
                 }
                 let module = validate(&template.name, &text);
-                assert!(
-                    module
-                        .entry_points
-                        .iter()
-                        .any(|e| e.name == "mesh_hit_surface")
-                );
-                assert!(
-                    module
-                        .overrides
-                        .iter()
-                        .any(|(_, o)| o.name.as_deref() == Some("MATERIAL_SURFACE_DIFFUSE"))
-                );
+                assert!(module
+                    .entry_points
+                    .iter()
+                    .any(|e| e.name == "mesh_hit_surface"));
+                assert!(module
+                    .overrides
+                    .iter()
+                    .any(|(_, o)| o.name.as_deref() == Some("MATERIAL_SURFACE_DIFFUSE")));
             }
         }
     }

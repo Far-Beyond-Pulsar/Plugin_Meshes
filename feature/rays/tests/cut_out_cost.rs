@@ -18,11 +18,11 @@ use helio_core::{
     BlasGeometry, BlasManager, BlasSegment, OpacityMicromaps, TlasInstanceInput, TlasManager,
 };
 use helio_frame_api::rays::stream::{
-    MASK_ALL, RayClass, SceneHit, SceneRay, Stream, StreamBuffers, TracerId,
+    RayClass, SceneHit, SceneRay, Stream, StreamBuffers, TracerId, MASK_ALL,
 };
-use helio_mats::{CutOutAlpha, CutOutDetail, CutOutOpacity, cut_out_opacity};
+use helio_mats::{cut_out_opacity, CutOutAlpha, CutOutDetail, CutOutOpacity};
 use helio_mesh_api::{
-    RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED, RayInstance,
+    RayInstance, RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED,
 };
 use helio_pass_mesh_rays::{MeshRayScene, MeshRayTracer, StreamBindings};
 use wgpu::util::DeviceExt;
@@ -139,7 +139,11 @@ fn twig() -> Alpha {
                 let (u, v) = (d.dot(way) / reach, d.perp_dot(way) / (reach * 0.36));
                 u * u + v * v < 1.0
             });
-            if stem || leaf { 255 } else { 0 }
+            if stem || leaf {
+                255
+            } else {
+                0
+            }
         })
         .collect();
     Alpha { size: N, texels }
@@ -915,7 +919,11 @@ fn cut_out_cost() {
                         let at = eye + way * (hit.t * 0.9995 - 0.002);
                         let dir = if bounce {
                             let d = lcg.unit();
-                            if d.dot(way) > 0.0 { -d } else { d }
+                            if d.dot(way) > 0.0 {
+                                -d
+                            } else {
+                                d
+                            }
                         } else {
                             sun
                         };

@@ -82,22 +82,19 @@ fn classify(index: u32) -> ImpostorClass {
     if !helio_camera_sees_space(cameras[0], space_id) {
         return ImpostorClass(CLASS_NONE, NO_SLOT);
     }
-    var center = inst.bounds.xyz;
-    if space_id != 0u {
-        center = (coordinate_spaces[space_id] * vec4<f32>(center, 1.0)).xyz;
-    }
+    let sphere = placed_sphere(coordinate_spaces[space_id], inst.bounds);
     for (var i = 0u; i < 6u; i++) {
         let plane = cull.frustum_planes[i];
-        if dot(plane.xyz, center) + plane.w + inst.bounds.w < 0.0 {
+        if dot(plane.xyz, sphere.xyz) + plane.w + sphere.w < 0.0 {
             return ImpostorClass(CLASS_FRUSTUM_CULLED, slot);
         }
     }
-    let reach = distance(center, cameras[0].position_near.xyz);
-    if !mesh_impostor_draws_at(cameras[0], inst.bounds.w, reach,
+    let reach = distance(sphere.xyz, cameras[0].position_near.xyz);
+    if !mesh_impostor_draws_at(cameras[0], sphere.w, reach,
         cull.view_height, cull.switch_pixels, cull.dissolve_band) {
         return ImpostorClass(CLASS_AS_GEOMETRY, slot);
     }
-    if IMPOSTOR_DRAW_DISTANCE > 0.0 && reach - inst.bounds.w > IMPOSTOR_DRAW_DISTANCE {
+    if IMPOSTOR_DRAW_DISTANCE > 0.0 && reach - sphere.w > IMPOSTOR_DRAW_DISTANCE {
         return ImpostorClass(CLASS_DISTANCE_CULLED, slot);
     }
     return ImpostorClass(CLASS_DRAWN, slot);

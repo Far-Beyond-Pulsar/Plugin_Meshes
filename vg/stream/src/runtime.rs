@@ -43,11 +43,6 @@ pub struct VgRuntimeSettings {
     /// `tau_px / prefetch_factor`, so fine pages are resident before the cut needs
     /// them (1 = request only when the cut needs the page).
     pub prefetch_factor: f32,
-    /// Overdraw valve: triangles per covered pixel one 16x16 screen tile may hold
-    /// before the groups covering it are coarsened (0 = off). Per tile, bounded
-    /// (by at most `helio_pass_vg_cull::TILE_SCALE_MAX`); it only engages on
-    /// pathological overdraw.
-    pub tile_density_limit: f32,
     /// The most the page pool may take, in MiB; 0: as much as the card has free
     /// ([`crate::pool_size`], from [`VgRuntime::set_card_memory`]).
     pub page_budget_mb: u32,
@@ -92,7 +87,6 @@ impl Default for VgRuntimeSettings {
             mode: VgMode::Auto,
             tau_px: 1.0,
             prefetch_factor: 2.0,
-            tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
             page_budget_mb: 0,
             page_uploads: 16,
             coarsest_tau_px: None,
@@ -641,7 +635,7 @@ impl VgRuntime {
     }
 
     /// Whether the cull tests plants in full although [`VgRuntimeSettings::foliage_cull`]
-    /// asks for less (a bin, the queue or the overdraw valve would have changed the picture).
+    /// asks for less (a bin or the queue would have changed the picture).
     pub fn foliage_cull_fell_back(&self) -> bool {
         self.0.foliage_cull_fell_back.load(Ordering::Relaxed)
     }

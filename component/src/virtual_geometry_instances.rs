@@ -1,5 +1,5 @@
 //! The virtual-geometry scene derivation (plan:
-//! `.agents/plans/virtual-geometry.md` section 3 items 1, 3 and 7).
+//! `docs/public/docs/engine-dev/geometry/virtual-geometry.md` section 3 items 1, 3 and 7).
 //!
 //! # Why it lives here
 //!

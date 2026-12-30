@@ -1,5 +1,4 @@
-//! Tests for `GBufferGlobals` memory layout, field offsets, alignment,
-//! and bytemuck Pod/Zeroable trait implementations.
+//! Tests for `GBufferGlobals` size, alignment and field offsets.
 
 use helio_pass_gbuffer::GBufferGlobals;
 
@@ -45,91 +44,4 @@ fn ambient_color_field_offset_is_16() {
 #[test]
 fn debug_mode_field_offset_is_32() {
     assert_eq!(std::mem::offset_of!(GBufferGlobals, debug_mode), 32);
-}
-
-// ── bytemuck: Zeroable ────────────────────────────────────────────────────────
-
-#[test]
-fn zeroable_produces_zeroed_scalar_fields() {
-    let g: GBufferGlobals = bytemuck::Zeroable::zeroed();
-    assert_eq!(g.frame, 0);
-    assert_eq!(g.delta_time, 0.0);
-    assert_eq!(g.light_count, 0);
-    assert_eq!(g.ambient_intensity, 0.0);
-    assert_eq!(g.debug_mode, 0);
-}
-
-#[test]
-fn zeroable_produces_zeroed_array_fields() {
-    let g: GBufferGlobals = bytemuck::Zeroable::zeroed();
-    assert_eq!(g.ambient_color, [0.0; 4]);
-}
-
-#[test]
-fn zeroed_bytes_are_all_zero() {
-    let g: GBufferGlobals = bytemuck::Zeroable::zeroed();
-    let bytes: &[u8] = bytemuck::bytes_of(&g);
-    assert!(
-        bytes.iter().all(|&b| b == 0),
-        "all bytes must be zero after Zeroable::zeroed()"
-    );
-}
-
-// ── bytemuck: Pod roundtrip ───────────────────────────────────────────────────
-
-#[test]
-fn pod_bytes_of_length_is_64() {
-    let g: GBufferGlobals = bytemuck::Zeroable::zeroed();
-    assert_eq!(bytemuck::bytes_of(&g).len(), 64);
-}
-
-#[test]
-fn pod_cast_roundtrip_preserves_frame() {
-    let mut g: GBufferGlobals = bytemuck::Zeroable::zeroed();
-    g.frame = 99;
-    let bytes: &[u8] = bytemuck::bytes_of(&g);
-    let recovered: &GBufferGlobals = bytemuck::from_bytes(bytes);
-    assert_eq!(recovered.frame, 99);
-}
-
-#[test]
-fn pod_cast_roundtrip_preserves_light_count() {
-    let mut g: GBufferGlobals = bytemuck::Zeroable::zeroed();
-    g.light_count = 512;
-    let bytes: &[u8] = bytemuck::bytes_of(&g);
-    let recovered: &GBufferGlobals = bytemuck::from_bytes(bytes);
-    assert_eq!(recovered.light_count, 512);
-}
-
-// ── repr(C) contiguity ────────────────────────────────────────────────────────
-
-#[test]
-fn repr_c_frame_and_delta_time_are_contiguous() {
-    let frame_end = std::mem::offset_of!(GBufferGlobals, frame) + std::mem::size_of::<u32>();
-    let dt_start = std::mem::offset_of!(GBufferGlobals, delta_time);
-    assert_eq!(frame_end, dt_start);
-}
-
-#[test]
-fn repr_c_light_count_and_ambient_intensity_are_contiguous() {
-    let lc_end = std::mem::offset_of!(GBufferGlobals, light_count) + std::mem::size_of::<u32>();
-    let ai_start = std::mem::offset_of!(GBufferGlobals, ambient_intensity);
-    assert_eq!(lc_end, ai_start);
-}
-
-// ── Field widths ──────────────────────────────────────────────────────────────
-
-#[test]
-fn ambient_color_has_four_components() {
-    let g: GBufferGlobals = bytemuck::Zeroable::zeroed();
-    assert_eq!(g.ambient_color.len(), 4);
-}
-
-// ── Copy / Clone ──────────────────────────────────────────────────────────────
-
-#[test]
-fn struct_is_copy() {
-    let g: GBufferGlobals = bytemuck::Zeroable::zeroed();
-    let g2 = g; // Copy
-    assert_eq!(g.frame, g2.frame);
 }

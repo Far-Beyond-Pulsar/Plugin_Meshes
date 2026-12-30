@@ -1,3 +1,8 @@
+// Writes which level of its mesh each object row draws, in the scene join's
+// own rows: the level's index range, vertices and bounds, or the base mesh's
+// when no level is selected or the selected one is not resident. The rest of a
+// row (its transforms above all) is the join's alone.
+
 struct Selection {
     level_index: u32,
     valid: u32,
@@ -27,7 +32,7 @@ struct LodSection {
     material_key: u32,
 }
 
-// `StaticObjectRow` and the base mesh's `Section`: prepended
+// `StaticObjectRow`, the base mesh's `Section` and `section_sphere`: prepended
 // (`helio_mesh_api::OBJECT_ROW_SNIPPET`, `helio_mesh_api::MESH_JOIN_ROWS_SNIPPET`).
 
 struct Uniforms {
@@ -46,8 +51,20 @@ struct Uniforms {
 @group(0) @binding(6) var<storage, read> sections: array<LodSection>;
 // The base meshes' sections; an object row is at its section's slot.
 @group(0) @binding(7) var<storage, read> base_sections: array<Section>;
+@group(0) @binding(8) var<storage, read> vertex_handles: array<Handle>;
+@group(0) @binding(9) var<storage, read> index_handles: array<Handle>;
+@group(0) @binding(10) var<storage, read> mesh_bounds: array<array<f32, 4>>;
 
 const NO_SECTION: u32 = 0xffffffffu;
+
+/// What an object row draws.
+struct Drawn {
+    index_count: u32,
+    first_index: u32,
+    vertex_offset: i32,
+    // Its local bounding sphere.
+    sphere: array<f32, 4>,
+}
 
 fn less_id(left: array<u32, 4>, right: array<u32, 4>) -> bool {
     var word = 4u;
@@ -110,40 +127,33 @@ fn matches_by_material(asset: AssetGeometry, range: Handle) -> bool {
     return true;
 }
 
-@compute @workgroup_size(64)
-fn cs_apply_authored_lod(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let row_index = gid.x;
-    if row_index >= u.object_rows || row_index >= arrayLength(&objects) {
-        return;
+/// Whether instance `row`'s owner has a resident level selected that can draw
+/// in its section `section_index` (the object row `row_index`); `drawn` is then
+/// the level's.
+fn level_of(row: u32, row_index: u32, section_index: u32, drawn: ptr<function, Drawn>) -> bool {
+    if row >= arrayLength(&owners) || row >= arrayLength(&section_handles) {
+        return false;
     }
-    var object = objects[row_index];
-    if object.mesh_generation == 0u || object.mesh_slot >= arrayLength(&owners) {
-        return;
-    }
-    let owner = owners[object.mesh_slot];
-    if owner.enabled == 0u || owner.owner_index >= arrayLength(&selections)
-        || object.mesh_slot >= arrayLength(&section_handles) {
-        return;
+    let owner = owners[row];
+    if owner.enabled == 0u || owner.owner_index >= arrayLength(&selections) {
+        return false;
     }
     let selection = selections[owner.owner_index];
     if selection.valid == 0u {
-        return;
+        return false;
     }
     let asset_index = find_asset(selection.mesh_asset);
     if asset_index == 0xffffffffu {
-        return;
+        return false;
     }
     let asset = assets[asset_index];
     // The same rule as `authored_lod::LevelSections::draw`: by material, else
     // by position when both have as many sections, else the base mesh.
-    let range = section_handles[object.mesh_slot];
+    let range = section_handles[row];
     var section = LodSection(0u, 0u, 0u);
     if matches_by_material(asset, range) {
         // The level's sections of a material draw once, in the first base
         // section of it; a base section the level has none for draws nothing.
-        if row_index >= arrayLength(&base_sections) {
-            return;
-        }
         let key = base_sections[row_index].material_key;
         if first_base_section(range, key) == row_index {
             for (var g = 0u; g < asset.group_count; g += 1u) {
@@ -154,26 +164,72 @@ fn cs_apply_authored_lod(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     } else {
-        let section_index = asset.section_offset + object.section_index;
-        if asset.section_count != range.count || object.section_index >= asset.section_count
-            || section_index >= arrayLength(&sections) {
+        let at = asset.section_offset + section_index;
+        if asset.section_count != range.count || section_index >= asset.section_count
+            || at >= arrayLength(&sections) {
+            return false;
+        }
+        section = sections[at];
+    }
+    let sphere = asset.bounds_local;
+    *drawn = Drawn(
+        section.index_count,
+        asset.index_offset + section.first_index,
+        i32(asset.vertex_offset),
+        array<f32, 4>(sphere.x, sphere.y, sphere.z, sphere.w),
+    );
+    return true;
+}
+
+/// The base mesh's, as the scene join writes it.
+fn base_of(row: u32, row_index: u32) -> Drawn {
+    let section = base_sections[row_index];
+    var sphere = array<f32, 4>(0.0, 0.0, 0.0, 0.5);
+    if row < arrayLength(&mesh_bounds) {
+        sphere = mesh_bounds[row];
+    }
+    return Drawn(
+        section.index_count,
+        index_handles[row].offset + section.first_index,
+        i32(vertex_handles[row].offset),
+        section_sphere(section, sphere),
+    );
+}
+
+@compute @workgroup_size(64)
+fn cs_apply_authored_lod(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row_index = gid.x;
+    if row_index >= u.object_rows || row_index >= arrayLength(&objects)
+        || row_index >= arrayLength(&base_sections) || objects[row_index].mesh_generation == 0u {
+        return;
+    }
+    let row = objects[row_index].mesh_slot;
+    if row >= arrayLength(&index_handles) || row >= arrayLength(&vertex_handles) {
+        return;
+    }
+    var drawn: Drawn;
+    if !level_of(row, row_index, objects[row_index].section_index, &drawn) {
+        drawn = base_of(row, row_index);
+        // As the join left it, or as this put it back before.
+        if objects[row_index].index_count == drawn.index_count
+            && objects[row_index].first_index == drawn.first_index
+            && objects[row_index].vertex_offset == drawn.vertex_offset {
             return;
         }
-        section = sections[section_index];
     }
-    object.index_count = section.index_count;
-    object.first_index = asset.index_offset + section.first_index;
-    object.vertex_offset = i32(asset.vertex_offset);
-    let transform = object.transform;
+    let transform = objects[row_index].transform;
     let axis_x = vec3<f32>(transform[0][0], transform[0][1], transform[0][2]);
     let axis_y = vec3<f32>(transform[1][0], transform[1][1], transform[1][2]);
     let axis_z = vec3<f32>(transform[2][0], transform[2][1], transform[2][2]);
     let translation = vec3<f32>(transform[3][0], transform[3][1], transform[3][2]);
-    let center = axis_x * asset.bounds_local.x
-        + axis_y * asset.bounds_local.y
-        + axis_z * asset.bounds_local.z
+    let center = axis_x * drawn.sphere[0]
+        + axis_y * drawn.sphere[1]
+        + axis_z * drawn.sphere[2]
         + translation;
     let scale = max(length(axis_x), max(length(axis_y), length(axis_z)));
-    object.bounds = array<f32, 4>(center.x, center.y, center.z, max(asset.bounds_local.w * scale, 0.0));
-    objects[row_index] = object;
+    objects[row_index].index_count = drawn.index_count;
+    objects[row_index].first_index = drawn.first_index;
+    objects[row_index].vertex_offset = drawn.vertex_offset;
+    objects[row_index].bounds =
+        array<f32, 4>(center.x, center.y, center.z, max(drawn.sphere[3] * scale, 0.0));
 }

@@ -42,7 +42,7 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 | `helio-pass-instance-sets` | `feature/instance-sets/` | Mesh instance sets (`InstancedMeshComponent`, a `.meshinstances` file): culls cells, then instances, for the view and each shadow face, and lists them for the virtual-geometry run, the classic drawer and the shadow atlas |
 | `helio-mesh-host` | `host/` | The meshes' SceneDB components and ray-tracing projection for standalone Helio hosts (pulsar.meshes): the plugin's examples, tests, web and Android demos. Engines register their own components. |
 | `helio-snapshot` | `snapshot/` | Headless snapshot renderer for Helio — loads a model file, renders one frame, saves a PNG |
-| `helio-vg-build` | `vg/build/` | Virtual geometry cluster-DAG builder and .vgeo writer/reader (pure CPU, no GPU dependencies) |
+| `helio-vg-build` | `vg/build/` | Virtual geometry cluster-DAG builder (triangles, and volume cells for far leaves) and .vgeo writer/reader (pure CPU, no GPU dependencies) |
 | `helio-vg-codec` | `vg/codec/` | How a virtual geometry page is stored in a .vgeo file: lossless coding of the page the GPU reads |
 | `helio-vg-format` | `vg/format/` | Virtual geometry cluster/page/hierarchy formats shared by the offline builder, streamer and GPU passes |
 | `helio-vg-stream` | `vg/stream/` | Virtual geometry page streaming: GPU page pool, residency table, request readback, upload scheduler |
@@ -63,6 +63,25 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
   `helio-light-api`, `helio-mats`, `skeletal_assets`, `helio-bake-api`, `helio-portal-api`, `helio-foliage-api` and `helio-gi-api`. All optional.
 - **Its examples and GPU tests** draw whole scenes, so they also use the plugins for lights, materials, bake, view icons, GI and sky.
   The plugin itself does not need them.
+
+## Spline meshes
+
+`SplineMeshComponent` bends a source mesh along the spline on the same object. The editor bakes the result
+(`meshes_component::spline_mesh`) into `assets/spline_meshes/<object id>.mesh` and shows it with the object's
+`StaticMeshComponent`, so drawing, virtual geometry, shadows, ray tracing and collision need nothing new. It bakes on a
+property edit, and at a level save and at Play for a curve that changed. Splines is an optional requirement. The source
+is not subdivided, and roll is authored as a value at each end of the curve. It compiles; its tests and the editor flow have not been run.
+
+## Lights of a source file
+
+`helio-asset-compat` gives a source's lights as `ConvertedScene::lights`, one row for each visible node
+that has one: it stands where the node does and shines where the node points, in the scene's axes and
+at the import scale. `ConvertedScene::light_sources` names each by its nodes, the same on every read, and gives
+the range the source sets, if any.
+
+The importer hands them on as neutral `plugin_editor_api::SourceLamp`s (`import/placed.rs`), with the components
+that show its meshes. An import companion, such as the lights plugin's, makes components of the lamps, and the import
+writes a class that places everything (`asset_import::model_class`). This plugin names no light component.
 
 ## Animated models without a skin
 
@@ -90,6 +109,9 @@ play or scrub it with the animation component beside a `SkeletalMeshComponent`.
   shows the level of detail for its size on the screen
   (`skeletal_mesh_component/geometry.rs`); an import makes simpler levels for
   a skinned model that has one (`import/simpler.rs`).
+- **Where skinned meshes are** (`meshes_component::mesh_places`): read once a
+  frame from the journals of owners, parents and transforms, for the skin
+  cache and the ray-traced scene both. What did not move costs nothing.
 - **The ray-traced scene**: the engine world's (`meshes_component::ray_scene`,
   static and skinned meshes; a skinned instance with its own pose has its own deforming BLAS,
   refit from the cache under a triangle budget a frame) and the standalone
@@ -97,7 +119,10 @@ play or scrub it with the animation component beside a `SkeletalMeshComponent`.
   cull instances by distance and angle and report the acceleration
   structures' stats; the settings are `helio_pass_mesh_rays::RAY_TRACING`
   (`ray_tracing` in a project). Helio's `rendering.md`, "As built: Skinned
-  meshes, foliage and culling in the TLAS", has the design.
+  meshes, foliage and culling in the TLAS", has the design. The engine
+  world's top-level structure is recorded beside the frame
+  (`Renderer::record_with_frame`): with a crowd it is most of what publishing
+  takes.
 - **Cut-outs in the ray-traced scene**: a static mesh's leaves carry opacity
   micromaps (`meshes_component::cut_out_micromaps`), so rays skip their holes
   without a shader's test. They are made in the background from the material's
@@ -208,7 +233,7 @@ checks the plugin inside a Pulsar-Native checkout: rustfmt, clippy and the
 A change that spans this plugin and Pulsar-Native (or Helio) merges
 dependency-first: merge here, re-pin `plugins/vendor/meshes` in Pulsar-Native to
 this repository's `main`, then merge the Pulsar-Native PR (Pulsar-Native's
-`.agents/CRATES.md`, "Submodule pins").
+`docs/public/docs/engine-dev/foundations/crates.md`, "Submodule pins").
 
 ## Architecture
 
@@ -219,7 +244,7 @@ this repository's `main`, then merge the Pulsar-Native PR (Pulsar-Native's
   contracts, extension points and why the renderer has this shape.
 - [The `helio-architecture` skill](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/.agents/skills/helio-architecture/SKILL.md): required reading for any change
   here (see `AGENTS.md`).
-- Pulsar-Native's `.agents/PLUGIN_SYSTEM.md` and `.agents/CRATES.md`: plugin
+- Pulsar-Native's `docs/public/docs/engine-dev/foundations/plugin-system.md` and `docs/public/docs/engine-dev/foundations/crates.md`: plugin
   descriptors, the installed set and the submodule pins.
 
 History before 2026-11-02 (when the plugin moved into Pulsar-Native) is in

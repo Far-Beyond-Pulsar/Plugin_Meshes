@@ -1,4 +1,4 @@
-//! The plant's edit layer (`.agents/CLADE_EDITOR_PLAN.md`, section 5, D16): placement edits over an untouched
+//! The plant's edit layer (`docs/public/docs/engine-dev/geometry/clade-editor-plan.md`, section 5, D16): placement edits over an untouched
 //! source, the per-plant overrides and the material overrides, with no UI. One implementation for the editor
 //! (which re-exports it) and the cook, so what the editor shows is what the cook builds.
 //!

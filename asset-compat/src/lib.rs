@@ -6,12 +6,14 @@
 
 mod bvh;
 mod camera_converter;
+pub mod gltf_materials;
 mod ies;
 mod light_converter;
 mod lut;
 mod material_converter;
 mod mesh_converter;
 mod rig_converter;
+mod rig_morphs;
 mod scene_converter;
 mod tangents;
 mod texture_loader;
@@ -22,7 +24,6 @@ use std::path::PathBuf;
 
 pub use camera_converter::{extract_camera_data, CameraData};
 pub use ies::{IesError, IesProfile};
-pub use light_converter::convert_light;
 pub use lut::{CubeLut, LutError};
 pub use material_converter::{
     convert_material, ConvertedMaterial, ConvertedMaterialTextures, ConvertedTextureRef,
@@ -32,9 +33,10 @@ pub use rig_converter::{
     extract_rigs, unrigged_animations, ImportedBone, ImportedClip, ImportedInterpolation,
     ImportedJoint, ImportedKey, ImportedLod, ImportedRig, ImportedTrack, RigSection, RigVertex,
 };
+pub use rig_morphs::{ImportedCurve, RigMorphDelta};
 pub use scene_converter::{
     convert_scene, ConvertedMesh, ConvertedMeshSection, ConvertedScene, ConvertedSectionedMesh,
-    MaterialCoverage, MaterialFactors, MaterialImage, MaterialSource, MeshInstance,
+    LightSource, MaterialCoverage, MaterialFactors, MaterialImage, MaterialSource, MeshInstance,
 };
 pub use tangents::{corner_tangents, Corner, CornerTangent};
 pub use texture_loader::TextureSemantic;
@@ -212,7 +214,7 @@ pub fn load_scene_file_with_config<P: AsRef<Path>>(
     let mut solid_scene = registry
         .load_file_with_options(path, &options)
         .map_err(|e| AssetError::Solid(e))?;
-    apply_source_options(&mut solid_scene, &OptionValues::new());
+    apply_source_options(&mut solid_scene, extension, &OptionValues::new());
 
     log::info!(
         "Loaded SolidRS scene '{}' - {} meshes, {} materials, {} lights",
@@ -230,7 +232,9 @@ pub fn load_scene_file_with_config<P: AsRef<Path>>(
 
     // Convert to Helio structures
     let config = config.limited_for(extension);
-    convert_scene(&solid_scene, &base_dir, &config)
+    let mut scene = convert_scene(&solid_scene, &base_dir, &config)?;
+    gltf_materials::apply_file(path, &mut scene);
+    Ok(scene)
 }
 
 /// The formats a source can have, whichever way it is loaded.
@@ -298,9 +302,13 @@ pub fn options_schema_for_extension(ext: &str) -> Option<OptionsSchema> {
     Some(schema)
 }
 
-/// Apply the options no loader reads to the loaded scene: the up axis and
-/// whether to keep the animations.
-fn apply_source_options(scene: &mut solid_rs::scene::Scene, values: &OptionValues) {
+/// Say which way the lights of a source of `format` (an extension or a loader's
+/// format id) shine, and apply the options no loader reads to the loaded scene:
+/// the up axis and whether to keep the animations.
+fn apply_source_options(scene: &mut solid_rs::scene::Scene, format: &str, values: &OptionValues) {
+    if format.eq_ignore_ascii_case("fbx") {
+        scene.extensions.insert(light_converter::FbxLights);
+    }
     if !values.bool_or(IMPORT_ANIMATIONS, true) {
         scene.animations.clear();
     }
@@ -396,7 +404,7 @@ pub fn load_scene_file_with_values<P: AsRef<Path>>(
         registry.load_file_with_options(path, &options)
     }
     .map_err(AssetError::Solid)?;
-    apply_source_options(&mut solid_scene, values);
+    apply_source_options(&mut solid_scene, extension, values);
 
     log::info!(
         "Loaded SolidRS scene '{}' - {} meshes, {} materials, {} lights",
@@ -414,7 +422,9 @@ pub fn load_scene_file_with_values<P: AsRef<Path>>(
     // Honour the conversion-layer keys (uv flip, scale) during conversion; the
     // loader has already honoured the ones it understands.
     let config = LoadConfig::from_option_values(values).limited_for(extension);
-    convert_scene(&solid_scene, &base_dir, &config)
+    let mut scene = convert_scene(&solid_scene, &base_dir, &config)?;
+    gltf_materials::apply_file(path, &mut scene);
+    Ok(scene)
 }
 
 /// Load a 3D scene from embedded bytes using a known format identifier.
@@ -449,7 +459,7 @@ pub fn load_scene_bytes_with_config(
     let mut solid_scene = registry
         .load_from(Cursor::new(bytes), format_id, &options)
         .map_err(AssetError::Solid)?;
-    apply_source_options(&mut solid_scene, &OptionValues::new());
+    apply_source_options(&mut solid_scene, format_id, &OptionValues::new());
 
     log::info!(
         "Loaded embedded SolidRS scene '{}' - {} meshes, {} materials, {} lights",
@@ -464,7 +474,11 @@ pub fn load_scene_bytes_with_config(
         .unwrap_or_else(|| PathBuf::from("."));
 
     let config = config.limited_for(format_id);
-    convert_scene(&solid_scene, &conversion_base_dir, &config)
+    let mut scene = convert_scene(&solid_scene, &conversion_base_dir, &config)?;
+    if matches!(format_id, "gltf" | "glb") {
+        gltf_materials::apply(bytes, &mut scene);
+    }
+    Ok(scene)
 }
 
 /// Result type for asset loading operations
@@ -530,7 +544,7 @@ mod configurator_tests {
         scene.nodes.push(model);
         scene.roots.push(NodeId(0));
 
-        apply_source_options(&mut scene, &OptionValues::new());
+        apply_source_options(&mut scene, "usd", &OptionValues::new());
         assert_eq!((scene.roots.len(), scene.nodes.len()), (1, 1));
 
         // By index, as the editor stores a choice.
@@ -540,7 +554,7 @@ mod configurator_tests {
             let mut values = OptionValues::new();
             values.set("up_axis", axis);
             values.set("import_animations", OptionValue::Bool(false));
-            apply_source_options(&mut scene, &values);
+            apply_source_options(&mut scene, "usd", &values);
 
             assert!(scene.animations.is_empty());
             assert_eq!((scene.roots.len(), scene.nodes.len()), (1, 1));
@@ -569,7 +583,7 @@ mod configurator_tests {
             values: Quat::IDENTITY.to_array().to_vec(),
         });
         scene.animations.push(walk);
-        apply_source_options(&mut scene, &OptionValues::new());
+        apply_source_options(&mut scene, "usd", &OptionValues::new());
 
         let keys = &scene.animations[0].channels;
         assert!(Vec3::from_slice(&keys[0].values).abs_diff_eq(Vec3::Y, 1e-6));

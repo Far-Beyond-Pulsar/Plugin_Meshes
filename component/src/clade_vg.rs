@@ -1,5 +1,5 @@
 //! A cooked Clade's prototypes as virtual-geometry assets for composed instances
-//! (`helio_vg_format::INST_COMPOSED`, `.agents/CLADE_PLAN.md`, "As built", M3).
+//! (`helio_vg_format::INST_COMPOSED`, `docs/public/docs/engine-dev/geometry/clade.md`, "As built", M3).
 //!
 //! ```text
 //! .clade (cook: pieces, each with its level chain)
@@ -35,7 +35,7 @@
 //! count u32, the cook's options hash u64 and the tag `LAYR`; FNV-1a 64 of everything
 //! before. A game reads it; only the editor and packaging write it.
 //!
-//! What version 3 added (the hierarchy above a bundle, `.agents/CLADE_PERF_PLAN.md`): a
+//! What version 3 added (the hierarchy above a bundle, `docs/public/docs/engine-dev/geometry/clade-performance.md`): a
 //! prototype's root cluster count, a placement's bounds and coarsest error, the plant proxy and
 //! the mean look. A cook that computes none of them writes zeros and no proxy: a reader then
 //! culls nothing by them, draws every plant as its placements and shows no point for it.

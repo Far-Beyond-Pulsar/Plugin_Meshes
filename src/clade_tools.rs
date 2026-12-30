@@ -1,4 +1,4 @@
-//! The Clade editor's numbers as MCP tools (`.agents/CLADE_EDITOR_PLAN.md`, C1): `clade_report` and `clade_why`,
+//! The Clade editor's numbers as MCP tools (`docs/public/docs/engine-dev/geometry/clade-editor-plan.md`, C1): `clade_report` and `clade_why`,
 //! and `clade_frame_report`, what the running renderers' Clade culls count, beside what each render runtime's
 //! frame statistics say of the classic meshes and the impostors.
 //!

@@ -1,4 +1,4 @@
-//! Virtual-geometry page streaming (plan: `.agents/plans/virtual-geometry.md`
+//! Virtual-geometry page streaming (plan: `docs/public/docs/engine-dev/geometry/virtual-geometry.md`
 //! section 2.2/2.3).
 //!
 //! * [`VgAssetStore`] registers assets by content id from a [`VgeoSource`],

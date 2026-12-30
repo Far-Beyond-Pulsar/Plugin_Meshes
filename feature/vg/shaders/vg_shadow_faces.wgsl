@@ -1,11 +1,12 @@
 //!use helio_prelude
 //!use shadow_atlas
-// A face of the lights' shadow atlas as a view of the cluster cull, and the
-// instances the shadow drawer's cull chose for it as that cull's seeds.
+// Faces of the lights' shadow atlas as the views of one cluster cull, and the
+// instances the shadow drawer's cull chose for each as that cull's seeds: one
+// seed a face that holds the instance, naming the face (`vg_inst_view`).
 // Prepended: `helio_vg_format::WGSL` (`VgInstance`, `VG_INST_*`,
 // `VG_INSTANCE_COUNT_WORD`).
 
-struct FaceJob {
+struct Face {
     // The face's row in `shadow_matrices`.
     face: u32,
     // The face's bit in a word of `casters`.
@@ -15,12 +16,21 @@ struct FaceJob {
     _pad: u32,
 }
 
-@group(0) @binding(0) var<uniform> job: FaceJob;
+struct Run {
+    faces: array<Face, VG_INST_VIEWS>,
+    // How many of them there are.
+    count: u32,
+    // All their bits.
+    bits: u32,
+    _pad: vec2<u32>,
+}
+
+@group(0) @binding(0) var<uniform> run: Run;
 @group(0) @binding(1) var<storage, read> shadow_matrices: array<LightMatrix>;
 @group(0) @binding(2) var<storage, read> instances: array<VgInstance>;
 // A word an object row (`caster_cull.wgsl`, `cluster_casters`).
 @group(0) @binding(3) var<storage, read> casters: array<u32>;
-@group(0) @binding(4) var<storage, read_write> face_camera: Camera;
+@group(0) @binding(4) var<storage, read_write> face_cameras: array<Camera, VG_INST_VIEWS>;
 @group(0) @binding(5) var<storage, read_write> seeds: array<VgInstance>;
 @group(0) @binding(6) var<storage, read_write> seed_counts: array<atomic<u32>>;
 
@@ -43,10 +53,13 @@ fn meet(a: vec4<f32>, b: vec4<f32>, c: vec4<f32>) -> vec3<f32> {
 
 // The cull reads of a camera: `view_proj` (what is in the view), the depth of
 // `view` and the scale of `proj` (how large an error is), and the eye and the
-// near plane, where the nearest of a bound is held. The matrix is the face's
+// near plane, where the nearest of a bound is held. The raster reads the way to the
+// eye, for how far a volume cell's leaf is turned to it. The matrix is the face's
 // own, bit for bit, so clusters land where every other caster does.
-@compute @workgroup_size(1)
-fn cs_face() {
+@compute @workgroup_size(VG_INST_VIEWS)
+fn cs_faces(@builtin(local_invocation_index) view: u32) {
+    if view >= run.count { return; }
+    let job = run.faces[view];
     let m = shadow_matrices[job.face].mat;
     let across = row(m, 0u);
     let up = row(m, 1u);
@@ -74,8 +87,8 @@ fn cs_face() {
     camera.proj[0][0] = length(across.xyz) * scale * job.texels;
     camera.proj[1][1] = length(up.xyz) * scale * job.texels;
     camera.position_near = vec4<f32>(eye, near);
-    face_camera = camera;
-    atomicStore(&seed_counts[VG_INSTANCE_COUNT_WORD], 0u);
+    face_cameras[view] = camera;
+    if view == 0u { atomicStore(&seed_counts[VG_INSTANCE_COUNT_WORD], 0u); }
 }
 
 // An instance casts when any of its sections does (its clusters are its
@@ -89,14 +102,20 @@ fn cs_seed(@builtin(global_invocation_id) gid: vec3<u32>) {
     let casting = VG_INST_ENABLED | VG_INST_SHADOW_CASTER;
     if (instance.flags & casting) != casting { return; }
     let sections = max((instance.flags >> VG_INST_SECTION_SHIFT) & VG_INST_SECTION_MASK, 1u);
-    var casts = false;
-    for (var s = 0u; s < sections && !casts; s++) {
+    var held = 0u;
+    for (var s = 0u; s < sections && held != run.bits; s++) {
         let at = instance.object_row + s;
         if at >= arrayLength(&casters) { break; }
-        casts = (casters[at] & job.bit) != 0u;
+        held |= casters[at] & run.bits;
     }
-    if !casts { return; }
+    if held == 0u { return; }
     instance.flags &= ~(VG_INST_CONE_CULL | VG_INST_IMPOSTOR);
-    let at = atomicAdd(&seed_counts[VG_INSTANCE_COUNT_WORD], 1u);
-    seeds[at] = instance;
+    var at = atomicAdd(&seed_counts[VG_INSTANCE_COUNT_WORD], countOneBits(held));
+    for (var view = 0u; view < run.count; view++) {
+        if (held & run.faces[view].bit) == 0u { continue; }
+        // (Room for every row in every face: `VgShadowCasters::draw`.)
+        seeds[at] = VgInstance(instance.asset_slot, instance.flags | (view << VG_INST_VIEW_SHIFT),
+            instance.lod_error_scale, instance.object_row);
+        at += 1u;
+    }
 }

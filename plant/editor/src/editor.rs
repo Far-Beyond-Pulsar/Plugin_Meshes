@@ -1,4 +1,4 @@
-//! The Clade editor's tab (`.agents/CLADE_EDITOR_PLAN.md`): the plant read and measured in editor tasks, the one
+//! The Clade editor's tab (`docs/public/docs/engine-dev/geometry/clade-editor-plan.md`): the plant read and measured in editor tasks, the one
 //! [`Look`] every part of the window draws from, and the frame: toolbar, parts, viewport or atlas, inspector.
 
 use std::cell::RefCell;

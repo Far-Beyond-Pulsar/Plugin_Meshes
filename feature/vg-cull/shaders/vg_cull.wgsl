@@ -5,7 +5,7 @@
 // Composed in Rust (see `shader_source()`): helio prelude, generated `VGC_*`
 // constants, vg_format.wgsl, helio-vg-stream bindings + helpers (binding 4..11),
 // helio-pass-vg-bvh `NODES_WGSL`, then this
-// vg_cull_bounds.wgsl and this file. Entry points: cs_tiles, cs_seed, cs_phase_init,
+// vg_cull_bounds.wgsl and this file. Entry points: cs_seed, cs_phase_init,
 // cs_traverse, cs_finalize. (`vg_cull_seed_live.wgsl` is a module of its own:
 // it sizes the seeding dispatch from the instances' producer's count.)
 //
@@ -22,8 +22,7 @@
 // The cut is per cluster group: a group is
 // refined when its projected error exceeds tau (a stable setting; no screen-wide
 // multiplier), with hysteresis (`group_refines`). The only thing that raises
-// the threshold is the per-tile overdraw valve (`tile_scale`), which acts on a
-// tile that exceeds `tile_limit` triangles per covered pixel and nowhere else.
+// the threshold is a bin that cannot hold the cut (`budget_scale`).
 // The cut stays coverage complete: a coarser parent replaces geometry, never drops it.
 
 struct CullParams {
@@ -39,21 +38,11 @@ struct CullParams {
     // Word offset in `state` of this frame's visibility/hysteresis marks (the
     // set being written; last frame's is `hist_ro[0 ..]`).
     hist_base: u32,
-    // Word offset in `hist_ro` of the copy of the tile block.
-    ro_tile_base: u32,
     flags: u32,
     max_groups: u32,
-    // Overdraw valve: triangles per covered pixel one tile may hold before its
-    // clusters are coarsened (0 = valve off).
-    tile_limit: f32,
     // Prefetch band: child pages are requested/touched while the projected
     // error exceeds tau / prefetch_k (>= 1).
     prefetch_k: f32,
-    // Tile grid of the screen (16x16 px tiles) and the word offset of its
-    // per-tile block in `state` (3 words per tile: triangles, area, scale).
-    tiles_x: u32,
-    tiles_y: u32,
-    tile_base: u32,
     // `ImpostorSwitch::pixels` of the view; 0 where no impostor drawer
     // follows.
     impostor_switch: f32,
@@ -77,6 +66,7 @@ struct CullParams {
     // Width of the level cross-fade as a share of tau (0: none, a level change is a step).
     // The visible buffer then holds each entry's fade word after its bins (`emit_store`).
     level_fade: f32,
+    pad_a: u32,
     pad_b: u32,
     pad_c: u32,
 }
@@ -103,7 +93,8 @@ struct VgSeed {
 // `StaticObjectRow` (prepended, `helio_mesh_api::OBJECT_ROW_SNIPPET`): only
 // `transform` is read.
 
-@group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
+// A camera a view (`view`). Every run but one of several views has one.
+@group(0) @binding(0) var<storage, read> cameras: array<Camera>;
 @group(0) @binding(1) var<uniform> params: CullParams;
 @group(0) @binding(2) var<storage, read> vg_instances: array<VgInstance>;
 @group(0) @binding(3) var<storage, read> objects: array<StaticObjectRow>;
@@ -114,8 +105,7 @@ struct VgSeed {
 @group(0) @binding(14) var<storage, read> vg_gcbvh_items: array<u32>;
 @group(0) @binding(16) var hiz_tex: texture_2d<f32>;
 // Counters, args and ranges, then this frame's visibility/hysteresis marks
-// (`hist_base`) and the per-tile block (`tile_base`): every word the cull
-// writes with atomics.
+// (`hist_base`): every word the cull writes with atomics.
 @group(0) @binding(18) var<storage, read_write> state: array<atomic<u32>>;
 // Two job queues of `queue_capacity` slots (2 words each): 0 is the early
 // phase's, 1 takes the early phase's deferred work and is the late phase's.
@@ -125,9 +115,8 @@ struct VgSeed {
 @group(0) @binding(19) var<storage, read_write> queues: array<atomic<u32>>;
 @group(0) @binding(20) var<storage, read_write> visible: array<vec2<u32>>;
 // What the traversal only reads, snapshotted from `state` before it starts
-// (`VgCullCore::record_phase`): last frame's marks at 0, the tile block (with
-// this frame's valve scales) at `ro_tile_base`. Plain loads, so they are served
-// from the L1 instead of an L2 atomic per job.
+// (`VgCullCore::record_phase`): last frame's marks. Plain loads, so they are
+// served from the L1 instead of an L2 atomic per job.
 @group(0) @binding(21) var<storage, read> hist_ro: array<u32>;
 // GpuMaterial rows (24 words each); read only when VGC_FLAG_MASKED is set.
 @group(0) @binding(22) var<storage, read> vgc_materials: array<u32>;
@@ -139,7 +128,7 @@ struct VgSeed {
 @group(0) @binding(24) var<storage, read> vg_composed_parts: VgComposedTable;
 // The run's instance contexts (`helio_vg_format::VgRun::instance_context`): row
 // `i` is written by instance `i`'s job, once, before any job below it exists,
-// and read by those jobs (`ctx_load`) and by the raster.
+// and read by those jobs (`process_job`) and by the raster.
 @group(0) @binding(25) var<storage, read_write> vg_contexts: array<VgInstanceContext>;
 @group(0) @binding(26) var<uniform> vg_seed: VgSeed;
 // A second pyramid, for a run that culls two-pass over this frame's depth
@@ -148,11 +137,14 @@ struct VgSeed {
 @group(0) @binding(27) var hiz_aux_tex: texture_2d<f32>;
 // Binding 28 (`vg_poses`, the poses of skinned instances) is declared by the
 // text of `helio_vg_format::skin`.
+// The frame's coordinate spaces: what is in a rigid frame has its row relative to
+// that frame (`row_space`).
+@group(0) @binding(29) var<storage, read> coordinate_spaces: array<mat4x4<f32>>;
 
 @group(1) @binding(0) var<uniform> rp: PhaseParams;
 
 // `VgCullScope::Plant`, a constant of the traversal pipeline so the full one compiles to what it was:
-// a composed piece is tested as its whole plant (`job_instance`) and nothing below it is tested
+// a composed piece is tested as its whole plant (`instance_subject`) and nothing below it is tested
 // against the frustum, its cone or depth. The cut (the error tests) and the thinning stay.
 override VGC_PLANT_ONLY: bool = false;
 
@@ -203,34 +195,26 @@ struct Wave {
     share_dst: u32,
 }
 var<workgroup> wg_wave: Wave;
-var<workgroup> wg_planes: array<vec4<f32>, 5>;
+// Every view's frustum planes (`frustum_plane`), five a view.
+const PLANES: u32 = 5u * VG_INST_VIEWS;
+var<workgroup> wg_planes: array<vec4<f32>, PLANES>;
 // The same planes with the sides moved out by `params.ask_margin`.
-var<workgroup> wg_ask_planes: array<vec4<f32>, 5>;
+var<workgroup> wg_ask_planes: array<vec4<f32>, PLANES>;
+// The view the job this thread runs is of: its instance's (`vg_inst_view`), 0 for a job above the
+// instances.
+var<private> view: u32;
 
 // Emission staging (`emit_cluster`): the clusters a wave emits are collected
 // here and their bin slots reserved with one global atomic per bin per wave
 // (`emit_reserve` / `emit_commit` in `cs_traverse`), instead of one per
-// cluster. Entry: {instance, cluster slot, bin | rank << 3, triangles} and the
-// rectangle on screen (for the tile estimate). An emission past `EMIT_CAP` in one wave
-// reserves its slot directly.
+// cluster. Entry: {instance, cluster slot, bin | rank << 4, triangles}. An
+// emission past `EMIT_CAP` in one wave reserves its slot directly.
 const EMIT_CAP: u32 = 128u;
 var<workgroup> wg_emit: array<vec4<u32>, 128>;
-var<workgroup> wg_emit_rect: array<vec4<f32>, 128>;
 var<workgroup> wg_emit_fade: array<u32, 128>;
 var<workgroup> wg_emit_n: atomic<u32>;
 var<workgroup> wg_bin_n: array<atomic<u32>, VGC_BIN_COUNT>;
 var<workgroup> wg_bin_base: array<u32, VGC_BIN_COUNT>;
-
-// Tile-estimate aggregation (`tile_add`): a small open-addressed table of
-// tiles touched this wave, summed in workgroup memory and added to `state`
-// once per tile per wave (`tile_flush`). Integer sums of the same rounded
-// contributions, so the estimate is bit-identical to per-cluster atomics.
-const TILE_SLOTS: u32 = 64u;
-const TILE_PROBES: u32 = 4u;
-const TILE_EMPTY: u32 = 0xffffffffu;
-var<workgroup> wg_tile_key: array<atomic<u32>, 64>;
-var<workgroup> wg_tile_tris: array<atomic<u32>, 64>;
-var<workgroup> wg_tile_area: array<atomic<u32>, 64>;
 
 // ── Small helpers ──────────────────────────────────────────────────────────
 
@@ -257,6 +241,16 @@ fn spin_cut() {
 fn statx_add(i: u32) {
     if (params.flags & VGC_FLAG_STATS) != 0u {
         p_statx[i] += 1u;
+    }
+}
+
+// Sets the bit of the job's view in a word of the second block, for a cull of several views
+// (`VGC_FLAG_VIEWS`).
+fn view_mark(i: u32) {
+    if (params.flags & VGC_FLAG_VIEWS) == 0u { return; }
+    let bit = 1u << view;
+    if (atomicLoad(&state[VGC_ST_STATX + i]) & bit) == 0u {
+        atomicOr(&state[VGC_ST_STATX + i], bit);
     }
 }
 
@@ -332,7 +326,7 @@ fn hyst_mark(key: u32) {
 }
 
 fn vp_row(r: u32) -> vec4<f32> {
-    let m = cameras[0].view_proj;
+    let m = cameras[view].view_proj;
     return vec4<f32>(m[0][r], m[1][r], m[2][r], m[3][r]);
 }
 
@@ -355,22 +349,22 @@ fn frustum_plane(i: u32, reach: f32) -> vec4<f32> {
 // The view's clip plane (`helio_core::view`: a reflection's water, a portal's
 // destination), normalised, and whether the view has one.
 fn view_clip() -> vec4<f32> {
-    let p = cameras[0].clip_plane;
+    let p = cameras[view].clip_plane;
     return p / max(length(p.xyz), 1e-20);
 }
 fn view_clips() -> bool {
-    return (cameras[0].view_info.y & HELIO_VIEW_CLIPPED) != 0u;
+    return (cameras[view].view_info.y & HELIO_VIEW_CLIPPED) != 0u;
 }
 
 fn bound_in_frustum(b: VgBound) -> bool {
     for (var i = 0u; i < 5u; i++) {
-        if bound_outside(b, wg_planes[i]) { return false; }
+        if bound_outside(b, wg_planes[view * 5u + i]) { return false; }
     }
     return !(view_clips() && bound_outside(b, view_clip()));
 }
 
 fn view_depth_of(c: vec3<f32>) -> f32 {
-    return -(cameras[0].view * vec4<f32>(c, 1.0)).z;
+    return -(cameras[view].view * vec4<f32>(c, 1.0)).z;
 }
 
 // Projected size in pixels of an object-space error `err` (already scaled by
@@ -380,8 +374,8 @@ fn view_depth_of(c: vec3<f32>) -> f32 {
 // `reference::project_error`.
 fn proj_err(err: f32, c: vec3<f32>, r: f32) -> f32 {
     if err >= INF_ERR { return HUGE_PX; }
-    let d = max(view_depth_of(c) - r, cameras[0].position_near.w);
-    return err * cameras[0].proj[1][1] * 0.5 * f32(params.screen_height) / d;
+    let d = max(view_depth_of(c) - r, cameras[view].position_near.w);
+    return err * cameras[view].proj[1][1] * 0.5 * f32(params.screen_height) / d;
 }
 
 // An instance as the jobs below it use it: its `VgInstanceContext` row
@@ -473,6 +467,7 @@ fn sway_identity(ic: InstCtx) -> u32 {
 }
 
 fn ctx_unpack(id: u32, c: VgInstanceContext) -> InstCtx {
+    view = vg_inst_view(c.flags);
     var ic: InstCtx;
     ic.m = vg_context_matrix(c);
     ic.scale = c.scale;
@@ -489,14 +484,25 @@ fn ctx_unpack(id: u32, c: VgInstanceContext) -> InstCtx {
     return ic;
 }
 
+// Takes what `row` holds (its transform, its bounds) to the frame: identity but for
+// what is in a rigid frame.
+fn row_space(row: StaticObjectRow) -> mat4x4<f32> {
+    return coordinate_spaces[instance_coordinate_space(row.flags)];
+}
+
+// The bounding sphere of `row` in the frame.
+fn row_sphere(row: StaticObjectRow) -> vec4<f32> {
+    let b = row.bounds;
+    return placed_sphere(row_space(row), vec4<f32>(b[0], b[1], b[2], b[3]));
+}
+
 fn inst_skinned(flags: u32) -> bool { return VGC_POSES && (flags & VG_INST_SKINNED) != 0u; }
 
 // The sphere that holds a skinned instance posed: its object row's bounds. Read
 // where it is asked for, and the pose too: held in `InstCtx` they would take
 // registers of every invocation, of scenes without a character too.
 fn posed_sphere(ic: InstCtx) -> vec4<f32> {
-    let b = vgc_object(ctx_instance(ic), 0u).bounds;
-    return vec4<f32>(b[0], b[1], b[2], b[3]);
+    return row_sphere(vgc_object(ctx_instance(ic), 0u));
 }
 
 // Where an error of the instance's asset stored for sphere `s` is projected: `s`
@@ -508,24 +514,17 @@ fn error_sphere(ic: InstCtx, s: vec4<f32>) -> vec4<f32> {
     return vec4<f32>((ic.m * vec4<f32>(s.xyz, 1.0)).xyz, s.w * ic.scale);
 }
 
-// The context of instance `id` as its instance job wrote it this frame. A row
-// no job wrote has no `VG_INST_ENABLED` (`vg_context_written`): its jobs do
-// nothing.
-fn ctx_load(id: u32) -> InstCtx {
-    return ctx_unpack(id, vg_contexts[id]);
-}
-
 // The instance as the object accessor takes it (its rows by section).
 fn ctx_instance(ic: InstCtx) -> VgInstance {
     return VgInstance(ic.asset, ic.flags, ic.err_scale, ic.object_row);
 }
 
-// Resolves instance `inst` from its first object row: the one place the cull
-// reads an instance's transform. The instance job writes the result to
-// `vg_contexts`.
-fn ctx_resolve(inst: VgInstance, row: StaticObjectRow) -> VgInstanceContext {
+// Resolves instance `inst` from its first object row and that row's sphere: the
+// one place the cull reads an instance's transform, and places it in the frame.
+// The instance job writes the result to `vg_contexts`.
+fn ctx_resolve(inst: VgInstance, row: StaticObjectRow, sphere: vec4<f32>) -> VgInstanceContext {
     let t = row.transform;
-    let m = mat4x4<f32>(
+    let m = row_space(row) * mat4x4<f32>(
         vec4<f32>(t[0][0], t[0][1], t[0][2], t[0][3]),
         vec4<f32>(t[1][0], t[1][1], t[1][2], t[1][3]),
         vec4<f32>(t[2][0], t[2][1], t[2][2], t[2][3]),
@@ -552,8 +551,7 @@ fn ctx_resolve(inst: VgInstance, row: StaticObjectRow) -> VgInstanceContext {
     if (inst.flags & VG_INST_COMPOSED) != 0u && plant_error > 0.0 {
         tau = plant_error;
     }
-    let b = row.bounds;
-    c.tau = select(tau * budget_tau_scale(vec3<f32>(b[0], b[1], b[2]), b[3]), ROOT_ONLY_TAU,
+    c.tau = select(tau * budget_tau_scale(sphere.xyz, sphere.w), ROOT_ONLY_TAU,
         (inst.flags & VG_INST_FORCE_ROOT_ONLY) != 0u);
     return c;
 }
@@ -565,11 +563,11 @@ const VGC_BUDGET_KEEP_PX: f32 = 128.0;
 // This instance's share of `params.budget_scale`: all of it for an instance
 // small on screen, less the larger it is, so distant geometry gives way first.
 // One value per instance, so both sides of a refine decision agree.
-// `center`, `radius`: the instance's bounds (its object row's).
+// `center`, `radius`: the instance's bounds (`row_sphere`).
 fn budget_tau_scale(center: vec3<f32>, radius: f32) -> f32 {
     if params.budget_scale <= 1.0 { return 1.0; }
-    let d = max(distance(center, cameras[0].position_near.xyz), cameras[0].position_near.w);
-    let r_px = radius * cameras[0].proj[1][1] * 0.5 * f32(params.screen_height) / d;
+    let d = max(distance(center, cameras[view].position_near.xyz), cameras[view].position_near.w);
+    let r_px = radius * cameras[view].proj[1][1] * 0.5 * f32(params.screen_height) / d;
     return clamp(params.budget_scale * VGC_BUDGET_KEEP_PX / max(r_px, 1.0), 1.0, params.budget_scale);
 }
 
@@ -602,23 +600,23 @@ fn occlusion_policy(key: u32, b: VgBound, inst_flags: u32) -> u32 {
     if (params.flags & VGC_FLAG_COMPOSED_NO_DEPTH) != 0u && (inst_flags & VG_INST_COMPOSED) != 0u {
         return POLICY_PROCESS;
     }
-    let current = (params.flags & VGC_FLAG_CURRENT_HIZ) != 0u;
-    let two_phase = (params.flags & VGC_FLAG_TWO_PHASE) != 0u;
-    if rp.phase == 0u {
-        if current && rp.hiz_valid != 0u && hiz_hides(hiz_tex, bound_rect(b, cameras[0].view_proj)) {
-            return POLICY_DROP;
-        }
+    let early = rp.phase == 0u;
+    let two_phase = early && (params.flags & VGC_FLAG_TWO_PHASE) != 0u;
+    // Whether `hiz_tex` holds this frame's depth: what it hides then is hidden. Else it is last
+    // frame's, seen as last frame saw it.
+    let current = !early || (params.flags & VGC_FLAG_CURRENT_HIZ) != 0u;
+    var seen_by = cameras[view].view_proj;
+    if !current {
         if !two_phase { return POLICY_PROCESS; }
         if !hyst_test(key) { return POLICY_DEFER; }
-        // Last frame's pyramid, seen as last frame saw it.
-        if current {
-            if rp.aux_valid != 0u && hiz_hides(hiz_aux_tex, bound_rect(b, cameras[0].prev_view_proj)) { return POLICY_DEFER; }
-        } else if rp.hiz_valid != 0u && hiz_hides(hiz_tex, bound_rect(b, cameras[0].prev_view_proj)) {
-            return POLICY_DEFER;
-        }
-        return POLICY_PROCESS;
+        seen_by = cameras[view].prev_view_proj;
     }
-    if rp.hiz_valid != 0u && hiz_hides(hiz_tex, bound_rect(b, cameras[0].view_proj)) { return POLICY_DROP; }
+    if rp.hiz_valid != 0u && hiz_hides(hiz_tex, bound_rect(b, seen_by)) {
+        return select(POLICY_DEFER, POLICY_DROP, current);
+    }
+    if !(two_phase && current) { return POLICY_PROCESS; }
+    if !hyst_test(key) { return POLICY_DEFER; }
+    if rp.aux_valid != 0u && hiz_hides(hiz_aux_tex, bound_rect(b, cameras[view].prev_view_proj)) { return POLICY_DEFER; }
     return POLICY_PROCESS;
 }
 
@@ -784,174 +782,6 @@ fn defer_job(job: vec2<u32>) -> bool {
     return true;
 }
 
-// ── Per-tile density: the overdraw valve ───────────────────────────────────
-//
-// `state` carries, after the marks, `VGC_TILE_WORDS` words per 16x16 tile
-// (`VGC_TW_*` offsets): the triangles and the covered area the clusters emitted
-// last frame estimate into the tile (fixed point), the valve's coarsening scale
-// `g >= 1` (f32 bits; 0 reads as 1), and the valve's own state (the density a
-// parked tile holds at, the last step; see `cs_tiles`). `cs_tiles` turns the estimate into
-// the scale and clears it; the traversal reads the scales from the `hist_ro`
-// copy taken after `cs_tiles`; `emit_cluster` adds to the estimate.
-
-// The widest footprint the valve reads or feeds, in pixels: a cluster larger
-// than that cannot make a tile hot (at most 128 triangles over 4+ tiles).
-const TILE_MAX_PX: f32 = 64.0;
-
-struct Footprint {
-    ok: bool,
-    // The rectangle on the screen, in pixels (low corner, high corner).
-    rect: vec4<f32>,
-    // The tiles it covers.
-    lo: vec2<i32>,
-    hi: vec2<i32>,
-}
-
-// The 16x16 tiles a rectangle (pixels) covers. `ok` is false for one that is
-// empty, off screen or wider than `TILE_MAX_PX`. A smaller one than a pixel
-// counts as a pixel.
-fn rect_footprint(rect: vec4<f32>) -> Footprint {
-    var f: Footprint;
-    f.ok = false;
-    if params.tiles_x == 0u || params.tiles_y == 0u { return f; }
-    let size = rect.zw - rect.xy;
-    if !all(size >= vec2<f32>(0.0)) || any(size > vec2<f32>(TILE_MAX_PX)) { return f; }
-    let centre = (rect.xy + rect.zw) * 0.5;
-    let half = max(size * 0.5, vec2<f32>(0.5));
-    let lo = centre - half;
-    let hi = centre + half;
-    let screen = vec2<f32>(f32(params.screen_width), f32(params.screen_height));
-    if any(hi <= vec2<f32>(0.0)) || any(lo >= screen) { return f; }
-    let tmax = vec2<i32>(i32(params.tiles_x) - 1, i32(params.tiles_y) - 1);
-    f.rect = vec4<f32>(lo, hi);
-    f.lo = clamp(vec2<i32>(floor(lo / f32(VGC_TILE))), vec2<i32>(0), tmax);
-    f.hi = clamp(vec2<i32>(floor(hi / f32(VGC_TILE))), vec2<i32>(0), tmax);
-    f.ok = true;
-    return f;
-}
-
-// The tiles of a group's sphere (the threshold's side of the valve): of its
-// disc at the centre's depth, the same for every cluster that shares it.
-fn tile_footprint(cw: vec3<f32>, rw: f32) -> Footprint {
-    var f: Footprint;
-    f.ok = false;
-    let clip = cameras[0].view_proj * vec4<f32>(cw, 1.0);
-    if clip.w <= 0.0 { return f; }
-    let d = max(view_depth_of(cw), cameras[0].position_near.w);
-    let r = vec2<f32>(rw * cameras[0].proj[1][1] * 0.5 * f32(params.screen_height) / d);
-    let px = helio_ndc_to_uv(clip.xy / clip.w) * vec2<f32>(f32(params.screen_width), f32(params.screen_height));
-    return rect_footprint(vec4<f32>(px - r, px + r));
-}
-
-// A bound's rectangle on the screen in pixels; an empty one (`rect_footprint`
-// ignores it) when it has none.
-fn bound_px(b: VgBound) -> vec4<f32> {
-    let r = bound_rect(b, cameras[0].view_proj);
-    if !r.ok { return vec4<f32>(1.0, 1.0, 0.0, 0.0); }
-    let screen = vec2<f32>(f32(params.screen_width), f32(params.screen_height));
-    return vec4<f32>(r.lo * screen, r.hi * screen);
-}
-
-fn tile_word(t: u32, w: u32) -> u32 { return params.tile_base + t * VGC_TILE_WORDS + w; }
-
-// This frame's valve scale of tile `t`, from the read-only copy.
-fn tile_scale_of(t: u32) -> f32 {
-    return bitcast<f32>(hist_ro[params.ro_tile_base + t * VGC_TILE_WORDS + VGC_TW_SCALE]);
-}
-
-// The valve's coarsening scale for a sphere: the largest scale of the tiles it
-// covers (1 when none is over the limit, or the valve is off).
-fn tile_scale(cw: vec3<f32>, rw: f32) -> f32 {
-    if params.tile_limit <= 0.0 { return 1.0; }
-    let f = tile_footprint(cw, rw);
-    if !f.ok { return 1.0; }
-    var g = 1.0;
-    for (var y = f.lo.y; y <= f.hi.y; y++) {
-        for (var x = f.lo.x; x <= f.hi.x; x++) {
-            let t = u32(y) * params.tiles_x + u32(x);
-            g = max(g, tile_scale_of(t));
-        }
-    }
-    // The valve acts: a narrower scope would coarsen what the full one does not.
-    if g > 1.0 { statx_add(VGC_STATX_VALVE_ACTED); }
-    return g;
-}
-
-// The smallest scale of the tiles a sphere covers. A hierarchy node may stop
-// the descent at this scale and stay coverage complete: every cluster below it
-// lies inside the node's sphere, so its own scale (the largest over its tiles,
-// a subset of the node's) is never smaller. Where the node's tiles are all
-// saturated (a distant tree: a few pixels, one tile) the whole subtree is
-// skipped; a node straddling an unsaturated tile still descends.
-fn tile_scale_min(cw: vec3<f32>, rw: f32) -> f32 {
-    if params.tile_limit <= 0.0 { return 1.0; }
-    let f = tile_footprint(cw, rw);
-    if !f.ok { return 1.0; }
-    var g = VGC_TILE_SCALE_MAX;
-    for (var y = f.lo.y; y <= f.hi.y; y++) {
-        for (var x = f.lo.x; x <= f.hi.x; x++) {
-            let t = u32(y) * params.tiles_x + u32(x);
-            g = min(g, tile_scale_of(t));
-        }
-    }
-    if g > 1.0 { statx_add(VGC_STATX_VALVE_ACTED); }
-    return max(g, 1.0);
-}
-
-// Adds an emitted cluster's triangles to the tiles its rectangle covers (each
-// by its share of it), and as covered area the ellipse inside the rectangle.
-fn tile_accumulate(rect: vec4<f32>, tris: u32) {
-    let f = rect_footprint(rect);
-    if !f.ok { return; }
-    let size = f.rect.zw - f.rect.xy;
-    let area = size.x * size.y;
-    let covered = area * 0.78539816;
-    let tile = f32(VGC_TILE);
-    for (var y = f.lo.y; y <= f.hi.y; y++) {
-        let ty = f32(y) * tile;
-        let oy = max(min(f.rect.w, ty + tile) - max(f.rect.y, ty), 0.0);
-        for (var x = f.lo.x; x <= f.hi.x; x++) {
-            let tx = f32(x) * tile;
-            let ox = max(min(f.rect.z, tx + tile) - max(f.rect.x, tx), 0.0);
-            let share = ox * oy / area;
-            let t = u32(y) * params.tiles_x + u32(x);
-            tile_add(t, u32(f32(tris) * share * VGC_TILE_FIXED + 0.5), u32(covered * share * VGC_TILE_FIXED + 0.5));
-        }
-    }
-}
-
-// Adds to tile `t`'s estimate through the wave's tile table; straight to
-// `state` when its probe window is taken by other tiles. A spuriously failed
-// compare-exchange only moves on to the next slot: any split of a tile's sum
-// between slots and `state` adds up to the same total.
-fn tile_add(t: u32, tris_fx: u32, area_fx: u32) {
-    if (tris_fx | area_fx) == 0u { return; }
-    let h = (t * 0x9e3779b1u) >> 26u;
-    for (var p = 0u; p < TILE_PROBES; p++) {
-        let s = (h + p) & (TILE_SLOTS - 1u);
-        let r = atomicCompareExchangeWeak(&wg_tile_key[s], TILE_EMPTY, t);
-        if r.exchanged || r.old_value == t {
-            atomicAdd(&wg_tile_tris[s], tris_fx);
-            atomicAdd(&wg_tile_area[s], area_fx);
-            return;
-        }
-    }
-    atomicAdd(&state[tile_word(t, VGC_TW_TRIANGLES)], tris_fx);
-    atomicAdd(&state[tile_word(t, VGC_TW_AREA)], area_fx);
-}
-
-// One slot of the tile table to `state`, emptied for the next wave. Called by
-// thread `s` after the wave's last `tile_add` (behind a barrier).
-fn tile_flush(s: u32) {
-    let t = atomicLoad(&wg_tile_key[s]);
-    if t == TILE_EMPTY { return; }
-    let a = atomicExchange(&wg_tile_tris[s], 0u);
-    let b = atomicExchange(&wg_tile_area[s], 0u);
-    if a != 0u { atomicAdd(&state[tile_word(t, VGC_TW_TRIANGLES)], a); }
-    if b != 0u { atomicAdd(&state[tile_word(t, VGC_TW_AREA)], b); }
-    atomicStore(&wg_tile_key[s], TILE_EMPTY);
-}
-
 // ── Group refinement (the cut's one decision) ──────────────────────────────
 
 // Whether the group with object-space sphere `sph` and error `err` (projected
@@ -1013,10 +843,10 @@ fn choose_bin(tris: u32, ic: InstCtx, b: VgBound, edge: f32, longest: f32, limit
     // A cluster crossing the view's clip plane: the hardware raster clips it
     // per pixel.
     if view_clips() && bound_crosses(b, view_clip()) { return hw_bin; }
-    let slope_px = 0.5 * max(cameras[0].proj[0][0] * f32(params.screen_width),
-        cameras[0].proj[1][1] * f32(params.screen_height));
-    let px_per_unit = bound_px_per_unit(b, cameras[0].view_proj, cameras[0].position_near.xyz,
-        cameras[0].position_near.w, slope_px);
+    let slope_px = 0.5 * max(cameras[view].proj[0][0] * f32(params.screen_width),
+        cameras[view].proj[1][1] * f32(params.screen_height));
+    let px_per_unit = bound_px_per_unit(b, cameras[view].view_proj, cameras[view].position_near.xyz,
+        cameras[view].position_near.w, slope_px);
     let edge_px = edge * px_per_unit;
     // Hysteresis: a cluster becomes software at `limit` (the stateless
     // rule) and one that was software last frame stays so until its edge
@@ -1066,21 +896,20 @@ fn surface_bin(bin: u32, triangles: u32, mflags: u32) -> u32 {
 // Stages an emitted cluster for the wave's bin reservation (`emit_reserve`,
 // `emit_commit`). The stage slot is taken before the bin rank, so a cluster
 // that finds the stage full holds no rank and every reserved slot is written.
-fn emit_cluster(inst: u32, slot: u32, bin: u32, triangles: u32, rect: vec4<f32>, fade: u32) {
+fn emit_cluster(inst: u32, slot: u32, bin: u32, triangles: u32, fade: u32) {
     let e = atomicAdd(&wg_emit_n, 1u);
     if e < EMIT_CAP {
         let rank = atomicAdd(&wg_bin_n[bin], 1u);
         wg_emit[e] = vec4<u32>(inst, slot, bin | (rank << 4u), triangles);
-        wg_emit_rect[e] = rect;
         wg_emit_fade[e] = fade;
         return;
     }
-    emit_store(bin, atomicAdd(&state[VGC_ST_BINS + bin], 1u), inst, slot, triangles, rect, fade);
+    emit_store(bin, atomicAdd(&state[VGC_ST_BINS + bin], 1u), inst, slot, triangles, fade);
 }
 
 // Writes a cluster to entry `k` of its bin (counted as overflow past the
 // capacity: the bin counter keeps the attempted count for growth).
-fn emit_store(bin: u32, k: u32, inst: u32, slot: u32, triangles: u32, rect: vec4<f32>, fade: u32) {
+fn emit_store(bin: u32, k: u32, inst: u32, slot: u32, triangles: u32, fade: u32) {
     if k >= params.bin_capacity {
         stat_add(VGC_STAT_VISIBLE_OVERFLOW);
         return;
@@ -1093,7 +922,6 @@ fn emit_store(bin: u32, k: u32, inst: u32, slot: u32, triangles: u32, rect: vec4
     }
     // The selected triangle count is kept even when the other counters are off.
     p_stats[VGC_STAT_TRIANGLES] += triangles;
-    tile_accumulate(rect, triangles);
     stat_add(VGC_STAT_EMITTED);
 }
 
@@ -1112,7 +940,7 @@ fn emit_commit(lid: u32) {
     for (var e = lid; e < staged; e += WG) {
         let s = wg_emit[e];
         let bin = s.z & 15u;
-        emit_store(bin, wg_bin_base[bin] + (s.z >> 4u), s.x, s.y, s.w, wg_emit_rect[e], wg_emit_fade[e]);
+        emit_store(bin, wg_bin_base[bin] + (s.z >> 4u), s.x, s.y, s.w, wg_emit_fade[e]);
     }
 }
 
@@ -1134,7 +962,7 @@ fn composed_level(ic: InstCtx, row: u32) -> u32 {
 // any other holds the one part of that row. What is refused, every stage that places vertices would
 // collapse to points (`vg_composed_place`).
 fn composed_draws(ic: InstCtx, flags: u32, first: VgComposedPart) -> bool {
-    let vp = cameras[0].view_proj;
+    let vp = cameras[view].view_proj;
     let h = f32(params.screen_height);
     if (first.kind & VG_COMPOSED_KIND_CLUSTER) != 0u {
         return vg_composed_cluster_survives(ic.cref, first, ic.m, vp, h);
@@ -1154,7 +982,7 @@ fn report_composed(ic: InstCtx, row: u32, first: VgComposedPart, triangles: u32)
     if (first.kind & VG_COMPOSED_KIND_CLUSTER) != 0u {
         lead = vg_composed_part(ic.cref, row + 1u);
     }
-    let f = vg_composed_factors(lead, ic.m, cameras[0].view_proj, f32(params.screen_height));
+    let f = vg_composed_factors(lead, ic.m, cameras[view].view_proj, f32(params.screen_height));
     let grow = max(f.x, f.y);
     if grow > VGC_RP_ENLARGED_MORE {
         report_add(VGC_RP_CLUSTERS_ENLARGED_MORE, 1u);
@@ -1199,7 +1027,7 @@ fn may_ask(cs: u32, ic: InstCtx, err: f32) -> bool {
 fn may_ask_within(b: VgBound, ic: InstCtx) -> bool {
     if params.ask_margin < 0.0 || (ic.flags & VG_INST_COMPOSED) != 0u { return true; }
     for (var i = 0u; i < 5u; i++) {
-        if bound_outside(b, wg_ask_planes[i]) { return false; }
+        if bound_outside(b, wg_ask_planes[view * 5u + i]) { return false; }
     }
     return !(view_clips() && bound_outside(b, view_clip()));
 }
@@ -1258,32 +1086,25 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     let s_px = proj_err(c.self_error * (ic.err_scale * ic.scale), cw, rw);
 
     // The cut: a cluster is drawn when its parent group is refined (the parent
-    // is too coarse; `do_group` decided that once for the group, before any of
+    // is too coarse; `open_group` decided that once for the group, before any of
     // its clusters became a job) and its own group is not (it is fine enough),
     // or when the clusters it was simplified from (the members of its producer
     // group) are not resident, so it stands in for them. `group_id` is
     // asset-local.
     var kids_resident = true;
     var self_refined = false;
-    if (c.flags & VGC_CLUSTER_FLAG_LEAF) == 0u && c.group_id != VG_NODE_INVALID {
+    let leaf = (c.flags & VGC_CLUSTER_FLAG_LEAF) != 0u;
+    if !leaf && c.group_id != VG_NODE_INVALID {
         let gref = vg_group_refs[vg_group_ref_base(ic.asset) + c.group_id];
         let child_page = vg_global_page(ic.asset, gref);
         kids_resident = vg_page_resident(child_page);
-        // The valve scale is >= 1 and only raises the threshold, so below the
-        // unscaled hold threshold neither the refine decision nor the prefetch
-        // test can depend on it: the footprint is not computed there.
-        var scale_s = 1.0;
-        if s_px > ic.tau * params.tau_hold || s_px * params.prefetch_k > ic.tau {
-            scale_s = tile_scale(cw, rw);
-        }
-        let tau_s = ic.tau * scale_s;
-        self_refined = group_refines(ic.key, c.sphere, c.self_error, s_px, tau_s);
+        self_refined = group_refines(ic.key, c.sphere, c.self_error, s_px, ic.tau);
         // Streaming demand: the children's page, worth the error shown without
         // them. Below the threshold but within `prefetch_k` of it that is a
         // prefetch; inside the hysteresis band it is one the cut needs.
-        if s_px * params.prefetch_k > tau_s {
+        if s_px * params.prefetch_k > ic.tau {
             if may_ask(cs, ic, c.self_error) {
-                vg_want_page(child_page, select(min(s_px / tau_s, 1.0), max(s_px / tau_s, 1.001), self_refined));
+                vg_want_page(child_page, select(min(s_px / ic.tau, 1.0), max(s_px / ic.tau, 1.001), self_refined));
             } else {
                 vg_leave_page_out(child_page);
             }
@@ -1296,19 +1117,15 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     if params.level_fade > 0.0 && forced == 0u {
         // The finer side's share of this cluster's own group, and of the group that replaces it.
         var lo = 0u;
-        if (c.flags & VGC_CLUSTER_FLAG_LEAF) == 0u && kids_resident && c.self_error > 0.0 {
-            var tau_o = ic.tau;
-            if s_px > ic.tau { tau_o = ic.tau * tile_scale(cw, rw); }
-            lo = select(level_share(s_px, tau_o), VGC_FADE_ONE, c.self_error >= INF_ERR);
+        if !leaf && kids_resident && c.self_error > 0.0 {
+            lo = select(level_share(s_px, ic.tau), VGC_FADE_ONE, c.self_error >= INF_ERR);
         }
         var hi = VGC_FADE_ONE;
         if c.parent_error < INF_ERR {
             let pw = (ic.m * vec4<f32>(c.parent_sphere.xyz, 1.0)).xyz;
             let prw = c.parent_sphere.w * ic.scale;
             let p_px = proj_err(c.parent_error * (ic.err_scale * ic.scale), pw, prw);
-            var tau_p = ic.tau;
-            if p_px > ic.tau { tau_p = ic.tau * tile_scale(pw, prw); }
-            hi = select(0u, level_share(p_px, tau_p), c.parent_error > 0.0);
+            hi = select(0u, level_share(p_px, ic.tau), c.parent_error > 0.0);
         }
         draw = lo < hi;
         fade = lo | (hi << 16u);
@@ -1347,7 +1164,7 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         // box grown by the most an enlarged part reaches, in pixels, at the
         // box's farthest point (where a pixel is the most of the world).
         first = vg_composed_part(ic.cref, vg_cluster_part(c));
-        let reach = bound_reach(b, vec3<f32>(cameras[0].view[0].z, cameras[0].view[1].z, cameras[0].view[2].z));
+        let reach = bound_reach(b, vec3<f32>(cameras[view].view[0].z, cameras[view].view[1].z, cameras[view].view[2].z));
         let growth = vg_composed_growth_px_of(first) / proj_err(1.0, b.c, -reach);
         b = bound_cluster(extent, ic.m, growth);
         edge += 2.0 * growth;
@@ -1366,7 +1183,7 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         }
         if cone.w < 0.9999 && !two_sided {
             let axis = normalize((turned * vec4<f32>(cone.xyz, 0.0)).xyz);
-            let dv = b.c - cameras[0].position_near.xyz;
+            let dv = b.c - cameras[view].position_near.xyz;
             let sin_a = sqrt(max(1.0 - cone.w * cone.w, 0.0));
             if dot(dv, axis) >= sin_a * length(dv) + bound_radius(b) {
                 stat_add(VGC_STAT_CULLED_CONE);
@@ -1379,8 +1196,8 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         return;
     }
     // A composed cluster none of whose parts is drawn this frame leaves here,
-    // before the depth pyramid is sampled for it and before a bin, the raster
-    // and the tile estimate see it: at density d about 1 - d of them.
+    // before the depth pyramid is sampled for it and before a bin and the raster
+    // see it: at density d about 1 - d of them.
     if composed && !composed_draws(ic, c.flags, first) {
         statx_add(VGC_STATX_CLUSTERS_THINNED);
         if report_on() { report_add(VGC_RP_CLUSTERS_THINNED, 1u); }
@@ -1401,45 +1218,25 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     var surface = 0u;
     if (params.flags & VGC_FLAG_MASKED) != 0u {
         surface = section_material_flags(ic, c.counts_material >> 16u);
+        // Volume cells are drawn by the cut-out rasters, whatever their material.
+        if (c.flags & VG_CLUSTER_FLAG_CELLS) != 0u { surface |= MATERIAL_FLAG_ALPHA_TEST; }
     }
     let one_sided = (surface & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED)) == 0u;
     let limit = select(params.sw_edge_masked_px, params.sw_edge_px, one_sided);
     let bin = surface_bin(choose_bin(triangles, ic, b, edge, longest, limit, job_key(ic.key, job)), triangles, surface);
-    if coarser { statx_add(VGC_STATX_COARSER); }
-    emit_cluster(inst, cs, bin, triangles, bound_px(b), fade);
+    if coarser {
+        statx_add(VGC_STATX_COARSER);
+        view_mark(VGC_STATX_VIEWS_COARSER);
+    }
+    emit_cluster(inst, cs, bin, triangles, fade);
 }
 
 // Whether the group `c` was simplified into is refined: `c` is too fine to be
 // replaced by its parent.
 fn parent_refines(c: VgCluster, ic: InstCtx) -> bool {
     let sphere = error_sphere(ic, c.parent_sphere);
-    let pw = sphere.xyz;
-    let prw = sphere.w;
-    let p_px = proj_err(c.parent_error * (ic.err_scale * ic.scale), pw, prw);
-    var scale_p = 1.0;
-    if p_px > ic.tau * params.tau_hold { scale_p = tile_scale(pw, prw); }
-    return group_refines(ic.key, c.parent_sphere, c.parent_error, p_px, ic.tau * scale_p);
-}
-
-// The largest valve scale a cluster inside `b` can have (`tile_scale` of its own
-// sphere, whose disc is inside b's rectangle). Not looked up where the rectangle
-// is wider than two of the widest footprints the valve reads: the most it can be.
-fn tile_scale_within(b: VgBound) -> f32 {
-    if params.tile_limit <= 0.0 || params.tiles_x == 0u || params.tiles_y == 0u { return 1.0; }
-    let rect = bound_px(b);
-    let size = rect.zw - rect.xy;
-    if !all(size >= vec2<f32>(0.0)) || any(size > vec2<f32>(2.0 * TILE_MAX_PX)) { return VGC_TILE_SCALE_MAX; }
-    // A footprint counts as a pixel at least, half of it past the disc's centre.
-    let last = vec2<i32>(i32(params.tiles_x) - 1, i32(params.tiles_y) - 1);
-    let lo = clamp(vec2<i32>(floor((rect.xy - 0.5) / f32(VGC_TILE))), vec2<i32>(0), last);
-    let hi = clamp(vec2<i32>(floor((rect.zw + 0.5) / f32(VGC_TILE))), vec2<i32>(0), last);
-    var g = 1.0;
-    for (var y = lo.y; y <= hi.y; y++) {
-        for (var x = lo.x; x <= hi.x; x++) {
-            g = max(g, tile_scale_of(u32(y) * params.tiles_x + u32(x)));
-        }
-    }
-    return g;
+    let p_px = proj_err(c.parent_error * (ic.err_scale * ic.scale), sphere.xyz, sphere.w);
+    return group_refines(ic.key, c.parent_sphere, c.parent_error, p_px, ic.tau);
 }
 
 fn finer_page(g: ptr<function, VgGroupRef>, i: u32) -> u32 {
@@ -1459,9 +1256,7 @@ fn group_too_coarse(gref: VgGroupRef, c: VgCluster, ic: InstCtx) -> bool {
     let sphere = error_sphere(ic, c.parent_sphere);
     let b = bound_sphere(sphere.xyz, sphere.w);
     let px = proj_err(err, b.c, -b.r);
-    if !(px > ic.tau) { return false; }
-    let tau = ic.tau * tile_scale_within(b);
-    if !(px > tau * (1.0 + params.level_fade)) { return false; }
+    if !(px > ic.tau * (1.0 + params.level_fade)) { return false; }
     var g = gref;
     let base = vg_page_base(ic.asset);
     for (var i = 0u; i < 2u * VG_FINER_PAGE_WORDS; i++) {
@@ -1470,7 +1265,7 @@ fn group_too_coarse(gref: VgGroupRef, c: VgCluster, ic: InstCtx) -> bool {
         if !vg_page_resident(base + page) { return false; }
     }
     let asks = may_ask_within(b, ic);
-    let ratio = proj_err(err, b.c, b.r) / tau;
+    let ratio = proj_err(err, b.c, b.r) / ic.tau;
     for (var i = 0u; i < 2u * VG_FINER_PAGE_WORDS; i++) {
         let page = finer_page(&g, i);
         if page == VG_NO_FINER_PAGE { break; }
@@ -1484,12 +1279,14 @@ fn group_too_coarse(gref: VgGroupRef, c: VgCluster, ic: InstCtx) -> bool {
 // worth. A group reached only through the hysteresis band of the entry test (at
 // most 1) is drawn when its page is resident but never requested (that is the
 // prefetch band's job).
-fn do_group(inst: u32, gidx: u32, ic: InstCtx, ratio: f32) {
+// Returns the clusters the caller has to test itself: the first one's slot and
+// how many, none unless the group did not fit the deque.
+fn open_group(inst: u32, gidx: u32, ic: InstCtx, ratio: f32) -> vec2<u32> {
     let g = vg_group_refs[vg_group_ref_base(ic.asset) + gidx];
     let page = vg_global_page(ic.asset, g);
-    if ratio <= 1.0 && !vg_page_resident(page) { return; }
+    if ratio <= 1.0 && !vg_page_resident(page) { return vec2<u32>(0u); }
     let slot = vg_use_page(page, ratio);
-    if slot == VG_PAGE_NOT_RESIDENT { return; }
+    if slot == VG_PAGE_NOT_RESIDENT { return vec2<u32>(0u); }
     let first = g.first_cluster_count & 0xffffu;
     let count = g.first_cluster_count >> 16u;
     // The clusters of a group share their parent's sphere and error, so whether
@@ -1500,10 +1297,10 @@ fn do_group(inst: u32, gidx: u32, ic: InstCtx, ratio: f32) {
     // Where every cluster is itself refined, none is drawn either.
     if forced_level_of(ic.flags) == 0u {
         let c = vg_load_cluster(slot, first);
-        if !parent_refines(c, ic) { return; }
+        if !parent_refines(c, ic) { return vec2<u32>(0u); }
         if group_too_coarse(g, c, ic) {
             stat_add(VGC_STAT_CULLED_SSE);
-            return;
+            return vec2<u32>(0u);
         }
     }
     // Each cluster becomes its own job on the workgroup stack, so the 64
@@ -1511,58 +1308,62 @@ fn do_group(inst: u32, gidx: u32, ic: InstCtx, ratio: f32) {
     // over the group while the other 63 wait at the wave's barrier. The group
     // is reserved whole and only while it fits (compare-exchange), so the
     // deque never passes `STACK_CAP` on its account and later pushes are not
-    // forced out to the phase queue. A group that does not fit is tested here.
+    // forced out to the phase queue. A group that does not fit is tested by the
+    // thread that opened it.
     let bot = wg_bot;
+    let clusters = (slot << VG_PAGE_CLUSTER_SHIFT) | first;
     var base = atomicLoad(&wg_top);
-    var reserved = false;
     loop {
-        if base - bot + count > STACK_CAP { break; }
+        if base - bot + count > STACK_CAP { return vec2<u32>(clusters, count); }
         let r = atomicCompareExchangeWeak(&wg_top, base, base + count);
-        if r.exchanged {
-            reserved = true;
-            break;
-        }
+        if r.exchanged { break; }
         base = r.old_value;
     }
     for (var i = 0u; i < count; i++) {
-        let cs = (slot << VG_PAGE_CLUSTER_SHIFT) | (first + i);
-        if reserved {
-            wg_stack[(base + i) & STACK_MASK] = vec2<u32>(inst, (2u << 30u) | cs);
-        } else {
-            try_cluster(inst, cs, ic);
-        }
+        wg_stack[(base + i) & STACK_MASK] = vec2<u32>(inst, (2u << 30u) | (clusters + i));
     }
+    return vec2<u32>(0u);
 }
 
 // ── Job kinds ──────────────────────────────────────────────────────────────
 
-fn job_gcbvh(job: vec2<u32>) {
-    let idx = job.y & 0x3fffffffu;
-    if idx >= vg_gcbvh_header.node_count { return; }
-    let n = vg_gcbvh_nodes[idx];
-    let b = bound_aabb(n.bmin, n.bmax);
-    if !bound_in_frustum(b) {
-        stat_add(VGC_STAT_CULLED_FRUSTUM);
-        return;
-    }
-    let key = job_key(job.x, job);
-    let pol = occlusion_policy(key, b, 0u);
-    if pol == POLICY_DEFER && defer_job(job) { return; }
-    if pol == POLICY_DROP { stat_add(VGC_STAT_CULLED_OCCLUSION); return; }
-    history_mark(key);
-    if vg_bvh_is_leaf(n) {
-        let count = vg_bvh_leaf_count(n);
-        let first = vg_bvh_leaf_first(n);
-        for (var i = 0u; i < count; i++) {
-            // Leaf items are rows of `vg_instances` through the items table.
-            let inst = vg_gcbvh_items[first + i];
-            if inst < params.instance_count {
-                push_job(vec2<u32>(inst, 3u << 30u));
-            }
+// What a job stands for, before anything asks whether it can be seen, and what is
+// below it once it can. `process_job` tests and opens it, once for every kind: a
+// driver writes each call out where it stands, so a test or a cluster asked for
+// in several places is compiled several times.
+struct Subject {
+    // Whether `bound` is to be tested, and what it holds.
+    tested: bool,
+    // Too small on screen to draw, once inside the view.
+    small: bool,
+    bound: VgBound,
+    // The groups of the cut to open (reference + 1, 0: none), worth `ratio`
+    // (`open_group`).
+    groups: vec3<u32>,
+    ratio: f32,
+    // The hierarchy node whose children are walked (`VG_NODE_INVALID`: none).
+    node: u32,
+}
+
+fn subject() -> Subject {
+    return Subject(false, false, bound_sphere(vec3<f32>(0.0), 0.0), vec3<u32>(0u), HUGE_PX, VG_NODE_INVALID);
+}
+
+// What a node of the instance tree leads to: rows of `vg_instances` through the
+// items table, or its two children.
+fn walk_tree(n: VgBvhNode) {
+    let leaf = vg_bvh_is_leaf(n);
+    let first = vg_bvh_leaf_first(n);
+    let count = select(2u, vg_bvh_leaf_count(n), leaf);
+    for (var i = 0u; i < count; i++) {
+        var job: vec2<u32>;
+        if leaf {
+            job = vec2<u32>(vg_gcbvh_items[first + i], 3u << 30u);
+            if job.x >= params.instance_count { continue; }
+        } else {
+            job = vec2<u32>(0u, vg_bvh_child(n, i));
         }
-    } else {
-        push_job(vec2<u32>(0u, vg_bvh_child(n, 0u)));
-        push_job(vec2<u32>(0u, vg_bvh_child(n, 1u)));
+        push_job(job);
     }
 }
 
@@ -1573,7 +1374,7 @@ fn job_gcbvh(job: vec2<u32>) {
 // tau, the cut is exactly the root clusters (errors and nested spheres are
 // monotone up the DAG: the property the per-node `max_parent_error` pruning
 // also relies on), so they are tested directly and the hierarchy walk is
-// skipped. Returns false to walk normally.
+// skipped (`root_groups`: no group to walk normally).
 fn root_leaf_ok(inst_ctx: InstCtx, leaf1: u32) -> bool {
     if leaf1 == 0u { return true; }
     let g = vg_group_refs[vg_group_ref_base(inst_ctx.asset) + leaf1 - 1u];
@@ -1590,20 +1391,16 @@ fn root_leaf_ok(inst_ctx: InstCtx, leaf1: u32) -> bool {
     return true;
 }
 
-fn try_root_shortcut(inst: u32, hdr: VgAssetHeader, ic: InstCtx) -> bool {
-    if (params.flags & VGC_FLAG_NO_ROOT_SHORTCUT) != 0u { return false; }
+fn root_groups(hdr: VgAssetHeader, ic: InstCtx) -> vec3<u32> {
+    if (params.flags & VGC_FLAG_NO_ROOT_SHORTCUT) != 0u { return vec3<u32>(0u); }
     // Root leaves live in the header words no shader otherwise reads.
-    let l0 = hdr.cluster_count;
-    let l1 = hdr.root_page_count;
-    let l2 = hdr.flags;
-    if l0 == 0u { return false; }
-    if forced_level_of(ic.flags) != 0u { return false; }
-    if !root_leaf_ok(ic, l0) || !root_leaf_ok(ic, l1) || !root_leaf_ok(ic, l2) { return false; }
+    let leaves = vec3<u32>(hdr.cluster_count, hdr.root_page_count, hdr.flags);
+    if leaves.x == 0u || forced_level_of(ic.flags) != 0u { return vec3<u32>(0u); }
+    for (var i = 0u; i < 3u; i++) {
+        if !root_leaf_ok(ic, leaves[i]) { return vec3<u32>(0u); }
+    }
     stat_add(VGC_STAT_ROOT_SHORTCUT);
-    do_group(inst, l0 - 1u, ic, HUGE_PX);
-    if l1 != 0u { do_group(inst, l1 - 1u, ic, HUGE_PX); }
-    if l2 != 0u { do_group(inst, l2 - 1u, ic, HUGE_PX); }
-    return true;
+    return leaves;
 }
 
 // Whether a ready impostor draws the instance with these flags and bounds (its
@@ -1613,7 +1410,7 @@ fn impostor_draws(flags: u32, center: vec3<f32>, radius: f32) -> bool {
     if (flags & VG_INST_IMPOSTOR) == 0u {
         return false;
     }
-    return mesh_impostor_takes(cameras[0], center, radius,
+    return mesh_impostor_takes(cameras[view], center, radius,
         f32(params.screen_height), params.impostor_switch);
 }
 
@@ -1679,10 +1476,41 @@ const PLANT_GROWTH_PX: f32 = 8.0;
 const PLANT_LEAN_REACH: f32 = 0.16;
 
 // The instance job: everything decided once an instance. It reads the
-// instance's first object row (the only job that does), tests the instance's
-// whole bound, and writes the context its hierarchy and cluster jobs read.
+// instance's first object row (the only job that does) into the context its
+// hierarchy and cluster jobs read, and tests the instance's whole bound
+// (`instance_subject`).
 //
-// The whole-instance tests reject before any node or root cluster is loaded:
+// The context of instance `id`, or a row no job wrote (`vg_context_written`)
+// where nothing of it is drawn.
+fn instance_context(id: u32) -> VgInstanceContext {
+    var none: VgInstanceContext;
+    if id >= params.instance_count || id >= arrayLength(&vg_contexts) { return none; }
+    let inst = vg_instances[id];
+    if (inst.flags & VG_INST_ENABLED) == 0u { return none; }
+    view = vg_inst_view(inst.flags);
+    let row = vgc_object(inst, 0u);
+    if id < vg_seed.first &&
+        !helio_camera_sees_space(cameras[view], instance_coordinate_space(row.flags)) {
+        return none;
+    }
+    if inst.asset_slot >= arrayLength(&vg_asset_headers) { return none; }
+    // Not VG-active until the root pages are resident: draw nothing (the
+    // derivation keeps such instances on the classic path).
+    let counted = report_on() && vg_inst_composed(inst);
+    if !vg_asset_ready(inst.asset_slot) {
+        if counted { report_add(VGC_RP_INSTANCES_NOT_READY, 1u); }
+        return none;
+    }
+    let sphere = row_sphere(row);
+    if impostor_draws(inst.flags, sphere.xyz, sphere.w) {
+        if counted { report_add(VGC_RP_INSTANCES_IMPOSTOR, 1u); }
+        return none;
+    }
+    if vg_asset_headers[inst.asset_slot].node_count == 0u { return none; }
+    return ctx_resolve(inst, row, sphere);
+}
+
+// The whole-instance tests reject before any root cluster is loaded:
 // * frustum: the bound holds everything the instance draws;
 // * size: an instance that is not composed and narrower on screen than
 //   `min_instance_px` at its nearest point draws nothing (what it could add to
@@ -1691,96 +1519,43 @@ const PLANT_LEAN_REACH: f32 = 0.16;
 //   plant's coverage, so it is never dropped for its own size;
 // * occlusion: the phase's policy, as for any job (an instance deferred by the
 //   early phase runs this job again in the late one).
-fn job_instance(job: vec2<u32>) {
-    let id = job.x;
-    if id >= params.instance_count || id >= arrayLength(&vg_contexts) { return; }
-    let inst = vg_instances[id];
-    if (inst.flags & VG_INST_ENABLED) == 0u { return; }
-    let row = vgc_object(inst, 0u);
-    if id < vg_seed.first &&
-        !helio_camera_sees_space(cameras[0], instance_coordinate_space(row.flags)) {
-        return;
-    }
-    if inst.asset_slot >= arrayLength(&vg_asset_headers) { return; }
-    // Not VG-active until the root pages are resident: draw nothing (the
-    // derivation keeps such instances on the classic path).
-    let composed = vg_inst_composed(inst);
-    let counted = report_on() && composed;
-    if !vg_asset_ready(inst.asset_slot) {
-        if counted { report_add(VGC_RP_INSTANCES_NOT_READY, 1u); }
-        return;
-    }
-    let b = row.bounds;
-    if impostor_draws(inst.flags, vec3<f32>(b[0], b[1], b[2]), b[3]) {
-        if counted { report_add(VGC_RP_INSTANCES_IMPOSTOR, 1u); }
-        return;
-    }
-    let hdr = vg_asset_headers[inst.asset_slot];
-    if hdr.node_count == 0u { return; }
-    let root = vg_node_base(inst.asset_slot) + hdr.root_node;
-    let row_ctx = ctx_resolve(inst, row);
-    let ic = ctx_unpack(id, row_ctx);
-
+fn instance_subject(ic: InstCtx) -> Subject {
+    var s = subject();
+    let root = vg_node_base(ic.asset) + vg_asset_headers[ic.asset].root_node;
+    s.node = root;
     let bound = instance_bound(root);
-    if bound.w >= 0.0 {
-        let sphere = error_sphere(ic, bound);
-        var cw = sphere.xyz;
-        var rw = sphere.w;
-        if VGC_PLANT_ONLY && composed && b[3] > 0.0 {
+    if bound.w < 0.0 { return s; }
+    s.tested = true;
+    let composed = (ic.flags & VG_INST_COMPOSED) != 0u;
+    let sphere = error_sphere(ic, bound);
+    var cw = sphere.xyz;
+    var rw = sphere.w;
+    if VGC_PLANT_ONLY && composed {
+        let b = vgc_object(ctx_instance(ic), 0u).bounds;
+        if b[3] > 0.0 {
             // The plant's sphere (its row's bounds): grown to hold the plant's box (radius and half
             // height both at the sphere's radius) and what the thinning may enlarge its parts by.
             cw = vec3<f32>(b[0], b[1], b[2]);
-            rw = b[3] * (PLANT_REACH + select(0.0, PLANT_LEAN_REACH, (inst.flags & VG_INST_SWAYS) != 0u));
+            rw = b[3] * (PLANT_REACH + select(0.0, PLANT_LEAN_REACH, (ic.flags & VG_INST_SWAYS) != 0u));
             rw = rw + PLANT_GROWTH_PX / max(proj_err(1.0, cw, rw), 1.0e-6);
         }
-        var whole: VgBound;
-        if composed || inst_skinned(ic.flags) {
-            whole = bound_sphere(cw, rw);
-        } else {
-            whole = instance_box(root, ic.m);
-        }
-        if !bound_in_frustum(whole) {
-            stat_add(VGC_STAT_CULLED_FRUSTUM);
-            statx_add(VGC_STATX_INSTANCES_FRUSTUM);
-            return;
-        }
-        // `proj_err(1, ..)`: pixels a unit covers at the sphere's nearest depth.
-        if !composed && 2.0 * rw * proj_err(1.0, cw, rw) < params.min_instance_px {
-            statx_add(VGC_STATX_INSTANCES_SMALL);
-            return;
-        }
-        let key = job_key(ic.key, job);
-        let pol = occlusion_policy(key, whole, ic.flags);
-        if pol == POLICY_DEFER && defer_job(job) { return; }
-        if pol == POLICY_DROP {
-            stat_add(VGC_STAT_CULLED_OCCLUSION);
-            statx_add(VGC_STATX_INSTANCES_OCCLUDED);
-            return;
-        }
-        history_mark(key);
     }
-    // Written before any job below the instance is pushed, so each of them
-    // finds it (in this phase or, deferred, in the late one).
-    vg_contexts[id] = row_ctx;
-    statx_add(VGC_STATX_INSTANCES_WALKED);
-    if counted { report_add(VGC_RP_INSTANCES_WALKED, 1u); }
-    if try_root_shortcut(id, hdr, ic) { return; }
-    let children = vg_nodes[root].children;
-    for (var s = 0u; s < 4u; s++) {
-        if children[s] != VG_NODE_INVALID {
-            push_job(vec2<u32>(id, (1u << 30u) | (root << 2u) | s));
-        }
+    if composed || inst_skinned(ic.flags) {
+        s.bound = bound_sphere(cw, rw);
+    } else {
+        s.bound = instance_box(root, ic.m);
     }
+    // `proj_err(1, ..)`: pixels a unit covers at the sphere's nearest depth.
+    s.small = !composed && 2.0 * rw * proj_err(1.0, cw, rw) < params.min_instance_px;
+    return s;
 }
 
-fn job_asset_item(job: vec2<u32>) {
-    let ic = ctx_load(job.x);
-    if (ic.flags & VG_INST_ENABLED) == 0u { return; }
-    let payload = job.y & 0x3fffffffu;
-    let parent = payload >> 2u;     // global node index
-    let slot = payload & 3u;
+// Child `slot` of hierarchy node `parent` (a global index). Nothing to test or
+// open where nothing below it may still need drawing.
+fn node_subject(parent: u32, slot: u32, ic: InstCtx) -> Subject {
+    var s = subject();
     let child = vg_nodes[parent].children[slot];
-    if child == VG_NODE_INVALID { return; }
+    if child == VG_NODE_INVALID { return s; }
     let sph = vg_nodes[parent].spheres[slot];
     let sphere = error_sphere(ic, sph);
     let cw = sphere.xyz;
@@ -1789,120 +1564,130 @@ fn job_asset_item(job: vec2<u32>) {
     // smallest threshold a group below may be held at (hysteresis).
     let mpe = vg_nodes[parent].max_parent_error[slot];
     let mpe_px = proj_err(mpe * ic.err_scale * ic.scale, cw, rw);
-    // `tile_scale_min` is >= 1: at the unscaled threshold the node is pruned
-    // whatever the valve says, so the footprint is only read above it.
-    let hold_px = ic.tau * params.tau_hold;
     let forced = forced_level_of(ic.flags) != 0u;
-    if !forced && (mpe_px <= hold_px || mpe_px <= hold_px * tile_scale_min(cw, rw)) {
+    if !forced && mpe_px <= ic.tau * params.tau_hold {
         stat_add(VGC_STAT_CULLED_SSE);
-        return;
+        return s;
+    }
+    if (child & VG_NODE_LEAF_BIT) != 0u {
+        s.groups.x = (child & ~VG_NODE_LEAF_BIT) + 1u;
+        s.ratio = select(mpe_px / ic.tau, HUGE_PX, forced);
+    } else {
+        s.node = vg_node_base(ic.asset) + child;
     }
     // (A node's box is that of the rest pose: a skinned instance's job tested the whole of
     // it, and its clusters are tested as its pose has them.)
-    if !(VGC_PLANT_ONLY && (ic.flags & VG_INST_COMPOSED) != 0u) && !inst_skinned(ic.flags) {
-        // The parts of a composed instance are enlarged by an amount only its
-        // clusters know, so there the sphere, much the larger, stands in.
-        var bound: VgBound;
-        if (ic.flags & VG_INST_COMPOSED) != 0u {
-            bound = bound_sphere(cw, rw);
-        } else {
-            bound = node_box(parent, slot, ic.m);
-        }
-        if !bound_in_frustum(bound) {
-            stat_add(VGC_STAT_CULLED_FRUSTUM);
-            return;
-        }
-        let key = job_key(ic.key, job);
-        let pol = occlusion_policy(key, bound, ic.flags);
-        if pol == POLICY_DEFER && defer_job(job) { return; }
-        if pol == POLICY_DROP { stat_add(VGC_STAT_CULLED_OCCLUSION); return; }
-        history_mark(key);
-    }
-    if (child & VG_NODE_LEAF_BIT) != 0u {
-        do_group(job.x, child & ~VG_NODE_LEAF_BIT, ic, select(mpe_px / ic.tau, HUGE_PX, forced));
+    let composed = (ic.flags & VG_INST_COMPOSED) != 0u;
+    if (VGC_PLANT_ONLY && composed) || inst_skinned(ic.flags) { return s; }
+    s.tested = true;
+    // The parts of a composed instance are enlarged by an amount only its
+    // clusters know, so there the sphere, much the larger, stands in.
+    if composed {
+        s.bound = bound_sphere(cw, rw);
     } else {
-        let gchild = vg_node_base(ic.asset) + child;
-        let kids = vg_nodes[gchild].children;
-        for (var s = 0u; s < 4u; s++) {
-            if kids[s] != VG_NODE_INVALID {
-                push_job(vec2<u32>(job.x, (1u << 30u) | (gchild << 2u) | s));
-            }
-        }
+        s.bound = node_box(parent, slot, ic.m);
     }
+    return s;
 }
 
-fn job_cluster(job: vec2<u32>) {
-    let ic = ctx_load(job.x);
-    if (ic.flags & VG_INST_ENABLED) == 0u { return; }
-    try_cluster(job.x, job.y & 0x3fffffffu, ic);
+// Whether what a job stands for is seen, by the frustum, its size and depth. One the early
+// phase leaves to the late one is not.
+fn subject_seen(job: vec2<u32>, s: Subject, ic: InstCtx) -> bool {
+    let instance = (job.y >> 30u) == 3u;
+    if !bound_in_frustum(s.bound) {
+        stat_add(VGC_STAT_CULLED_FRUSTUM);
+        if instance { statx_add(VGC_STATX_INSTANCES_FRUSTUM); }
+        return false;
+    }
+    if s.small {
+        statx_add(VGC_STATX_INSTANCES_SMALL);
+        return false;
+    }
+    let key = job_key(ic.key, job);
+    let pol = occlusion_policy(key, s.bound, ic.flags);
+    if pol == POLICY_DEFER && defer_job(job) { return false; }
+    if pol == POLICY_DROP {
+        stat_add(VGC_STAT_CULLED_OCCLUSION);
+        if instance { statx_add(VGC_STATX_INSTANCES_OCCLUDED); }
+        return false;
+    }
+    history_mark(key);
+    return true;
 }
 
+// Runs a job by its kind (`job.y >> 30`): a node of the instance tree (0), a
+// child of an instance's hierarchy node (1), a cluster (2), an instance (3).
 fn process_job(job: vec2<u32>) {
     stat_add(VGC_STAT_JOBS);
-    switch job.y >> 30u {
-        case 0u: { job_gcbvh(job); }
-        case 1u: { job_asset_item(job); }
-        case 2u: { job_cluster(job); }
-        default: { job_instance(job); }
+    view = 0u;
+    let kind = job.y >> 30u;
+    let named = job.y & 0x3fffffffu;
+    // (Of the instance tree's nodes, which stand above the instances: all zero.)
+    var ic: InstCtx;
+    var row: VgInstanceContext;
+    if kind != 0u {
+        if kind == 3u { row = instance_context(job.x); } else { row = vg_contexts[job.x]; }
+        // (A row no job wrote: its jobs do nothing.)
+        if !vg_context_written(row) { return; }
+        ic = ctx_unpack(job.x, row);
+    }
+    // The clusters to test here: the first one's slot and how many.
+    var run = vec2<u32>(named, 1u);
+    var groups = vec3<u32>(0u);
+    var ratio = HUGE_PX;
+    if kind != 2u {
+        run.y = 0u;
+        var s: Subject;
+        if kind == 0u {
+            if named >= vg_gcbvh_header.node_count { return; }
+            s = subject();
+            s.tested = true;
+            s.bound = bound_aabb(vg_gcbvh_nodes[named].bmin, vg_gcbvh_nodes[named].bmax);
+        } else if kind == 1u {
+            s = node_subject(named >> 2u, named & 3u, ic);
+        } else {
+            s = instance_subject(ic);
+        }
+        if s.tested && !subject_seen(job, s, ic) { return; }
+        if kind == 0u {
+            walk_tree(vg_gcbvh_nodes[named]);
+            return;
+        }
+        if kind == 3u {
+            // Written before any job below the instance is pushed, so each of them
+            // finds it (in this phase or, deferred, in the late one).
+            vg_contexts[job.x] = row;
+            statx_add(VGC_STATX_INSTANCES_WALKED);
+            view_mark(VGC_STATX_VIEWS_WALKED);
+            if report_on() && (ic.flags & VG_INST_COMPOSED) != 0u { report_add(VGC_RP_INSTANCES_WALKED, 1u); }
+            s.groups = root_groups(vg_asset_headers[ic.asset], ic);
+            if s.groups.x != 0u { s.node = VG_NODE_INVALID; }
+        }
+        if s.node != VG_NODE_INVALID {
+            let children = vg_nodes[s.node].children;
+            for (var i = 0u; i < 4u; i++) {
+                if children[i] != VG_NODE_INVALID {
+                    push_job(vec2<u32>(job.x, (1u << 30u) | (s.node << 2u) | i));
+                }
+            }
+        }
+        groups = s.groups;
+        ratio = s.ratio;
+    }
+    // The one place a group is opened and a cluster tested.
+    loop {
+        if run.y != 0u {
+            try_cluster(job.x, run.x, ic);
+            run = vec2<u32>(run.x + 1u, run.y - 1u);
+        } else {
+            if all(groups == vec3<u32>(0u)) { break; }
+            if groups.x != 0u { run = open_group(job.x, groups.x - 1u, ic, ratio); }
+            groups = vec3<u32>(groups.yz, 0u);
+        }
     }
 }
 
 // ── Entry points ───────────────────────────────────────────────────────────
-
-// ── Tile pass ───────────────────────────────────────────────────────────────
-// One thread per 16x16 tile, before traversal: turns last frame's emitted-triangle
-// estimate into the overdraw valve's scale for this frame and clears the estimate.
-//
-// The valve is a slow integrator with a dead band: a tile over
-// `tile_limit * (1 + VGC_TILE_BAND)` triangles per covered pixel coarsens by
-// `VGC_TILE_STEP_UP` per frame (up to `VGC_TILE_SCALE_MAX`), a tile under
-// `tile_limit / (1 + VGC_TILE_BAND)` relaxes by `VGC_TILE_STEP_DOWN`, and in
-// between it holds.
-//
-// The cut is discrete: one group swapping can move a tile's density across the
-// whole band (a cliff), and then no scale puts the tile inside it, so the law
-// alone cycles (coarsen, fall under the band, relax, climb over it). A
-// coarsening step cannot cross the band on a continuous density (see
-// `TILE_STEP_UP`), so a tile that falls under the band right after one has
-// found a cliff: it parks at that scale (`VGC_TW_PARK` = the density it parked
-// at) and holds while its density stays within the band's ratio of that. A
-// content change (camera, streaming, edits) beyond it releases the park.
-@compute @workgroup_size(64)
-fn cs_tiles(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let t = gid.x;
-    if t >= params.tiles_x * params.tiles_y { return; }
-    let tris = f32(atomicExchange(&state[tile_word(t, VGC_TW_TRIANGLES)], 0u)) / VGC_TILE_FIXED;
-    let area = f32(atomicExchange(&state[tile_word(t, VGC_TW_AREA)], 0u)) / VGC_TILE_FIXED;
-    var g = max(bitcast<f32>(atomicLoad(&state[tile_word(t, VGC_TW_SCALE)])), 1.0);
-    var park = bitcast<f32>(atomicLoad(&state[tile_word(t, VGC_TW_PARK)]));
-    let last = atomicLoad(&state[tile_word(t, VGC_TW_STEP)]);
-    var step = VGC_TILE_STEP_HOLD;
-    if params.tile_limit > 0.0 {
-        let d = tris / max(min(area, f32(VGC_TILE * VGC_TILE)), 1.0);
-        let hi = params.tile_limit * (1.0 + VGC_TILE_BAND);
-        let lo = params.tile_limit / (1.0 + VGC_TILE_BAND);
-        if park > 0.0 && (d > hi || d > park * (1.0 + VGC_TILE_BAND) || d < park / (1.0 + VGC_TILE_BAND)) {
-            park = 0.0;
-        }
-        if park > 0.0 {
-            // Parked: hold.
-        } else if d > hi {
-            g = min(g * VGC_TILE_STEP_UP, VGC_TILE_SCALE_MAX);
-            step = VGC_TILE_STEP_COARSEN;
-        } else if d < lo && last == VGC_TILE_STEP_COARSEN {
-            park = max(d, 1.0e-6);
-        } else if d < lo {
-            g = max(g * VGC_TILE_STEP_DOWN, 1.0);
-            step = VGC_TILE_STEP_RELAX;
-        }
-    } else {
-        g = 1.0;
-        park = 0.0;
-    }
-    atomicStore(&state[tile_word(t, VGC_TW_SCALE)], bitcast<u32>(g));
-    atomicStore(&state[tile_word(t, VGC_TW_PARK)], bitcast<u32>(park));
-    atomicStore(&state[tile_word(t, VGC_TW_STEP)], step);
-}
 
 // The levels of the instance tree the traversal starts below: a path a thread
 // (`WG` = 1 << 6). The smallest queue holds them all (256 entries, `VgCullCore`).
@@ -2075,13 +1860,13 @@ fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>, wor
 // a branch it cannot prove uniform, and after the data-dependent `break` it
 // can prove nothing. The wave's emissions ride on the same barriers: bin slots
 // are reserved (one global atomic per bin) after the jobs ran, written in the
-// next section, and the tile table flushed and the staging reset in the last,
-// before the next wave can emit.
+// next section, and the staging reset in the last, before the next wave can emit.
 @compute @workgroup_size(64)
 fn cs_traverse(@builtin(local_invocation_index) lid: u32) {
-    if lid < 5u {
-        wg_planes[lid] = frustum_plane(lid, 1.0);
-        wg_ask_planes[lid] = frustum_plane(lid, 1.0 + 2.0 * max(params.ask_margin, 0.0));
+    view = lid / 5u;
+    if lid < PLANES && view < arrayLength(&cameras) {
+        wg_planes[lid] = frustum_plane(lid % 5u, 1.0);
+        wg_ask_planes[lid] = frustum_plane(lid % 5u, 1.0 + 2.0 * max(params.ask_margin, 0.0));
     }
     if lid == 0u {
         atomicStore(&wg_top, 0u);
@@ -2090,11 +1875,6 @@ fn cs_traverse(@builtin(local_invocation_index) lid: u32) {
         atomicStore(&wg_emit_n, 0u);
     }
     if lid < VGC_BIN_COUNT { atomicStore(&wg_bin_n[lid], 0u); }
-    if lid < TILE_SLOTS {
-        atomicStore(&wg_tile_key[lid], TILE_EMPTY);
-        atomicStore(&wg_tile_tris[lid], 0u);
-        atomicStore(&wg_tile_area[lid], 0u);
-    }
     let q = rp.phase;
     var holding = false;
     var idle = 0u;
@@ -2141,7 +1921,6 @@ fn cs_traverse(@builtin(local_invocation_index) lid: u32) {
         workgroupBarrier();
         if lid == 0u { atomicStore(&wg_emit_n, 0u); }
         if lid < VGC_BIN_COUNT { atomicStore(&wg_bin_n[lid], 0u); }
-        if lid < TILE_SLOTS { tile_flush(lid); }
     }
     if lid == 0u && (params.flags & VGC_FLAG_STATS) != 0u && rp.phase == 0u {
         p_statx[VGC_STATX_WAVES_WORKED] = worked;

@@ -1,4 +1,4 @@
-//! The viewport's real renders (`.agents/CLADE_EDITOR_PLAN.md`): the original mesh and the Clade, each drawn by a
+//! The viewport's real renders (`docs/public/docs/engine-dev/geometry/clade-editor-plan.md`): the original mesh and the Clade, each drawn by a
 //! private Helio renderer over a private scene, with one camera.
 //!
 //! ```text

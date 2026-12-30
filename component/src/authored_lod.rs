@@ -9,11 +9,21 @@
 //! buffer is replaced, demand is read back through a ring of reused
 //! buffers, and uniforms and tables go through the shared upload pool only
 //! when their bytes change.
+//!
+//! A selected level is written into the scene join's own object rows: there is
+//! one list of them, so whatever the join says of a row between two joins (its
+//! previous transform once it stands still) holds for every reader. While no
+//! level is resident, nothing is written and the rows' generation is the
+//! join's step for step.
 
 use engine_backend::gpu::{ReadbackRing, Uploads};
 use helio_core::gpu_cache::BindGroupSlot;
 use helio_core::{
-    BufferHandle, BufferKey, SceneDerivation, SceneDerivationContext, SceneDerivationOutput,
+    BufferHandle, BufferKey, SceneBufferProjection, SceneDerivation, SceneDerivationContext,
+    SceneDerivationOutput,
+};
+use helio_pass_object_batch::scene_join::{
+    OBJECTS_KEY, OBJECTS_MOVED_KEY, OBJECTS_STRUCTURE_KEY, SceneJoinKeys,
 };
 use pulsar_scenedb::AssetId;
 use std::collections::HashMap;
@@ -26,6 +36,7 @@ use crate::mesh_cache::{MeshMaterialSlot, MeshSection};
 const OWNER_ROW_BYTES: u64 = 12;
 const TRANSFORM_ROW_BYTES: u64 = 48;
 const HANDLE_ROW_BYTES: u64 = 8;
+const BOUNDS_ROW_BYTES: u64 = 16;
 const LEVEL_ROW_BYTES: u64 = 24;
 const SELECTION_ROW_BYTES: u64 = 28;
 const OBJECT_ROW_BYTES: u64 = std::mem::size_of::<helio_mesh_api::StaticObjectRow>() as u64;
@@ -41,23 +52,30 @@ pub const LOD_SELECTIONS_KEY: BufferKey = BufferKey::of("authored_lod_selections
 const LOD_SUPPRESSED_KEY: BufferKey = BufferKey::of("lod_suppressed");
 const LOD_ASSETS_KEY: BufferKey = BufferKey::of("authored_lod_assets");
 const LOD_SECTIONS_KEY: BufferKey = BufferKey::of("authored_lod_sections");
-const OBJECTS_KEY: BufferKey = helio_mesh_api::STATIC_OBJECTS.key();
-const OBJECT_SECTIONS_KEY: BufferKey = BufferKey::of("static_mesh_draw_sections::handles");
-const BASE_SECTIONS_KEY: BufferKey = BufferKey::of(crate::components::MESH_SECTIONS_BUFFER);
-const OBJECTS_STRUCTURE_KEY: BufferKey = helio_pass_object_batch::scene_join::OBJECTS_STRUCTURE_KEY;
 const VERTEX_POOL_KEY: BufferKey = helio_mesh_api::MESH_VERTICES.key();
 const INDEX_POOL_KEY: BufferKey = helio_mesh_api::MESH_INDICES.key();
 
 /// Source buffers emitted by SceneDB and the transform derivation.
 #[derive(Clone, Copy, Debug)]
 pub struct AuthoredLodKeys {
-    pub owners: BufferKey,
-    pub generations: BufferKey,
-    pub hidden: BufferKey,
-    pub transforms: BufferKey,
+    /// What the scene join makes the object rows of.
+    pub meshes: SceneJoinKeys,
     pub level_handles: BufferKey,
     pub levels: BufferKey,
     pub camera: BufferKey,
+}
+
+impl AuthoredLodKeys {
+    /// The engine's object rows and this crate's components.
+    pub fn standard() -> Self {
+        let context = engine_backend::scene::object_join_context(false);
+        Self {
+            meshes: crate::drawing::scene_join_keys(&context),
+            level_handles: BufferKey::of("lod_component_levels::handles"),
+            levels: BufferKey::of("lod_component_levels"),
+            camera: helio_core::CAMERA_BUFFER_KEY,
+        }
+    }
 }
 
 /// GPU output for one authored LOD component entity. Rows are keyed by the
@@ -254,11 +272,7 @@ pub struct AuthoredLodSelection {
     mirror: Option<pulsar_scenedb::gpu::GpuMirrorHandle>,
     apply_pipeline: wgpu::ComputePipeline,
     apply_layout: wgpu::BindGroupLayout,
-    patched_objects: Option<wgpu::Buffer>,
-    patched_object_bytes: u64,
-    patched_object_epoch: u64,
-    patched_object_generation: u64,
-    last_apply_signature: Option<u64>,
+    rows: LevelledRows,
     asset_table: Option<wgpu::Buffer>,
     asset_table_rows: u32,
     asset_table_epoch: u64,
@@ -274,6 +288,21 @@ pub struct AuthoredLodSelection {
     output_structure_generation: u64,
     /// Bound in place of `lod_suppressed` while nothing publishes it (zeroed).
     no_suppression: wgpu::Buffer,
+}
+
+/// What the scene join's object rows hold of the levels, and since when.
+#[derive(Default)]
+struct LevelledRows {
+    /// The epoch and generation of the join's rows last seen.
+    joined: Option<(u64, u64)>,
+    /// The selection and tables last seen.
+    levels_signature: Option<u64>,
+    /// Some row may draw a level, not its base mesh.
+    applied: bool,
+    /// Moves when the join rewrote rows or a level did.
+    generation: u64,
+    /// The `generation` the join's list of moved rows says everything of, or 0.
+    moved_generation: u64,
 }
 
 struct ActiveLodAsset {
@@ -342,6 +371,9 @@ impl AuthoredLodSelection {
                 layout_entry(5, wgpu::BufferBindingType::Storage { read_only: true }),
                 layout_entry(6, wgpu::BufferBindingType::Storage { read_only: true }),
                 layout_entry(7, wgpu::BufferBindingType::Storage { read_only: true }),
+                layout_entry(8, wgpu::BufferBindingType::Storage { read_only: true }),
+                layout_entry(9, wgpu::BufferBindingType::Storage { read_only: true }),
+                layout_entry(10, wgpu::BufferBindingType::Storage { read_only: true }),
             ],
         });
         let apply_module = helio_core::shader::module(
@@ -404,11 +436,7 @@ impl AuthoredLodSelection {
             mirror,
             apply_pipeline,
             apply_layout,
-            patched_objects: None,
-            patched_object_bytes: 0,
-            patched_object_epoch: 0,
-            patched_object_generation: 0,
-            last_apply_signature: None,
+            rows: LevelledRows::default(),
             asset_table: None,
             asset_table_rows: 0,
             asset_table_epoch: 0,
@@ -562,112 +590,127 @@ impl AuthoredLodSelection {
         }
     }
 
-    fn apply_lod_to_objects(
+    /// Writes the selected levels into the join's object rows (`resident`:
+    /// some level is), or puts the base meshes back, when the rows or the
+    /// levels changed. Returns whether it recorded anything, or `None` for
+    /// rows it cannot read, which stay the join's.
+    fn apply_levels(
         &mut self,
         ctx: &SceneDerivationContext<'_>,
         encoder: &mut wgpu::CommandEncoder,
-        objects: &BufferHandle,
-        owners: &BufferHandle,
-        section_handles: &BufferHandle,
-        selections: &BufferHandle,
-        assets: &BufferHandle,
-        sections: &BufferHandle,
-        base_sections: &BufferHandle,
-    ) -> Option<(BufferHandle, bool)> {
-        if !valid_row_size(objects, OBJECT_ROW_BYTES)
-            || !valid_row_size(owners, OWNER_ROW_BYTES)
-            || !valid_row_size(section_handles, HANDLE_ROW_BYTES)
-            || !valid_row_size(selections, SELECTION_ROW_BYTES)
-            || !valid_row_size(assets, ASSET_ROW_BYTES)
-            || !valid_row_size(sections, SECTION_ROW_BYTES)
-            || !valid_row_size(base_sections, BASE_SECTION_ROW_BYTES)
-        {
-            return None;
+        [selections, assets, sections]: [&BufferHandle; 3],
+        resident: bool,
+    ) -> Option<bool> {
+        let keys = self.keys.meshes;
+        let input = |key, row_bytes| {
+            ctx.inputs
+                .get(key)
+                .filter(|handle: &&BufferHandle| valid_row_size(handle, row_bytes))
+        };
+        let objects = input(OBJECTS_KEY, OBJECT_ROW_BYTES)?;
+        let owners = input(keys.owners, OWNER_ROW_BYTES)?;
+        let section_handles = input(keys.section_handles, HANDLE_ROW_BYTES)?;
+        let base_sections = input(keys.mesh_sections, BASE_SECTION_ROW_BYTES)?;
+        let vertex_handles = input(keys.vertex_handles, HANDLE_ROW_BYTES)?;
+        let index_handles = input(keys.index_handles, HANDLE_ROW_BYTES)?;
+        let mesh_bounds = input(keys.mesh_bounds, BOUNDS_ROW_BYTES)?;
+
+        let joined = (objects.epoch, objects.content_generation);
+        let last_joined = self.rows.joined.replace(joined);
+        let rows_changed = last_joined != Some(joined);
+        let levels = signature(&[selections, assets, sections]);
+        let levels_changed = self.rows.levels_signature.replace(levels) != Some(levels);
+        let run = (resident || self.rows.applied) && (rows_changed || levels_changed);
+        if !rows_changed && !run {
+            return Some(false);
         }
-        let source_bytes = objects.buffer.size();
-        let rows = (source_bytes / OBJECT_ROW_BYTES).min(u64::from(u32::MAX)) as u32;
-        if rows == 0 {
-            return None;
+        self.rows.generation += 1;
+        // The join's list of moved rows says all that changed when only the
+        // join changed anything, one step of it since the last time here.
+        let listed = ctx
+            .inputs
+            .get(OBJECTS_MOVED_KEY)
+            .is_some_and(|moved| moved.content_generation == objects.content_generation)
+            && last_joined == Some((joined.0, joined.1.wrapping_sub(1)))
+            && !(run && levels_changed);
+        self.rows.moved_generation = if listed { self.rows.generation } else { 0 };
+        if !run {
+            return Some(false);
         }
-        let grew = self.patched_objects.is_none() || source_bytes > self.patched_object_bytes;
-        if grew {
-            self.patched_object_bytes = source_bytes.next_power_of_two();
-            self.patched_objects = Some(ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Authored LOD Static Objects"),
-                size: self.patched_object_bytes,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }));
-            self.patched_object_epoch = self.patched_object_epoch.wrapping_add(1).max(1);
-        }
-        let output = self
-            .patched_objects
-            .as_ref()
-            .expect("patched object output");
-        let run_signature = signature(&[
-            objects,
-            owners,
-            section_handles,
-            selections,
-            assets,
-            sections,
-            base_sections,
-        ]);
-        let should_run = grew || self.last_apply_signature != Some(run_signature);
-        if should_run {
-            self.last_apply_signature = Some(run_signature);
-            self.patched_object_generation = self.patched_object_generation.wrapping_add(1).max(1);
-            if grew {
-                encoder.clear_buffer(output, 0, None);
-            }
-            encoder.copy_buffer_to_buffer(&objects.buffer, 0, output, 0, source_bytes);
-            let uniforms = ApplyUniforms {
-                object_rows: rows,
-                _pad: [0; 3],
-            };
-            if self.written_apply_uniforms != Some(uniforms) {
-                self.uploads.write(
-                    encoder,
-                    &self.apply_uniforms,
-                    0,
-                    bytemuck::bytes_of(&uniforms),
-                );
-                self.written_apply_uniforms = Some(uniforms);
-            }
-            let bind_group = self.apply_group.buffers(
-                ctx.device,
-                &self.apply_layout,
-                "Authored LOD Apply Bind Group",
-                &[
-                    &self.apply_uniforms,
-                    output,
-                    &owners.buffer,
-                    &section_handles.buffer,
-                    &selections.buffer,
-                    &assets.buffer,
-                    &sections.buffer,
-                    &base_sections.buffer,
-                ],
+        self.rows.applied = resident;
+        let rows = (objects.buffer.size() / OBJECT_ROW_BYTES).min(u64::from(u32::MAX)) as u32;
+        let uniforms = ApplyUniforms {
+            object_rows: rows,
+            _pad: [0; 3],
+        };
+        if self.written_apply_uniforms != Some(uniforms) {
+            self.uploads.write(
+                encoder,
+                &self.apply_uniforms,
+                0,
+                bytemuck::bytes_of(&uniforms),
             );
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Authored LOD Apply"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.apply_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(rows.div_ceil(WORKGROUP), 1, 1);
+            self.written_apply_uniforms = Some(uniforms);
         }
-        Some((
-            BufferHandle {
-                buffer: output.clone(),
-                epoch: self.patched_object_epoch,
-                row_bytes: OBJECT_ROW_BYTES,
-                content_generation: self.patched_object_generation,
-            },
-            should_run,
-        ))
+        let bind_group = self.apply_group.buffers(
+            ctx.device,
+            &self.apply_layout,
+            "Authored LOD Apply Bind Group",
+            &[
+                &self.apply_uniforms,
+                &objects.buffer,
+                &owners.buffer,
+                &section_handles.buffer,
+                &selections.buffer,
+                &assets.buffer,
+                &sections.buffer,
+                &base_sections.buffer,
+                &vertex_handles.buffer,
+                &index_handles.buffer,
+                &mesh_bounds.buffer,
+            ],
+        );
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Authored LOD Apply"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.apply_pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(rows.div_ceil(WORKGROUP), 1, 1);
+        Some(true)
+    }
+
+    /// The object rows, the join's list of the moved ones and its structure
+    /// marker, with the generations they have once the levels are applied.
+    fn levelled_outputs(
+        &mut self,
+        inputs: &SceneBufferProjection,
+        tables: [&BufferHandle; 2],
+        buffers: &mut Vec<(BufferKey, BufferHandle)>,
+    ) {
+        let structure = inputs.get(OBJECTS_STRUCTURE_KEY).map(|source| {
+            let structure_signature = signature(&[source, tables[0], tables[1]])
+                ^ self.lod_selection_generation.rotate_left(37);
+            if self.last_structure_signature != Some(structure_signature) {
+                self.last_structure_signature = Some(structure_signature);
+                self.output_structure_generation =
+                    self.output_structure_generation.wrapping_add(1).max(1);
+            }
+            self.output_structure_generation
+        });
+        for (key, generation) in [
+            (OBJECTS_KEY, Some(self.rows.generation)),
+            (OBJECTS_MOVED_KEY, Some(self.rows.moved_generation)),
+            (OBJECTS_STRUCTURE_KEY, structure),
+        ] {
+            if let (Some(source), Some(content_generation)) = (inputs.get(key), generation) {
+                let handle = BufferHandle {
+                    content_generation,
+                    ..source.clone()
+                };
+                buffers.push((key, handle));
+            }
+        }
     }
 }
 
@@ -701,10 +744,10 @@ impl SceneDerivation for AuthoredLodSelection {
         self.poll_asset_demand();
         self.refresh_resident_assets();
         let projection = ctx.inputs;
-        let owners = projection.get(self.keys.owners);
-        let generations = projection.get(self.keys.generations);
-        let hidden = projection.get(self.keys.hidden);
-        let transforms = projection.get(self.keys.transforms);
+        let owners = projection.get(self.keys.meshes.owners);
+        let generations = projection.get(self.keys.meshes.generations);
+        let hidden = projection.get(self.keys.meshes.hidden);
+        let transforms = projection.get(self.keys.meshes.transforms);
         let handles = projection.get(self.keys.level_handles);
         let levels = projection.get(self.keys.levels);
         let camera = projection.get(self.keys.camera);
@@ -858,45 +901,11 @@ impl SceneDerivation for AuthoredLodSelection {
             (LOD_SECTIONS_KEY, section_table.clone()),
         ];
         self.append_geometry_pool_outputs(&mut buffers);
-        if let (Some(objects), Some(owners), Some(section_handles), Some(base_sections)) = (
-            projection.get(OBJECTS_KEY),
-            projection.get(self.keys.owners),
-            projection.get(OBJECT_SECTIONS_KEY),
-            projection.get(BASE_SECTIONS_KEY),
-        ) {
-            if let Some((patched, apply_recorded)) = self.apply_lod_to_objects(
-                ctx,
-                encoder,
-                objects,
-                owners,
-                section_handles,
-                &selection,
-                &asset_table,
-                &section_table,
-                base_sections,
-            ) {
-                buffers.push((OBJECTS_KEY, patched));
-                recorded |= apply_recorded;
-                if let Some(source_structure) = projection.get(OBJECTS_STRUCTURE_KEY) {
-                    let structure_signature =
-                        signature(&[source_structure, &asset_table, &section_table])
-                            ^ self.lod_selection_generation.rotate_left(37);
-                    if self.last_structure_signature != Some(structure_signature) {
-                        self.last_structure_signature = Some(structure_signature);
-                        self.output_structure_generation =
-                            self.output_structure_generation.wrapping_add(1).max(1);
-                    }
-                    buffers.push((
-                        OBJECTS_STRUCTURE_KEY,
-                        BufferHandle {
-                            buffer: source_structure.buffer.clone(),
-                            epoch: source_structure.epoch,
-                            row_bytes: source_structure.row_bytes,
-                            content_generation: self.output_structure_generation,
-                        },
-                    ));
-                }
-            }
+        let resident = !self.active_assets.is_empty();
+        let levels = [&selection, &asset_table, &section_table];
+        if let Some(applied) = self.apply_levels(ctx, encoder, levels, resident) {
+            recorded |= applied;
+            self.levelled_outputs(projection, [&asset_table, &section_table], &mut buffers);
         }
         // Before the derivations' encoder is submitted.
         self.uploads.finish();
@@ -1088,7 +1097,7 @@ mod tests {
     fn gpu() -> (Arc<wgpu::Device>, Arc<wgpu::Queue>) {
         static DEVICE_CREATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = DEVICE_CREATION.lock().unwrap_or_else(|p| p.into_inner());
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
@@ -1188,15 +1197,7 @@ mod tests {
         let (device, queue) = gpu();
         let mut lod = AuthoredLodSelection::new(
             &device,
-            AuthoredLodKeys {
-                owners: BufferKey::of("owners"),
-                generations: BufferKey::of("generations"),
-                hidden: BufferKey::of("hidden"),
-                transforms: BufferKey::of("transforms"),
-                level_handles: BufferKey::of("handles"),
-                levels: BufferKey::of("levels"),
-                camera: BufferKey::of("camera"),
-            },
+            AuthoredLodKeys::standard(),
             None,
             Uploads::new(&device),
         );
@@ -1205,20 +1206,23 @@ mod tests {
         let keys = lod.keys;
         let mut projection = helio_core::SceneBufferProjection::from_handles([
             (
-                keys.owners,
-                upload(&device, &queue, keys.owners, &[[0u32, 7, 1]]),
+                keys.meshes.owners,
+                upload(&device, &queue, keys.meshes.owners, &[[0u32, 7, 1]]),
             ),
             (
-                keys.generations,
-                upload(&device, &queue, keys.generations, &[7u32]),
+                keys.meshes.generations,
+                upload(&device, &queue, keys.meshes.generations, &[7u32]),
             ),
-            (keys.hidden, upload(&device, &queue, keys.hidden, &[0u32])),
             (
-                keys.transforms,
+                keys.meshes.hidden,
+                upload(&device, &queue, keys.meshes.hidden, &[0u32]),
+            ),
+            (
+                keys.meshes.transforms,
                 upload(
                     &device,
                     &queue,
-                    keys.transforms,
+                    keys.meshes.transforms,
                     &[[
                         0.0f32, 0.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
                     ]],
@@ -1335,13 +1339,13 @@ mod tests {
         let hi = object.as_vec3();
         let lo = (object - hi.as_dvec3()).as_vec3();
         projection.insert(
-            keys.transforms,
+            keys.meshes.transforms,
             BufferHandle {
                 content_generation: 4,
                 ..upload(
                     &device,
                     &queue,
-                    keys.transforms,
+                    keys.meshes.transforms,
                     &[[
                         hi.x, hi.y, hi.z, lo.x, lo.y, lo.z, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
                     ]],
@@ -1411,20 +1415,13 @@ mod tests {
 
     /// A level with fewer materials than the base mesh, in another order:
     /// each draws in the base section of its material, the rest draw nothing.
+    /// It is written in the join's rows, and the base mesh put back after it.
     #[test]
     fn gpu_apply_matches_a_levels_sections_to_the_mesh_by_material() {
         let (device, queue) = gpu();
         let mut lod = AuthoredLodSelection::new(
             &device,
-            AuthoredLodKeys {
-                owners: BufferKey::of("owners"),
-                generations: BufferKey::of("generations"),
-                hidden: BufferKey::of("hidden"),
-                transforms: BufferKey::of("transforms"),
-                level_handles: BufferKey::of("handles"),
-                levels: BufferKey::of("levels"),
-                camera: BufferKey::of("camera"),
-            },
+            AuthoredLodKeys::standard(),
             None,
             Uploads::new(&device),
         );
@@ -1447,6 +1444,8 @@ mod tests {
                 index_count: 30,
                 first_index: section * 30,
                 section_index: section,
+                transform: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                bounds: [0.0, 0.0, 0.0, 1.0],
                 ..bytemuck::Zeroable::zeroed()
             })
             .collect();
@@ -1459,6 +1458,7 @@ mod tests {
             section_count: 2,
             group_offset: 2,
             group_count: 2,
+            bounds_local: [0.0, 0.0, 0.0, 4.0],
             ..Default::default()
         };
         let selection = LodSelectionRow {
@@ -1466,59 +1466,142 @@ mod tests {
             mesh_asset: [2, 0, 0, 0],
             ..Default::default()
         };
-        let buffer = BufferKey::of("apply input");
-        let objects = upload(&device, &queue, buffer, &rows);
-        let owners = upload(&device, &queue, buffer, &[[0u32, 1, 1]]);
-        let handles = upload(&device, &queue, buffer, &[[0u32, 3]]);
-        let selections = upload(&device, &queue, buffer, &[selection]);
-        let assets = upload(&device, &queue, buffer, &[asset]);
-        let sections = upload(&device, &queue, buffer, &table);
-        let base = upload(&device, &queue, buffer, &base);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let (patched, _) = lod
-            .apply_lod_to_objects(
-                &SceneDerivationContext {
-                    device: &device,
-                    queue: &queue,
-                    inputs: &helio_core::SceneBufferProjection::from_handles([]),
-                    world_origin: glam::DVec3::ZERO,
-                },
-                &mut encoder,
-                &objects,
-                &owners,
-                &handles,
-                &selections,
-                &assets,
-                &sections,
-                &base,
-            )
-            .expect("patched rows");
-        lod.uploads.finish();
-        let size = 3 * OBJECT_ROW_BYTES;
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Authored LOD apply readback"),
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        encoder.copy_buffer_to_buffer(&patched.buffer, 0, &staging, 0, size);
-        queue.submit([encoder.finish()]);
-        lod.uploads.recall();
-        let slice = staging.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |result| result.expect("map rows"));
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("poll rows");
-        let bytes = slice.get_mapped_range().expect("mapped rows");
-        let drawn: Vec<(u32, u32)> = bytes
-            .chunks_exact(OBJECT_ROW_BYTES as usize)
-            .map(bytemuck::pod_read_unaligned::<helio_mesh_api::StaticObjectRow>)
-            .map(|row| (row.first_index, row.index_count))
-            .collect();
+        let keys = lod.keys.meshes;
+        let mut projection = helio_core::SceneBufferProjection::from_handles([
+            (OBJECTS_KEY, upload(&device, &queue, OBJECTS_KEY, &rows)),
+            (
+                keys.owners,
+                upload(&device, &queue, keys.owners, &[[0u32, 1, 1]]),
+            ),
+            (
+                keys.section_handles,
+                upload(&device, &queue, keys.section_handles, &[[0u32, 3]]),
+            ),
+            (
+                keys.mesh_sections,
+                upload(&device, &queue, keys.mesh_sections, &base),
+            ),
+            (
+                keys.vertex_handles,
+                upload(&device, &queue, keys.vertex_handles, &[[0u32, 90]]),
+            ),
+            (
+                keys.index_handles,
+                upload(&device, &queue, keys.index_handles, &[[0u32, 90]]),
+            ),
+            (
+                keys.mesh_bounds,
+                upload(
+                    &device,
+                    &queue,
+                    keys.mesh_bounds,
+                    &[[0.0f32, 0.0, 0.0, 1.0]],
+                ),
+            ),
+        ]);
+        // The asset table as it is with no level resident, and with this one.
+        let tables = [
+            upload(
+                &device,
+                &queue,
+                LOD_ASSETS_KEY,
+                &[AssetGeometryRow::default()],
+            ),
+            BufferHandle {
+                content_generation: 2,
+                ..upload(&device, &queue, LOD_ASSETS_KEY, &[asset])
+            },
+        ];
+        let sections = upload(&device, &queue, LOD_SECTIONS_KEY, &table);
+        // One frame with `selected`: the join's rows afterwards, and whether anything ran.
+        let mut frame = |projection: &helio_core::SceneBufferProjection,
+                         selected: &BufferHandle,
+                         resident: bool| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let ran = lod
+                .apply_levels(
+                    &SceneDerivationContext {
+                        device: &device,
+                        queue: &queue,
+                        inputs: projection,
+                        world_origin: glam::DVec3::ZERO,
+                    },
+                    &mut encoder,
+                    [selected, &tables[usize::from(resident)], &sections],
+                    resident,
+                )
+                .expect("rows it can read");
+            lod.uploads.finish();
+            let size = 3 * OBJECT_ROW_BYTES;
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Authored LOD apply readback"),
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let objects = &projection.get(OBJECTS_KEY).unwrap().buffer;
+            encoder.copy_buffer_to_buffer(objects, 0, &staging, 0, size);
+            queue.submit([encoder.finish()]);
+            lod.uploads.recall();
+            let slice = staging.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |result| result.expect("map rows"));
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll rows");
+            let bytes = slice.get_mapped_range().expect("mapped rows");
+            let drawn: Vec<(u32, u32, f32)> = bytes
+                .chunks_exact(OBJECT_ROW_BYTES as usize)
+                .map(bytemuck::pod_read_unaligned::<helio_mesh_api::StaticObjectRow>)
+                .map(|row| (row.first_index, row.index_count, row.bounds[3]))
+                .collect();
+            (drawn, ran, lod.rows.generation)
+        };
+        let base_mesh = [(0, 30, 1.0), (30, 30, 1.0), (60, 30, 1.0)];
+        let selected = |generation: u64, row: LodSelectionRow| BufferHandle {
+            content_generation: generation,
+            ..upload(&device, &queue, LOD_SELECTIONS_KEY, &[row])
+        };
+        let level = selected(2, selection);
+        let none = selected(3, LodSelectionRow::default());
+
+        // No level is resident: whatever is selected, the rows are the join's.
+        let (drawn, ran, first) = frame(&projection, &level, false);
+        assert_eq!((drawn, ran), (base_mesh.to_vec(), false));
+        assert_eq!(frame(&projection, &none, false).1, false);
+        assert_eq!(frame(&projection, &none, false).2, first);
+
         // bark: the level's second section; leaves: nothing; moss: its first.
-        assert_eq!(drawn[0], (1006, 9));
+        let (drawn, ran, _) = frame(&projection, &level, true);
+        assert!(ran);
+        assert_eq!(drawn[0], (1006, 9, 4.0));
         assert_eq!(drawn[1].1, 0);
-        assert_eq!(drawn[2], (1000, 6));
+        assert_eq!(drawn[2], (1000, 6, 4.0));
+
+        // The join moved the rows since, which writes the base mesh's bounds.
+        let moved: Vec<_> = rows
+            .iter()
+            .map(|row| helio_mesh_api::StaticObjectRow {
+                first_index: 1000,
+                index_count: 6,
+                ..*row
+            })
+            .collect();
+        projection.insert(
+            OBJECTS_KEY,
+            BufferHandle {
+                content_generation: 2,
+                ..upload(&device, &queue, OBJECTS_KEY, &moved)
+            },
+        );
+        assert_eq!(frame(&projection, &level, true).0, drawn);
+
+        // Nothing changed.
+        assert_eq!(frame(&projection, &level, true).1, false);
+        // No level is selected, then one, then none is resident: the base mesh again.
+        assert_eq!(frame(&projection, &none, true).0, base_mesh);
+        assert_eq!(frame(&projection, &level, true).0, drawn);
+        assert_eq!(frame(&projection, &level, false).0, base_mesh);
+        assert_eq!(frame(&projection, &none, false).1, false);
     }
 
     /// A camera moving every frame reruns the selection, and it reads demand
@@ -1527,15 +1610,7 @@ mod tests {
     #[test]
     fn a_moving_camera_reruns_the_selection_without_new_gpu_objects() {
         let (device, queue) = gpu();
-        let keys = AuthoredLodKeys {
-            owners: BufferKey::of("owners"),
-            generations: BufferKey::of("generations"),
-            hidden: BufferKey::of("hidden"),
-            transforms: BufferKey::of("transforms"),
-            level_handles: BufferKey::of("handles"),
-            levels: BufferKey::of("levels"),
-            camera: BufferKey::of("camera"),
-        };
+        let keys = AuthoredLodKeys::standard();
         let mut lod = AuthoredLodSelection::new(&device, keys, None, Uploads::new(&device));
         let mut camera = GpuCameraUniforms::zeroed();
         let camera_handle = upload(&device, &queue, keys.camera, &[camera]);
@@ -1546,20 +1621,23 @@ mod tests {
         };
         let mut projection = helio_core::SceneBufferProjection::from_handles([
             (
-                keys.owners,
-                upload(&device, &queue, keys.owners, &[[0u32, 7, 1]]),
+                keys.meshes.owners,
+                upload(&device, &queue, keys.meshes.owners, &[[0u32, 7, 1]]),
             ),
             (
-                keys.generations,
-                upload(&device, &queue, keys.generations, &[7u32]),
+                keys.meshes.generations,
+                upload(&device, &queue, keys.meshes.generations, &[7u32]),
             ),
-            (keys.hidden, upload(&device, &queue, keys.hidden, &[0u32])),
             (
-                keys.transforms,
+                keys.meshes.hidden,
+                upload(&device, &queue, keys.meshes.hidden, &[0u32]),
+            ),
+            (
+                keys.meshes.transforms,
                 upload(
                     &device,
                     &queue,
-                    keys.transforms,
+                    keys.meshes.transforms,
                     &[[
                         0.0f32, 0.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
                     ]],

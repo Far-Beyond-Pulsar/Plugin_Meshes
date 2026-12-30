@@ -245,11 +245,6 @@ fn cs_impostors(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     if virtualized {
-        // The cluster cull places an instance by its transform alone, so it
-        // can only ask the impostors' question in the root space.
-        if instance_coordinate_space(object.flags) != 0u {
-            return;
-        }
         candidates[row].flags = candidates[row].flags | VG_INST_IMPOSTOR;
     }
     for (var section = 0u; section < draws.count; section = section + 1u) {
@@ -313,6 +308,11 @@ fn cs_plants(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let object = objects[draws.offset];
     if object.mesh_slot != row || object.mesh_generation == 0u {
+        return;
+    }
+    // A plant is composed where its row says: what is in a rigid frame is drawn
+    // as any other mesh.
+    if instance_coordinate_space(object.flags) != 0u {
         return;
     }
     // The list first: an object there is no room for stays as it was drawn.

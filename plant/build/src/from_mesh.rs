@@ -1,5 +1,5 @@
 //! A plant source derived from a flat mesh, and the gate its cook must pass
-//! (`.agents/CLADE_PERF_PLAN.md`, R4a and "As built, P6").
+//! (`docs/public/docs/engine-dev/geometry/clade-performance.md`, R4a and "As built, P6").
 //!
 //! A plant with no authored source (`.plantsrc`) is one flat mesh: every leaf written out. The
 //! meshes' builder groups such a mesh into pieces that repeat (connected pieces fitted onto a

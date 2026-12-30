@@ -142,9 +142,11 @@ pub fn posed_wgsl(binding: u32) -> String {
 pub fn shared_decode() -> String {
     format!(
         "{}
+{}
 {}",
         helio_vg_format::DECODE_WGSL,
-        helio_vg_format::DECODE_ATTR_WGSL
+        helio_vg_format::DECODE_ATTR_WGSL,
+        helio_vg_format::CELLS_WGSL
     )
 }
 
@@ -420,8 +422,8 @@ impl VgShadeKernels {
             (18, G::NORMAL_FORMAT),
             (19, G::ORM_FORMAT),
             (20, G::EMISSIVE_FORMAT),
-            (21, G::SSS_FORMAT),
-            (22, G::EXTRA_FORMAT),
+            (21, G::LOBES_FORMAT),
+            (22, G::SPECULAR_FORMAT),
             (23, G::VELOCITY_FORMAT),
         ] {
             s0.push(storage_texture_entry(binding, format));
@@ -504,10 +506,9 @@ impl VgShadeKernels {
 ///
 /// Contracts with the neighbouring passes (all reversed-Z, full resolution):
 ///
-/// - `hw_vis`: `R32Uint`, `vis_pack(visible_cluster, tri)` per pixel,
-///   [`INVALID`] where the HW raster drew nothing. `hw_depth`: the depth it
-///   was tested against (`Depth32Float`). May be the same texture as
-///   `scene_depth` (a shared depth buffer): equal depth keeps VG.
+/// - `hw_vis`: `R32Uint`, `vis_pack(visible_cluster, tri)` per pixel. `hw_depth`:
+///   the HW raster's own depth (`Depth32Float`), 0 where it drew nothing, which
+///   no id says. A depth equal to `scene_depth` keeps VG.
 /// - `sw_keys`: one 64-bit key per pixel,
 ///   `raster_key(depth, id)` = `depth_bits << 32 | id`, i.e. little-endian
 ///   words `[id, depth_bits]`; a zero depth word is "empty".
@@ -555,12 +556,12 @@ pub struct VgShadeInputs<'a> {
 /// pass declares today).
 pub struct VgShadeTargets<'a> {
     pub albedo: &'a wgpu::TextureView,      // Rgba8Unorm
-    pub normal: &'a wgpu::TextureView,      // Rgba16Float
+    pub normal: &'a wgpu::TextureView,      // R32Uint
     pub orm: &'a wgpu::TextureView,         // Rgba8Unorm
-    pub emissive: &'a wgpu::TextureView,    // Rgba16Float
+    pub emissive: &'a wgpu::TextureView,    // R32Uint
     pub surface_tag: &'a wgpu::TextureView, // Rg16Float, RENDER_ATTACHMENT only (written by the depth pass)
-    pub sss: &'a wgpu::TextureView,         // Rgba16Float
-    pub extra: &'a wgpu::TextureView,       // Rgba16Float
+    pub lobes: &'a wgpu::TextureView,       // Rg32Uint
+    pub specular: &'a wgpu::TextureView,    // R32Uint
     pub velocity: &'a wgpu::TextureView,    // Rgba16Float
     /// Depth32Float attachment the final depth pass writes (the classic depth).
     pub depth: &'a wgpu::TextureView,
@@ -1399,11 +1400,11 @@ impl VgShade {
                     },
                     wgpu::BindGroupEntry {
                         binding: 21,
-                        resource: res(targets.sss),
+                        resource: res(targets.lobes),
                     },
                     wgpu::BindGroupEntry {
                         binding: 22,
-                        resource: res(targets.extra),
+                        resource: res(targets.specular),
                     },
                     wgpu::BindGroupEntry {
                         binding: 23,

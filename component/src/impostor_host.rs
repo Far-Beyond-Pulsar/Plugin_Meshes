@@ -2027,7 +2027,7 @@ mod tests {
 
     #[test]
     fn a_device_without_bc_takes_a_decoded_atlas() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         // The software adapter where there is one; any adapter otherwise. Either way the device is made
         // without TEXTURE_COMPRESSION_BC, as on hardware that has none.
         let adapter = [true, false].into_iter().find_map(|fallback| {
@@ -2072,7 +2072,7 @@ mod tests {
             AtlasGpu, BatchRay, BatchTracer, ImpostorAtlas, TileBuilder, coarsest_base,
         };
 
-        let instance = wgpu::Instance::default();
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()

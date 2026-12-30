@@ -113,35 +113,6 @@ impl VgCullHandle {
     pub fn stats_snapshot(&self) -> Option<crate::VgCullStats> {
         crate::VgCullStats::from_state_words(self.0.lock().ok()?.last_state_words()?)
     }
-
-    /// Read back the overdraw valve's tile block at the end of each of the next
-    /// `frames` frames, without waiting ([`VgCullCore::watch_tile_valve`]).
-    pub fn watch_tile_valve(&self, frames: u32) {
-        if let Ok(mut core) = self.0.lock() {
-            core.watch_tile_valve(frames);
-        }
-    }
-
-    /// Completed tile-valve samples, oldest first; never waits for the GPU.
-    pub fn take_tile_valve_samples(&self) -> Vec<crate::TileValveSample> {
-        self.0
-            .lock()
-            .map(|mut core| core.take_tile_valve_samples())
-            .unwrap_or_default()
-    }
-
-    /// Diagnostics (capture and tests only: it BLOCKS on the GPU). Every watched
-    /// frame's sample, after the frames are submitted
-    /// ([`VgCullCore::tile_valve_samples_blocking`]).
-    pub fn tile_valve_samples_blocking(
-        &self,
-        device: &wgpu::Device,
-    ) -> Vec<crate::TileValveSample> {
-        self.0
-            .lock()
-            .map(|mut core| core.tile_valve_samples_blocking(device))
-            .unwrap_or_default()
-    }
 }
 
 pub(crate) fn make_passes(
@@ -270,8 +241,6 @@ pub struct VgCullDynamic {
     pub tau: DisplayPixels,
     /// Prefetch band: see [`crate::VgCullConfig::prefetch_factor`].
     pub prefetch_factor: f32,
-    /// Overdraw valve limit: see [`crate::VgCullConfig::tile_density_limit`].
-    pub tile_density_limit: f32,
     pub mode: helio_vg_format::VgMode,
     /// See [`crate::VgCullConfig::scope`].
     pub scope: helio_vg_format::VgCullScope,
@@ -385,11 +354,6 @@ impl RenderPass for VgCullEarlyPass {
                 s.prefetch_factor.clamp(1.0, 16.0)
             } else {
                 2.0
-            };
-            core.config.tile_density_limit = if s.tile_density_limit.is_finite() {
-                s.tile_density_limit.clamp(0.0, 1.0e6)
-            } else {
-                16.0
             };
             core.config.mode = s.mode;
             core.config.scope = s.scope;

@@ -22,7 +22,7 @@ use helio_vg_format::skin::{JOINT_ROWS, PoseRow};
 use pulsar_scenedb::{Entity, World};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
-use crate::components::{SkeletalMeshComponent, shared_palette};
+use crate::components::{ShownShared, SkeletalMeshComponent, shared_palette};
 use crate::skin_cache::Ranges;
 
 /// A row of the table.
@@ -32,10 +32,10 @@ const ROW_BYTES: u64 = std::mem::size_of::<Words>() as u64;
 const KEPT: u64 = 300;
 
 /// An instance the frame shows as clusters.
-pub(crate) struct Wanted<'a> {
+pub(crate) struct Wanted {
     pub entity: Entity,
-    /// The shared pose it shows; `None`: its own.
-    pub shared: Option<&'a Arc<SharedPose>>,
+    /// It shows a shared pose, not its own.
+    pub shares: bool,
 }
 
 /// An instance's own pose: two places for one, in turn.
@@ -123,14 +123,15 @@ impl PoseTable {
 
     /// Show what each of `wanted` shows. `changed`: those whose component was written since the
     /// last call.
-    pub fn show(&mut self, world: &World, wanted: &[Wanted<'_>], changed: &HashSet<Entity>) {
+    pub fn show(&mut self, world: &World, wanted: &[Wanted], changed: &HashSet<Entity>) {
         self.frame += 1;
-        for Wanted { entity, shared } in wanted {
+        for Wanted { entity, shares } in wanted {
             let Some(mesh) = world.get::<SkeletalMeshComponent>(*entity) else {
                 continue;
             };
+            let shared = shares.then(|| world.get::<ShownShared>(*entity)).flatten();
             match shared {
-                Some(pose) => self.show_shared(world, *entity, mesh, pose),
+                Some(ShownShared(pose)) => self.show_shared(world, *entity, mesh, pose),
                 None => {
                     let (now, before) = (&mesh.bone_palette, &mesh.previous_palette);
                     self.show_own(*entity, now, !before.is_empty(), changed.contains(entity));

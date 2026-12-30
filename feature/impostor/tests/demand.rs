@@ -56,7 +56,7 @@ fn the_widest_of_each_slot_s_instances_over_its_bands_is_read() {
     let instances = storage(bytemuck::cast_slice(&instances));
     let visible = storage(bytemuck::cast_slice(&visible));
     let args = storage(bytemuck::cast_slice(&args));
-    let spaces = storage(bytemuck::cast_slice(&[0f32; 16]));
+    let spaces = storage(bytemuck::cast_slice(&glam::Mat4::IDENTITY.to_cols_array()));
     let module = helio_core::shader::module_with(&device, "demand", demand_source(), snippets());
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: None,

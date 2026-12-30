@@ -1,4 +1,4 @@
-//! Virtual-geometry shared formats (plan: `.agents/plans/virtual-geometry.md`).
+//! Virtual-geometry shared formats (plan: `docs/public/docs/engine-dev/geometry/virtual-geometry.md`).
 //!
 //! Single source of truth for every struct and bit layout that crosses the
 //! offline builder (`helio-vg-build`), the streamer (`helio-vg-stream`) and
@@ -13,13 +13,6 @@ pub const WGSL: &str = include_str!("../shaders/vg_format.wgsl");
 pub const CLUSTER_MAX_TRIS: u32 = 128;
 pub const CLUSTER_MAX_VERTS: u32 = 128;
 pub const CLUSTER_MIN_TRIS: u32 = 32;
-/// Default of the overdraw valve's limit: triangles per covered pixel one
-/// 16x16 screen tile may hold before the clusters over it are coarsened.
-/// Measured on the museum and forest (RTX 4090, 1280x720, revision-13 caches):
-/// off, the overview selects 203M triangles in 29 ms of GPU; at 16 it selects
-/// 26M in 9.6 ms, and 32 measures the same within 3%, so the valve only acts
-/// on the pathological tiles (sub-pixel foliage) it exists for.
-pub const DEFAULT_TILE_DENSITY_LIMIT: f32 = 16.0;
 
 /// The least the stored errors of a crowded mesh ([`crowding`]) count unless a project says otherwise:
 /// a plant drawn at about three pixels of its worst leaf's error, which nearly all of it is within a
@@ -304,6 +297,8 @@ pub const DECODE_WGSL: &str = include_str!("../shaders/vg_decode.wgsl");
 /// Attribute decode (`VgVertexAttr`, `vgd_attr`); append after [`DECODE_WGSL`] in
 /// passes that shade (needs the float16-in-float32 capability).
 pub const DECODE_ATTR_WGSL: &str = include_str!("../shaders/vg_decode_attr.wgsl");
+/// Volume cells ([`GpuCluster::FLAG_CELLS`]), after [`DECODE_WGSL`].
+pub const CELLS_WGSL: &str = include_str!("../shaders/vg_cells.wgsl");
 
 /// Declarations of the two buffers [`DECODE_WGSL`] reads.
 pub fn decode_bindings_wgsl(group: u32, pool_binding: u32, quant_binding: u32) -> String {
@@ -367,7 +362,8 @@ pub const PAGE_MAGIC: [u8; 4] = *b"VGPG";
 /// 7: a box of what is below each child of a hierarchy node ([`GpuNodeBox`]).
 /// 8: pages are stored coded (`helio-vg-codec`), found through the page directory;
 ///    a group says when all of its clusters are too coarse ([`GpuGroupRef::min_self_error`]).
-pub const FORMAT_VERSION: u32 = 8;
+/// 10: clusters of volume cells ([`GpuCluster::FLAG_CELLS`]). 9 was never merged.
+pub const FORMAT_VERSION: u32 = 10;
 
 // ── Cluster ─────────────────────────────────────────────────────────────────
 
@@ -423,6 +419,10 @@ impl GpuCluster {
     /// Joints move the cluster's vertices: a block after its attribute records says
     /// which ([`skin`]). Set on every cluster of a skinned asset and on no other.
     pub const FLAG_SKINNED: u32 = 8;
+    /// The cluster's vertices are volume cells, one a triangle (whose three corners it is): a
+    /// square of [`Self::cell_size`] around the vertex, drawn on as many of its pixels as its
+    /// cover says ([`cell_cover`]). Never with [`Self::FLAG_PARTS`] or [`Self::FLAG_SKINNED`].
+    pub const FLAG_CELLS: u32 = 16;
     /// `flags >> PART_SHIFT`: in an asset cooked from parts with their own
     /// level chains (`helio_vg_build::build_part_chains`), the first part row
     /// of the cluster's parts; a vertex's own row is that plus its part byte
@@ -433,6 +433,35 @@ impl GpuCluster {
     pub const MAX_CLUSTER_PARTS: u32 = 256;
     /// The most parts one asset may hold.
     pub const MAX_PARTS: u32 = 1 << (32 - Self::PART_SHIFT);
+
+    /// Steps of a doubling of a cell's size, and of its uv density, in the flags.
+    const CELL_SIZE_STEPS: f32 = 2048.0;
+    const CELL_DENSITY_STEPS: f32 = 4.0;
+
+    /// The flags of a cluster of cells `size` large, over whose surface uv0 goes `uv_density`
+    /// a unit: the logarithms, of the size in the upper 16 bits (from 2^-16 on) and of the
+    /// density in the 8 below them (from 2^-32 on).
+    pub fn cell_flags(size: f32, uv_density: f32) -> u32 {
+        let code = |x: f32, least: f32, steps: f32, most: f32| {
+            ((x.max(f32::MIN_POSITIVE).log2() - least) * steps)
+                .round()
+                .clamp(0.0, most) as u32
+        };
+        Self::FLAG_CELLS
+            | code(uv_density, -32.0, Self::CELL_DENSITY_STEPS, 255.0) << 8
+            | code(size, -16.0, Self::CELL_SIZE_STEPS, 65535.0) << 16
+    }
+    /// The size of its cells; 0 of a cluster of triangles.
+    pub fn cell_size(&self) -> f32 {
+        if self.flags & Self::FLAG_CELLS == 0 {
+            return 0.0;
+        }
+        ((self.flags >> 16) as f32 / Self::CELL_SIZE_STEPS - 16.0).exp2()
+    }
+    /// How far uv0 goes over a unit of the surface its cells stand for.
+    pub fn cell_uv_density(&self) -> f32 {
+        (((self.flags >> 8) & 0xff) as f32 / Self::CELL_DENSITY_STEPS - 32.0).exp2()
+    }
 
     pub fn part_index(&self) -> u32 {
         self.flags >> Self::PART_SHIFT
@@ -497,6 +526,54 @@ impl GpuClusterBounds {
         b.max_edge = up(longest.sqrt());
         b
     }
+}
+
+/// The attribute record of a volume cell ([`GpuCluster::FLAG_CELLS`]) that looks like `attr`
+/// and covers `cover` of its square: the share in the byte after the normal.
+pub fn cell_record(attr: &VertexAttr, cover: f32) -> [u8; ATTR_STRIDE as usize] {
+    let mut out = attr.encode();
+    out[3] = (cover.clamp(0.0, 1.0) * 255.0).round().max(1.0) as u8;
+    out
+}
+
+/// The share of its square a cell covers, on average over the ways it is seen (`vg_cell_seen`).
+pub fn cell_cover(record: &[u8]) -> f32 {
+    record.get(3).map_or(0.0, |&c| f32::from(c) / 255.0)
+}
+
+/// The corners of the leaf a cell stands for, where a surface is needed and no square that turns
+/// with the view: one triangle of equal sides, flat along the cell's normal and facing along it, seen
+/// from all around as large on average as what the cell covers.
+pub fn cell_leaf(
+    at: [f32; 3],
+    attr: &VertexAttr,
+    cover: f32,
+    size: f32,
+    uv_density: f32,
+) -> [([f32; 3], VertexAttr); 3] {
+    // The frame as stored: a unit normal, and a tangent across it.
+    let attr = VertexAttr::decode(&attr.encode()).expect("a whole record");
+    let (n, t) = (attr.normal, attr.tangent);
+    let across = [
+        n[1] * t[2] - n[2] * t[1],
+        n[2] * t[0] - n[0] * t[2],
+        n[0] * t[1] - n[1] * t[0],
+    ];
+    // A flat piece turned every way shows half its area; the area of the triangle is
+    // 3 sqrt(3) / 4 times its corners' distance from the middle, squared.
+    let root = 3.0f32.sqrt();
+    let reach = size * (8.0 * cover / (3.0 * root)).sqrt();
+    [(-0.5 * root, -0.5), (0.5 * root, -0.5), (0.0, 1.0)].map(|(x, y)| {
+        let (x, y) = (x * reach, y * reach);
+        let uv0 = [
+            attr.uv0[0] + x * uv_density,
+            attr.uv0[1] + y * attr.bitangent_sign * uv_density,
+        ];
+        (
+            std::array::from_fn(|a| at[a] + x * t[a] + y * across[a]),
+            VertexAttr { uv0, ..attr },
+        )
+    })
 }
 
 fn snorm8(v: f32) -> u32 {
@@ -830,6 +907,14 @@ pub fn instance_context_wgsl(
     )
 }
 
+/// The matrices of a frame without coordinate spaces: its own (slot 0, identity) alone.
+pub const COORDINATE_SPACES_STAND_IN: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
 /// One [`GpuVgInstanceContext`], all zero (not written): what a pass binds as its contexts while
 /// the run's cull publishes none.
 pub fn instance_context_stand_in() -> [u8; std::mem::size_of::<GpuVgInstanceContext>()] {
@@ -858,6 +943,11 @@ pub const INST_REVERSED_FACES: u32 = 1 << 11;
 /// ([`GpuAssetHeader::FLAG_SKINNED`]) and its pose is the row of the pose table
 /// ([`skin::PoseRow`]) its mesh instance has.
 pub const INST_SKINNED: u32 = 1 << 12;
+/// Which of a cull's views the instance is for (`vg_inst_view`), under [`INST_VIEWS`]: 0 but in the
+/// seeds of a cull of several, such as the faces of a shadow atlas.
+pub const INST_VIEW_SHIFT: u32 = 13;
+/// Views one cull holds at the most.
+pub const INST_VIEWS: u32 = 8;
 /// An instance an owner published ([`VgPublished`], `VG_INST_PUBLISHED`):
 /// `object_row` indexes the owner's objects table (`vg_published_objects`, the
 /// `StaticObjectRow` layout) instead of the scene join's `static_objects`.
@@ -903,7 +993,8 @@ impl GpuVgInstance {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuVgInstanceContext {
-    /// Rows of the instance's 3x4 affine model matrix.
+    /// Rows of the instance's 3x4 affine model matrix, in the frame (a rigid frame's member is
+    /// placed by its frame).
     pub model: [[f32; 4]; 3],
     /// The largest scale of the model's axes.
     pub scale: f32,
@@ -943,7 +1034,7 @@ pub enum VgMode {
 /// Which visibility tests a run's cull makes of its composed (Clade) instances and their pieces (the
 /// project's `clade.cull` setting); every other instance of the run is always tested in full. Every
 /// scope draws the same picture: a narrower one rejects less and so draws what is hidden or off
-/// screen, which changes no pixel. Where the buffers or the overdraw valve would change the picture
+/// screen, which changes no pixel. Where the buffers would change the picture
 /// under a narrower scope the cull uses [`Self::Full`] and says so
 /// (`helio_pass_vg_cull::VgCullCore::fell_back`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1060,6 +1151,46 @@ impl PageHeader {
 mod tests {
     use super::*;
     use std::mem::size_of;
+
+    /// The leaf of a cell faces along the normal, carries the uv on at the cluster's density, and
+    /// seen from all around shows on average what the cell covers. Normal and tangent are stored to
+    /// 1/254 a component, so each is up to 0.7 % too long or short, and an area up to 1.4 %.
+    #[test]
+    fn a_cells_leaf_shows_what_the_cell_covers() {
+        let (size, density, at) = (0.5, 3.0, [1.0, 2.0, 3.0]);
+        let diagonal = 3.0f32.sqrt().recip();
+        for normal in [[0.0, 0.0, 1.0], [diagonal; 3], [0.0, -0.6, 0.8]] {
+            for cover in [0.1f32, 0.4, 1.0] {
+                let attr = VertexAttr {
+                    normal,
+                    tangent: [1.0, 0.0, 0.0],
+                    bitangent_sign: -1.0,
+                    uv0: [0.5, 0.25],
+                    uv1: [0.0; 2],
+                };
+                let corners = cell_leaf(at, &attr, cover, size, density);
+                let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+                let length = |v: [f32; 3]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                let p = corners.map(|c| c.0);
+                let (a, b) = (sub(p[1], p[0]), sub(p[2], p[0]));
+                let area = [
+                    0.5 * (a[1] * b[2] - a[2] * b[1]),
+                    0.5 * (a[2] * b[0] - a[0] * b[2]),
+                    0.5 * (a[0] * b[1] - a[1] * b[0]),
+                ];
+                let whole = length(area);
+                let along: f32 = (0..3).map(|k| area[k] * normal[k]).sum();
+                assert!(along > 0.999 * whole, "{normal:?}: {area:?}");
+                let shown = 0.5 * whole / (size * size);
+                assert!((shown / cover - 1.0).abs() < 0.014, "{shown} for {cover}");
+                let middle: [f32; 3] = std::array::from_fn(|k| (p[0][k] + p[1][k] + p[2][k]) / 3.0);
+                assert!(length(sub(middle, at)) < 1e-5);
+                let u = corners[1].1.uv0[0] - corners[0].1.uv0[0];
+                assert!((u / (length(a) * density) - 1.0).abs() < 0.008);
+                assert!(corners[2].1.uv0[1] < corners[0].1.uv0[1], "a mirrored uv");
+            }
+        }
+    }
 
     #[test]
     fn root_leaves_follow_infinite_parent_error_slots() {
@@ -1465,6 +1596,18 @@ mod tests {
             "const VG_CLUSTER_FLAG_SKINNED: u32 = {}u;",
             GpuCluster::FLAG_SKINNED
         )));
+        assert!(WGSL.contains(&format!(
+            "const VG_CLUSTER_FLAG_CELLS: u32 = {}u;",
+            GpuCluster::FLAG_CELLS
+        )));
+        assert!(WGSL.contains(&format!(
+            "const VG_CELL_SIZE_STEPS: f32 = {:?};",
+            GpuCluster::CELL_SIZE_STEPS
+        )));
+        assert!(WGSL.contains(&format!(
+            "const VG_CELL_DENSITY_STEPS: f32 = {:?};",
+            GpuCluster::CELL_DENSITY_STEPS
+        )));
         let used = INST_ENABLED
             | INST_SHADOW_CASTER
             | INST_FORCE_ROOT_ONLY
@@ -1475,8 +1618,15 @@ mod tests {
             | INST_PUBLISHED
             | (INST_TIER_MASK << INST_TIER_SHIFT)
             | (INST_SECTION_MASK << INST_SECTION_SHIFT);
-        for own in [INST_SWAYS, INST_REVERSED_FACES, INST_SKINNED] {
+        let views = (INST_VIEWS - 1) << INST_VIEW_SHIFT;
+        assert!(WGSL.contains(&format!(
+            "const VG_INST_VIEW_SHIFT: u32 = {INST_VIEW_SHIFT}u;"
+        )));
+        assert!(WGSL.contains(&format!("const VG_INST_VIEWS: u32 = {INST_VIEWS}u;")));
+        let late = [INST_SWAYS, INST_REVERSED_FACES, INST_SKINNED, views];
+        for own in late {
             assert_eq!(used & own, 0);
         }
+        assert_eq!(late.iter().sum::<u32>(), late.iter().fold(0, |a, b| a | b));
     }
 }

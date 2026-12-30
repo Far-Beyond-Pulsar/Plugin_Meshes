@@ -11,7 +11,7 @@
 //!   centres, a stable radix sort (the 1-bit LSD scheme of
 //!   `helio-pass-object-batch`), batch-leaf formation, Karras LBVH topology,
 //!   bottom-up bounds.
-//! * **Refit** (only transforms moved): topology stands; leaf bounds are
+//! * **Refit** (only transforms moved, an instance's or a rigid frame's): topology stands; leaf bounds are
 //!   recomputed from the live object bounds and unioned bottom-up. A full
 //!   rebuild is still forced every [`BvhConfig::rebuild_after_refits`] refits,
 //!   since drifted instances degrade a refit-only tree.
@@ -33,9 +33,10 @@
 //! # Columns
 //!
 //! Inputs are the meshes' scene columns (`VG_INSTANCE_ROWS`, `STATIC_OBJECTS`,
-//! `OBJECTS_STRUCTURE`, the last optional: rebuild vs refit discriminator). A
-//! row is in the tree iff `flags & INST_ENABLED` and its `object_row` is a
-//! live `static_objects` row with finite bounds.
+//! `OBJECTS_STRUCTURE`, the last optional: rebuild vs refit discriminator) and
+//! the frame's `COORDINATE_SPACES`, which place the bounds of what is in a rigid
+//! frame. A row is in the tree iff `flags & INST_ENABLED` and its `object_row` is
+//! a live `static_objects` row with finite bounds.
 //!
 //! Outputs are the direct run's tree columns ([`tree_contracts`]), which
 //! `helio-pass-vg-cull` reads: the nodes (`array<VgBvhNode>`, 32 B), the
@@ -49,9 +50,10 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::graph::ports::{Buffer, Contract, Io, Layout, Port, PortDecl, Ports, Value};
+use helio_core::frame_values::COORDINATE_SPACES;
+use helio_core::graph::ports::{Buffer, Contract, Io, Layout, Opt, Port, PortDecl, Ports, Value};
 use helio_core::{
-    CommandRecorder, PassContext, PassIo, PortReads, PrepareContext, RenderPass,
+    CommandRecorder, PassContext, PassIo, PortReads, PrepareContext, RenderFrameInputs, RenderPass,
     Result as HelioResult,
 };
 use helio_vg_format::{GpuVgInstance, VgRun, VgRunTree};
@@ -140,6 +142,8 @@ pub struct VgBvhPorts {
     instances: Port<Buffer>,
     objects: Port<Buffer>,
     structure: Port<Buffer>,
+    /// Absent: every row is the frame's own.
+    spaces: Opt<Buffer>,
     nodes: Port<Buffer>,
     header: Port<Buffer>,
     items: Port<Buffer>,
@@ -153,6 +157,7 @@ impl Ports for VgBvhPorts {
             instances: io.scene(helio_mesh_api::VG_INSTANCE_ROWS),
             objects: io.scene(helio_mesh_api::STATIC_OBJECTS),
             structure: io.scene(helio_mesh_api::OBJECTS_STRUCTURE),
+            spaces: io.host_maybe(COORDINATE_SPACES.name, COORDINATE_SPACES),
             nodes: io.publish("nodes", tree.nodes),
             header: io.publish("header", tree.header),
             items: io.publish("items", tree.items),
@@ -203,6 +208,7 @@ enum Res {
     SortBit,
     Instances,
     Objects,
+    Spaces,
     Header,
     SceneBounds,
     BlockTotals,
@@ -257,6 +263,7 @@ const KERNELS: [Kernel; 12] = [
             (SceneBounds, false),
             (LocalRank, false),
             (BlockTotals, false),
+            (Spaces, true),
         ],
     },
     Kernel {
@@ -281,6 +288,7 @@ const KERNELS: [Kernel; 12] = [
             (BlockTotals, false),
             (KeysA, false),
             (IdxA, false),
+            (Spaces, true),
         ],
     },
     Kernel {
@@ -322,6 +330,7 @@ const KERNELS: [Kernel; 12] = [
             (IdxA, true),
             (ChunkLeaf, false),
             (ChunkMerge, false),
+            (Spaces, true),
         ],
     },
     Kernel {
@@ -369,6 +378,7 @@ const KERNELS: [Kernel; 12] = [
             (Parents, true),
             (RefitBounds, false),
             (Counters, false),
+            (Spaces, true),
         ],
     },
     Kernel {
@@ -443,7 +453,16 @@ impl Scratch {
     }
 }
 
-/// Bind groups for one (scratch, instances, objects) combination.
+/// What a frame's kernels read of the scene.
+#[derive(Clone, PartialEq)]
+struct Rows {
+    instances: wgpu::Buffer,
+    objects: wgpu::Buffer,
+    /// The frame's coordinate spaces (`COORDINATE_SPACES`).
+    spaces: wgpu::Buffer,
+}
+
+/// Bind groups for one (scratch, [`Rows`]) combination.
 struct Binds {
     /// One per kernel; the sort kernels hold the even-parity group here.
     groups: Vec<wgpu::BindGroup>,
@@ -472,11 +491,16 @@ pub struct VgBvhPass {
     header: wgpu::Buffer,
     scratch: Scratch,
     binds: Option<Binds>,
-    bind_key: Option<(u64, wgpu::Buffer, wgpu::Buffer)>,
+    bind_key: Option<(u64, Rows)>,
     scratch_generation: u64,
     rows: u32,
 
     last: Option<Inputs>,
+    /// The spaces the tree's bounds were placed by, and whether they are others since.
+    spaces: Vec<glam::Mat4>,
+    spaces_moved: bool,
+    /// Bound as the spaces of a frame that has none.
+    no_spaces: wgpu::Buffer,
     refits_since_build: u32,
     mode: BvhMode,
 }
@@ -492,7 +516,10 @@ impl VgBvhPass {
             device,
             "VgBvh Shader",
             source.as_str(),
-            &[helio_mesh_api::OBJECT_ROW_SNIPPET],
+            &[
+                helio_mesh_api::OBJECT_ROW_SNIPPET,
+                helio_mesh_api::DRAW_ROWS_SNIPPET,
+            ],
         );
         let cs = wgpu::ShaderStages::COMPUTE;
 
@@ -593,6 +620,13 @@ impl VgBvhPass {
             scratch_generation: 0,
             rows: 0,
             last: None,
+            spaces: Vec::new(),
+            spaces_moved: false,
+            no_spaces: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("VgBvh No Spaces"),
+                contents: bytemuck::bytes_of(&helio_vg_format::COORDINATE_SPACES_STAND_IN),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
             refits_since_build: 0,
             mode: BvhMode::Skip,
         }
@@ -662,13 +696,7 @@ impl VgBvhPass {
         true
     }
 
-    fn buffer<'a>(
-        &'a self,
-        res: Res,
-        instances: &'a wgpu::Buffer,
-        objects: &'a wgpu::Buffer,
-        odd: bool,
-    ) -> wgpu::BindingResource<'a> {
+    fn buffer<'a>(&'a self, res: Res, rows: &'a Rows, odd: bool) -> wgpu::BindingResource<'a> {
         let s = &self.scratch;
         let (src_keys, dst_keys) = if odd {
             (&s.keys_b, &s.keys_a)
@@ -689,8 +717,9 @@ impl VgBvhPass {
                     size: NonZeroU64::new(16),
                 });
             }
-            Instances => instances,
-            Objects => objects,
+            Instances => &rows.instances,
+            Objects => &rows.objects,
+            Spaces => &rows.spaces,
             Header => &self.header,
             SceneBounds => &s.scene_bounds,
             BlockTotals => &s.block_totals,
@@ -718,8 +747,7 @@ impl VgBvhPass {
         &self,
         device: &wgpu::Device,
         kernel: usize,
-        instances: &wgpu::Buffer,
-        objects: &wgpu::Buffer,
+        rows: &Rows,
         odd: bool,
     ) -> wgpu::BindGroup {
         let k = &KERNELS[kernel];
@@ -729,7 +757,7 @@ impl VgBvhPass {
             .enumerate()
             .map(|(i, (res, _))| wgpu::BindGroupEntry {
                 binding: i as u32,
-                resource: self.buffer(*res, instances, objects, odd),
+                resource: self.buffer(*res, rows, odd),
             })
             .collect();
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -739,19 +767,23 @@ impl VgBvhPass {
         })
     }
 
-    fn rebuild_binds(
-        &mut self,
-        device: &wgpu::Device,
-        instances: &wgpu::Buffer,
-        objects: &wgpu::Buffer,
-    ) {
+    /// Makes the bind groups those of `rows` and the current scratch.
+    fn bind(&mut self, device: &wgpu::Device, rows: &Rows) {
+        let current = self
+            .bind_key
+            .as_ref()
+            .is_some_and(|(scratch, bound)| *scratch == self.scratch_generation && bound == rows);
+        if current && self.binds.is_some() {
+            return;
+        }
+        self.bind_key = Some((self.scratch_generation, rows.clone()));
         let groups = (0..KERNELS.len())
-            .map(|k| self.make_group(device, k, instances, objects, false))
+            .map(|k| self.make_group(device, k, rows, false))
             .collect();
         let binds = Binds {
             groups,
-            hist_odd: self.make_group(device, K_HIST, instances, objects, true),
-            scatter_odd: self.make_group(device, K_SCATTER, instances, objects, true),
+            hist_odd: self.make_group(device, K_HIST, rows, true),
+            scatter_odd: self.make_group(device, K_SCATTER, rows, true),
         };
         self.binds = Some(binds);
     }
@@ -767,27 +799,15 @@ impl VgBvhPass {
 
     /// Chooses what this frame does and makes the bind groups current. Returns
     /// the cfg to upload.
-    fn plan(
-        &mut self,
-        device: &wgpu::Device,
-        instances: &wgpu::Buffer,
-        objects: &wgpu::Buffer,
-        inputs: Inputs,
-    ) -> BvhMode {
+    fn plan(&mut self, device: &wgpu::Device, rows: &Rows, inputs: Inputs) -> BvhMode {
         self.rows = inputs.rows;
         let grew = self.ensure_capacity(device, inputs.rows);
-        let key_changed = match &self.bind_key {
-            Some((gen, i, o)) => *gen != self.scratch_generation || i != instances || o != objects,
-            None => true,
-        };
-        if grew || key_changed || self.binds.is_none() {
-            self.rebuild_binds(device, instances, objects);
-            self.bind_key = Some((self.scratch_generation, instances.clone(), objects.clone()));
-        }
+        self.bind(device, rows);
+        let moved = std::mem::take(&mut self.spaces_moved);
         let mode = match self.last {
             None => BvhMode::Rebuild,
             Some(_) if grew => BvhMode::Rebuild,
-            Some(last) if last == inputs => BvhMode::Skip,
+            Some(last) if last == inputs && !moved => BvhMode::Skip,
             Some(last) => {
                 let structural = inputs.rows != last.rows
                     || inputs.instances != last.instances
@@ -937,25 +957,28 @@ impl VgBvhPass {
 
     /// Runs one frame outside a render graph, blocking until the GPU is done:
     /// for tests. `instances` is an `array<GpuVgInstance>`, `objects` an
-    /// `array<StaticObjectRow>`.
+    /// `array<StaticObjectRow>`, `spaces` the matrices of the spaces they name (`None`: the
+    /// frame's own alone).
     pub fn run_for_testing(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         instances: &wgpu::Buffer,
         objects: &wgpu::Buffer,
+        spaces: Option<&wgpu::Buffer>,
         mode: BvhMode,
     ) {
         let rows = (instances.size() / INSTANCE_BYTES) as u32;
         let grew = self.ensure_capacity(device, rows);
         self.rows = rows;
-        if grew
-            || self.binds.is_none()
-            || self.bind_key.as_ref().map(|k| (&k.1, &k.2)) != Some((instances, objects))
-        {
-            self.rebuild_binds(device, instances, objects);
-            self.bind_key = Some((self.scratch_generation, instances.clone(), objects.clone()));
-        }
+        self.bind(
+            device,
+            &Rows {
+                instances: instances.clone(),
+                objects: objects.clone(),
+                spaces: spaces.unwrap_or(&self.no_spaces).clone(),
+            },
+        );
         // A grown scratch has no topology to refit.
         let mode = if grew { BvhMode::Rebuild } else { mode };
         self.mode = mode;
@@ -994,6 +1017,14 @@ impl RenderPass for VgBvhPass {
         io.publish_buffer(self.ports.items, &self.scratch.idx_a);
     }
 
+    fn set_frame_inputs(&mut self, inputs: &RenderFrameInputs<'_>) {
+        if self.spaces != inputs.coordinate_spaces {
+            self.spaces.clear();
+            self.spaces.extend_from_slice(inputs.coordinate_spaces);
+            self.spaces_moved = true;
+        }
+    }
+
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let (Some(instances), Some(objects)) =
             (ctx.rows(self.ports.instances), ctx.rows(self.ports.objects))
@@ -1013,7 +1044,16 @@ impl RenderPass for VgBvhPass {
                 .map(|h| (h.epoch, h.content_generation)),
             rows: (instances.buffer.size() / INSTANCE_BYTES) as u32,
         };
-        let mode = self.plan(ctx.device, &instances.buffer, &objects.buffer, inputs);
+        let rows = Rows {
+            instances: instances.buffer.clone(),
+            objects: objects.buffer.clone(),
+            spaces: ctx
+                .ports
+                .try_buffer(self.ports.spaces)
+                .unwrap_or(&self.no_spaces)
+                .clone(),
+        };
+        let mode = self.plan(ctx.device, &rows, inputs);
         self.handle.0.mode.store(mode as u8, Ordering::Relaxed);
         self.handle
             .0

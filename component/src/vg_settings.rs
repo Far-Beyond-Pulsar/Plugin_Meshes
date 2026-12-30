@@ -1,6 +1,6 @@
 //! The project's `virtual_geometry` settings group: static meshes drawn as clusters of triangles
 //! streamed at the detail each one's size on screen needs (plan:
-//! `.agents/plans/virtual-geometry.md` sections 3 item 5 and 7).
+//! `docs/public/docs/engine-dev/geometry/virtual-geometry.md` sections 3 item 5 and 7).
 //!
 //! [`VirtualGeometrySettings`] is the typed view the renderer's integration reads every frame and
 //! pushes to the passes; the renderer maps [`VirtualGeometryMode`] onto `helio_vg_format::VgMode`.
@@ -204,14 +204,6 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             4.0,
             "The same for leaves, grass and other cut-out or two-sided surfaces, which cost the compute shader more for each pixel. The picture is the same. 0: never",
         ))),
-        advanced(live(number(
-            "tile_density_limit",
-            "Crowded Spot Limit",
-            LIMITS,
-            (0.0, 256.0, 1.0),
-            helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT as f64,
-            "The most triangles per pixel in one spot of the screen before the meshes there get coarser. It only acts where very many overlap and keeps such spots from stalling the frame. 0: no limit",
-        ))),
         advanced(live(integer(
             "page_budget_mb",
             "Detail Memory (MiB)",
@@ -283,10 +275,6 @@ pub struct VirtualGeometrySettings {
     pub level_hysteresis: f32,
     /// Width of the cross-fade between levels (`VgCullConfig::level_fade_band`).
     pub level_fade_band: f32,
-    /// Overdraw valve: triangles per covered pixel one 16x16 screen tile may hold
-    /// before the clusters over it are coarsened (0 = off). Only engages on
-    /// pathological overdraw.
-    pub tile_density_limit: f32,
     /// The most resident cluster pages may take, in MiB; 0: automatic
     /// (`helio_vg_stream::pool_size`).
     pub page_budget_mb: u32,
@@ -361,7 +349,6 @@ impl VirtualGeometrySettings {
             prefetch_factor: f("prefetch_factor"),
             level_hysteresis: f("level_hysteresis"),
             level_fade_band: f("level_fade_band"),
-            tile_density_limit: f("tile_density_limit"),
             page_budget_mb: n("page_budget_mb"),
             page_uploads: n("page_uploads"),
             coarser_when_full: settings.bool("coarser_when_full"),
@@ -425,7 +412,6 @@ impl VirtualGeometrySettings {
         self.ask_margin = held("ask_margin", self.ask_margin);
         self.compute_edge = held("compute_edge", self.compute_edge);
         self.compute_edge_leaves = held("compute_edge_leaves", self.compute_edge_leaves);
-        self.tile_density_limit = held("tile_density_limit", self.tile_density_limit);
         self.fallback_relative_error =
             held("fallback_relative_error", self.fallback_relative_error);
         self.fallback_largest_error = held("fallback_largest_error", self.fallback_largest_error);
@@ -467,10 +453,6 @@ mod tests {
         assert_eq!(
             s.level_fade_band, 0.0,
             "a level change is a step unless asked"
-        );
-        assert_eq!(
-            s.tile_density_limit,
-            helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT
         );
         assert_eq!((s.page_budget_mb, s.page_uploads), (0, 16), "automatic");
         assert_eq!((s.coarser_when_full, s.coarser_limit), (false, 16.0));
@@ -537,7 +519,6 @@ mod tests {
         let s = VirtualGeometrySettings {
             tau_pixels: f32::NAN,
             prefetch_factor: 1000.0,
-            tile_density_limit: 0.0,
             max_visible_clusters: 1 << 30,
             page_budget_mb: 5,
             page_uploads: 0,
@@ -547,7 +528,6 @@ mod tests {
         .sanitized();
         assert_eq!(s.tau_pixels, 1.33);
         assert_eq!(s.prefetch_factor, 8.0);
-        assert_eq!(s.tile_density_limit, 0.0, "0 turns the valve off and stays");
         assert_eq!(s.max_visible_clusters, MAX_VISIBLE_CLUSTERS_LIMIT);
         assert_eq!((s.page_budget_mb, s.page_uploads), (64, 1));
         assert_eq!(s.coarser_limit, s.tau_pixels, "no finer than Shape Error");

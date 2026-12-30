@@ -1,5 +1,5 @@
 //! Mesh impostor atlas: the view mapping, the frame layout and the stored
-//! maps (`.agents/MESH_IMPOSTOR_PLAN.md`).
+//! maps (`docs/public/docs/engine-dev/geometry/mesh-impostors.md`).
 //!
 //! An atlas is a `grid` x `grid` sheet of orthographic views of one mesh. View
 //! `(i, j)` looks along `-frame_dir`, where the directions sit at the vertices

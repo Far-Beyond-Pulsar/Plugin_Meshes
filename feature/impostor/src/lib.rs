@@ -1,4 +1,4 @@
-//! Mesh impostors on the GPU (`.agents/MESH_IMPOSTOR_PLAN.md`): a baked
+//! Mesh impostors on the GPU (`docs/public/docs/engine-dev/geometry/mesh-impostors.md`): a baked
 //! atlas as textures ([`ImpostorAtlas`]) and the march of one ray against it
 //! ([`MARCH_WGSL`]).
 //!
@@ -1083,7 +1083,7 @@ mod tests {
 
     /// A tiny atlas on a device, if there is one.
     fn test_atlas() -> Option<Arc<AtlasGpu>> {
-        let instance = wgpu::Instance::default();
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             force_fallback_adapter: false,
             ..Default::default()

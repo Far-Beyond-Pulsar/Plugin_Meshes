@@ -12,7 +12,7 @@ use wgpu::util::DeviceExt;
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let mut adapter = None;
         for force_fallback_adapter in [false, true] {
             if let Ok(a) = instance
@@ -177,7 +177,7 @@ fn scenario(
     let obj_buf = upload(device, "objects", objects);
     let mut pass = VgBvhPass::with_config(device, cfg);
 
-    pass.run_for_testing(device, queue, &inst_buf, &obj_buf, BvhMode::Rebuild);
+    pass.run_for_testing(device, queue, &inst_buf, &obj_buf, None, BvhMode::Rebuild);
     let mut reference = build(instances, objects, &cfg);
     let gpu = fetch(device, queue, &pass);
     assert_matches(
@@ -200,7 +200,7 @@ fn scenario(
         }
     }
     queue.write_buffer(&obj_buf, 0, bytemuck::cast_slice(objects));
-    pass.run_for_testing(device, queue, &inst_buf, &obj_buf, BvhMode::Refit);
+    pass.run_for_testing(device, queue, &inst_buf, &obj_buf, None, BvhMode::Refit);
     refit(&mut reference, instances, objects);
     let gpu = fetch(device, queue, &pass);
     assert_matches(
@@ -221,7 +221,7 @@ fn scenario(
     );
 
     // A full rebuild over the moved scene matches a fresh reference build.
-    pass.run_for_testing(device, queue, &inst_buf, &obj_buf, BvhMode::Rebuild);
+    pass.run_for_testing(device, queue, &inst_buf, &obj_buf, None, BvhMode::Rebuild);
     let fresh = build(instances, objects, &cfg);
     let gpu = fetch(device, queue, &pass);
     assert_matches(
@@ -288,6 +288,82 @@ fn gpu_matches_reference() {
     );
 }
 
+/// A quarter turn about y and a step, whole numbers so placing a row is exact.
+fn quarter_turn(step: [f32; 3]) -> [[f32; 4]; 4] {
+    [
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [step[0], step[1], step[2], 1.0],
+    ]
+}
+
+/// The space `m` at twice the size.
+fn doubled(mut m: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    for v in m[..3].iter_mut().flatten() {
+        *v *= 2.0;
+    }
+    m
+}
+
+/// The tree over rows of rigid frames is the tree over the same rows placed, built and refitted after
+/// a frame moved with no row of its own changed.
+#[test]
+fn a_rigid_frame_s_rows_are_where_the_frame_is() {
+    let Some((device, queue)) = device() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: vg bvh");
+        return;
+    };
+    let (instances, mut local) = random_scene(21, 700, 200.0, 0.2, 3.0);
+    for (i, row) in local.iter_mut().enumerate() {
+        for k in 0..3 {
+            row.bounds[k] = row.bounds[k].round();
+        }
+        row.flags = helio_mesh_api::set_coordinate_space(row.flags, i as u32 % 3);
+    }
+    let frames = |x: f32| {
+        [
+            helio_vg_format::COORDINATE_SPACES_STAND_IN,
+            quarter_turn([x, 5.0, 40.0]),
+            doubled(quarter_turn([-300.0, 0.0, 7.0])),
+        ]
+    };
+    let placed = |frames: &[[[f32; 4]; 4]]| -> Vec<StaticObjectRow> {
+        let mut rows = local.clone();
+        for row in &mut rows {
+            let m = frames[helio_mesh_api::coordinate_space(row.flags) as usize];
+            let b = row.bounds;
+            for k in 0..3 {
+                row.bounds[k] = m[0][k] * b[0] + m[1][k] * b[1] + m[2][k] * b[2] + m[3][k];
+            }
+            row.bounds[3] *= m[1][1];
+        }
+        rows
+    };
+    let inst_buf = upload(&device, "instances", &instances);
+    let obj_buf = upload(&device, "objects", &local);
+    let cfg = BvhConfig::default();
+    let mut pass = VgBvhPass::with_config(&device, cfg);
+
+    let before = frames(100.0);
+    let spaces = upload(&device, "spaces", &before);
+    let run = |pass: &mut VgBvhPass, mode| {
+        pass.run_for_testing(&device, &queue, &inst_buf, &obj_buf, Some(&spaces), mode);
+        fetch(&device, &queue, pass)
+    };
+    let rows = placed(&before);
+    let mut reference = build(&instances, &rows, &cfg);
+    let gpu = run(&mut pass, BvhMode::Rebuild);
+    assert_matches("frames", &gpu, &reference, &instances, &rows);
+
+    let after = frames(-50.0);
+    queue.write_buffer(&spaces, 0, bytemuck::cast_slice(&after));
+    let rows = placed(&after);
+    refit(&mut reference, &instances, &rows);
+    let gpu = run(&mut pass, BvhMode::Refit);
+    assert_matches("a frame that moved", &gpu, &reference, &instances, &rows);
+}
+
 #[test]
 fn gpu_handles_empty_and_all_equal_keys() {
     let Some((device, queue)) = device() else {
@@ -328,13 +404,13 @@ fn scenario_empty(
     let inst_buf = upload(device, "instances", instances);
     let obj_buf = upload(device, "objects", objects);
     let mut pass = VgBvhPass::new(device);
-    pass.run_for_testing(device, queue, &inst_buf, &obj_buf, BvhMode::Rebuild);
+    pass.run_for_testing(device, queue, &inst_buf, &obj_buf, None, BvhMode::Rebuild);
     let gpu = fetch(device, queue, &pass);
     assert_eq!(gpu.header.instance_count, 0);
     assert_eq!(gpu.header.node_count, 0);
     assert_eq!(gpu.header.root_node, helio_pass_vg_bvh::NODE_INVALID);
     // Refit of an empty tree is harmless.
-    pass.run_for_testing(device, queue, &inst_buf, &obj_buf, BvhMode::Refit);
+    pass.run_for_testing(device, queue, &inst_buf, &obj_buf, None, BvhMode::Refit);
     let gpu = fetch(device, queue, &pass);
     assert_eq!(gpu.header.node_count, 0);
 }

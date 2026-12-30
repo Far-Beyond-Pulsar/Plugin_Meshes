@@ -8,6 +8,10 @@ pub const BINDINGS: &str = include_str!("../shaders/vg_bindings.wgsl");
 pub const DECODE: &str = helio_vg_format::DECODE_WGSL;
 /// A skinned instance's vertices ([`helio_vg_format::skin`]), after [`DECODE`].
 pub const SKIN: &str = helio_vg_format::skin::WGSL;
+/// Volume cells ([`helio_vg_format::GpuCluster::FLAG_CELLS`]), and how the cut-out rasters draw
+/// one: every cluster of them is in their bins (`vg_cull.wgsl`).
+pub const CELLS: &str = helio_vg_format::CELLS_WGSL;
+pub const CELL_PLACE: &str = include_str!("../shaders/vg_cell_place.wgsl");
 pub const RASTER_COMMON: &str = include_str!("../shaders/vg_raster_common.wgsl");
 pub const HW_RASTER: &str = include_str!("../shaders/vg_hw_raster.wgsl");
 pub const SW_RASTER: &str = include_str!("../shaders/vg_sw_raster.wgsl");
@@ -18,6 +22,9 @@ pub const TILE_RASTER: &str = include_str!("../shaders/vg_tile_raster.wgsl");
 pub const HW_RASTER_MASKED: &str = include_str!("../shaders/vg_hw_raster_masked.wgsl");
 /// The cut-out test of a depth map (`fs_depth_masked`), after [`HW_RASTER_MASKED`].
 pub const DEPTH_MASKED: &str = include_str!("../shaders/vg_depth_masked.wgsl");
+/// Several depth maps of one atlas in one pass (`vg_in_tile`), after [`HW_RASTER`] or
+/// [`HW_RASTER_MASKED`].
+pub const DEPTH_TILES: &str = include_str!("../shaders/vg_depth_tiles.wgsl");
 /// Alpha-masked Tier 2, 64-bit atomic kernel (`sw_raster_masked_main`).
 pub const SW_RASTER_MASKED: &str = include_str!("../shaders/vg_sw_raster_masked.wgsl");
 /// A composed cluster's part placements, computed once a part in workgroup memory (the kernels
@@ -133,6 +140,8 @@ pub fn hw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
             &db,
             DECODE,
             SKIN,
+            CELLS,
+            CELL_PLACE,
             chain_clip(clip),
             &alpha,
             helio_mats::vg_alpha::WGSL,
@@ -142,9 +151,53 @@ pub fn hw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
         ])
     )
 }
-/// [`hw_masked_source`] with the fragment stage of a depth map ([`crate::depth`]).
-pub fn depth_masked_source(binding: helio_mats::MaterialBindingConfig) -> String {
-    hw_masked_source(binding, false) + &file("vg_depth_masked.wgsl", DEPTH_MASKED)
+/// [`hw_masked_source`] with the fragment stage of a depth map ([`crate::depth`]), and with
+/// `tiles` a vertex stage that draws several in one pass (`vs_depth_tiles`).
+pub fn depth_masked_source(binding: helio_mats::MaterialBindingConfig, tiles: bool) -> String {
+    let source = hw_masked_source(binding, false) + &file("vg_depth_masked.wgsl", DEPTH_MASKED);
+    if !tiles {
+        return source;
+    }
+    depth_tiles_source(
+        source,
+        "let v = hw_masked_vertex(vi, draw_instance + bin_first);
+    var out = vg_in_tile(v.pos);
+    out.uv = v.uv;
+    out.material = v.material;
+    out.keep = v.keep;
+    out.square = v.square;
+    return out;",
+    )
+}
+/// The solid surfaces of a depth map: Tier 1's vertex stage, or with `tiles` the one that draws
+/// several maps in one pass (`vs_depth_tiles`).
+pub fn depth_solid_source(tiles: bool) -> String {
+    let source = hw_raster_source(false);
+    if !tiles {
+        return source;
+    }
+    depth_tiles_source(
+        source,
+        "return vg_in_tile(hw_vertex(vi, draw_instance + bin_first).pos);",
+    )
+}
+/// `source` with [`DEPTH_TILES`] and its entry point, whose text is `body`.
+fn depth_tiles_source(source: String, body: &str) -> String {
+    let tiles = file("vg_depth_tiles.wgsl", DEPTH_TILES);
+    format!(
+        "enable clip_distances;
+{source}
+{tiles}
+@vertex
+fn vs_depth_tiles(
+    @builtin(vertex_index) vi: u32,
+    @builtin(instance_index) draw_instance: u32,
+    @location(0) bin_first: u32,
+) -> TileVsOut {{
+    {body}
+}}
+"
+    )
 }
 /// Tier 2 masked module (64-bit atomics); the alpha bindings are group 2 starting at binding 0.
 pub fn sw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) -> String {
@@ -160,6 +213,8 @@ pub fn sw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
             &db,
             DECODE,
             SKIN,
+            CELLS,
+            CELL_PLACE,
             chain_clip(clip),
             RASTER_COMMON,
             CLUSTER_PLACE,
@@ -185,8 +240,14 @@ pub fn all_sources() -> Vec<(&'static str, String)> {
     };
     let mut sources = vec![
         ("vg_sw_bin", sw_bin_source()),
-        ("vg_depth_masked (bindless)", depth_masked_source(bindless)),
-        ("vg_depth_masked (expanded)", depth_masked_source(expanded)),
+        (
+            "vg_depth_masked (bindless)",
+            depth_masked_source(bindless, false),
+        ),
+        (
+            "vg_depth_masked (expanded)",
+            depth_masked_source(expanded, false),
+        ),
     ];
     for (clip, suffix) in [(false, ""), (true, " (chain clip)")] {
         let label =

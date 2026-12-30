@@ -116,55 +116,69 @@ fn mesh_ray_through(ray: SceneRay, seed: u32, cull: vec2<u32>) -> MeshRayThrough
 // ray's footprints off its mesh (`mesh_ray_own_copy`), or that leaves none
 // (`MESH_RAY_LEAVES_NONE`).
 fn mesh_ray_through_from(ray: SceneRay, seed: u32, cull: vec2<u32>, drawn: f32) -> MeshRayThrough {
-    let by_space = cull.y != 0u;
     var candidates = 0u;
     var start = 0.0;
-    var stopped = ray.t_max;
-    // Outside the loop: a query declared in one is zeroed each time round, which
-    // the HLSL writer has no value for.
-    var q: ray_query;
+    var got = MeshRayThrough(vec3<f32>(0.0), ray.t_max, false);
     for (var restart = 0u; restart <= MESH_RAY_RESTARTS; restart++) {
-        rayQueryInitialize(&q, acc_struct, RayDesc(MESH_RAY_FIRST_HIT | select(0u, MESH_RAY_FORCE_NON_OPAQUE, by_space), cull.x, start, ray.t_max, ray.origin, ray.dir));
-        var through = vec3<f32>(1.0);
-        var cut_outs = 0u;
-        while rayQueryProceed(&q) {
-            let sheet = rayQueryGetCandidateIntersection(&q);
-            candidates++;
-            if candidates > MESH_RAY_CANDIDATES {
-                rayQueryTerminate(&q);
-                return MeshRayThrough(vec3<f32>(0.0), sheet.t, true);
-            }
-            let row = ray_row(sheet);
-            if by_space && mesh_ray_other_space(ray, row) { continue; }
-            if mesh_ray_own_copy(ray, sheet, drawn) { continue; }
-            if is_cut_out(row) {
-                cut_outs++;
-                if cut_outs <= MAX_CUT_OUTS {
-                    if !cut_out_shadow(sheet, ray.dir, scene_ray_footprint(ray, sheet.t), seed) { continue; }
-                } else {
-                    through *= 1.0 - cut_out_mean(row);
-                    if any(through > vec3<f32>(MESH_RAY_NONE)) { continue; }
-                }
-                rayQueryTerminate(&q);
-                return MeshRayThrough(vec3<f32>(0.0), sheet.t, false);
-            }
-            let known = row < arrayLength(&instances);
-            through *= select(vec3<f32>(0.0), instances[row].transmission.rgb, known);
-            if all(through <= vec3<f32>(0.0)) {
-                rayQueryTerminate(&q);
-                return MeshRayThrough(vec3<f32>(0.0), sheet.t, false);
-            }
-        }
-        let committed = rayQueryGetCommittedIntersection(&q);
-        if committed.kind == RAY_QUERY_INTERSECTION_NONE {
-            return MeshRayThrough(through, ray.t_max, false);
-        }
-        stopped = committed.t;
-        if !mesh_ray_own_copy(ray, committed, drawn) { break; }
+        let own = mesh_ray_attempt(ray, seed, cull, drawn, start, &candidates, &got);
+        if !own { return got; }
         // Opaque triangles commit without asking, so the ray goes on past it.
         // What it met before is met again or lies within the copy's error.
-        start = mesh_ray_past(committed.t);
-        if start >= ray.t_max { return MeshRayThrough(through, ray.t_max, false); }
+        start = mesh_ray_past(got.t);
+        if start >= ray.t_max { return MeshRayThrough(got.through, ray.t_max, false); }
     }
-    return MeshRayThrough(vec3<f32>(0.0), stopped, false);
+    return MeshRayThrough(vec3<f32>(0.0), got.t, false);
+}
+
+// The ray from `start` on, into `got`; whether what stopped it is the copy of the surface it leaves
+// (then `through` is of what it met until there). `candidates` counts on. A query of its own each
+// time: one that is begun again is one more thing a driver can get wrong.
+fn mesh_ray_attempt(ray: SceneRay, seed: u32, cull: vec2<u32>, drawn: f32, start: f32, candidates: ptr<function, u32>, got: ptr<function, MeshRayThrough>) -> bool {
+    let by_space = cull.y != 0u;
+    var q: ray_query;
+    rayQueryInitialize(&q, acc_struct, RayDesc(MESH_RAY_FIRST_HIT | select(0u, MESH_RAY_FORCE_NON_OPAQUE, by_space), cull.x, start, ray.t_max, ray.origin, ray.dir));
+    var through = vec3<f32>(1.0);
+    var cut_outs = 0u;
+    while rayQueryProceed(&q) {
+        let sheet = rayQueryGetCandidateIntersection(&q);
+        *candidates += 1u;
+        if *candidates > MESH_RAY_CANDIDATES {
+            rayQueryTerminate(&q);
+            *got = MeshRayThrough(vec3<f32>(0.0), sheet.t, true);
+            return false;
+        }
+        let row = ray_row(sheet);
+        if by_space && mesh_ray_other_space(ray, row) { continue; }
+        if mesh_ray_own_copy(ray, sheet, drawn) { continue; }
+        if is_cut_out(row) {
+            cut_outs++;
+            if cut_outs <= MAX_CUT_OUTS {
+                if !cut_out_shadow(sheet, ray.dir, scene_ray_footprint(ray, sheet.t), seed) { continue; }
+            } else {
+                through *= 1.0 - cut_out_mean(row);
+                if any(through > vec3<f32>(MESH_RAY_NONE)) { continue; }
+            }
+            rayQueryTerminate(&q);
+            *got = MeshRayThrough(vec3<f32>(0.0), sheet.t, false);
+            return false;
+        }
+        let known = row < arrayLength(&instances);
+        through *= select(vec3<f32>(0.0), instances[row].transmission.rgb, known);
+        if all(through <= vec3<f32>(0.0)) {
+            rayQueryTerminate(&q);
+            *got = MeshRayThrough(vec3<f32>(0.0), sheet.t, false);
+            return false;
+        }
+    }
+    let committed = rayQueryGetCommittedIntersection(&q);
+    if committed.kind == RAY_QUERY_INTERSECTION_NONE {
+        *got = MeshRayThrough(through, ray.t_max, false);
+        return false;
+    }
+    if !mesh_ray_own_copy(ray, committed, drawn) {
+        *got = MeshRayThrough(vec3<f32>(0.0), committed.t, false);
+        return false;
+    }
+    *got = MeshRayThrough(through, committed.t, false);
+    return true;
 }

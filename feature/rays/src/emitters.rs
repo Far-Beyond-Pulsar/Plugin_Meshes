@@ -55,18 +55,18 @@ use helio_core::{
 use helio_feature_api::NodeBuild;
 use helio_frame_api::rays::exact;
 use helio_frame_api::rays::light_samples::{
-    self, BOTTOM_INFO_STRIDE, BOTTOM_NODE_ALIGN, BOTTOM_RECORD_ALIGN, BottomBuffers, BottomBuild,
-    CHANGES_HEADER_WORDS, LIGHT_TREE_INFO, LIGHT_TREE_LEAVES, LIGHT_TREE_NODES, LightBatch,
-    LightBatchPorts, LightPdfBatch, LightPdfBatchPorts, LightRecord, LightRecords, LightSampler,
-    LightTreeNode, RecordsFrame, SamplerId,
+    self, BottomBuffers, BottomBuild, LightBatch, LightBatchPorts, LightPdfBatch,
+    LightPdfBatchPorts, LightRecord, LightRecords, LightSampler, LightTreeNode, RecordsFrame,
+    SamplerId, BOTTOM_INFO_STRIDE, BOTTOM_NODE_ALIGN, BOTTOM_RECORD_ALIGN, CHANGES_HEADER_WORDS,
+    LIGHT_TREE_INFO, LIGHT_TREE_LEAVES, LIGHT_TREE_NODES,
 };
 use helio_frame_api::rays::stream::{
     self, RayClass, SceneHit, SceneRay, SceneSurface, StreamHeader, SurfaceDetail, TracerId,
 };
-use helio_mesh_api::{RAY_EMITTERS, RayEmitterShape, RayEmitters, RayInstance, RayTransform};
+use helio_mesh_api::{RayEmitterShape, RayEmitters, RayInstance, RayTransform, RAY_EMITTERS};
 
 use crate::surfaces::{HitPrograms, MeshHitScene, MeshHitSurfaces, SharedHitPrograms};
-use crate::{StreamBindings, mesh_rays_supported, storage};
+use crate::{mesh_rays_supported, storage, StreamBindings};
 
 /// The sampler's name (`light_samples::id_of`).
 pub const SAMPLER: &str = "emissive meshes";
@@ -1874,7 +1874,7 @@ mod tests {
         ] {
             let text = helio_core::shader::resolve_with(source, snippets);
             for kernel in kernels {
-                use helio_core::shader::reflection::{ReflectedLayout, reflect_entry};
+                use helio_core::shader::reflection::{reflect_entry, ReflectedLayout};
                 let mut layout = vec![(0, ReflectedLayout::UniformBuffer)];
                 layout.extend(
                     kernel

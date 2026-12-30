@@ -52,23 +52,27 @@ impl Api {
     /// connections are retried with back-off; other statuses fail at once.
     pub fn get_json(&self, path: &str) -> Result<Value, String> {
         let url = format!("{}/{}", self.base, path.trim_start_matches('/'));
-        let agent = ureq::AgentBuilder::new()
+        let agent = ureq::Agent::config_builder()
             .user_agent(download::USER_AGENT)
-            .timeout_connect(Duration::from_secs(20))
-            .timeout_read(Duration::from_secs(60))
-            .build();
+            .timeout_connect(Some(Duration::from_secs(20)))
+            .timeout_global(Some(Duration::from_secs(80)))
+            .build()
+            .new_agent();
         let mut last = String::new();
         for attempt in 1..=4u32 {
             match agent.get(&url).call() {
-                Ok(resp) => {
-                    let text = resp.into_string().map_err(|e| format!("{url}: {e}"))?;
+                Ok(mut resp) => {
+                    let text = resp
+                        .body_mut()
+                        .read_to_string()
+                        .map_err(|e| format!("{url}: {e}"))?;
                     return serde_json::from_str(&text)
                         .map_err(|e| format!("{url}: bad JSON: {e}"));
                 }
-                Err(ureq::Error::Status(code, _)) if code >= 500 || code == 429 => {
+                Err(ureq::Error::StatusCode(code)) if code >= 500 || code == 429 => {
                     last = format!("HTTP {code}");
                 }
-                Err(ureq::Error::Status(code, _)) => return Err(format!("HTTP {code} for {url}")),
+                Err(ureq::Error::StatusCode(code)) => return Err(format!("HTTP {code} for {url}")),
                 Err(e) => last = e.to_string(),
             }
             std::thread::sleep(self.backoff * attempt);
@@ -1201,7 +1205,10 @@ mod tests {
             .contains("404"));
         assert!(api.get_json("files/island_tree_01").is_ok());
         // A bare request without a User-Agent is refused by the fixture, as the real API asks.
-        let bare = ureq::AgentBuilder::new().user_agent("").build();
+        let bare = ureq::Agent::config_builder()
+            .user_agent("")
+            .build()
+            .new_agent();
         assert!(bare
             .get(&format!("{base}/files/island_tree_01"))
             .call()

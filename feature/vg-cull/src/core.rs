@@ -9,6 +9,7 @@ use bytemuck::{Pod, Zeroable};
 use helio_core::compile::Compiling;
 use helio_core::CommandRecorder;
 use helio_vg_format::{VgCullScope, VgMode};
+use wgpu::util::DeviceExt as _;
 
 use crate::{
     mode_bits, state, stats, FLAG_CURRENT_HIZ, FLAG_MASKED, FLAG_NO_ROOT_SHORTCUT, FLAG_STATS,
@@ -85,8 +86,7 @@ struct BudgetMemory {
 /// The cut is discrete: coarsening merges whole groups, so the demand falls off a cliff
 /// (far under half the capacity) and the slow relax then walks the scale back until the
 /// demand jumps over the capacity again. A controller with no memory cycles there for ever
-/// (coarsen, relax, overflow, coarsen: leaves flashing in and out on a still camera), as the
-/// tile valve did. So a relax step that is followed by an overflow has found the cliff: the
+/// (coarsen, relax, overflow, coarsen: leaves flashing in and out on a still camera). So a relax step that is followed by an overflow has found the cliff: the
 /// scale returns to the one that fit and parks there ([`BudgetMemory`]), holding while the
 /// demand stays within [`BUDGET_PARK_BAND`] of what it was at the park; a content change
 /// (camera, streaming, edits) beyond that releases it.
@@ -129,14 +129,14 @@ fn next_budget_scale(
 #[cfg(test)]
 mod scope_tests {
     use super::{active_scope, narrowed_scope_broke, MAX_QUEUE_CAPACITY};
-    use crate::{state, stats, stats_ext};
+    use crate::{state, stats};
     use helio_vg_format::VgCullScope::{self, Frustum, Full, Plant};
 
     #[test]
     fn a_narrower_scope_is_used_only_while_it_draws_the_same_picture() {
         for asked in [Full, Frustum, Plant] {
             assert_eq!(active_scope(asked, None, 1.0, true, true), asked);
-            // A cut coarsened to fit, or a valve nobody counts: everything is tested.
+            // A cut coarsened to fit, or a lost job nobody counts: everything is tested.
             assert_eq!(active_scope(asked, None, 1.5, true, true), Full);
             assert_eq!(active_scope(asked, None, 1.0, false, true), Full);
             assert_eq!(active_scope(asked, Some(asked), 1.0, true, true), Full);
@@ -156,34 +156,32 @@ mod scope_tests {
     }
 
     #[test]
-    fn overflow_and_the_valve_end_a_narrower_scope() {
-        let words = |bin: u32, lost: u32, valve: u32| {
+    fn overflow_ends_a_narrower_scope() {
+        let words = |bin: u32, lost: u32| {
             let mut w = vec![0u32; state::WORDS as usize];
             w[3] = bin;
             w[(state::STATS + stats::JOB_OVERFLOW) as usize] = lost;
-            w[(state::STATS_EXT + stats_ext::VALVE_ACTED) as usize] = valve;
             w
         };
-        assert!(!narrowed_scope_broke(&words(100, 0, 0), 100, 100, 64));
+        assert!(!narrowed_scope_broke(&words(100, 0), 100, 100, 64));
         assert!(
-            narrowed_scope_broke(&words(101, 0, 0), 100, 100, 64),
+            narrowed_scope_broke(&words(101, 0), 100, 100, 64),
             "a full bin that cannot grow"
         );
         assert!(
-            !narrowed_scope_broke(&words(101, 0, 0), 100, 200, 64),
+            !narrowed_scope_broke(&words(101, 0), 100, 200, 64),
             "it grows instead"
         );
         assert!(
-            !narrowed_scope_broke(&words(0, 1, 0), 100, 100, 64),
+            !narrowed_scope_broke(&words(0, 1), 100, 100, 64),
             "the queue grows instead"
         );
         assert!(narrowed_scope_broke(
-            &words(0, 1, 0),
+            &words(0, 1),
             100,
             100,
             MAX_QUEUE_CAPACITY
         ));
-        assert!(narrowed_scope_broke(&words(0, 0, 1), 100, 100, 64));
     }
 }
 
@@ -269,8 +267,8 @@ mod budget_tests {
 
 /// The scope a frame runs with, given the one asked for. A narrower scope lets more through than the
 /// full one, so it is used only while nothing that depends on how much gets through can change the
-/// picture: it has not overflowed a bin or the queue or met the overdraw valve (`fallback`), the cut
-/// is not already coarsened to fit (`budget_scale`), and the counters that show the valve are on.
+/// picture: it has not overflowed a bin or the queue (`fallback`), the cut is not already coarsened to
+/// fit (`budget_scale`), and the counters that show a job was lost are on.
 /// [`VgCullScope::Plant`] also needs its traversal pipeline (`plant_ready`); the full one draws the
 /// same picture meanwhile.
 fn active_scope(
@@ -290,8 +288,7 @@ fn active_scope(
 }
 
 /// Whether a read-back of a narrower scope shows its picture differing from the full scope's: a bin or
-/// the queue that cannot grow lost work, or the overdraw valve coarsened (it counts what is emitted,
-/// hidden clusters included when there is no depth test).
+/// the queue that cannot grow lost work.
 fn narrowed_scope_broke(
     words: &[u32],
     bin_capacity: u32,
@@ -305,8 +302,7 @@ fn narrowed_scope_broke(
         .unwrap_or(0);
     let jobs_lost = words[(state::STATS + stats::JOB_OVERFLOW) as usize] > 0
         && queue_capacity >= MAX_QUEUE_CAPACITY;
-    let valve = words[(state::STATS_EXT + crate::stats_ext::VALVE_ACTED) as usize] > 0;
-    (most > bin_capacity && bin_capacity >= bin_ceiling) || jobs_lost || valve
+    (most > bin_capacity && bin_capacity >= bin_ceiling) || jobs_lost
 }
 
 /// `capacity` grown to hold `demand` entries, in powers of two, no further than
@@ -357,10 +353,6 @@ pub struct VgCullConfig {
     /// Ask for finer pages only where the asking cluster is in the view, widened on every side by
     /// this share of its size; `None`: every cluster of the cut asks, also those outside.
     pub ask_in_view: Option<f32>,
-    /// Overdraw valve: triangles per covered pixel one 16x16 tile may hold before
-    /// the groups covering it are coarsened (0 turns the valve off). Per tile, never
-    /// screen-wide; see the crate docs.
-    pub tile_density_limit: f32,
     /// Prefetch band: child pages are requested while the projected error exceeds
     /// `tau / prefetch_factor` (1 = request only when the cut needs the page).
     pub prefetch_factor: f32,
@@ -428,6 +420,11 @@ pub struct VgCullConfig {
     /// its own view alone, for a cull that sees another view each time it is recorded (the faces
     /// of a shadow map). Needs [`Self::two_phase_occlusion`] off.
     pub history: bool,
+    /// The run's instances are of several views, each naming its own by its flags
+    /// ([`helio_vg_format::INST_VIEW_SHIFT`]) among the cameras it is recorded with (the faces of a
+    /// shadow atlas, cut together): which of them lacks something is kept
+    /// ([`stats_ext::VIEWS_COARSER`]). Needs [`Self::two_phase_occlusion`] and the depth tests off.
+    pub views: bool,
 }
 
 impl Default for VgCullConfig {
@@ -442,7 +439,6 @@ impl Default for VgCullConfig {
             level_hysteresis: crate::TAU_HYST,
             level_fade_band: 0.0,
             ask_in_view: None,
-            tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
             prefetch_factor: 2.0,
             mode: VgMode::Auto,
             scope: VgCullScope::Full,
@@ -461,6 +457,7 @@ impl Default for VgCullConfig {
             min_instance_px: crate::INSTANCE_MIN_PX,
             two_pass_over_current_hiz: false,
             history: true,
+            views: false,
         }
     }
 }
@@ -508,6 +505,9 @@ pub struct VgCullInputs<'a> {
     /// The pose table of the skinned instances (`helio_vg_format::skin`); `None` shows them at
     /// rest (a zero row is bound).
     pub poses: Option<&'a wgpu::Buffer>,
+    /// The frame's coordinate spaces (`helio_core::frame_values::COORDINATE_SPACES`), which place
+    /// what is in a rigid frame; `None`: every row is the frame's own.
+    pub spaces: Option<&'a wgpu::Buffer>,
     /// The run holds only an owner's instances, which the owner draws classic
     /// until the run's long pipelines landed: a stage whose pipelines did not
     /// starts them and draws nothing. Otherwise nothing else would draw these
@@ -540,6 +540,7 @@ pub struct VgCullInputsData {
     pub published_objects: Option<wgpu::Buffer>,
     pub composed_parts: Option<wgpu::Buffer>,
     pub poses: Option<wgpu::Buffer>,
+    pub spaces: Option<wgpu::Buffer>,
     pub classic_while_compiling: bool,
     pub instance_count_words: Option<wgpu::Buffer>,
 }
@@ -575,6 +576,7 @@ impl VgCullInputsData {
             published_objects: self.published_objects.as_ref(),
             composed_parts: self.composed_parts.as_ref(),
             poses: self.poses.as_ref(),
+            spaces: self.spaces.as_ref(),
             classic_while_compiling: self.classic_while_compiling,
             instance_count_words: self.instance_count_words.as_ref(),
         }
@@ -604,21 +606,16 @@ pub struct VgCullBuffers {
     /// Every word the cull writes with atomics: the counters, ranges and args
     /// ([`crate::state`], words `0..state::WORDS`), then from
     /// [`state::HISTORY`] this frame's visibility/hysteresis marks
-    /// (`history_words`) and the tile block at [`Self::tile_base`]
-    /// ([`crate::TILE_WORDS`] words per tile, see the crate docs).
+    /// (`history_words`).
     pub state: wgpu::Buffer,
     pub queues: wgpu::Buffer,
     /// What the traversal only reads, copied from `state` at the start of the
-    /// early phase: last frame's marks (`history_words`), then the tile block
-    /// with this frame's valve scales (at word `history_words`). Bound
-    /// read-only, so the per-job lookups are cached loads, not L2 atomics.
+    /// early phase: last frame's marks (`history_words`). Bound read-only, so the per-job lookups are cached loads, not L2 atomics.
     pub history_ro: wgpu::Buffer,
     pub bin_capacity: u32,
     pub queue_capacity: u32,
     /// `u32` words of the visibility/hysteresis mark set.
     pub history_words: u32,
-    /// The 16x16 tile grid of the screen the tile block is sized for.
-    pub tiles: [u32; 2],
     /// The run's instance contexts (`helio_vg_format::VgRun::instance_context`):
     /// [`helio_vg_format::GpuVgInstanceContext`] rows indexed like the run's instances. The
     /// instance job writes the row of every instance it walks, in the frame its clusters are
@@ -632,11 +629,6 @@ pub struct VgCullBuffers {
 }
 
 impl VgCullBuffers {
-    /// Word offset of the tile block in `state`.
-    pub fn tile_base(&self) -> u32 {
-        state::HISTORY + self.history_words
-    }
-
     /// The first element of `visible` that holds fade words, 0 without them.
     pub fn fade_base(&self) -> u32 {
         if self.fade {
@@ -646,19 +638,14 @@ impl VgCullBuffers {
         }
     }
 
-    fn tile_block_words(tiles: [u32; 2]) -> u64 {
-        u64::from(crate::TILE_WORDS) * u64::from(tiles[0]) * u64::from(tiles[1])
-    }
-
     fn new(
         device: &wgpu::Device,
         bin_capacity: u32,
         queue_capacity: u32,
         history_words: u32,
-        tiles: [u32; 2],
         context_rows: u32,
     ) -> Self {
-        let (state, history_ro) = Self::history_buffers(device, history_words, tiles);
+        let (state, history_ro) = Self::history_buffers(device, history_words);
         Self {
             visible: Self::visible_buffer(device, bin_capacity, false),
             fade: false,
@@ -668,7 +655,6 @@ impl VgCullBuffers {
             bin_capacity,
             queue_capacity,
             history_words,
-            tiles,
             contexts: Self::context_buffer(device, context_rows),
             context_rows,
         }
@@ -694,7 +680,6 @@ impl VgCullBuffers {
             bin_capacity: self.bin_capacity,
             queue_capacity: self.queue_capacity,
             history_words: self.history_words,
-            tiles: self.tiles,
             contexts: Self::context_buffer(device, rows),
             context_rows: rows,
             fade: self.fade,
@@ -749,7 +734,6 @@ impl VgCullBuffers {
             bin_capacity,
             queue_capacity,
             history_words: self.history_words,
-            tiles: self.tiles,
             contexts: self.contexts.clone(),
             context_rows: self.context_rows,
             fade: self.fade,
@@ -766,25 +750,18 @@ impl VgCullBuffers {
             bin_capacity: self.bin_capacity,
             queue_capacity: self.queue_capacity,
             history_words: self.history_words,
-            tiles: self.tiles,
             contexts: self.contexts.clone(),
             context_rows: self.context_rows,
             fade,
         }
     }
 
-    /// `state` and `history_ro`, sized for the mark set and the tile grid.
-    fn history_buffers(
-        device: &wgpu::Device,
-        history_words: u32,
-        tiles: [u32; 2],
-    ) -> (wgpu::Buffer, wgpu::Buffer) {
+    /// `state` and `history_ro`, sized for the mark set.
+    fn history_buffers(device: &wgpu::Device, history_words: u32) -> (wgpu::Buffer, wgpu::Buffer) {
         let usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
-        let tile_words = Self::tile_block_words(tiles);
-        let state_words = u64::from(state::HISTORY) + u64::from(history_words) + tile_words;
-        let ro_words = u64::from(history_words) + tile_words;
+        let state_words = u64::from(state::HISTORY) + u64::from(history_words);
         let state = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("VgCull State"),
             size: state_words * 4,
@@ -794,31 +771,11 @@ impl VgCullBuffers {
         });
         let history_ro = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("VgCull History (read-only copy)"),
-            size: (ro_words * 4).max(16),
+            size: (u64::from(history_words) * 4).max(16),
             usage,
             mapped_at_creation: false,
         });
         (state, history_ro)
-    }
-
-    /// These buffers with the tile block resized for a new screen grid: only
-    /// `state` and its read-only copy are replaced (a window resize must not
-    /// reallocate the bins).
-    fn with_tiles(&self, device: &wgpu::Device, tiles: [u32; 2]) -> Self {
-        let (state, history_ro) = Self::history_buffers(device, self.history_words, tiles);
-        Self {
-            visible: self.visible.clone(),
-            state,
-            queues: self.queues.clone(),
-            history_ro,
-            bin_capacity: self.bin_capacity,
-            queue_capacity: self.queue_capacity,
-            history_words: self.history_words,
-            tiles,
-            contexts: self.contexts.clone(),
-            context_rows: self.context_rows,
-            fade: self.fade,
-        }
     }
 }
 
@@ -835,14 +792,9 @@ struct GpuParams {
     queue_capacity: u32,
     history_bits_mask: u32,
     hist_base: u32,
-    ro_tile_base: u32,
     flags: u32,
     max_groups: u32,
-    tile_limit: f32,
     prefetch_k: f32,
-    tiles_x: u32,
-    tiles_y: u32,
-    tile_base: u32,
     impostor_switch: f32,
     budget_scale: f32,
     min_instance_px: f32,
@@ -852,7 +804,7 @@ struct GpuParams {
     /// `1 / (1 + level_hysteresis)`.
     tau_hold: f32,
     level_fade: f32,
-    _pad: [u32; 2],
+    _pad: [u32; 3],
 }
 
 #[repr(C)]
@@ -875,99 +827,7 @@ struct Readback {
     scope: VgCullScope,
 }
 
-/// Staging buffers of the tile-valve readback: enough for the frames a host keeps
-/// in flight plus the one being mapped, so watching never waits for the GPU.
-const TILE_VALVE_SLOTS: usize = 8;
-
-enum ValveSlotState {
-    Free,
-    /// The copy is recorded in frame `frame`'s commands (maybe not submitted yet).
-    Copied {
-        frame: u64,
-        tiles: [u32; 2],
-    },
-    /// Submitted and mapping; the callback fills `ready`.
-    Mapping {
-        frame: u64,
-        tiles: [u32; 2],
-        ready: Arc<Mutex<Option<bool>>>,
-    },
-}
-
-struct ValveSlot {
-    buffer: wgpu::Buffer,
-    state: ValveSlotState,
-}
-
-/// The owned, asynchronous readback of the tile block ([`VgCullCore::watch_tile_valve`]).
-#[derive(Default)]
-struct TileValveReadback {
-    slots: Vec<ValveSlot>,
-    /// Frames still to copy.
-    remaining: u32,
-    samples: std::collections::VecDeque<crate::TileValveSample>,
-}
-
-impl TileValveReadback {
-    /// Starts mapping every copied slot. Only once its frame is submitted: the
-    /// core calls this at the next `begin_frame` (or from the blocking read).
-    fn map_copied(&mut self) {
-        for slot in &mut self.slots {
-            if let ValveSlotState::Copied { frame, tiles } = slot.state {
-                let ready = Arc::new(Mutex::new(None));
-                let done = ready.clone();
-                slot.buffer
-                    .slice(..)
-                    .map_async(wgpu::MapMode::Read, move |r| {
-                        *done.lock().unwrap_or_else(|p| p.into_inner()) = Some(r.is_ok());
-                    });
-                slot.state = ValveSlotState::Mapping {
-                    frame,
-                    tiles,
-                    ready,
-                };
-            }
-        }
-    }
-
-    /// Moves every mapped slot's block into `samples`, oldest frame first.
-    fn collect(&mut self) {
-        let mut got = Vec::new();
-        for slot in &mut self.slots {
-            let ValveSlotState::Mapping {
-                frame,
-                tiles,
-                ref ready,
-            } = slot.state
-            else {
-                continue;
-            };
-            let Some(ok) = *ready.lock().unwrap_or_else(|p| p.into_inner()) else {
-                continue;
-            };
-            if ok {
-                let words = (crate::TILE_WORDS * tiles[0] * tiles[1]) as usize;
-                if let Ok(view) = slot.buffer.slice(..).get_mapped_range() {
-                    let all = bytemuck::cast_slice::<u8, u32>(&view);
-                    got.push(crate::TileValveSample::decode(frame, tiles, &all[..words]));
-                }
-                slot.buffer.unmap();
-            }
-            slot.state = ValveSlotState::Free;
-        }
-        got.sort_by_key(|s| s.frame);
-        self.samples.extend(got);
-    }
-
-    fn busy(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|s| !matches!(s.state, ValveSlotState::Free))
-    }
-}
-
 struct Pipelines {
-    tiles: helio_core::shader::DeferredCompute,
     seed: helio_core::shader::DeferredCompute,
     phase_init: helio_core::shader::DeferredCompute,
     traverse: helio_core::shader::DeferredCompute,
@@ -1090,6 +950,8 @@ impl CullKernels {
         });
         // 28 the poses of skinned instances.
         entries0.push(storage_entry(28, true));
+        // 29 the frame's coordinate spaces.
+        entries0.push(storage_entry(29, true));
         // 27 the second pyramid.
         entries0.push(wgpu::BindGroupLayoutEntry {
             binding: 27,
@@ -1176,7 +1038,6 @@ impl CullKernels {
         );
         let pipelines = Pipelines {
             seed_live,
-            tiles: pipeline("VgCull Tiles", &pl2, "cs_tiles"),
             seed: pipeline("VgCull Seed", &pl2, "cs_seed"),
             phase_init: pipeline("VgCull PhaseInit", &pl2, "cs_phase_init"),
             traverse: pipeline("VgCull Traverse", &pl2, "cs_traverse"),
@@ -1217,6 +1078,8 @@ pub struct VgCullCore {
     dummy_objects: wgpu::Buffer,
     /// Bound as `vg_composed_parts` of a run without composed instances.
     dummy_parts: wgpu::Buffer,
+    /// Bound as the coordinate spaces of a frame that has none.
+    no_spaces: wgpu::Buffer,
     /// Bound as the tree of a run without one (the shader declares the
     /// header's 128 bytes).
     dummy_tree: wgpu::Buffer,
@@ -1231,7 +1094,6 @@ pub struct VgCullCore {
     bind_cache: [BindCache; 2],
     frame: u64,
     readback: Readback,
-    valve_readback: TileValveReadback,
     last_stats: Option<Vec<u32>>,
     pending_capacity_stats: Option<Vec<u32>>,
     /// How far the error threshold is raised so the cut fits the bins (1 =
@@ -1244,8 +1106,6 @@ pub struct VgCullCore {
     /// The narrower scope that would have changed the picture: the full one is used until another is
     /// asked for.
     fallback: Option<VgCullScope>,
-    /// The next early phase drops the valve's tile block (the narrower scope's scales).
-    reset_valve: bool,
     size: (u32, u32),
     prepared: bool,
     /// An early phase deferred work that no late phase has taken yet.
@@ -1344,13 +1204,17 @@ impl VgCullCore {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        let no_spaces = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("VgCull No Spaces"),
+            contents: bytemuck::bytes_of(&helio_vg_format::COORDINATE_SPACES_STAND_IN),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
         let history_words = (config.history_bits.next_power_of_two().max(1024)) / 32;
         let buffers = Arc::new(VgCullBuffers::new(
             device,
             config.initial_bin_capacity.min(MAX_BIN_CAPACITY).max(16),
             config.initial_queue_capacity.max(256),
             history_words,
-            [1, 1],
             1,
         ));
         let seed_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1383,6 +1247,7 @@ impl VgCullCore {
             dummy_buf,
             dummy_objects,
             dummy_parts,
+            no_spaces,
             dummy_tree: {
                 let tree = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("VgCull Empty Tree"),
@@ -1407,7 +1272,6 @@ impl VgCullCore {
                 revision: 0,
                 scope: VgCullScope::Full,
             },
-            valve_readback: TileValveReadback::default(),
             last_stats: None,
             pending_capacity_stats: None,
             budget_scale: 1.0,
@@ -1419,7 +1283,6 @@ impl VgCullCore {
             cut_logged: false,
             active: VgCullScope::Full,
             fallback: None,
-            reset_valve: false,
             kernels,
         }
     }
@@ -1538,98 +1401,6 @@ impl VgCullCore {
         self.prepared
     }
 
-    /// Reads back the tile block (the overdraw valve's scales and the estimates
-    /// they were stepped from) at the end of each of the next `frames` frames,
-    /// asynchronously: the frame records one copy into a staging buffer the core
-    /// owns and nothing waits. Collect them with [`Self::take_tile_valve_samples`].
-    /// A frame that finds every staging buffer still in flight is skipped (its
-    /// sample is missing, so frame numbers show the gap). Replaces any earlier
-    /// request; 0 stops.
-    pub fn watch_tile_valve(&mut self, frames: u32) {
-        self.valve_readback.remaining = frames;
-    }
-
-    /// The tile-valve samples whose readback has completed, oldest first. Never
-    /// waits for the GPU.
-    pub fn take_tile_valve_samples(&mut self) -> Vec<crate::TileValveSample> {
-        self.valve_readback.collect();
-        self.valve_readback.samples.drain(..).collect()
-    }
-
-    /// Diagnostics (capture and tests only: it BLOCKS on the GPU). Every watched
-    /// frame's sample, waiting for those still in flight. Call it after the
-    /// frames' commands are submitted.
-    pub fn tile_valve_samples_blocking(
-        &mut self,
-        device: &wgpu::Device,
-    ) -> Vec<crate::TileValveSample> {
-        self.valve_readback.map_copied();
-        while self.valve_readback.busy() {
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            self.valve_readback.collect();
-        }
-        self.take_tile_valve_samples()
-    }
-
-    /// Records the copy of the tile block for a watched frame (after the frame's
-    /// last phase: the estimate is complete and the scale is the one it used).
-    fn record_tile_valve_copy(&mut self, rec: &mut CommandRecorder<'_>, device: &wgpu::Device) {
-        let rb = &mut self.valve_readback;
-        if rb.remaining == 0 {
-            return;
-        }
-        rb.remaining -= 1;
-        let b = &self.buffers;
-        let bytes = VgCullBuffers::tile_block_words(b.tiles) * 4;
-        let free = rb
-            .slots
-            .iter()
-            .position(|s| matches!(s.state, ValveSlotState::Free) && s.buffer.size() >= bytes);
-        let slot = match free {
-            Some(i) => i,
-            None => {
-                // A slot too small for the grid is replaced; otherwise grow up to
-                // the cap, and past it the frame is skipped.
-                let small = rb.slots.iter().position(|s| {
-                    matches!(s.state, ValveSlotState::Free) && s.buffer.size() < bytes
-                });
-                if small.is_none() && rb.slots.len() >= TILE_VALVE_SLOTS {
-                    return;
-                }
-                let slot = ValveSlot {
-                    buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("VgCull Tile Valve Readback"),
-                        size: bytes.max(16),
-                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }),
-                    state: ValveSlotState::Free,
-                };
-                match small {
-                    Some(i) => {
-                        rb.slots[i] = slot;
-                        i
-                    }
-                    None => {
-                        rb.slots.push(slot);
-                        rb.slots.len() - 1
-                    }
-                }
-            }
-        };
-        rec.copy_buffer_to_buffer(
-            &b.state,
-            u64::from(b.tile_base()) * 4,
-            &rb.slots[slot].buffer,
-            0,
-            bytes,
-        );
-        rb.slots[slot].state = ValveSlotState::Copied {
-            frame: self.frame,
-            tiles: b.tiles,
-        };
-    }
-
     /// Start of frame: finish any stats read-back (growing capacities), size
     /// the tile block for the screen and upload the frame constants.
     pub fn begin_frame(
@@ -1680,7 +1451,7 @@ impl VgCullCore {
                 if sampled == self.config.scope && self.fallback != Some(sampled) {
                     log::warn!(
                         "virtual geometry: the {sampled:?} cull would draw another picture here (a bin or the queue is \
-                         full, or the overdraw valve acts); culling in full until another mode is chosen"
+                         full); culling in full until another mode is chosen"
                     );
                     self.fallback = Some(sampled);
                 }
@@ -1730,14 +1501,6 @@ impl VgCullCore {
             self.buffers = Arc::new(self.buffers.with_fade(device, fade));
             self.bind_cache = [None, None];
         }
-        let tiles = [
-            frame.width.max(1).div_ceil(crate::TILE_SIZE),
-            frame.height.max(1).div_ceil(crate::TILE_SIZE),
-        ];
-        if tiles != self.buffers.tiles {
-            self.buffers = Arc::new(self.buffers.with_tiles(device, tiles));
-            self.bind_cache = [None, None];
-        }
         // A context row for every instance row of the frame (powers of two, never smaller).
         if inputs.instance_count > self.buffers.context_rows {
             helio_core::cpu_scope!("VgCull: grow instance contexts");
@@ -1781,7 +1544,6 @@ impl VgCullCore {
             self.config.stats,
             plant_ready,
         );
-        self.reset_valve |= self.active != VgCullScope::Full && active == VgCullScope::Full;
         self.active = active;
         let two_phase = self.two_phase();
         let b = &self.buffers;
@@ -1802,6 +1564,9 @@ impl VgCullCore {
         }
         if !self.config.history {
             flags |= crate::FLAG_NO_HISTORY;
+        }
+        if self.config.views {
+            flags |= crate::FLAG_VIEWS;
         }
         if self.config.report {
             flags |= crate::FLAG_REPORT;
@@ -1829,14 +1594,9 @@ impl VgCullCore {
             queue_capacity: b.queue_capacity,
             history_bits_mask: b.history_words * 32 - 1,
             hist_base: state::HISTORY,
-            ro_tile_base: b.history_words,
             flags,
             max_groups: self.config.max_groups.max(1),
-            tile_limit: self.config.tile_density_limit.max(0.0),
             prefetch_k: self.config.prefetch_factor.max(1.0),
-            tiles_x: b.tiles[0],
-            tiles_y: b.tiles[1],
-            tile_base: b.tile_base(),
             impostor_switch: self
                 .config
                 .impostor_switch
@@ -1857,16 +1617,13 @@ impl VgCullCore {
                 1.0 / (1.0 + self.config.level_hysteresis.max(0.0))
             },
             level_fade: self.config.level_fade_band.max(0.0),
-            _pad: [0; 2],
+            _pad: [0; 3],
         };
         helio_core::upload::write_buffer(queue, &self.params_buf, 0, bytemuck::bytes_of(&params));
         self.prepared = true;
     }
 
     fn poll_readback(&mut self) {
-        // Last frame's tile-valve copy is submitted by now.
-        self.valve_readback.collect();
-        self.valve_readback.map_copied();
         let rb = &mut self.readback;
         if rb.copied && !rb.in_flight {
             let ready = rb.ready.clone();
@@ -1952,13 +1709,6 @@ impl VgCullCore {
                 rec.clear_buffer(&b.queues, q, Some(q));
             }
             self.late_owed = two_phase;
-            if std::mem::take(&mut self.reset_valve) {
-                rec.clear_buffer(
-                    &b.state,
-                    u64::from(b.tile_base()) * 4,
-                    Some(VgCullBuffers::tile_block_words(b.tiles) * 4),
-                );
-            }
         } else {
             self.late_owed = false;
         }
@@ -1994,27 +1744,6 @@ impl VgCullCore {
             pass.set_bind_group(0, &group, &[]);
             pass.set_pipeline(&self.kernels.pipelines.seed_live);
             pass.dispatch_workgroups(1, 1, 1);
-        }
-        if phase == 0 {
-            // The valve scales of this frame, then their read-only copy (the
-            // tile words the traversal accumulates into are copied too and
-            // never read from the copy).
-            let mut pass = rec.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("VgCull Tiles"),
-                timestamp_writes: None,
-            });
-            pass.set_bind_group(0, &bg0, &[]);
-            pass.set_bind_group(1, &self.bg1, &[0]);
-            pass.set_pipeline(&self.kernels.pipelines.tiles);
-            pass.dispatch_workgroups((b.tiles[0] * b.tiles[1]).div_ceil(64), 1, 1);
-            drop(pass);
-            rec.copy_buffer_to_buffer(
-                &b.state,
-                u64::from(b.tile_base()) * 4,
-                &b.history_ro,
-                hist_bytes,
-                VgCullBuffers::tile_block_words(b.tiles) * 4,
-            );
         }
         let mut pass = rec.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(if phase == 0 {
@@ -2059,9 +1788,6 @@ impl VgCullCore {
             );
             self.readback.copied = true;
             self.readback.scope = self.active;
-        }
-        if phase == last {
-            self.record_tile_valve_copy(rec, device);
         }
     }
 
@@ -2129,6 +1855,7 @@ impl VgCullCore {
         bufs.push(&b.contexts);
         bufs.push(&self.seed_buf);
         bufs.push(i.poses.unwrap_or(&self.dummy_buf));
+        bufs.push(i.spaces.unwrap_or(&self.no_spaces));
         let key: Vec<wgpu::Buffer> = bufs.iter().map(|b| (*b).clone()).collect();
         if let Some((k, v, a, bg)) = &self.bind_cache[slot] {
             if *k == key && v.as_ref() == hiz && a.as_ref() == aux {
@@ -2139,7 +1866,8 @@ impl VgCullCore {
         let aux_view = aux.unwrap_or(&self.dummy_view);
         let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::new();
         // bufs[0..15] = bindings 0..=14, then the pyramid (16), then
-        // bufs[15..24] = 18..=26, the second pyramid (27) and the poses (28).
+        // bufs[15..24] = 18..=26, the second pyramid (27), the poses (28) and
+        // the spaces (29).
         for (n, buf) in bufs.iter().enumerate().take(15) {
             entries.push(wgpu::BindGroupEntry {
                 binding: n as u32,

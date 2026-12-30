@@ -5,8 +5,6 @@
 //! Without a cache (a packaged game), or where files are not mapped, it is
 //! made each time and held in memory.
 
-use std::path::Path;
-
 use helio_mesh_api::PackedVertex;
 use pulsar_scenedb::{DerivedRequest, SharedSlice};
 
@@ -28,6 +26,13 @@ pub(crate) struct Made {
 pub(crate) struct Stored {
     pub vertices: SharedSlice<PackedVertex>,
     pub indices: SharedSlice<u32>,
+    #[cfg_attr(
+        not(any(feature = "gpu", test)),
+        expect(
+            dead_code,
+            reason = "only a mesh that is drawn has sections of its own"
+        )
+    )]
     pub ranges: Vec<[u32; 2]>,
 }
 
@@ -59,6 +64,7 @@ pub(crate) fn derive(request: &DerivedRequest, make: impl Fn() -> Option<Made>) 
 
 /// The vertex and index counts of the geometry stored for `request`, read
 /// without it; `None` when none is stored.
+#[cfg(feature = "gpu")]
 pub(crate) fn stored_counts(request: &DerivedRequest) -> Option<[u64; 2]> {
     let read = pulsar_scenedb::derived_ranges(request, &[(0, 16)])?;
     let word = |at: usize| {

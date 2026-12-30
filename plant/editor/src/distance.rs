@@ -1,4 +1,4 @@
-//! What the cook's levels do at a distance, on the CPU (`.agents/CLADE_EDITOR_PLAN.md`; the MCP
+//! What the cook's levels do at a distance, on the CPU (`docs/public/docs/engine-dev/geometry/clade-editor-plan.md`; the MCP
 //! tools `clade_report` and `clade_why` answer from it).
 //!
 //! The same decision the GPU makes, through `helio_clade_format::thinning::decide` (no copy of the

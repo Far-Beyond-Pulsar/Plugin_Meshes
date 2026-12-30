@@ -16,11 +16,12 @@ use helio_pass_object_batch::scene_join::{
     BufferHandle, BufferKey, ENTITY_GENERATIONS_KEY, SceneBufferProjection, SceneDerivation,
     SceneDerivationContext,
 };
+use meshes_component::authored_lod::{AuthoredLodKeys, AuthoredLodSelection};
 use meshes_component::components::{MeshAssetPath, StaticMeshComponent};
 use pulsar_scenedb::{Entity, SceneDb};
 
 fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_limits: helio::required_wgpu_limits(adapter.limits()),
@@ -67,8 +68,9 @@ fn mesh(movability: ObjectMovability) -> StaticMeshComponent {
 struct Join {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
-    resolve: Box<dyn SceneDerivation>,
-    join: Box<dyn SceneDerivation>,
+    /// What makes the rows readers get, in the order the renderer runs it: the hierarchy, the
+    /// join, the levels authored for the meshes.
+    derivations: [Box<dyn SceneDerivation>; 3],
 }
 
 impl Join {
@@ -99,33 +101,26 @@ impl Join {
             },
         );
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let resolved = self.resolve.derive(
-            &SceneDerivationContext {
-                device: &self.device,
-                queue: &self.queue,
-                inputs: &inputs,
-                world_origin: origin,
-            },
-            &mut encoder,
-        );
-        for (key, handle) in resolved.buffers {
-            inputs.insert(key, handle);
+        for derivation in &mut self.derivations {
+            let output = derivation.derive(
+                &SceneDerivationContext {
+                    device: &self.device,
+                    queue: &self.queue,
+                    inputs: &inputs,
+                    world_origin: origin,
+                },
+                &mut encoder,
+            );
+            for (key, handle) in output.buffers {
+                inputs.insert(key, handle);
+            }
+            for (key, rows) in output.flushed {
+                inputs.set_flushed_rows(key, rows);
+            }
         }
-        for (key, rows) in resolved.flushed {
-            inputs.set_flushed_rows(key, rows);
-        }
-        let output = self.join.derive(
-            &SceneDerivationContext {
-                device: &self.device,
-                queue: &self.queue,
-                inputs: &inputs,
-                world_origin: origin,
-            },
-            &mut encoder,
-        );
         self.queue.submit([encoder.finish()]);
-        for (key, handle) in output.buffers {
-            inputs.insert(key, handle);
+        for derivation in &mut self.derivations {
+            derivation.after_submit();
         }
         inputs
     }
@@ -205,8 +200,16 @@ fn position_of(join: &Join, out: &SceneBufferProjection, instance: Entity) -> [f
 
 fn join_for(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) -> Join {
     Join {
-        resolve: engine_backend::scene::hierarchy_resolve(device),
-        join: engine_backend::scene::scene_join(device, true),
+        derivations: [
+            engine_backend::scene::hierarchy_resolve(device),
+            engine_backend::scene::scene_join(device, true),
+            Box::new(AuthoredLodSelection::new(
+                device,
+                AuthoredLodKeys::standard(),
+                None,
+                engine_backend::gpu::Uploads::new(device),
+            )),
+        ],
         device: Arc::clone(device),
         queue: Arc::clone(queue),
     }
@@ -268,12 +271,7 @@ fn moving_a_folder_moves_the_meshes_inside_it() {
         .collect();
 
     engine_backend::scene::ensure_gpu_mirror(&mut scene, Arc::clone(&device), Arc::clone(&queue));
-    let mut join = Join {
-        resolve: engine_backend::scene::hierarchy_resolve(&device),
-        join: engine_backend::scene::scene_join(&device, true),
-        device,
-        queue,
-    };
+    let mut join = join_for(&device, &queue);
     let out = join.run(&mut scene);
     assert_eq!(position_of(&join, &out, children[0]), [3.0, 0.0, 0.0]);
 
@@ -341,12 +339,7 @@ fn the_gpu_composes_a_parent_chain_like_the_cpu() {
     );
 
     engine_backend::scene::ensure_gpu_mirror(&mut scene, Arc::clone(&device), Arc::clone(&queue));
-    let mut join = Join {
-        resolve: engine_backend::scene::hierarchy_resolve(&device),
-        join: engine_backend::scene::scene_join(&device, true),
-        device,
-        queue,
-    };
+    let mut join = join_for(&device, &queue);
     let out = join.run(&mut scene);
     let model = join.mesh_rows(&out, instance)[0].transform;
     let expected = engine_backend::scene::hierarchy_transform::world_matrix_of(&scene.world, leaf)
@@ -392,12 +385,7 @@ fn a_mesh_on_a_planet_keeps_its_millimetres() {
     );
 
     engine_backend::scene::ensure_gpu_mirror(&mut scene, Arc::clone(&device), Arc::clone(&queue));
-    let mut join = Join {
-        resolve: engine_backend::scene::hierarchy_resolve(&device),
-        join: engine_backend::scene::scene_join(&device, true),
-        device,
-        queue,
-    };
+    let mut join = join_for(&device, &queue);
     // The frame origin as the renderer snaps it: on a 1024 m cell.
     let origin = glam::DVec3::new(1024.0, 6_371_328.0, 0.0);
     for frame in 0..4 {
@@ -690,6 +678,196 @@ fn frame_members_are_placed_in_their_frame_and_follow_the_table() {
         "table * row follows the moved ship",
     );
     let _ = loose;
+}
+
+/// A rigid frame's and a sublevel's meshes stay where they are in the world while its origin
+/// follows the camera, a few kilometres out and on a planet: what the vertex shaders compute (the
+/// frame's matrix times the row) is the CPU's f64 place less the origin, and so are the bounds
+/// that the culls and the shadows place the same way.
+/// It covers the rows (last frame's transform is compared in the frame), not the motion drawn
+/// from them, which also takes the frame's own last matrix.
+#[test]
+fn frame_members_keep_their_place_far_from_the_worlds_origin() {
+    use engine_backend::scene::frames::{frame_table, make_frame, space_of};
+    use engine_backend::scene::hierarchy_transform::world_matrix_of;
+    use glam::{DVec3, Vec3};
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    for far in [3_000.0, 6_371_000.0] {
+        let eye = DVec3::new(-700.125, far + 0.371, 40.0);
+        let near = |x: f64, y: f64, z: f64| TransformValue {
+            position: (eye + DVec3::new(x, y, z)).to_array(),
+            ..TransformValue::default()
+        };
+        let mut scene = SceneDb::new();
+        let mut group = |parent: Option<Entity>, transform: TransformValue| {
+            let object = SpawnObject::new("group").with_parent(parent);
+            let object = object.with_transform(transform);
+            scene.world.spawn_object(object).unwrap()
+        };
+        let straight = group(None, near(4.0, 1.0, -6.0));
+        let mut turned = near(12.25, -2.0, -8.0);
+        turned.rotation = [0.0, 30.0, 0.0];
+        let ship = group(None, turned);
+        let room = group(
+            Some(ship),
+            TransformValue {
+                position: [0.0, 2.0, 5.0],
+                rotation: [15.0, 10.0, 0.0],
+                ..TransformValue::default()
+            },
+        );
+        let sublevel = group(None, near(-9.0, 3.0, 2.5));
+        let placement = pulsar_scene_model::SubLevelActorRow::new(1, glam::Mat4::IDENTITY);
+        scene.world.insert(sublevel, placement);
+        for frame in [straight, ship, room] {
+            make_frame(&mut scene.world, frame).unwrap();
+        }
+        let local = || {
+            Transform::new(TransformValue {
+                position: [3.0, 0.5, -1.0],
+                rotation: [0.0, 40.0, 0.0],
+                scale: [1.0, 2.0, 1.0],
+            })
+        };
+        let mut meshes: Vec<(Entity, Entity)> = [straight, ship, room, sublevel]
+            .into_iter()
+            .map(|frame| mesh_on(&mut scene, Some(frame), local()))
+            .collect();
+        for (object, _) in &meshes {
+            assert_ne!(space_of(&scene.world, *object), 0, "in a space");
+        }
+        meshes.push(mesh_on(
+            &mut scene,
+            None,
+            Transform::new(near(1.0, 0.0, 1.0)),
+        ));
+
+        engine_backend::scene::ensure_gpu_mirror(
+            &mut scene,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+        );
+        let mut join = join_for(&device, &queue);
+        // Runs a frame, checks every mesh and returns what was published.
+        let mut check = |scene: &mut SceneDb, origin: DVec3, what: &str| {
+            let out = join.run_at(scene, origin);
+            let table = frame_table(&scene.world, origin);
+            for (object, mesh) in &meshes {
+                let (_, space) = row_model(&join, &out, *mesh);
+                assert_eq!(space, space_of(&scene.world, *object), "{what}: space");
+                // A vertex of both sections.
+                let vertex = Vec3::Y;
+                let world = world_matrix_of(&scene.world, *object).unwrap();
+                let want = (world.transform_point3(vertex.as_dvec3()) - origin).as_vec3();
+                for row in join.mesh_rows(&out, *mesh) {
+                    let model = glam::Mat4::from_cols_array_2d(&row.transform);
+                    let drawn = table[space as usize] * (model * vertex.extend(1.0));
+                    let off = (drawn.truncate() - want).abs().max_element();
+                    assert!(
+                        off < 1e-3,
+                        "{what}, {far} m out, space {space}: drawn at {drawn}, stands at {want}"
+                    );
+                    let [x, y, z, radius] = row.bounds;
+                    let centre = table[space as usize].transform_point3(Vec3::new(x, y, z));
+                    assert!(
+                        centre.distance(want) < radius + 1e-3,
+                        "{what}, {far} m out, space {space}: the bounds miss the mesh"
+                    );
+                }
+            }
+            out
+        };
+        let origin = helio::follow_origin(None, eye);
+        assert_ne!(origin, DVec3::ZERO);
+        check(&mut scene, origin, "every row written");
+
+        // The moved-owner path writes the rows of what moved alone.
+        let mut moved_alone = false;
+        for _ in 0..4 {
+            for (object, _) in &meshes {
+                let mut transform = scene.world.get_mut::<Transform>(*object).unwrap();
+                transform.get_mut().position[1] += 0.001;
+            }
+            let out = check(&mut scene, origin, "moved");
+            moved_alone = out
+                .get(helio_pass_object_batch::scene_join::OBJECTS_MOVED_KEY)
+                .is_some_and(|list| list.content_generation != 0);
+        }
+        assert!(moved_alone, "the moved rows alone were written");
+        check(&mut scene, origin, "at rest");
+
+        // The camera leaves its cell and the origin steps: nothing moved in its own space.
+        let stepped = origin + DVec3::X * helio::WORLD_ORIGIN_CELL;
+        let out = check(&mut scene, stepped, "the origin stepped");
+        for (object, mesh) in &meshes {
+            for row in join.mesh_rows(&out, *mesh) {
+                let [now, before] =
+                    [row.transform, row.prev_transform].map(|m| Vec3::from_slice(&m[3][..3]));
+                assert!(
+                    (now - before).abs().max_element() < 1e-3,
+                    "{far} m out, space {}: at {now}, last frame at {before}",
+                    space_of(&scene.world, *object)
+                );
+            }
+        }
+    }
+}
+
+/// A mesh that goes to another rigid frame in the step that gives its old frame's slot to a new
+/// one: its last transform is relative to a frame no longer in that slot, so it has not moved.
+/// Where the new frame took the slot the mesh was in, the slot's last matrix is the old frame's,
+/// and the last transform is kept with it.
+#[test]
+fn a_mesh_changing_frames_as_a_slot_is_reused_keeps_no_transform_of_the_old_frame() {
+    use engine_backend::scene::frames::{SpaceSlot, clear_frame, make_frame, space_of};
+    use engine_backend::scene::hierarchy_transform::reparent_keeping_world;
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    for into_the_slot in [false, true] {
+        let mut scene = SceneDb::new();
+        let mut group = |x: f64| {
+            let object = SpawnObject::new("group").with_transform(at_x(x));
+            scene.world.spawn_object(object).unwrap()
+        };
+        let [old, other, new] = [group(10.0), group(20.0), group(40.0)];
+        make_frame(&mut scene.world, old).unwrap();
+        make_frame(&mut scene.world, other).unwrap();
+        let (object, mesh) = mesh_on(&mut scene, Some(old), at_x(1.0));
+        engine_backend::scene::ensure_gpu_mirror(
+            &mut scene,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+        );
+        let mut join = join_for(&device, &queue);
+        let mut row = |scene: &mut SceneDb| {
+            let out = join.run(scene);
+            let row = join.mesh_rows(&out, mesh)[0];
+            let space = helio_mesh_api::coordinate_space(row.flags);
+            (space, row.prev_transform[3][0], row.transform[3][0])
+        };
+        assert_eq!(row(&mut scene), (1, 1.0, 1.0));
+
+        let world = &mut scene.world;
+        clear_frame(world, old);
+        make_frame(world, new).unwrap();
+        let slot = world.get::<SpaceSlot>(new).map(|space| space.slot);
+        assert_eq!(slot, Some(1), "the slot is reused");
+        let parent = if into_the_slot { new } else { other };
+        reparent_keeping_world(world, object, Some(parent)).unwrap();
+        let space = space_of(world, object);
+        let want = if into_the_slot {
+            (1, 1.0, -29.0)
+        } else {
+            (2, -9.0, -9.0)
+        };
+        assert_eq!(space, want.0);
+        assert_eq!(row(&mut scene), want, "into the slot: {into_the_slot}");
+    }
 }
 
 /// A fixed (Static) mesh inside a rigid frame is fixed only relative to the
@@ -1031,4 +1209,55 @@ fn posed_bounds_move_the_rows_and_not_the_structure() {
     scene.world.remove::<StaticMeshComponent>(posed);
     let out = join.run(&mut scene);
     assert!(join.mesh_rows(&out, posed).is_empty());
+}
+
+/// A posed mesh of a rigid frame keeps its place in the frame when only its bounds are written: the
+/// world's origin is taken off neither its rows nor its bounds.
+#[test]
+fn posed_bounds_of_a_frame_member_stay_in_its_frame() {
+    use engine_backend::scene::frames::make_frame;
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let origin = glam::DVec3::X * helio::WORLD_ORIGIN_CELL;
+    let mut scene = SceneDb::new();
+    let ship = place(&mut scene, "ship", [origin.x + 10.0, 0.0, 0.0]);
+    make_frame(&mut scene.world, ship).unwrap();
+    let (_, posed) = mesh_on(&mut scene, Some(ship), at_x(3.0));
+    // Enough others that one row is a small share of the scene.
+    for n in 0..16 {
+        mesh_on(&mut scene, None, at_x(origin.x + f64::from(n)));
+    }
+    engine_backend::scene::ensure_gpu_mirror(&mut scene, Arc::clone(&device), Arc::clone(&queue));
+    // As a loaded mesh has: what says that its geometry is the same one.
+    let geometry_key = meshes_component::components::MeshGeometryKey(7);
+    let mut component = scene.world.get_mut::<StaticMeshComponent>(posed).unwrap();
+    component.geometry_key = geometry_key;
+    drop(component);
+    let mut join = join_for(&device, &queue);
+    join.run_at(&mut scene, origin);
+    for frame in 1..=3u32 {
+        let pose = frame as f32;
+        let mut component = scene.world.get_mut::<StaticMeshComponent>(posed).unwrap();
+        component.bounds_local = [0.0, pose, 0.0, 1.0 + pose];
+        drop(component);
+        let out = join.run_at(&mut scene, origin);
+        let rows = join.mesh_rows(&out, posed);
+        assert_eq!(rows.len(), 2, "two sections");
+        for row in rows {
+            assert_eq!(row.bounds, [3.0, pose, 0.0, 1.0 + pose], "frame {frame}");
+            assert_eq!(row.transform[3], [3.0, 0.0, 0.0, 1.0], "frame {frame}");
+            assert_eq!(row.prev_transform, row.transform, "frame {frame}");
+        }
+        // The first moved run follows a full join, which moved every row.
+        if frame > 1 {
+            let [moved, objects] = [
+                helio_mesh_api::OBJECTS_MOVED.key(),
+                helio_mesh_api::STATIC_OBJECTS.key(),
+            ]
+            .map(|key| out.get(key).expect("published").content_generation);
+            assert_eq!(moved, objects, "frame {frame}: its rows alone were written");
+        }
+    }
 }

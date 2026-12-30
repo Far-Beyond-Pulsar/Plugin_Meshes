@@ -21,13 +21,7 @@ fn cull_shader_validates() {
         .validate(&m)
         .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let entries: &[&str] = if name == "vg_cull.wgsl" {
-            &[
-                "cs_tiles",
-                "cs_seed",
-                "cs_phase_init",
-                "cs_traverse",
-                "cs_finalize",
-            ]
+            &["cs_seed", "cs_phase_init", "cs_traverse", "cs_finalize"]
         } else {
             &["cs_seed_live"]
         };
@@ -53,7 +47,7 @@ fn shader_struct_sizes_match_the_uploads() {
             .unwrap_or_else(|| panic!("missing {name}"));
         layouter[h].size
     };
-    assert_eq!(size("CullParams"), 112);
+    assert_eq!(size("CullParams"), 96);
     // The seed block: the live rows, the first of them, and padding.
     assert_eq!(size("VgSeed"), 16);
     assert_eq!(
@@ -344,8 +338,8 @@ fn find_fxc() -> Option<std::path::PathBuf> {
     None
 }
 
-/// The traversal's workgroup memory (its job deque, emission staging with the fade words, and
-/// tile table) fits the smallest limit a device may have (wgpu's default, 16384 bytes).
+/// The traversal's workgroup memory (its job deque and emission staging with the fade
+/// words) fits the smallest limit a device may have (wgpu's default, 16384 bytes).
 #[test]
 fn workgroup_memory_fits_the_default_limit() {
     let m = module();
@@ -358,4 +352,50 @@ fn workgroup_memory_fits_the_default_limit() {
         .map(|(_, v)| layouter[v.ty].size)
         .sum();
     assert!(bytes <= 16384, "{bytes} bytes of workgroup memory");
+}
+
+/// How often a driver writes `callee` out in `block`: every call, along every path that leads to it.
+fn copies(module: &naga::Module, block: &naga::Block, callee: &str) -> usize {
+    let of = |block| copies(module, block, callee);
+    block
+        .iter()
+        .map(|statement| match statement {
+            naga::Statement::Call { function, .. } => {
+                let function = &module.functions[*function];
+                let is_it = function.name.as_deref() == Some(callee);
+                usize::from(is_it) + of(&function.body)
+            }
+            naga::Statement::Block(block) => of(block),
+            naga::Statement::If { accept, reject, .. } => of(accept) + of(reject),
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => of(body) + of(continuing),
+            naga::Statement::Switch { cases, .. } => cases.iter().map(|case| of(&case.body)).sum(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// A driver has no calls: what the traversal asks for in several places is compiled several times,
+/// and a level's first frame waits for it. The large steps stand once, and depth is asked about
+/// in two places: for what stands above the clusters, and for a cluster.
+#[test]
+fn the_traversal_writes_its_large_steps_once() {
+    let m = module();
+    let traverse = m
+        .entry_points
+        .iter()
+        .find(|e| e.name == "cs_traverse")
+        .unwrap();
+    for (step, times) in [
+        ("try_cluster", 1),
+        ("open_group", 1),
+        ("occlusion_policy", 2),
+    ] {
+        assert_eq!(
+            copies(&m, &traverse.function.body, step),
+            times,
+            "copies of {step}"
+        );
+    }
 }

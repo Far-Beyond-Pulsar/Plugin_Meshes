@@ -41,8 +41,7 @@ struct BoxOutput {
 fn vs_box(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> BoxOutput {
     let entry = boxes[instance];
     let inst = instances[entry.x];
-    let space = coordinate_spaces[instance_coordinate_space(inst.flags)];
-    let center = (space * vec4<f32>(inst.bounds.xyz, 1.0)).xyz;
+    let sphere = placed_sphere(coordinate_spaces[instance_coordinate_space(inst.flags)], inst.bounds);
     var quad = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
@@ -61,7 +60,7 @@ fn vs_box(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance:
         n = -n;
         q = q.yx;
     }
-    let corner = center + (n + t * q.x + b * q.y) * inst.bounds.w;
+    let corner = sphere.xyz + (n + t * q.x + b * q.y) * sphere.w;
     out.clip = cameras[0].proj * (cameras[0].view * vec4<f32>(corner, 1.0));
     out.shown = entry.y;
     out.xyw = out.clip.xyw;

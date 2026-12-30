@@ -3,8 +3,9 @@
 //! The shadow drawer decides which instances a face holds (one rule for every representation); here
 //! each face becomes a view of the cluster cull (`vg_shadow_faces.wgsl`), whose cut keeps the error
 //! under the settings' pixels measured in the face's texels, and the hardware bins are drawn into
-//! the face's tile, depth alone. One cull, seeded with the instances a face chose and reused face
-//! after face: no tree, no depth pyramid, no memory of another view.
+//! the face's tile, depth alone. The faces of one layer are cut together ([`Run`]), each instance
+//! seeded once for every face that chose it: a cull's cost is mostly its passes, whatever it holds.
+//! One cull, reused run after run: no tree, no depth pyramid, no memory of another view.
 //!
 //! A face is drawn when something in it changes and kept from then on, often before the pages its
 //! cut wants have streamed: what it asked for goes through the frame's page feedback like any
@@ -23,21 +24,27 @@ use helio_pass_vg_cull::{
     state, stats, stats_ext, VgCullConfig, VgCullCore, VgCullDemand, VgCullFrame, VgCullInputs,
     VgCullShare,
 };
-use helio_pass_vg_raster::depth::{VgDepthInputs, VgDepthRaster};
-use helio_vg_format::{GpuVgInstance, VgMode, INSTANCE_COUNT_WORDS};
+use helio_pass_vg_raster::depth::{VgDepthInputs, VgDepthRaster, VgDepthTile, TILES_BYTES};
+use helio_vg_format::{GpuVgInstance, VgMode, INSTANCE_COUNT_WORDS, INST_VIEWS};
 use helio_vg_stream::runtime::VgRuntime;
 
 /// Faces drawn in one frame at the most: the shadow drawer's culls list fewer.
 const MAX_FACES: usize = 32;
 /// Caster lists whose bind groups are kept: the static and the moving layer's, and the spread redraw's.
 const MAX_LISTS: usize = 3;
-/// The uniform stride of the faces' jobs (`min_uniform_buffer_offset_alignment` is at most this).
-const JOB_STRIDE: u64 = 256;
+/// Faces cut together at the most.
+const RUN_FACES: usize = INST_VIEWS as usize;
+/// Seeds the faces of a run may take together, at 96 bytes each with what the cull keeps of them: a
+/// scene of so many instances that a run's could pass it has its faces cut in smaller ones.
+const RUN_SEEDS: u32 = 1 << 18;
+/// The uniform stride of the runs' jobs, and where in one its tiles are
+/// (`min_uniform_buffer_offset_alignment` is at most 256).
+const JOB_STRIDE: u64 = 512;
+const JOB_TILES: u64 = 256;
 /// Pixels across the view the cull is told of. A face's texels are in its camera instead
-/// (`FaceJob::texels`), so one set of cull parameters serves faces of every size; what the cull
-/// keeps per tile of the screen, which no face uses, stays one tile.
-const VIEW_PX: u32 = helio_pass_vg_cull::TILE_SIZE;
-/// Clusters one bin of a face holds. (16 MB of bins at the most.)
+/// (`FaceJob::texels`, relative to this), so one set of cull parameters serves faces of every size.
+const VIEW_PX: u32 = 16;
+/// Clusters one bin of a run holds. (16 MB of bins at the most.)
 const MAX_BIN_CLUSTERS: u32 = 1 << 17;
 /// Frames until a face that lacked detail is drawn again, and the most that grows to: it doubles
 /// each time the detail is still not there.
@@ -48,22 +55,73 @@ const VERDICTS_IN_FLIGHT: usize = 4;
 
 const INSTANCE_BYTES: u64 = std::mem::size_of::<GpuVgInstance>() as u64;
 
-/// The words of the cull's state a face is judged by, and where they are.
+/// The words of the cull's state a run's faces are judged by, and where they are.
 const JUDGED: [u32; 4] = [
-    state::STATS_EXT + stats_ext::COARSER,
+    state::STATS_EXT + stats_ext::VIEWS_COARSER,
     state::STATS + stats::VISIBLE_OVERFLOW,
     state::STATS + stats::JOB_OVERFLOW,
-    state::STATS_EXT + stats_ext::INSTANCES_WALKED,
+    state::STATS_EXT + stats_ext::VIEWS_WALKED,
 ];
 const JUDGED_BYTES: u64 = JUDGED.len() as u64 * 4;
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 struct FaceJob {
     face: u32,
     bit: u32,
     texels: f32,
     _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct RunJob {
+    faces: [FaceJob; RUN_FACES],
+    count: u32,
+    bits: u32,
+    _pad: [u32; 2],
+}
+const _: () = assert!(std::mem::size_of::<RunJob>() as u64 <= JOB_TILES);
+const _: () = assert!(JOB_TILES + TILES_BYTES <= JOB_STRIDE);
+
+/// Faces cut together: of one caster list, one set of matrices and one depth map.
+struct Run<'a> {
+    faces: Vec<&'a ClusterCasterFace<'a>>,
+}
+
+impl<'a> Run<'a> {
+    /// `faces` in runs of at most `most`.
+    fn of(faces: &'a [ClusterCasterFace<'a>], most: usize) -> Vec<Self> {
+        let mut runs: Vec<Self> = Vec::new();
+        for face in faces {
+            let open = runs.iter_mut().rfind(|run| {
+                let of = run.faces[0];
+                of.view == face.view && of.casters == face.casters && of.matrices == face.matrices
+            });
+            match open {
+                Some(run) if run.faces.len() < most => run.faces.push(face),
+                _ => runs.push(Self { faces: vec![face] }),
+            }
+        }
+        runs
+    }
+
+    fn job(&self) -> RunJob {
+        let mut job = RunJob {
+            count: self.faces.len() as u32,
+            ..Default::default()
+        };
+        for (to, face) in job.faces.iter_mut().zip(&self.faces) {
+            *to = FaceJob {
+                face: face.face,
+                bit: face.bit,
+                texels: face.tile[2] as f32 / VIEW_PX as f32,
+                _pad: 0,
+            };
+            job.bits |= face.bit;
+        }
+        job
+    }
 }
 
 fn shader_source() -> String {
@@ -100,10 +158,11 @@ struct Held {
     frame: u64,
 }
 
-/// The judged words of a frame's faces on their way to the CPU.
+/// The judged words of a frame's runs on their way to the CPU.
 struct Verdicts {
     buffer: PooledBuffer,
-    faces: Vec<Judged>,
+    /// The faces of each run, by view.
+    runs: Vec<Vec<Judged>>,
     /// The frame, and the pages that had been uploaded then.
     frame: u64,
     uploads: u64,
@@ -131,9 +190,13 @@ struct WaitingLayer {
     /// The frame it was last drawn, or asked to be, and the frames until it is asked again.
     since: u64,
     wait: u64,
-    /// The pages that had been uploaded then.
+    /// The pages that had been uploaded then ([`NO_PAGES`]: it waits for none).
     uploads: u64,
 }
+
+/// What a layer whose draw ran out of room waits for: no page brings it what it lacks, the cull has
+/// more room or draws less the next time.
+const NO_PAGES: u64 = u64::MAX;
 
 impl Waiting {
     /// A layer was drawn on `frame`, when `uploads` pages had been: `lacking` is whether something
@@ -150,6 +213,7 @@ impl Waiting {
                     uploads,
                 });
             }
+            (true, Some(at)) => self.0[at].uploads = uploads,
             (false, Some(at)) if held || of.rebuilt => {
                 self.0.swap_remove(at);
             }
@@ -200,7 +264,7 @@ impl VgShadowCasters {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let [face, seed] = ["cs_face", "cs_seed"].map(|entry| {
+        let [face, seed] = ["cs_faces", "cs_seed"].map(|entry| {
             helio_core::shader::create_compute_pipeline_deferred(
                 device,
                 wgpu::ComputePipelineDescriptor {
@@ -225,11 +289,11 @@ impl VgShadowCasters {
             mode: VgMode::ForceHwRaster,
             two_phase_occlusion: false,
             history: false,
+            views: true,
             history_bits: 1024,
-            tile_density_limit: 0.0,
             min_instance_px: 0.0,
             prefetch_factor: 1.0,
-            // The seeds of a face are few, and its traversal waits for nothing.
+            // The seeds of a run are few, and its traversal waits for nothing.
             max_groups: 128,
             max_bin_capacity: MAX_BIN_CLUSTERS,
             ..Default::default()
@@ -245,10 +309,9 @@ impl VgShadowCasters {
                 MAX_FACES as u64 * JOB_STRIDE,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             ),
-            // The cull declares a pair of cameras and reads the first.
             camera: buffer(
-                "VG Shadow Face Camera",
-                2 * std::mem::size_of::<helio_core::GpuCameraUniforms>() as u64,
+                "VG Shadow Face Cameras",
+                RUN_FACES as u64 * std::mem::size_of::<helio_core::GpuCameraUniforms>() as u64,
                 wgpu::BufferUsages::STORAGE,
             ),
             counts: buffer(
@@ -301,21 +364,27 @@ impl Held {
             .is_some_and(|verdicts| verdicts.ready.load(Ordering::Acquire))
         {
             let verdicts = self.verdicts.pop_front().expect("one arrived");
-            let bytes = verdicts.faces.len() as u64 * JUDGED_BYTES;
+            let bytes = verdicts.runs.len() as u64 * JUDGED_BYTES;
             if let Ok(view) = verdicts.buffer.slice(..bytes).get_mapped_range() {
                 let words: Vec<u32> = bytemuck::pod_collect_to_vec(&view[..]);
-                for (&of, &[coarser, bins, jobs, walked]) in verdicts
-                    .faces
+                for (faces, &[coarser, bins, jobs, walked]) in verdicts
+                    .runs
                     .iter()
                     .zip(words.as_chunks::<{ JUDGED.len() }>().0)
                 {
-                    self.waiting.judge(
-                        of,
-                        coarser + bins + jobs > 0,
-                        walked > 0,
-                        verdicts.frame,
-                        verdicts.uploads,
-                    );
+                    // Whose clusters found no room is not known: any of the run's.
+                    let full = bins + jobs > 0;
+                    let uploads = if full { NO_PAGES } else { verdicts.uploads };
+                    for (view, &of) in faces.iter().enumerate() {
+                        let is = |mask: u32| mask & (1 << view) != 0;
+                        self.waiting.judge(
+                            of,
+                            full || is(coarser),
+                            is(walked),
+                            verdicts.frame,
+                            uploads,
+                        );
+                    }
                 }
             }
             verdicts.buffer.unmap();
@@ -367,14 +436,19 @@ impl ClusterCasterDrawer for VgShadowCasters {
         }) else {
             return;
         };
-        let mut jobs = vec![0u8; faces.len() * JOB_STRIDE as usize];
-        for (face, job) in faces.iter().zip(jobs.chunks_exact_mut(JOB_STRIDE as usize)) {
-            job[..std::mem::size_of::<FaceJob>()].copy_from_slice(bytemuck::bytes_of(&FaceJob {
-                face: face.face,
-                bit: face.bit,
-                texels: face.tile[2] as f32 / VIEW_PX as f32,
-                _pad: 0,
-            }));
+        let most = (RUN_SEEDS / rows).clamp(1, self.raster.views());
+        let runs = Run::of(faces, most as usize);
+        let seeded = rows * runs.iter().map(|run| run.faces.len()).max().unwrap_or(1) as u32;
+        let mut jobs = vec![0u8; runs.len() * JOB_STRIDE as usize];
+        for (run, job) in runs.iter().zip(jobs.chunks_exact_mut(JOB_STRIDE as usize)) {
+            job[..std::mem::size_of::<RunJob>()].copy_from_slice(bytemuck::bytes_of(&run.job()));
+            let mut tiles = [VgDepthTile::default(); RUN_FACES];
+            for (tile, face) in tiles.iter_mut().zip(&run.faces) {
+                let map = face.view.texture();
+                *tile = VgDepthTile::new(face.tile, [map.width(), map.height()]);
+            }
+            let tiles: &[u8] = bytemuck::cast_slice(&tiles);
+            job[JOB_TILES as usize..][..tiles.len()].copy_from_slice(tiles);
         }
         frame.queue.write_buffer(&self.jobs, 0, &jobs);
 
@@ -383,11 +457,11 @@ impl ClusterCasterDrawer for VgShadowCasters {
         if held
             .seeds
             .as_ref()
-            .is_none_or(|seeds| seeds.size() < u64::from(rows) * INSTANCE_BYTES)
+            .is_none_or(|seeds| seeds.size() < u64::from(seeded) * INSTANCE_BYTES)
         {
             held.seeds = Some(frame.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("VG Shadow Seeds"),
-                size: u64::from(rows.next_power_of_two()) * INSTANCE_BYTES,
+                size: u64::from(seeded.next_power_of_two()) * INSTANCE_BYTES,
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             }));
@@ -410,13 +484,14 @@ impl ClusterCasterDrawer for VgShadowCasters {
             },
             tree: None,
             materials: Some(frame.materials),
-            instance_count: rows,
+            instance_count: seeded,
             first_seeded: 0,
-            demand: VgCullDemand::for_instances(rows, largest),
+            demand: VgCullDemand::for_instances(seeded, largest),
             remaps: None,
             published_objects: None,
             composed_parts: None,
             poses: frame.poses,
+            spaces: Some(frame.spaces),
             classic_while_compiling: false,
             instance_count_words: Some(&self.counts),
         };
@@ -437,6 +512,7 @@ impl ClusterCasterDrawer for VgShadowCasters {
             frame.device,
             &VgDepthInputs {
                 camera: &self.camera,
+                tiles: &self.jobs,
                 pages: page_pool,
                 asset_quant,
                 visible: &bins.visible,
@@ -444,13 +520,16 @@ impl ClusterCasterDrawer for VgShadowCasters {
                 objects: frame.objects,
                 contexts: &bins.contexts,
                 poses: frame.poses,
+                spaces: frame.spaces,
                 materials: frame.materials,
                 textures: frame.textures,
             },
         );
 
         let mut judged = Vec::new();
-        for (index, face) in faces.iter().enumerate() {
+        for (index, run) in runs.iter().enumerate() {
+            let face = run.faces[0];
+            let job = index as u64 * JOB_STRIDE;
             let slot = match held
                 .groups
                 .iter()
@@ -481,7 +560,7 @@ impl ClusterCasterDrawer for VgShadowCasters {
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: &self.jobs,
                     offset: 0,
-                    size: wgpu::BufferSize::new(std::mem::size_of::<FaceJob>() as u64),
+                    size: wgpu::BufferSize::new(std::mem::size_of::<RunJob>() as u64),
                 }),
             }];
             entries.extend(
@@ -502,10 +581,10 @@ impl ClusterCasterDrawer for VgShadowCasters {
             );
             {
                 let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("VG Shadow: seed face"),
+                    label: Some("VG Shadow: seed faces"),
                     timestamp_writes: None,
                 });
-                pass.set_bind_group(0, &group, &[(index as u64 * JOB_STRIDE) as u32]);
+                pass.set_bind_group(0, &group, &[job as u32]);
                 pass.set_pipeline(&self.face);
                 pass.dispatch_workgroups(1, 1, 1);
                 pass.set_pipeline(&self.seed);
@@ -536,14 +615,21 @@ impl ClusterCasterDrawer for VgShadowCasters {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                let [x, y, size] = face.tile.map(|v| v as f32);
-                pass.set_viewport(x, y, size, size, 0.0, 1.0);
-                self.raster.draw(&mut pass, &groups, &bins.state);
+                if self.raster.views() == 1 {
+                    let [x, y, size] = face.tile.map(|v| v as f32);
+                    pass.set_viewport(x, y, size, size, 0.0, 1.0);
+                }
+                self.raster
+                    .draw(&mut pass, &groups, &bins.state, (job + JOB_TILES) as u32);
             }
-            let of = Judged {
-                layer: (face.face, face.moving),
-                rebuilt: face.rebuilt,
-            };
+            let of: Vec<_> = run
+                .faces
+                .iter()
+                .map(|face| Judged {
+                    layer: (face.face, face.moving),
+                    rebuilt: face.rebuilt,
+                })
+                .collect();
             if held.verdicts.len() < VERDICTS_IN_FLIGHT {
                 for (at, word) in JUDGED.iter().enumerate() {
                     let to = judged.len() as u64 * JUDGED_BYTES + at as u64 * 4;
@@ -558,7 +644,9 @@ impl ClusterCasterDrawer for VgShadowCasters {
                 judged.push(of);
             } else {
                 // Not known: as if it lacked something.
-                held.waiting.judge(of, true, false, held.frame, uploads);
+                for of in of {
+                    held.waiting.judge(of, true, false, held.frame, uploads);
+                }
             }
         }
         if !judged.is_empty() {
@@ -567,7 +655,7 @@ impl ClusterCasterDrawer for VgShadowCasters {
             cmds.copy_buffer_to_buffer(&self.judged, 0, &buffer, 0, bytes);
             held.verdicts.push_back(Verdicts {
                 buffer,
-                faces: judged,
+                runs: judged,
                 frame: held.frame,
                 uploads,
                 ready: Default::default(),

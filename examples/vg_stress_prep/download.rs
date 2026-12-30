@@ -144,25 +144,28 @@ fn attempt(
     if have == size {
         return Ok(Outcome::Complete);
     }
-    let agent = ureq::AgentBuilder::new()
+    // A download that takes longer resumes with the next attempt.
+    let agent = ureq::Agent::config_builder()
         .user_agent(USER_AGENT)
-        .timeout_connect(Duration::from_secs(20))
-        .timeout_read(Duration::from_secs(30))
-        .build();
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(900)))
+        .build()
+        .new_agent();
     let mut req = agent.get(url);
     if have > 0 {
-        req = req.set("Range", &format!("bytes={have}-"));
+        req = req.header("Range", format!("bytes={have}-"));
     }
     let resp = match req.call() {
         Ok(r) => r,
-        Err(ureq::Error::Status(416, _)) => {
+        Err(ureq::Error::StatusCode(416)) => {
             let _ = std::fs::remove_file(part_path);
             return Ok(Outcome::Retry("range not satisfiable".into()));
         }
-        Err(ureq::Error::Status(code, _)) if code >= 500 || code == 429 => {
+        Err(ureq::Error::StatusCode(code)) if code >= 500 || code == 429 => {
             return Ok(Outcome::Retry(format!("HTTP {code}")));
         }
-        Err(ureq::Error::Status(code, _)) => return Err(format!("HTTP {code} for {url}")),
+        Err(ureq::Error::StatusCode(code)) => return Err(format!("HTTP {code} for {url}")),
         Err(e) => return Ok(Outcome::Retry(e.to_string())),
     };
     let mut file = if resp.status() == 206 {
@@ -173,7 +176,7 @@ fn attempt(
     }
     .map_err(|e| format!("{}: {e}", part_path.display()))?;
     let mut done = if resp.status() == 206 { have } else { 0 };
-    let mut reader = resp.into_reader();
+    let mut reader = resp.into_body().into_reader();
     let mut buf = vec![0u8; 1 << 18];
     let mut last = std::time::Instant::now() - Duration::from_secs(10);
     loop {

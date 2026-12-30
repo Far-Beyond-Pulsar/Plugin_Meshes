@@ -224,7 +224,7 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
     // each pixel (a visibility buffer holds back faces of two-sided surfaces
     // just as it holds front faces).
     let inv = vp.inverse();
-    let mut hw_vis = vec![u32::MAX; (N * N) as usize];
+    let mut hw_vis = vec![0u32; (N * N) as usize];
     let mut hw_depth = vec![0f32; (N * N) as usize];
     let mut owner = vec![usize::MAX; (N * N) as usize];
     for y in 0..N {
@@ -259,6 +259,7 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
     let scene_depth_tex = depth_texture(&gpu, "scene depth", &vec![0.0; (N * N) as usize]);
     let sw_buffer = init("sw keys", &vec![0u8; (N * N * 8) as usize], storage);
 
+    use helio_frame_api::gbuffer as G;
     use wgpu::TextureFormat as F;
     let target = |label: &str, format| {
         texture(
@@ -269,27 +270,27 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
         )
     };
     let albedo = target("albedo", F::Rgba8Unorm);
-    let normal = target("normal", F::Rgba16Float);
+    let normal = target("normal", G::NORMAL_FORMAT);
     let orm = target("orm", F::Rgba8Unorm);
-    let emissive = target("emissive", F::Rgba16Float);
+    let emissive = target("emissive", G::EMISSIVE_FORMAT);
     let surface_tag = texture(
         device,
         "lightmap uv",
         F::Rg16Float,
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
     );
-    let sss = target("sss", F::Rgba16Float);
-    let extra = target("extra", F::Rgba16Float);
+    let lobes = target("lobes", G::LOBES_FORMAT);
+    let specular = target("specular", G::SPECULAR_FORMAT);
     let velocity = target("velocity", F::Rgba16Float);
     let v = |t: &wgpu::Texture| t.create_view(&Default::default());
-    let (albedo_v, normal_v, orm_v, emissive_v, surface_v, sss_v, extra_v, velocity_v) = (
+    let (albedo_v, normal_v, orm_v, emissive_v, surface_v, lobes_v, specular_v, velocity_v) = (
         v(&albedo),
         v(&normal),
         v(&orm),
         v(&emissive),
         v(&surface_tag),
-        v(&sss),
-        v(&extra),
+        v(&lobes),
+        v(&specular),
         v(&velocity),
     );
     let hw_vis_v = v(&hw_vis_tex);
@@ -346,8 +347,8 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
             orm: &orm_v,
             emissive: &emissive_v,
             surface_tag: &surface_v,
-            sss: &sss_v,
-            extra: &extra_v,
+            lobes: &lobes_v,
+            specular: &specular_v,
             velocity: &velocity_v,
             depth: &scene_depth_v,
         },
@@ -359,12 +360,14 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
     );
     gpu.queue.submit([encoder.finish()]);
 
-    let normal_px = read_texture(&gpu, &normal, 8, wgpu::TextureAspect::All);
+    let normal_px = read_texture(&gpu, &normal, 4, wgpu::TextureAspect::All);
     for (k, case) in CASES.iter().enumerate() {
         let mut count = 0;
         let mut worst = 0.0f32;
         for i in (0..(N * N) as usize).filter(|&i| owner[i] == k) {
-            let n = f16s(&normal_px, i);
+            let n = helio_frame_api::rays::stream::unpack_unit(u32::from_le_bytes(
+                normal_px[i * 4..i * 4 + 4].try_into().unwrap(),
+            ));
             worst = worst
                 .max((n[0]).abs())
                 .max((n[1]).abs())

@@ -213,8 +213,8 @@ fn check_selection_bound(foliage: bool) {
                 // deviation falls with the cut. Sparse foliage (needles several
                 // pixels apart) cannot be coarsened below its spacing without
                 // deviating by more than tau, so since revision 12 (true
-                // deviation, no baked density relaxation) its overdraw is the
-                // runtime's per-tile valve, not the stored error.
+                // deviation, no baked density relaxation) its overdraw is not
+                // bounded by the stored error.
                 assert!(
                     foliage || t as f64 <= allowed,
                     "{} {w}x{h} size {f}: {t} triangles for about {strict:.0} allowed (floor {floor})",

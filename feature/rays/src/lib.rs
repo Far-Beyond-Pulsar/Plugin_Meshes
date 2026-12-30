@@ -63,7 +63,7 @@ mod settings;
 pub mod surfaces;
 pub use feature::MeshRays;
 pub use ground::{GroundBindings, MeshGround, MeshGroundPass};
-pub use settings::{CanopyReturn, RAY_TRACING, RayTracingSettings};
+pub use settings::{CanopyReturn, RayTracingSettings, RAY_TRACING};
 pub use surfaces::{HitPrograms, MeshHitSurfacePass, MeshHitSurfaces, Unevaluated};
 
 use std::sync::{Arc, Mutex, PoisonError};

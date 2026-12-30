@@ -1,4 +1,4 @@
-//! What a plant's Clade is cooked from (`.agents/CLADE_PLAN.md`, "What the cook's cache key holds"): the source file, its
+//! What a plant's Clade is cooked from (`docs/public/docs/engine-dev/geometry/clade.md`, "What the cook's cache key holds"): the source file, its
 //! edit layer and the cook's revisions. A project's settings are not in it, so two projects with the same plant
 //! and different rendering settings share one cook. A cook that is cancelled made nothing, and says so.
 //!

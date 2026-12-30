@@ -42,6 +42,9 @@ pub fn forward_program_snippets() -> Vec<helio_core::shader::ShaderSnippet> {
 /// after the sky's frame.
 const LAMPS_FIRST_BINDING: u32 = 13;
 
+/// Where the coordinate spaces are in the scene group, after the lamps' bindings.
+const SPACES_BINDING: u32 = 18;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ForwardLitGlobals {
@@ -72,8 +75,9 @@ struct LitBinding {
 }
 
 /// The camera, instances, compacted indices, skin cache, skin rows, cut-away
-/// boxes and the lighting inputs of bind group 0.
+/// boxes, coordinate spaces and the lighting inputs of bind group 0.
 type ForwardBindGroup0Key = (
+    wgpu::Buffer,
     wgpu::Buffer,
     wgpu::Buffer,
     wgpu::Buffer,
@@ -581,6 +585,7 @@ impl RenderPass for ForwardLitPass {
         let skin_buffer = ctx.buffer(self.io.skin);
         let palette_buffer = ctx.buffer(self.io.skin_rows);
         let cut_away_buffer = ctx.buffer(self.io.cut_away);
+        let spaces_buffer = ctx.buffer(self.io.spaces);
 
         // The feedback pass binds no lights and no light binning: its keys
         // hold nothing of them, so they never rebuild its group.
@@ -612,6 +617,7 @@ impl RenderPass for ForwardLitPass {
             skin_buffer.clone(),
             palette_buffer.clone(),
             cut_away_buffer.clone(),
+            spaces_buffer.clone(),
             lit,
         );
         if self.bind_group_0_key.as_ref() != Some(&bg0_key) {
@@ -645,8 +651,12 @@ impl RenderPass for ForwardLitPass {
                     binding: 11,
                     resource: cut_away_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: SPACES_BINDING,
+                    resource: spaces_buffer.as_entire_binding(),
+                },
             ];
-            if let Some(lit) = &bg0_key.6 {
+            if let Some(lit) = &bg0_key.7 {
                 entries.extend([
                     wgpu::BindGroupEntry {
                         binding: 4,
@@ -895,6 +905,7 @@ pub fn scene_layout_entries(role: helio_mats::ProgramRole) -> Vec<wgpu::BindGrou
         storage_entry(9, Stage::VERTEX),
         storage_entry(10, Stage::VERTEX),
         storage_entry(11, Stage::VERTEX),
+        storage_entry(SPACES_BINDING, Stage::VERTEX),
     ]);
     if role == helio_mats::ProgramRole::Shading {
         entries.push(wgpu::BindGroupLayoutEntry {

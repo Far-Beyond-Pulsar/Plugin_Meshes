@@ -366,6 +366,43 @@ fn covered(image: &[u8], empty: &[u8]) -> [usize; 2] {
     halves
 }
 
+/// A unit quad in the xy plane, facing the camera.
+fn quad() -> Vec<u8> {
+    let positions = [
+        [-0.5, -0.5, 0.0],
+        [0.5, -0.5, 0.0],
+        [0.5, 0.5, 0.0],
+        [-0.5, 0.5, 0.0f32],
+    ];
+    let attributes = [0u8; 4 * helio_vg_format::ATTR_STRIDE as usize];
+    helio_vg_build::build_vgeo(
+        &helio_vg_build::MeshInput {
+            positions: &positions,
+            attributes: &attributes,
+            attribute_stride: helio_vg_format::ATTR_STRIDE as usize,
+            indices: &[0, 1, 2, 0, 2, 3],
+            tri_material: &[],
+        },
+        &helio_vg_build::BuildOptions {
+            content_id: [7, 0],
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn camera() -> Camera {
+    Camera::perspective_look_at(
+        glam::Vec3::new(0.0, 0.0, 4.0),
+        glam::Vec3::ZERO,
+        glam::Vec3::Y,
+        std::f32::consts::FRAC_PI_4,
+        320.0 / 180.0,
+        0.1,
+        100.0,
+    )
+}
+
 /// The frame's one run draws the scene's instances and an owner's published ones: each alone where
 /// it stands, both in one frame, and none of the owner's rows past its count. A frame that holds only
 /// the owner's never waits for the run's long pipelines: the owner's gate says when they landed.
@@ -379,37 +416,8 @@ fn one_run_draws_the_scene_s_rows_and_an_owner_s() {
     if !helio_pass_vg::virtual_geometry_supported(&device) {
         return;
     }
-    // A unit quad in the xy plane, facing the camera.
-    let positions = [
-        [-0.5, -0.5, 0.0],
-        [0.5, -0.5, 0.0],
-        [0.5, 0.5, 0.0],
-        [-0.5, 0.5, 0.0f32],
-    ];
-    let attributes = [0u8; 4 * helio_vg_format::ATTR_STRIDE as usize];
-    let file = helio_vg_build::build_vgeo(
-        &helio_vg_build::MeshInput {
-            positions: &positions,
-            attributes: &attributes,
-            attribute_stride: helio_vg_format::ATTR_STRIDE as usize,
-            indices: &[0, 1, 2, 0, 2, 3],
-            tri_material: &[],
-        },
-        &helio_vg_build::BuildOptions {
-            content_id: [7, 0],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let camera = Camera::perspective_look_at(
-        glam::Vec3::new(0.0, 0.0, 4.0),
-        glam::Vec3::ZERO,
-        glam::Vec3::Y,
-        std::f32::consts::FRAC_PI_4,
-        320.0 / 180.0,
-        0.1,
-        100.0,
-    );
+    let file = quad();
+    let camera = camera();
 
     let draw = |scene: bool, owner: Option<u32>| -> Vec<u8> {
         let runtime = VgRuntime::new(VgRuntimeSettings::default());
@@ -482,4 +490,67 @@ fn one_run_draws_the_scene_s_rows_and_an_owner_s() {
         both[0] > quad * 3 / 4 && both[1] > quad * 3 / 4,
         "both in one frame: {both:?}"
     );
+}
+
+/// What a rigid frame holds is drawn where the frame is, and goes with it while no row of the scene
+/// changes: its own row stands far outside the view.
+#[test]
+fn a_rigid_frame_carries_its_instances() {
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((device, queue)) = device() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: rigid frames");
+        return;
+    };
+    if !helio_pass_vg::virtual_geometry_supported(&device) {
+        return;
+    }
+    const AWAY: f32 = 5000.0;
+    let held = rows(&device, 0, INST_ENABLED, &[AWAY]);
+    let flags = helio_mesh_api::set_coordinate_space(helio_mesh_api::INSTANCE_FLAG_MOVABLE, 1);
+    queue.write_buffer(
+        &held.objects,
+        std::mem::offset_of!(helio_mesh_api::StaticObjectRow, flags) as u64,
+        bytemuck::bytes_of(&flags),
+    );
+    let runtime = VgRuntime::new(VgRuntimeSettings::default());
+    runtime.request_asset(
+        7,
+        Arc::new(helio_vg_stream::VgeoBytes::new(quad()).unwrap()),
+    );
+    let mut renderer = build_with(
+        &device,
+        &queue,
+        Some(&runtime),
+        helio_feature_api::FeatureSet::new(),
+        Some(Box::new(SceneRows(held))),
+    );
+    renderer.set_debug_mode(helio_vg_format::debug_view::VgDebugView::ClusterId.id());
+    let texture = target_texture(&device);
+    let view = texture.create_view(&Default::default());
+    let camera = camera();
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut draw = |x: f32| -> Vec<u8> {
+        renderer.set_coordinate_spaces(&[helio::CoordinateSpace {
+            matrix: glam::Mat4::from_translation(glam::vec3(x - AWAY, 0.0, 0.0)),
+            owner: Some(3),
+        }]);
+        let start = std::time::Instant::now();
+        let mut drawn = 0;
+        while drawn < 4 {
+            renderer.render(&camera, &view).unwrap();
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            assert!(start.elapsed().as_secs() < 300, "the asset never landed");
+            drawn += u32::from(runtime.any_ready());
+        }
+        read_image(&device, &queue, &texture)
+    };
+    let empty = draw(AWAY);
+    let left = covered(&draw(-1.0), &empty);
+    let right = covered(&draw(1.0), &empty);
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "GPU validation: {error:?}");
+    eprintln!("covered pixels, left and right: {left:?}, then {right:?}");
+    let quad = 54 * 54;
+    assert!(left[0] > quad * 3 / 4 && left[1] < quad / 8, "{left:?}");
+    assert!(right[1] > quad * 3 / 4 && right[0] < quad / 8, "{right:?}");
 }

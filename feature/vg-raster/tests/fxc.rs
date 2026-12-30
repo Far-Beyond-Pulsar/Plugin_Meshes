@@ -22,6 +22,7 @@ fn raster_shaders_compile_under_fxc() {
             &src,
             &[
                 helio_portal_api::PORTAL_CHAIN_SNIPPET,
+                helio_mesh_api::DRAW_ROWS_SNIPPET,
                 helio_mesh_api::REPRESENTATION_SNIPPET,
             ],
         );

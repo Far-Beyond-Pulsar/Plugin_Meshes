@@ -1,4 +1,4 @@
-//! Virtual geometry GPU culling and selection (plan: `.agents/plans/virtual-geometry.md`
+//! Virtual geometry GPU culling and selection (plan: `docs/public/docs/engine-dev/geometry/virtual-geometry.md`
 //! sections 2.1, 4, 5.3).
 //!
 //! One instance-agnostic traversal answers "which clusters of which instances
@@ -21,8 +21,7 @@
 //! 4. Survivors are written into bins (below), together with indirect
 //!    draw/dispatch args for the raster tiers. A workgroup stages the clusters
 //!    one wave emits and reserves their bin entries with one global atomic per
-//!    bin; their tile-estimate contributions are summed per tile in workgroup
-//!    memory and added once per tile per wave.
+//!    bin.
 //!
 //! # The cut
 //!
@@ -57,19 +56,6 @@
 //!   are resident before the cut needs them; a page the cut needs now is
 //!   *urgent* and is scheduled before every prefetch. With [`VgCullDynamic::ask_in_view`] only
 //!   clusters in the view (or a margin around it) ask.
-//! * **Overdraw valve** ([`VgCullDynamic::tile_density_limit`]). Every emitted
-//!   cluster adds its triangles and covered area to the 16x16 tiles it covers
-//!   (`tile estimate`, in `state`); next frame `cs_tiles` turns that into triangles per
-//!   covered pixel per tile. Only a tile over the limit coarsens, slowly and with
-//!   a dead band ([`TILE_BAND`]), by at most [`TILE_SCALE_MAX`]x, and only the
-//!   groups whose footprint covers it feel it. The cut is discrete, so one
-//!   group swapping can move a tile across the whole band (a cliff, where no
-//!   scale is in the band); a tile that falls under the band right after a
-//!   coarsening step has found one and parks: it holds its scale until its
-//!   density moves by more than the band ([`TILE_STEP_COARSEN`]). Without it
-//!   the forest's still shots cycled in hundreds of tiles. Diagnostics read the tile block back without stalling the frame
-//!   ([`VgCullCore::watch_tile_valve`], decoded as [`TileValveSample`]); the
-//!   capture's valve check (`vg_stress --capture-check-valve`) is built on it.
 //!
 //! # What a cluster is tested with
 //!
@@ -257,8 +243,8 @@
 //! # Required device limits
 //!
 //! The bind group has [`STORAGE_BUFFERS`] storage buffers (the material table,
-//! the composed object and part rows, the instance contexts, then the poses, are
-//! the last five) and two sampled textures, and every pipeline uses only it and a
+//! the composed object and part rows, the instance contexts, the poses, then the
+//! coordinate spaces, are the last six) and two sampled textures, and every pipeline uses only it and a
 //! uniform group; request `max_storage_buffers_per_shader_stage >=
 //! STORAGE_BUFFERS` (native adapters report far more, WebGPU defaults do not
 //! suffice; VG is off where unavailable).
@@ -348,8 +334,6 @@ pub const MAX_BIN_CAPACITY: u32 = 1 << 20;
 const _: () = assert!(BIN_COUNT * MAX_BIN_CAPACITY < helio_vg_format::MAX_VISIBLE_CLUSTERS);
 /// Workgroups per row of the software raster's indirect dispatches.
 pub const SW_GROUP_WIDTH: u32 = helio_vg_format::SW_GROUP_WIDTH;
-/// Side of the overdraw valve's screen tiles, in pixels.
-pub const TILE_SIZE: u32 = 16;
 /// The default hysteresis of the cut ([`VgCullConfig::level_hysteresis`]): a group refined last
 /// frame stays refined down to `tau / (1 + TAU_HYST)`. 25 % is wider than the frame-to-frame error jitter of
 /// a still camera and of one pixel of camera motion, and costs at most that much
@@ -363,130 +347,12 @@ pub const FADE_ALL: u32 = FADE_ONE << 16;
 /// Hysteresis of the software/hardware edge test: a software-class cluster stays
 /// software up to this fraction above `sw_edge_px` (entry stays at `sw_edge_px`).
 pub const EDGE_HYST: f32 = 0.15;
-/// Overdraw valve: a tile coarsens above `limit * (1 + TILE_BAND)` triangles per
-/// covered pixel, relaxes below `limit / (1 + TILE_BAND)`, holds in between.
-pub const TILE_BAND: f32 = 0.25;
-/// Per-frame multipliers of a tile's coarsening scale (up when over the limit,
-/// down when under it) and its ceiling.
-pub const TILE_STEP_UP: f32 = 1.2;
-pub const TILE_STEP_DOWN: f32 = 0.95;
-pub const TILE_SCALE_MAX: f32 = 32.0;
-/// Words per tile in the cull's tile block, at [`tile_word`] offsets: estimated
-/// triangles and estimated covered area (both times [`TILE_FIXED`]), the valve
-/// scale and the valve's own state (park density, last step).
-pub const TILE_WORDS: u32 = 5;
-/// The valve's last step of a tile ([`tile_word::STEP`]): held (or parked),
-/// coarsened, relaxed. A tile that falls under the band right after coarsening
-/// crossed it in one step, which a continuous density cannot do
-/// ([`TILE_STEP_UP`]): the cut has a cliff there, and the tile parks.
-pub const TILE_STEP_HOLD: u32 = 0;
-pub const TILE_STEP_COARSEN: u32 = 1;
-pub const TILE_STEP_RELAX: u32 = 2;
-/// Fixed-point scale of the tile estimate words.
-pub const TILE_FIXED: f32 = 16.0;
-/// Pixels in one tile, the ceiling of the covered-area divisor of the density.
-pub const TILE_PIXELS: f32 = (TILE_SIZE * TILE_SIZE) as f32;
-
-/// Word offsets within one tile of the tile block.
-pub mod tile_word {
-    /// Triangles the frame's emitted clusters put in the tile, times `TILE_FIXED`.
-    pub const TRIANGLES: u32 = 0;
-    /// Their projected disc area in the tile (pixels), times `TILE_FIXED`.
-    pub const AREA: u32 = 1;
-    /// The valve's coarsening scale (f32 bits, 0 reads as 1).
-    pub const SCALE: u32 = 2;
-    /// The density a parked tile holds at (f32 bits, 0 = not parked).
-    pub const PARK: u32 = 3;
-    /// The valve's last step (`TILE_STEP_*`).
-    pub const STEP: u32 = 4;
-}
-
-/// The WGSL constants of the tile block.
-fn tile_block_wgsl() -> String {
-    format!(
-        "const VGC_TILE_WORDS: u32 = {TILE_WORDS}u;\nconst VGC_TILE_FIXED: f32 = {TILE_FIXED:?};\n\
-         const VGC_TW_TRIANGLES: u32 = {}u;\nconst VGC_TW_AREA: u32 = {}u;\n\
-         const VGC_TW_SCALE: u32 = {}u;\nconst VGC_TW_PARK: u32 = {}u;\nconst VGC_TW_STEP: u32 = {}u;\n\
-         const VGC_TILE_STEP_HOLD: u32 = {TILE_STEP_HOLD}u;\n\
-         const VGC_TILE_STEP_COARSEN: u32 = {TILE_STEP_COARSEN}u;\n\
-         const VGC_TILE_STEP_RELAX: u32 = {TILE_STEP_RELAX}u;\n",
-        tile_word::TRIANGLES,
-        tile_word::AREA,
-        tile_word::SCALE,
-        tile_word::PARK,
-        tile_word::STEP,
-    )
-}
-
-/// One tile of the tile block, decoded: what the valve saw and did in one frame.
-///
-/// Read at the end of a frame, `triangles`/`covered_px` are that frame's estimate
-/// (made with `scale`), and `scale` is the scale the frame's cut used; the next
-/// frame's `cs_tiles` steps the scale from [`Self::density`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct TileValve {
-    pub triangles: f32,
-    pub covered_px: f32,
-    /// The valve's coarsening scale, `1..=TILE_SCALE_MAX`.
-    pub scale: f32,
-    /// The density the tile is parked at (0 = not parked): it found a cliff in
-    /// the cut and holds its scale until its content changes.
-    pub park: f32,
-    /// The valve's last step (`TILE_STEP_*`).
-    pub step: u32,
-}
-
-impl TileValve {
-    /// Decodes one tile's [`TILE_WORDS`] words.
-    pub fn from_words(w: &[u32]) -> Self {
-        Self {
-            triangles: w[tile_word::TRIANGLES as usize] as f32 / TILE_FIXED,
-            covered_px: w[tile_word::AREA as usize] as f32 / TILE_FIXED,
-            scale: f32::from_bits(w[tile_word::SCALE as usize]).max(1.0),
-            park: f32::from_bits(w[tile_word::PARK as usize]),
-            step: w[tile_word::STEP as usize],
-        }
-    }
-
-    /// Triangles per covered pixel, the quantity the valve holds under its limit
-    /// (`cs_tiles`: the covered area is clamped to `1..=TILE_PIXELS`).
-    pub fn density(&self) -> f32 {
-        self.triangles / self.covered_px.clamp(1.0, TILE_PIXELS)
-    }
-}
-
-/// The tile block of one frame: every tile's [`TileValve`], row-major over `tiles`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct TileValveSample {
-    /// The cull frame it was read at ([`crate::VgCullCore::frame_index`]):
-    /// consecutive samples have consecutive frames.
-    pub frame: u64,
-    /// The tile grid `[tiles_x, tiles_y]`.
-    pub tiles: [u32; 2],
-    pub valve: Vec<TileValve>,
-}
-
-impl TileValveSample {
-    /// Decodes a tile block (`tiles[0] * tiles[1] * TILE_WORDS` words).
-    pub fn decode(frame: u64, tiles: [u32; 2], words: &[u32]) -> Self {
-        Self {
-            frame,
-            tiles,
-            valve: words
-                .as_chunks::<{ TILE_WORDS as usize }>()
-                .0
-                .iter()
-                .map(|w| TileValve::from_words(w))
-                .collect(),
-        }
-    }
-}
 /// Error value at or above which a cluster/node is treated as infinitely
 /// coarse (root parents).
 pub const INF_ERROR: f32 = 1.0e30;
 /// Storage buffers of the cull's bind group: what a device must allow a shader stage
 /// (`max_storage_buffers_per_shader_stage`) for virtual geometry to run.
-pub const STORAGE_BUFFERS: u32 = 23;
+pub const STORAGE_BUFFERS: u32 = 24;
 /// The default of [`VgCullConfig::min_instance_px`]: an instance that is not composed and whose
 /// whole bound is narrower on screen than this, at its nearest point, draws nothing. What it
 /// could add to the image is under one pixel.
@@ -548,8 +414,7 @@ pub mod state {
     pub const WORDS: u32 = STATS_EXT + super::stats_ext::COUNT;
     /// First word of the rest of the buffer, the cull's own atomic memory
     /// (cache-line aligned): this frame's visibility/hysteresis marks
-    /// (`VgCullBuffers::history_words`), then the per-tile block
-    /// ([`super::TILE_WORDS`] words per tile, `VgCullBuffers::tile_base`).
+    /// (`VgCullBuffers::history_words`).
     pub const HISTORY: u32 = 272;
 }
 const _: () = assert!(state::WORDS <= state::HISTORY);
@@ -632,19 +497,20 @@ pub mod stats_ext {
     /// Waits and workgroups the traversal cut ([`super::WAVE_MAX`]): 0 unless an invariant broke.
     /// Counted without [`super::FLAG_STATS`] too.
     pub const SPIN_CUT: u32 = 6;
-    /// Times the traversal read a tile whose overdraw valve coarsens (a scale above 1). Only used to
-    /// keep a narrower [`helio_vg_format::VgCullScope`] from drawing what the full one does not.
-    pub const VALVE_ACTED: u32 = 7;
     /// Clusters drawn although the cut asks for finer ones, which are not in the pool.
-    pub const COARSER: u32 = 8;
+    pub const COARSER: u32 = 7;
     /// Waves the early phase's workgroups ran jobs in, all of them together.
-    pub const WAVES_WORKED: u32 = 9;
+    pub const WAVES_WORKED: u32 = 8;
     /// Waves they waited for work in.
-    pub const WAVES_IDLE: u32 = 10;
+    pub const WAVES_IDLE: u32 = 9;
     /// The waves of the workgroup that went through the most: how long the early phase's chain of
     /// work is, whatever the device runs side by side.
-    pub const WAVES_LONGEST: u32 = 11;
-    pub const COUNT: u32 = 12;
+    pub const WAVES_LONGEST: u32 = 10;
+    /// The views something is missing in ([`COARSER`]) and those an instance was walked for
+    /// ([`INSTANCES_WALKED`]), a bit a view: kept by a cull of several ([`super::FLAG_VIEWS`]).
+    pub const VIEWS_COARSER: u32 = 11;
+    pub const VIEWS_WALKED: u32 = 12;
+    pub const COUNT: u32 = 13;
 }
 
 /// A decoded stats sample (one to a few frames old: the async readback of
@@ -801,6 +667,8 @@ pub const FLAG_ONE_CUT_OUT_BIN: u32 = 512;
 pub const FLAG_COMPOSED_NO_DEPTH: u32 = 128;
 /// No decision remembers last frame's ([`crate::VgCullConfig::history`] off).
 pub const FLAG_NO_HISTORY: u32 = 1024;
+/// The run keeps which of its views lack something ([`crate::VgCullConfig::views`]).
+pub const FLAG_VIEWS: u32 = 2048;
 
 // ── Shader assembly ────────────────────────────────────────────────────────
 
@@ -848,7 +716,6 @@ pub fn wgsl_constants() -> String {
     u("VGC_ST_ARGS", state::ARGS);
     u("VGC_ARGS_PHASE_WORDS", state::ARGS_PHASE_WORDS);
     u("VGC_SW_GROUP_WIDTH", SW_GROUP_WIDTH);
-    u("VGC_TILE", TILE_SIZE);
     u("VGC_MODE_FORCE_HW", mode_bits(VgMode::ForceHwRaster));
     u("VGC_MODE_OFF", mode_bits(VgMode::Off));
     u("VGC_FLAG_TWO_PHASE", FLAG_TWO_PHASE);
@@ -861,6 +728,7 @@ pub fn wgsl_constants() -> String {
     u("VGC_FLAG_ONE_CUT_OUT_BIN", FLAG_ONE_CUT_OUT_BIN);
     u("VGC_FLAG_COMPOSED_NO_DEPTH", FLAG_COMPOSED_NO_DEPTH);
     u("VGC_FLAG_NO_HISTORY", FLAG_NO_HISTORY);
+    u("VGC_FLAG_VIEWS", FLAG_VIEWS);
     u("VGC_ST_REPORT", state::REPORT);
     u("VGC_ST_STATX", state::STATS_EXT);
     u("VGC_WAVE_MAX", WAVE_MAX);
@@ -872,11 +740,12 @@ pub fn wgsl_constants() -> String {
         ("CLUSTERS_THINNED", stats_ext::CLUSTERS_THINNED),
         ("SW_TOO_LARGE", stats_ext::SW_TOO_LARGE),
         ("SPIN_CUT", stats_ext::SPIN_CUT),
-        ("VALVE_ACTED", stats_ext::VALVE_ACTED),
         ("COARSER", stats_ext::COARSER),
         ("WAVES_WORKED", stats_ext::WAVES_WORKED),
         ("WAVES_IDLE", stats_ext::WAVES_IDLE),
         ("WAVES_LONGEST", stats_ext::WAVES_LONGEST),
+        ("VIEWS_COARSER", stats_ext::VIEWS_COARSER),
+        ("VIEWS_WALKED", stats_ext::VIEWS_WALKED),
         ("COUNT", stats_ext::COUNT),
     ] {
         u(&format!("VGC_STATX_{name}"), v);
@@ -919,7 +788,6 @@ pub fn wgsl_constants() -> String {
     ] {
         u(&format!("VGC_STAT_{name}"), v);
     }
-    s.push_str(&tile_block_wgsl());
     let _ = writeln!(
         s,
         "const VGC_RP_ENLARGED_MIN: f32 = {:?};
@@ -930,10 +798,6 @@ const VGC_RP_ENLARGED_MORE: f32 = {:?};",
     let _ = writeln!(s, "const VGC_SW_MAX_EDGE_PX: f32 = {:?};", SW_MAX_EDGE_PX);
     for (name, v) in [
         ("EDGE_HYST", EDGE_HYST),
-        ("TILE_BAND", TILE_BAND),
-        ("TILE_STEP_UP", TILE_STEP_UP),
-        ("TILE_STEP_DOWN", TILE_STEP_DOWN),
-        ("TILE_SCALE_MAX", TILE_SCALE_MAX),
         ("SPHERE_UNION_SLACK", SPHERE_UNION_SLACK),
         ("SPHERE_UNION_CENTRE_SLACK", SPHERE_UNION_CENTRE_SLACK),
     ] {
@@ -1041,31 +905,6 @@ pub fn validation_sources() -> Vec<(&'static str, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// One valve step changes a tile's density by about `step^-p`, `p` between 1
-    /// (curved surfaces: error ~ edge^2) and 2 (error ~ edge). The one-frame-old
-    /// estimate cannot make the valve jump across its dead band (width
-    /// `(1 + TILE_BAND)^2`) when each step changes density by less than that, in
-    /// either direction.
-    #[test]
-    fn tile_valve_steps_cannot_cross_the_dead_band() {
-        let band = (1.0 + TILE_BAND).powi(2);
-        assert!(TILE_STEP_UP > 1.0 && TILE_STEP_DOWN < 1.0);
-        for p in [1, 2] {
-            assert!(
-                TILE_STEP_UP.powi(p) < band,
-                "coarsening step overshoots the band"
-            );
-            assert!(
-                (1.0 / TILE_STEP_DOWN).powi(p) < band,
-                "relaxing step overshoots the band"
-            );
-        }
-        // Relaxing is slower than coarsening, so a cheap tile is not made
-        // expensive again at once.
-        assert!(1.0 / TILE_STEP_DOWN < TILE_STEP_UP);
-        assert!(TILE_SCALE_MAX > 1.0);
-    }
 
     /// The shader's bounds are the Rust constants (`SHADER_LOOP_AUDIT.md`: a bound the CPU side
     /// and a test share), and the shader's loops use them.

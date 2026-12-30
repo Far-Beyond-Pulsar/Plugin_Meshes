@@ -119,9 +119,9 @@ fn impostor_view_colour(base: VertexOutput, order: u32, pixel: ImpostorPixel) ->
         }
         case MESH_DEBUG_SWITCH_BAND: {
             let inst = instances[base.instance];
-            let center = (coordinate_spaces[instance_coordinate_space(inst.flags)] * vec4<f32>(inst.bounds.xyz, 1.0)).xyz;
-            return mesh_switch_band_colour(mesh_impostor_switch_ratio(cameras[0], inst.bounds.w,
-                distance(center, cameras[0].position_near.xyz), globals.screen.y, draw_debug.switch_pixels));
+            let sphere = placed_sphere(coordinate_spaces[instance_coordinate_space(inst.flags)], inst.bounds);
+            return mesh_switch_band_colour(mesh_impostor_switch_ratio(cameras[0], sphere.w,
+                distance(sphere.xyz, cameras[0].position_near.xyz), globals.screen.y, draw_debug.switch_pixels));
         }
         case VIEW_ORDER: {
             return impostor_heat(f32(order) / f32(max(draw_debug.instances, 1u)));

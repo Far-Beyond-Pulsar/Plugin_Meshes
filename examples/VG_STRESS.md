@@ -272,30 +272,19 @@ counters), read from the same asynchronous readback, so it adds no GPU stall.
 Selection is per cluster: a group is refined when its projected error exceeds
 `tau_px` (default 1 px), a stable setting with no per-frame screen-wide
 multiplier, so triangle density follows geometry (the published cluster-LOD approach).
-Three bounded mechanisms sit around that one rule, all in `VirtualGeometrySettings`
+Two bounded mechanisms sit around that one rule, all in `VirtualGeometrySettings`
 (see `feature/vg-cull` crate docs, "The cut"):
 
 - hysteresis on the error test and on the SW/HW edge test (a still camera never
   flips a cut),
 - `prefetch_factor` (default 2): child pages are requested while the error is
-  above `tau / prefetch_factor`, urgent requests first,
-- `tile_density_limit` (default 16 triangles per covered pixel,
-  `helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT`; 0 = off): an overdraw safety
-  valve that coarsens only the 16x16 tiles above the limit, at most 32x
-  (`TILE_SCALE_MAX`), with a dead band; a tile whose density jumps across the whole band when one group
-  swaps (a cliff in the cut) parks at the coarse side until its content
-  changes. It also gates the hierarchy walk: a node stops the descent under
-  `tau * tile_scale_min` (the smallest scale over its tiles), so a distant
-  instance on saturated tiles is not walked at all. The cap was 4x until the
-  forest scene (`VG_FOREST.md`) showed 4x cannot bring aggregate foliage (about
-  77 triangles per pixel at tau 1) down to the limit. "Valve check" under
-  "Capture mode" below measures it on the forest shots.
+  above `tau / prefetch_factor`, urgent requests first.
 
 The stored error is used as is, and it is the true deviation (cook revision 12):
 the largest object-space distance, normal change or uv slide that swapping the
 group in can cause, measured against the original surface, monotone up the DAG
 and never relaxed for density. So `error <= tau` pixels is a real bound on what a
-swap changes, and overdraw is the runtime's job (the per-tile valve above).
+swap changes, wherever the mesh stands and whatever shares its pixels.
 
 ## Validation
 
@@ -469,11 +458,9 @@ and after a change that touches the cut or the cooked errors and diff the
 stats JSON and the images.
 
 Reading view 109 (error vs tau): a pixel is heat-coloured while the drawn
-cluster's projected error is under tau and magenta above it. With the default
-settings some hot pixels are magenta on purpose: the per-tile valve
-(`tile_density_limit`, 16) raises the effective tau, up to 32x, in 16x16 tiles
-above 20 (16 plus the 25 % band) triangles per covered pixel. With the valve off
-(`tile_density_limit` 0) the museum overview at tau 1.0 shows no magenta. Shots use a fixed 240
+cluster's projected error is under tau and magenta above it: a page that is not
+resident yet, or a cut coarsened because the visible-cluster bins cannot hold it.
+Shots use a fixed 240
 settle frames, not a streaming-ready signal, so a shot that needs many pages
 (the cook revision 12 cut at tau 0.25) can still be filling the pool; compare
 `vg.pool.resident_pages` between runs.
@@ -484,66 +471,6 @@ slots, and the loader bakes the base colour slot's transform into the
 vertices (`load_scene` in `vg_stress_loading.rs`), since the museum's
 materials sample the vertex UVs as they are. A `<name>.vgimport.gltf` left
 beside a tree by an older loader is no longer read and can be deleted.
-
-### Valve check
-
-Every single-image shot reads the overdraw valve's tile block back over its
-last 32 settle frames (`VgCullEarlyPass::watch_tile_valve`, asynchronous, so
-the frames stay pipelined) and writes a `valve` section into its stats JSON:
-the limit, the scale's maximum and p99, tiles scaled, at the cap and parked,
-the worst triangles per covered pixel after the valve (overall and on tiles
-below the cap), the largest scale step between frames, the tiles that reversed
-direction, and the worst tile frame by frame. Checking a capture needs no
-window or GPU:
-
-```powershell
-cargo run -p meshes-examples --features vg-stress --bin vg_stress --release -- --capture-check-valve out
-```
-
-It prints one row per shot and exits non-zero, with a line per failure, when a
-tile's scale exceeds `TILE_SCALE_MAX`, when a still shot has a tile that
-reverses direction twice or more in the window (a cycle; one reversal is the
-valve settling at a cliff or answering a content change), when a tile below
-the cap stays over the band's upper edge (`limit * 1.25`, the valve should
-still be coarsening it), or when the shot has no consecutive samples. The
-`dropped` column is `vg.overflow.visible` (clusters lost to full bins; such a
-frame is not coverage-complete). To check the forest at the default limit
-(16), capture both scenes' forest shots and check each directory:
-
-```powershell
-$env:VG_STRESS_CAPTURE = 'valve-museum'; $env:VG_STRESS_SHOTS = 'vg_stress_shots/vg_runtime.json'
-$env:VG_STRESS_CAPTURE_ONLY = 'forest'
-cargo run -p meshes-examples --features vg-stress --bin vg_stress --release
-Remove-Item Env:VG_STRESS_CAPTURE_ONLY
-$env:VG_STRESS_SCENE = 'forest'; $env:VG_STRESS_CAPTURE = 'valve-forest'
-$env:VG_STRESS_SHOTS = 'vg_stress_shots/forest.json'
-cargo run -p meshes-examples --features vg-stress --bin vg_stress --release
-cargo run -p meshes-examples --features vg-stress --bin vg_stress --release -- --capture-check-valve valve-museum
-cargo run -p meshes-examples --features vg-stress --bin vg_stress --release -- --capture-check-valve valve-forest
-```
-
-Measured (RTX 4090, Vulkan, 2026-11-22; museum shots 1280x720 at 240 or 300
-settle frames, forest scene 1920x1080 at 300, tau 1, limit 16): every shot
-passes. Scale max and p99 are 32 (the cap) on every shot, no tile reverses
-twice, the worst density on a tile below the cap is 19.96 to 20.0 (the band's
-edge), and no cluster is dropped.
-
-| Shot | Selected tris | Tiles covered / at cap / parked | Density p99, max (tris/px) | GPU ms |
-|---|---|---|---|---|
-| `crowd-forest` | 35.2 M | 1724 / 1077 / 0 | 317, 415 | 11.8 |
-| `error-forest-tau1p0` | 35.3 M | 1724 / 1077 / 0 | 317, 416 | 11.8 |
-| `error-forest-tau0p25` | 62.2 M | 1733 / 1125 / 0 | 965, 1402 | 17.3 |
-| `forest-ground` | 15.6 M | 1322 / 689 / 66 | 249, 349 | 8.0 |
-| `forest-overview` | 16.1 M | 2414 / 1111 / 512 | 185, 341 | 8.3 |
-| `forest-peaks` | 7.5 M | 1733 / 666 / 702 | 138, 302 | 6.2 |
-| `forest-valley` | 14.2 M | 2278 / 889 / 472 | 163, 320 | 8.2 |
-
-The check found a regression, since fixed (#1642): on the forest scene 17 to 303
-tiles per shot cycled across cliffs in the cut, where one group swapping moves a tile's
-density across the whole band; those tiles now park. What the check also
-shows: on about 60 % of the covered forest tiles the valve sits at its 32x
-cap with 140 to 960 triangles per covered pixel (p99), so the cap, not the
-limit, bounds aggregate foliage there.
 
 ## Raster measurements on dense tiles
 
@@ -560,16 +487,14 @@ $env:HELIO_VG_PROFILE = '1'; cargo run -p meshes-examples --features vg-stress -
 
 `VG_STRESS_PAGE_MB` sets the page-pool budget. `VG_STRESS_PLANT_DETAIL=<0.1..1>` is the
 Plant Detail setting (1: trees at their stored error). `VG_STRESS_COMPUTE_EDGE=<px>` and
-`VG_STRESS_COMPUTE_EDGE_LEAVES=<px>` are the Small Triangles Up To settings, of solid surfaces and of leaves. `VG_STRESS_TILE_DENSITY=<n>` sets the
-overdraw valve's limit (triangles per covered pixel per 16x16 tile, 0 = off).
+`VG_STRESS_COMPUTE_EDGE_LEAVES=<px>` are the Small Triangles Up To settings, of solid surfaces and of leaves.
 
 There used to be a third tier for tiles many triangles deep (a depth peel, or ray
 queries against proxies). It never beat the software raster at any density measured
 on an RTX 4090 (up to 2,386 triangles a tile, 9.3 per pixel, about 0.75 us of GPU
 time a tile; the peel took about 4 us a tile, and the ray trace was 28.9 ms against
 25.9 ms at density 3), so it was off by default and has been deleted. 64-bit atomics
-make overlap cost the software raster nothing extra; the overdraw valve bounds the
-rest.
+make overlap cost the software raster nothing extra.
 
 ## Instance-scale benchmark (`VG_STRESS_INSTANCES`)
 
@@ -701,7 +626,7 @@ Revisions 9 to 11 bound selected triangles per pixel in the stored errors: a
 group over a target density could be selected before its measured error reached
 the tolerance, never below `measured / 12`. That made the stored error stop
 being a bound on deviation (a cluster swap could differ by far more than tau
-pixels), and the runtime now has the per-tile valve for overdraw, so revision 12
+pixels), so revision 12
 removed the relaxation (`DENSITY_TARGET`, `DENSITY_TOLERANCE_GAIN` and the
 silhouette estimate are gone).
 
@@ -728,8 +653,7 @@ shading, forward))`, nothing else:
 `COOK_REVISION` is 12 and `FORMAT_VERSION` 5 (the asset header lost the unused
 `LodTable`, 96 to 48 bytes), so old caches are rejected and cook again. Expect
 more selected triangles at the same tau than with revisions 9 to 11, because the
-error ladder is steeper; the per-tile valve (`tile_density_limit`) bounds the
-overdraw.
+error ladder is steeper.
 
 ### Cook revision 18: small solid pieces are surfaces
 
@@ -751,13 +675,14 @@ mesh's half length:
 | smooth statue | 1.0M | 26.6 s | 22.8 s | 150,638 | 150,638 |
 | leaf cards on a trunk | 36.8k | 1.3 s | 1.5 s | 36,800 | 36,800 |
 
-### Per-cluster cut and per-tile overdraw valve (replaces the screen-wide density solve)
+### Per-cluster cut (replaces the screen-wide density solve)
 
 The computed screen-wide density multiplier (`cs_density`, `VisibleFraction`,
 `helio_vg_format::density`, `selection_*` settings, the
 `HELIO_VG_SELECTION_*` variables) is removed: a view-wide tau moved every
-instance's LOD at once as the camera moved. The cull now runs `cs_tiles`, one
-thread per 16x16 tile, which turns last frame's per-tile triangle estimate into the
-valve scale. The asset header's `LodTable` (and the builder code that wrote it)
+instance's LOD at once as the camera moved. The per-tile limit that followed it
+(`cs_tiles`, `tile_density_limit`) is removed too: it made single meshes of a crowd
+coarser than their neighbours, and on the RTX 4090 it saved no measurable time in a
+crowd of 10,000 people or a forest full of them. The asset header's `LodTable` (and the builder code that wrote it)
 is deleted. Merged foliage cards now take
 all four corners' attributes from one member so their texture stays coherent.

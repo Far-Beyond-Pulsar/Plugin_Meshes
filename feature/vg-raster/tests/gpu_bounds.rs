@@ -217,6 +217,7 @@ fn run(g: &Gpu, force_fallback: bool) -> Output {
         published: None,
         contexts: None,
         poses: None,
+        spaces: None,
         hw_indirect: &buffers.6,
         hw_indirect_offset: 0,
         hw_ranges: &hw_ranges,

@@ -17,7 +17,7 @@
 // Per pixel an integer triangle steps its edge values by constants
 // (`vg_int_walk_begin`) over the span of each row it can cover
 // (`vg_int_walk_span`), and the tile counters are summed in workgroup memory
-// (`vg_tile_count.wgsl`): see .agents/CLADE_PERF_PLAN.md, "As built, raster perf".
+// (`vg_tile_count.wgsl`): see docs/public/docs/engine-dev/geometry/clade-performance.md, "As built, raster perf".
 //
 // Requires vg_format.wgsl, vg_bindings.wgsl, vg_decode.wgsl, vg_raster_common.wgsl,
 // vg_cluster_place.wgsl, vg_tile_count.wgsl.

@@ -372,7 +372,7 @@ fn damaged_files_open_as_read_only_errors() {
 }
 
 /// The bench's plants (outside the repository): beech_B and hazel_B with their cooked files, and
-/// the 15 generated species, give the plan's numbers (`.agents/CLADE_PLAN.md`, "As built", M1).
+/// the 15 generated species, give the plan's numbers (`docs/public/docs/engine-dev/geometry/clade.md`, "As built", M1).
 ///
 /// `CLADE_BENCH`: the bench folder (the one holding `ab_project` and `results`).
 #[test]

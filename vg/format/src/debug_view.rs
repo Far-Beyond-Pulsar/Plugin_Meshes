@@ -1,5 +1,5 @@
 //! The virtual-geometry debug views: stable ids, names, descriptions and the
-//! shared WGSL constants (plan `.agents/plans/virtual-geometry.md` section 12,
+//! shared WGSL constants (plan `docs/public/docs/engine-dev/geometry/virtual-geometry.md` section 12,
 //! "Debug views").
 //!
 //! Every view is a renderer-wide debug mode (`Renderer::set_debug_mode`) that

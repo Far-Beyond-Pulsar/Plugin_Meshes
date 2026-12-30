@@ -12,26 +12,30 @@
 //! Each frame, after the scene's GPU mirror is flushed, the skin cache's
 //! pass and the ray-traced scene's BLAS and TLAS builds are recorded into
 //! one encoder, in that order (the deforming BLASes refit from the vertices
-//! the pass wrote), and submitted with the frame's own work, ahead of it
-//! (`rendering.fold_host_submits`).
+//! the pass wrote), and submitted with the frame's own work, ahead of it.
+//! The TLAS, which costs a crowd a walk over everyone, is recorded on another
+//! thread while the frame records.
 //!
 //! Its derivations run after the object joins and before the row joins, in
 //! this order: which VG assets are ready, which instances are VG-active,
 //! then the authored LOD selection (VG-active instances suppress it).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use engine_backend::scene::SharedScene;
 use engine_backend::scene::lock::SceneLockExt as _;
 use engine_backend::subsystems::render::helio_renderer::RenderHostPart;
 use helio_core::SceneDerivation;
-use pulsar_scenedb::gpu::{BufferKey, GpuMirrorHandle};
+use helio_pass_mesh_rays::RayTracingSettings;
+use pulsar_scenedb::gpu::GpuMirrorHandle;
 
 use crate::authored_lod::{AuthoredLodKeys, AuthoredLodSelection};
 use crate::impostor_host::ImpostorHost;
 use crate::instanced_mesh_host::InstancedMeshHost;
 use crate::owned_geometry_host::OwnedGeometryHost;
 use crate::plant_objects_host::PlantObjectsHost;
+use crate::ray_scene::WorldRayScene;
+use crate::skin_cache::SkinView;
 use crate::vg_settings::{VirtualGeometryMode, VirtualGeometrySettings};
 use crate::virtual_geometry_host::VirtualGeometryHost;
 
@@ -120,7 +124,18 @@ enum RayScene {
     Pending,
     /// No hardware ray queries on the renderer's device.
     Unsupported,
-    Ready(Box<crate::ray_scene::WorldRayScene>),
+    /// Another thread has it from the end of publishing until the frame is
+    /// submitted ([`helio::Renderer::record_with_frame`]).
+    Ready(Arc<Mutex<WorldRayScene>>),
+}
+
+impl RayScene {
+    fn get(&self) -> Option<MutexGuard<'_, WorldRayScene>> {
+        match self {
+            Self::Ready(rays) => Some(rays.lock().expect("the ray-traced scene")),
+            _ => None,
+        }
+    }
 }
 
 impl MeshesHostPart {
@@ -154,20 +169,14 @@ impl MeshesHostPart {
 
     /// The ray-traced scene (after the first frame, with hardware ray
     /// queries).
-    pub fn ray_scene(&self) -> Option<&crate::ray_scene::WorldRayScene> {
-        match &self.ray_scene {
-            RayScene::Ready(rays) => Some(rays),
-            _ => None,
-        }
+    pub fn ray_scene(&self) -> Option<MutexGuard<'_, WorldRayScene>> {
+        self.ray_scene.get()
     }
 
     /// How many mesh sections the ray-traced scene holds (`None` before the
     /// first frame or without hardware ray queries).
     pub fn ray_traced_sections(&self) -> Option<usize> {
-        match &self.ray_scene {
-            RayScene::Ready(rays) => Some(rays.instance_count()),
-            _ => None,
-        }
+        self.ray_scene.get().map(|rays| rays.instance_count())
     }
 
     /// The virtual-geometry streaming runtime (readiness, settings).
@@ -258,9 +267,24 @@ pub fn virtual_geometry_runtime_settings(
         prefetch_factor: settings.prefetch_factor,
         level_hysteresis: settings.level_hysteresis,
         level_fade_band: settings.level_fade_band,
-        tile_density_limit: settings.tile_density_limit,
         ..helio_vg_stream::VgRuntimeSettings::default()
     }
+}
+
+fn ray_settings() -> RayTracingSettings {
+    use engine_backend::subsystems::render::helio_renderer::project_settings;
+    RayTracingSettings::from_settings(&project_settings::resolved(
+        &helio_pass_mesh_rays::RAY_TRACING,
+    ))
+}
+
+/// Skinned meshes are skinned only where the frame draws or traces them.
+fn skin_view(camera: Option<&helio::Camera>, rays: RayTracingSettings) -> Option<SkinView> {
+    camera.map(|camera| SkinView {
+        eye: camera.eye,
+        view_proj: camera.view_proj_in(camera.eye),
+        rays,
+    })
 }
 
 impl RenderHostPart for MeshesHostPart {
@@ -288,29 +312,12 @@ impl RenderHostPart for MeshesHostPart {
         device: &Arc<wgpu::Device>,
         mirror: &GpuMirrorHandle,
     ) -> Vec<Box<dyn SceneDerivation>> {
-        let (owners, generations, hidden, transforms) = {
-            let context = engine_backend::scene::object_join_context(false);
-            (
-                context.owners,
-                context.generations,
-                context.hidden,
-                context.transforms,
-            )
-        };
         let skins = crate::skin_cache::SkinCache::new(device.clone());
         let skin_buffers = skins.derivation();
         self.skin_cache = Some(skins);
         let lod = AuthoredLodSelection::new(
             device,
-            AuthoredLodKeys {
-                owners,
-                generations,
-                hidden,
-                transforms,
-                level_handles: BufferKey::of("lod_component_levels::handles"),
-                levels: BufferKey::of("lod_component_levels"),
-                camera: helio_core::CAMERA_BUFFER_KEY,
-            },
+            AuthoredLodKeys::standard(),
             Some(mirror.clone()),
             // Pulsar's derivations record into one encoder: they share
             // one staging pool.
@@ -427,7 +434,7 @@ impl RenderHostPart for MeshesHostPart {
             self.instanced
                 .sync(scene, &self.owned_geometry, self.virtual_geometry.runtime());
         }
-        if let RayScene::Ready(rays) = &mut self.ray_scene {
+        if let Some(mut rays) = self.ray_scene.get() {
             profiling::profile_scope!("ray_scene.stream");
             rays.stream(&mirror);
         }
@@ -444,6 +451,22 @@ impl RenderHostPart for MeshesHostPart {
                 ms => std::time::Duration::from_millis(u64::from(ms)),
             };
             self.virtual_geometry.apply(&mut store.world, budget);
+        }
+    }
+
+    /// With a crowd: the scene's flush sends where they are meanwhile.
+    fn looks(&self) -> bool {
+        let skins = self.skin_cache.as_ref();
+        skins.is_some_and(|skins| skins.holds_crowd())
+    }
+
+    /// Where the skinned meshes are and which of them the frame wants.
+    fn look(&mut self, world: &pulsar_scenedb::World, camera: Option<&helio::Camera>) {
+        profiling::profile_scope!("skin_cache.look");
+        let clusters = self.virtual_geometry.draws();
+        if let Some(skins) = &mut self.skin_cache {
+            skins.set_clusters(clusters);
+            skins.look(world, skin_view(camera, ray_settings()).as_ref());
         }
     }
 
@@ -464,12 +487,12 @@ impl RenderHostPart for MeshesHostPart {
             renderer.request_graph_rebuild();
         }
         if matches!(self.ray_scene, RayScene::Pending) {
-            self.ray_scene = match crate::ray_scene::WorldRayScene::new(
+            self.ray_scene = match WorldRayScene::new(
                 renderer.device().clone(),
                 renderer.queue().clone(),
                 self.impostors.plant_cards(),
             ) {
-                Some(rays) => RayScene::Ready(Box::new(rays)),
+                Some(rays) => RayScene::Ready(Arc::new(Mutex::new(rays))),
                 None => {
                     tracing::info!(
                         "Meshes: the renderer's device has no hardware ray queries; rays (GI) see no meshes"
@@ -490,25 +513,17 @@ impl RenderHostPart for MeshesHostPart {
             profiling::profile_scope!("meshes publish: scene read lock");
             scene.read_traced()
         };
-        let settings = {
-            use engine_backend::subsystems::render::helio_renderer::project_settings;
-            helio_pass_mesh_rays::RayTracingSettings::from_settings(&project_settings::resolved(
-                &helio_pass_mesh_rays::RAY_TRACING,
-            ))
-        };
-        // Skinned only where the frame draws or traces them.
-        let view = camera.map(|camera| crate::skin_cache::SkinView {
-            eye: camera.eye,
-            view_proj: camera.view_proj_in(camera.eye),
-            rays: settings,
-        });
+        let settings = ray_settings();
         let skin_frame = {
             profiling::profile_scope!("skin_cache.update");
-            skins.set_clusters(self.virtual_geometry.draws());
-            skins.update(&scene.world, view.as_ref(), &queue, &mut encoder)
+            if !skins.has_looked() {
+                skins.set_clusters(self.virtual_geometry.draws());
+                skins.look(&scene.world, skin_view(camera, settings).as_ref());
+            }
+            skins.skin(&scene.world, &queue, &mut encoder)
         };
         let mut ray_time = std::time::Duration::ZERO;
-        if let RayScene::Ready(rays) = &mut self.ray_scene {
+        if let Some(mut rays) = self.ray_scene.get() {
             profiling::profile_scope!("ray_scene.prepare");
             let started = std::time::Instant::now();
             rays.set_instance_sets(self.instanced.ray_sets());
@@ -567,20 +582,22 @@ impl RenderHostPart for MeshesHostPart {
             helio_mesh_api::stats::CPU_VIRTUAL_GEOMETRY_SYNC_US,
             self.sync_micros[1],
         );
-        if let RayScene::Ready(rays) = &mut self.ray_scene {
+        let mut record = move |rays: &mut WorldRayScene, encoder: &mut wgpu::CommandEncoder| {
             profiling::profile_scope!("ray_scene.record");
             let started = std::time::Instant::now();
-            rays.record(&mut encoder, &stats);
+            rays.record(encoder, &stats);
             ray_time += started.elapsed();
             stats.add_named(
                 helio_mesh_api::stats::CPU_RAY_SCENE_PREPARE_US,
                 ray_time.as_micros() as u64,
             );
-        }
-        // Finished beside the frame's recording: the acceleration structures'
-        // builds are encoded there.
-        renderer.submit_with_frame(encoder);
-        if let RayScene::Ready(rays) = &self.ray_scene {
+        };
+        let mut recorded = true;
+        if let Some(mut rays) = self.ray_scene.get() {
+            recorded = !rays.upload();
+            if recorded {
+                record(&mut rays, &mut encoder);
+            }
             if let Some(scene_rays) = rays.scene_rays() {
                 renderer
                     .set_scene_payload(&helio_frame_api::rays::SCENE_RAYS, Arc::new(scene_rays));
@@ -602,6 +619,19 @@ impl RenderHostPart for MeshesHostPart {
                 None => renderer.clear_scene_payload(&helio_mesh_api::RAY_EMITTERS),
             }
         }
+        let rays = match &self.ray_scene {
+            RayScene::Ready(rays) if !recorded => Some(rays.clone()),
+            _ => None,
+        };
+        // Finished there too: the acceleration structures' builds are encoded
+        // then.
+        renderer.record_with_frame(move || {
+            if let Some(rays) = rays {
+                let mut rays = rays.lock().expect("the ray-traced scene");
+                record(&mut rays, &mut encoder);
+            }
+            encoder
+        });
     }
 
     /// Authored meshes: the ground's certified planes say nothing about
@@ -627,8 +657,7 @@ mod tests {
     use super::*;
 
     /// Every project setting reaches the runtime settings the cull and raster
-    /// passes read (`feature/vg`'s `cull_settings` copies `tau_px`,
-    /// `prefetch_factor` and `tile_density_limit` into `VgCullDynamic`).
+    /// passes read (`feature/vg`'s `cull_settings` copies them into `VgCullDynamic`).
     /// Distinct non-default values, so a field mapped from the wrong source or left at its default
     /// fails here.
     #[test]
@@ -639,7 +668,6 @@ mod tests {
             prefetch_factor: 4.5,
             level_hysteresis: 0.75,
             level_fade_band: 0.3,
-            tile_density_limit: 0.0,
             page_budget_mb: 777,
             page_uploads: 33,
             coarser_when_full: true,
@@ -660,10 +688,6 @@ mod tests {
         assert_eq!(runtime.prefetch_factor, 4.5);
         assert_eq!(runtime.level_hysteresis, 0.75);
         assert_eq!(runtime.level_fade_band, 0.3);
-        assert_eq!(
-            runtime.tile_density_limit, 0.0,
-            "0 (valve off) is forwarded"
-        );
         assert_eq!((runtime.page_budget_mb, runtime.page_uploads), (777, 33));
         assert_eq!(runtime.coarsest_tau_px, Some(9.0));
         let off = VirtualGeometrySettings {
@@ -731,12 +755,10 @@ mod tests {
         let runtime = virtual_geometry_runtime_settings(
             VirtualGeometrySettings {
                 prefetch_factor: 1000.0,
-                tile_density_limit: -4.0,
                 ..VirtualGeometrySettings::default()
             },
             false,
         );
         assert_eq!(runtime.prefetch_factor, 8.0);
-        assert_eq!(runtime.tile_density_limit, 0.0);
     }
 }

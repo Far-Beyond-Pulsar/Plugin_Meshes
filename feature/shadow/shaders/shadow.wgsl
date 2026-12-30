@@ -77,9 +77,8 @@ fn vs_main(
         // Redrawing only the dirty pages of the dynamic layer: a caster whose
         // bounds touch none of them has nothing to add, and the rest of its
         // pixels already hold its depth.
-        let center = (space * vec4f(inst.bounds.xyz, 1.0)).xyz;
-        let radius = inst.bounds.w * max(length(space[0].xyz), max(length(space[1].xyz), length(space[2].xyz)));
-        let touched = sphere_pages(shadow_matrices[face.value].mat, center, radius) & face_pages[face.value];
+        let sphere = placed_sphere(space, inst.bounds);
+        let touched = sphere_pages(shadow_matrices[face.value].mat, sphere.xyz, sphere.w) & face_pages[face.value];
         if touched.x == 0u && touched.y == 0u { return ShadowVertex(vec4f(2, 2, 2, 1), uv, inst.material_id); }
     }
     let world = space * (inst.transform * vec4<f32>(local_position, 1.0));

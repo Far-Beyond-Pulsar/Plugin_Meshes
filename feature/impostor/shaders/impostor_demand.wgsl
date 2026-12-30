@@ -62,17 +62,13 @@ fn cs_demand(@builtin(global_invocation_id) id: vec3<u32>) {
             continue;
         }
         let inst = instances[index];
-        let space_id = instance_coordinate_space(inst.flags);
-        var center = inst.bounds.xyz;
-        if space_id != 0u {
-            center = (coordinate_spaces[space_id] * vec4<f32>(center, 1.0)).xyz;
-        }
-        let radius = inst.bounds.w;
+        let sphere = placed_sphere(coordinate_spaces[instance_coordinate_space(inst.flags)], inst.bounds);
+        let radius = sphere.w;
         // An orthographic view's distance does not matter; the nearest part of
         // the sphere is what is sampled finest.
         var reach = 1.0;
         if camera.proj[3][3] == 0.0 {
-            reach = max(distance(center, camera.position_near.xyz) - radius, 0.25 * radius);
+            reach = max(distance(sphere.xyz, camera.position_near.xyz) - radius, 0.25 * radius);
         }
         most = max(most, radius * abs(camera.proj[1][1]) * demand.view_height / max(reach, 1e-6));
     }

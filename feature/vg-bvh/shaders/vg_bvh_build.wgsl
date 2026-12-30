@@ -49,12 +49,18 @@ struct BvhInstance {
 }
 
 // `StaticObjectRow`: `//!use mesh_object_row` (the meshes' api). Only
-// `mesh_generation` and `bounds` are read.
+// `mesh_generation`, `bounds` and the space in `flags` are read.
 //!use mesh_object_row
+//!use mesh_draw_rows
+
+/// The bounding sphere `b` of a row in the frame, `space` the row's of `coordinate_spaces`.
+fn row_sphere(space: mat4x4<f32>, b: array<f32, 4>) -> vec4<f32> {
+    return placed_sphere(space, vec4<f32>(b[0], b[1], b[2], b[3]));
+}
 
 /// A row is in the tree when its instance is enabled, its object row exists,
 /// is alive, and its world bounding sphere (centre xyz, radius w) is finite.
-fn bounds_valid(g: u32, b: array<f32, 4>) -> bool {
+fn bounds_valid(g: u32, b: vec4<f32>) -> bool {
     return g != 0u
         && abs(b[0]) < BIG && abs(b[1]) < BIG && abs(b[2]) < BIG
         && b[3] >= 0.0 && b[3] < BIG;
@@ -88,6 +94,7 @@ fn expand_bits(v: u32) -> u32 {
 @group(0) @binding(3) var<storage, read_write> gl_scene: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read_write> gl_rank: array<u32>;
 @group(0) @binding(5) var<storage, read_write> gl_totals: array<u32>;
+@group(0) @binding(6) var<storage, read> gl_spaces: array<mat4x4<f32>>;
 
 var<workgroup> g_scan: array<u32, 256>;
 
@@ -104,7 +111,8 @@ fn cs_gather_local(
         let inst = gl_instances[i];
         if (inst.flags & INST_ENABLED) != 0u && inst.object_row < arrayLength(&gl_objects) {
             let g = gl_objects[inst.object_row].mesh_generation;
-            let b = gl_objects[inst.object_row].bounds;
+            let b = row_sphere(gl_spaces[instance_coordinate_space(gl_objects[inst.object_row].flags)],
+                gl_objects[inst.object_row].bounds);
             live = bounds_valid(g, b);
             c = vec3<f32>(b[0], b[1], b[2]);
         }
@@ -179,6 +187,7 @@ fn cs_block_scan() {
 @group(0) @binding(5) var<storage, read_write> gw_base: array<u32>;
 @group(0) @binding(6) var<storage, read_write> gw_keys: array<u32>;
 @group(0) @binding(7) var<storage, read_write> gw_idx: array<u32>;
+@group(0) @binding(8) var<storage, read> gw_spaces: array<mat4x4<f32>>;
 
 @compute @workgroup_size(256)
 fn cs_gather_write(
@@ -194,7 +203,8 @@ fn cs_gather_write(
         return;
     }
     let g = gw_objects[inst.object_row].mesh_generation;
-    let b = gw_objects[inst.object_row].bounds;
+    let b = row_sphere(gw_spaces[instance_coordinate_space(gw_objects[inst.object_row].flags)],
+        gw_objects[inst.object_row].bounds);
     if !bounds_valid(g, b) {
         return;
     }
@@ -339,6 +349,7 @@ fn cs_scatter(
 @group(0) @binding(4) var<storage, read> ce_idx: array<u32>;
 @group(0) @binding(5) var<storage, read_write> ce_leafcount: array<u32>;
 @group(0) @binding(6) var<storage, read_write> ce_merge: array<u32>;
+@group(0) @binding(7) var<storage, read> ce_spaces: array<mat4x4<f32>>;
 
 var<workgroup> ce_min: array<vec3<f32>, 64>;
 var<workgroup> ce_max: array<vec3<f32>, 64>;
@@ -361,7 +372,8 @@ fn cs_chunk_eval(
     if lid.x < cs && p < count {
         let row = ce_idx[p];
         let inst = ce_instances[row];
-        let b = ce_objects[inst.object_row].bounds;
+        let b = row_sphere(ce_spaces[instance_coordinate_space(ce_objects[inst.object_row].flags)],
+            ce_objects[inst.object_row].bounds);
         let ctr = vec3<f32>(b[0], b[1], b[2]);
         mn = ctr - b[3];
         mx = ctr + b[3];
@@ -574,6 +586,7 @@ fn cs_karras(@builtin(global_invocation_id) gid: vec3<u32>) {
 @group(0) @binding(5) var<storage, read> rl_parents: array<u32>;
 @group(0) @binding(6) var<storage, read_write> rl_rb: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> rl_counters: array<atomic<u32>>;
+@group(0) @binding(8) var<storage, read> rl_spaces: array<mat4x4<f32>>;
 
 fn rl_load(n: u32) -> array<vec3<f32>, 2> {
     let o = n * 8u;
@@ -618,7 +631,8 @@ fn cs_refit_leaves(@builtin(global_invocation_id) gid: vec3<u32>) {
             continue;
         }
         let g = rl_objects[inst.object_row].mesh_generation;
-        let b = rl_objects[inst.object_row].bounds;
+        let b = row_sphere(rl_spaces[instance_coordinate_space(rl_objects[inst.object_row].flags)],
+            rl_objects[inst.object_row].bounds);
         if !bounds_valid(g, b) {
             continue;
         }

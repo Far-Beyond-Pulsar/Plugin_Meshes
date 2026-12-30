@@ -56,6 +56,8 @@ const INSTANCE_FLAG_SKINNED: u32 = 32u;
 const INSTANCE_FLAG_VIRTUAL_GEOMETRY: u32 = 64u;
 const INSTANCE_FLAG_IMPOSTOR_READY: u32 = 128u;
 const INSTANCE_FLAG_IMPOSTOR: u32 = 65536u;
+// `helio_mesh_api::INSTANCE_FLAG_NO_OCCLUSION`.
+const INSTANCE_FLAG_NO_OCCLUSION: u32 = 524288u;
 const INSTANCE_FLAG_TINT_SEED: u32 = 131072u;
 const INSTANCE_FLAG_GROUND_CONFORM: u32 = 262144u;
 const INSTANCE_FLAG_IMPOSTOR_ALONE: u32 = 1048576u;
@@ -109,6 +111,13 @@ fn mesh_ground_conform(inst: GpuInstanceData, p: vec3<f32>) -> f32 {
 // its row in the frame's `coordinate_spaces`, 0 the frame's own.
 fn instance_coordinate_space(flags: u32) -> u32 {
     return (flags >> INSTANCE_COORDINATE_SPACE_SHIFT) & 0xFFu;
+}
+
+// The bounding sphere `sphere` of what is in the coordinate space `space` (its row of
+// `coordinate_spaces`), in the frame: a space turns, moves and scales what it holds.
+fn placed_sphere(space: mat4x4<f32>, sphere: vec4<f32>) -> vec4<f32> {
+    let scale = max(length(space[0].xyz), max(length(space[1].xyz), length(space[2].xyz)));
+    return vec4<f32>((space * vec4<f32>(sphere.xyz, 1.0)).xyz, sphere.w * scale);
 }
 
 // Whether the instance's transform mirrors (a negative determinant): its

@@ -423,7 +423,7 @@ mod program_tests {
     /// A device as the material table is bound on it (none without an
     /// adapter).
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
         let limits = adapter.limits();
         let bindless = adapter.features() & helio_mats::BINDLESS_MATERIAL_FEATURES;

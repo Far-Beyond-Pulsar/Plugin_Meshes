@@ -1,4 +1,4 @@
-//! Far shading of near plants (`.agents/CLADE_PLAN.md`, 3.7; Plugin_Meshes #48): the crown-normal
+//! Far shading of near plants (`docs/public/docs/engine-dev/geometry/clade.md`, 3.7; Plugin_Meshes #48): the crown-normal
 //! blend and the broad light-through of composed instances, so a plant near the hand-over to its
 //! impostor shades more like it. Both are settings (`clade.crown_normal_blend`,
 //! `clade.broad_transmission`), off by default.

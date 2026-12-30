@@ -1,7 +1,8 @@
-//! Texture conversion from SolidRS assets to Helio uploads.
+//! Texture conversion from SolidRS assets to Helio uploads, and what else this
+//! crate reads beside the loader from the model's own path.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use helio_mats::{TextureSamplerDesc, TextureUpload};
@@ -41,6 +42,32 @@ impl TextureSemantic {
             TextureSemantic::SpecularWeight => "specular-weight",
         }
     }
+}
+
+/// The document of the glTF at `path`: a `.gltf` whole, a `.glb` up to the end
+/// of its JSON, not its binary chunk. `None` for any other file.
+// Helio-layer format crate (below Pulsar, so no `engine_fs`): the scene's loader
+// (`solid_rs`) opened the model by the same real path.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn gltf_document(path: &Path) -> Option<Vec<u8>> {
+    let is = |ext: &str| {
+        path.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+    };
+    if is("gltf") {
+        return fs::read(path).ok();
+    }
+    if !is("glb") {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    // The header, then the first chunk's: the document's.
+    let mut head = [0; 20];
+    file.read_exact(&mut head).ok()?;
+    let length = u32::from_le_bytes(head[12..16].try_into().ok()?);
+    let mut bytes = head.to_vec();
+    file.take(u64::from(length)).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 fn push_unique_path(candidates: &mut Vec<PathBuf>, candidate: PathBuf) {

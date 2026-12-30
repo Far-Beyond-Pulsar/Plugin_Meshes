@@ -528,10 +528,11 @@ impl OcclusionCullPass {
         screen_height: u32,
         stats: &helio_core::FrameStats,
     ) -> Self {
-        let shader = helio_core::shader::module(
+        let shader = helio_core::shader::module_with(
             device,
             "OcclusionCull Shader",
             helio_core::include_wgsl!("../shaders/occlusion_cull.wgsl"),
+            &[helio_mesh_api::DRAW_ROWS_SNIPPET],
         );
 
         let cull_params_buf = device.create_buffer(&wgpu::BufferDescriptor {

@@ -117,7 +117,7 @@ mod tests {
 
     #[test]
     fn a_program_is_a_counted_compile_until_it_is_made() {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let Some((device, _queue)) =
             pollster::block_on(instance.request_adapter(&Default::default()))
                 .ok()

@@ -13,20 +13,18 @@ fn compute_shaders_compile_under_fxc() {
     };
     let sources: Vec<(&str, String)> = vec![(
         "indirect_dispatch",
-        format!(
-            "{}
-{}",
+        helio_core::shader::resolve_with(
             include_str!("../shaders/indirect_dispatch.wgsl"),
-            helio_mesh_api::REPRESENTATION_SNIPPET.source
-        ),
+            &[
+                helio_mesh_api::DRAW_ROWS_SNIPPET,
+                helio_mesh_api::REPRESENTATION_SNIPPET,
+            ],
+        )
+        .to_string(),
     )];
     let mut failures = Vec::new();
     for (name, src) in sources {
-        failures.extend(fxc::fxc_failures(
-            &fxc_exe,
-            name,
-            &helio_core::shader::resolve(&src),
-        ));
+        failures.extend(fxc::fxc_failures(&fxc_exe, name, &src));
     }
     assert!(
         failures.is_empty(),

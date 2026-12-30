@@ -1,5 +1,5 @@
 //! Geometry levels of a prototype and the projected-error choice between them
-//! (`.agents/CLADE_PLAN.md`, cook stage 6 "L1", and the cull's level rule of section 3.4,
+//! (`docs/public/docs/engine-dev/geometry/clade.md`, cook stage 6 "L1", and the cull's level rule of section 3.4,
 //! here as its CPU twin).
 //!
 //! A level is the prototype's triangles simplified (meshoptimizer, absolute error, each material

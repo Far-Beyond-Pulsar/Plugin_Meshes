@@ -63,20 +63,20 @@ fn push_slot(slot: u32) {
     }
 }
 
-/// Where an owner's instances are placed.
+/// Where an owner's instances are placed, but for the position: what that is
+/// relative to is the row's (`place_instance`), so the model has none yet.
 struct Placement {
+    owner: u32,
     model: array<array<f32, 4>, 4>,
     normal_mat: array<array<f32, 4>, 3>,
     rotation: mat3x3<f32>,
     scale: vec3<f32>,
-    position: vec3<f32>,
 }
 
 fn placement_of(owner: u32) -> Placement {
     let t = transforms[owner];
     let rotation = object_rotation(t);
     let scale = object_scale(t);
-    let position = object_relative(t, u.origin_hi, u.origin_lo);
     let c0 = rotation[0] * scale.x;
     let c1 = rotation[1] * scale.y;
     let c2 = rotation[2] * scale.z;
@@ -84,11 +84,12 @@ fn placement_of(owner: u32) -> Placement {
     let n1 = rotation[1] * safe_inverse(scale.y);
     let n2 = rotation[2] * safe_inverse(scale.z);
     return Placement(
+        owner,
         array<array<f32, 4>, 4>(
             array<f32, 4>(c0.x, c0.y, c0.z, 0.0),
             array<f32, 4>(c1.x, c1.y, c1.z, 0.0),
             array<f32, 4>(c2.x, c2.y, c2.z, 0.0),
-            array<f32, 4>(position.x, position.y, position.z, 1.0),
+            array<f32, 4>(0.0, 0.0, 0.0, 1.0),
         ),
         array<array<f32, 4>, 3>(
             array<f32, 4>(n0.x, n0.y, n0.z, 0.0),
@@ -97,7 +98,6 @@ fn placement_of(owner: u32) -> Placement {
         ),
         rotation,
         scale,
-        position,
     );
 }
 
@@ -122,16 +122,20 @@ fn place_instance(row: u32, at: Placement) {
         if stamp[slot] == u.run {
             continue;
         }
-        // A tile's own sphere, or the instance's (as the full join).
         var sphere = local;
-        if slot < arrayLength(&sections) && sections[slot].bounds[3] > 0.0 {
-            sphere = sections[slot].bounds;
+        if slot < arrayLength(&sections) {
+            sphere = section_sphere(sections[slot], local);
         }
+        // The row's space is structure: the last full join wrote it.
+        let space = instance_coordinate_space(objects_out[slot].flags);
+        let position = row_position(transforms[at.owner], space, u.origin_hi, u.origin_lo);
+        var model = at.model;
+        model[3] = array<f32, 4>(position.x, position.y, position.z, 1.0);
         let center = at.rotation * (vec3<f32>(sphere[0], sphere[1], sphere[2]) * at.scale)
-            + at.position;
+            + position;
         let radius = max(sphere[3] * largest, 0.0);
         objects_out[slot].prev_transform = objects_out[slot].transform;
-        objects_out[slot].transform = at.model;
+        objects_out[slot].transform = model;
         objects_out[slot].normal_mat = at.normal_mat;
         objects_out[slot].bounds = array<f32, 4>(center.x, center.y, center.z, radius);
         stamp[slot] = u.run;

@@ -1,4 +1,4 @@
-//! Clade, CPU side (`.agents/CLADE_PLAN.md`).
+//! Clade, CPU side (`docs/public/docs/engine-dev/geometry/clade.md`).
 //!
 //! The measure every Clade representation is held to is [`fidelity`]: a plant (prototypes placed
 //! many times, or one flat mesh placed once) rendered on the CPU with its albedo, alpha test and a

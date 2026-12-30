@@ -9,7 +9,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
-use common::{bounds_of, build, SynthDag};
+use common::{build, SynthDag};
 use helio_core::graph::ports::{Io, Port, PortDecl, Texture};
 use helio_core::{
     CommandRecorder, GpuCameraUniforms, PassContext, PortReads, RenderGraph, RenderPass,
@@ -17,11 +17,11 @@ use helio_core::{
 };
 use helio_frame_api::depth::HIZ;
 use helio_pass_vg_bvh::gpu_types::{GpuBvhHeader, GpuBvhNode, NODE_LEAF_BIT};
-use helio_pass_vg_cull::reference::{choose_bin, select_clusters, RefBox, RefInstance, RefView};
+use helio_pass_vg_cull::reference::{choose_bin, select_clusters, RefInstance, RefView};
 use helio_pass_vg_cull::{
-    pyramid, run_columns, state, stats, stats_ext, TileValve, TileValveSample, VgCullConfig,
-    VgCullCore, VgCullDemand, VgCullEarlyPass, VgCullFrame, VgCullInputs, VgCullShare, BIN_COUNT,
-    BIN_SW, BIN_SW_MASKED, FADE_ONE, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING, TILE_WORDS,
+    pyramid, run_columns, state, stats, stats_ext, VgCullConfig, VgCullCore, VgCullDemand,
+    VgCullEarlyPass, VgCullFrame, VgCullInputs, VgCullShare, BIN_COUNT, BIN_SW, BIN_SW_MASKED,
+    FADE_ONE, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING,
 };
 use helio_vg_format::*;
 use helio_vg_stream::feedback::{self, FeedbackLayout};
@@ -37,7 +37,7 @@ struct Gpu {
 }
 
 fn gpu() -> Option<Gpu> {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let mut adapter = None;
     // `HELIO_TEST_FALLBACK_ADAPTER` set: the software adapter only.
     let order = if std::env::var_os("HELIO_TEST_FALLBACK_ADAPTER").is_some() {
@@ -157,6 +157,8 @@ struct Resources {
     instance_count: u32,
     /// The scene's `materials` table; `Some` turns on alpha-mask routing.
     materials: Option<wgpu::Buffer>,
+    /// The frame's coordinate spaces, when a row names one.
+    spaces: Option<wgpu::Buffer>,
 }
 
 impl Resources {
@@ -186,6 +188,7 @@ impl Resources {
             published_objects: None,
             composed_parts: None,
             poses: None,
+            spaces: self.spaces.as_ref(),
             classic_while_compiling: false,
             first_seeded: self.instance_count,
             instance_count_words: None,
@@ -310,6 +313,7 @@ fn upload(g: &Gpu, s: &Scene) -> Resources {
         resident: s.resident.clone(),
         instance_count: n,
         materials: None,
+        spaces: None,
     }
 }
 
@@ -649,8 +653,7 @@ fn single_phase_matches_the_reference_over_taus_and_residencies() {
                 two_phase_occlusion: false,
                 initial_bin_capacity: 4096,
                 // The reference is the stateless cut, requesting only what the
-                // cut needs: no overdraw valve, no prefetch band.
-                tile_density_limit: 0.0,
+                // cut needs: no prefetch band.
                 prefetch_factor: 1.0,
                 ..Default::default()
             },
@@ -684,13 +687,13 @@ fn single_phase_matches_the_reference_over_taus_and_residencies() {
 }
 
 /// A group whose clusters are all refined is left out as a whole: what is drawn and which pages are
-/// asked for stay the same as when each cluster is tested, with the overdraw limit acting or not.
+/// asked for stay the same as when each cluster is tested.
 #[test]
 fn a_group_of_refined_clusters_is_left_out_whole() {
     let Some(g) = gpu() else {
         return;
     };
-    for (finest_out, limit) in [(false, 0.0f32), (true, 0.0), (false, 0.5)] {
+    for finest_out in [false, true] {
         let mut s = scene(false);
         if finest_out {
             for page in s.dag.consumer_group[..s.dag.leaf_count].iter().flatten() {
@@ -704,11 +707,7 @@ fn a_group_of_refined_clusters_is_left_out_whole() {
         let each = upload(&g, &s);
         let taus = [0.05f32, 0.5, 2.0, 8.0];
         let run = |r: &Resources| {
-            let config = VgCullConfig {
-                tile_density_limit: limit,
-                ..stability_config()
-            };
-            let mut core = VgCullCore::new(&g.device, config);
+            let mut core = VgCullCore::new(&g.device, stability_config());
             let mut frames = Vec::new();
             for tau in taus {
                 core.config.tau_px = tau;
@@ -723,7 +722,7 @@ fn a_group_of_refined_clusters_is_left_out_whole() {
                         .collect();
                     let tested = out.state[stats_index(stats::CLUSTERS_TESTED)];
                     frames.push((
-                        format!("finest_out={finest_out} limit={limit} tau={tau} distance={d}"),
+                        format!("finest_out={finest_out} tau={tau} distance={d}"),
                         out.items,
                         asked,
                         tested,
@@ -745,11 +744,8 @@ fn a_group_of_refined_clusters_is_left_out_whole() {
             );
             saved += tested_each - tested;
         }
-        assert!(
-            saved > 0,
-            "finest_out={finest_out} limit={limit}: no group was left out"
-        );
-        eprintln!("finest_out={finest_out} limit={limit}: {saved} cluster tests saved");
+        assert!(saved > 0, "finest_out={finest_out}: no group was left out");
+        eprintln!("finest_out={finest_out}: {saved} cluster tests saved");
     }
 }
 
@@ -780,7 +776,6 @@ fn only_what_is_in_the_view_asks_for_its_finer_page() {
             VgCullConfig {
                 two_phase_occlusion: false,
                 initial_bin_capacity: 4096,
-                tile_density_limit: 0.0,
                 prefetch_factor: 1.0,
                 tau_px: 0.01,
                 ask_in_view,
@@ -1183,6 +1178,61 @@ fn cone_cull_stays_for_rotated_uniform_scales() {
     }
 }
 
+/// What a rigid frame holds is culled where the frame places it: the same clusters, bins and page
+/// requests as the instances placed in the world, though their own rows stand far outside the view.
+#[test]
+fn a_rigid_frame_s_instances_are_culled_where_the_frame_is() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    let s = scene(false);
+    // A quarter turn, twice the size and whole numbers: placing a row is exact.
+    let frame = glam::Mat4::from_cols(
+        glam::vec4(0.0, 0.0, -2.0, 0.0),
+        glam::vec4(0.0, 2.0, 0.0, 0.0),
+        glam::vec4(2.0, 0.0, 0.0, 0.0),
+        glam::vec4(70000.0, 300.0, -9000.0, 1.0),
+    );
+    let back = frame.inverse();
+    let mut rows = Vec::new();
+    for r in &s.instances {
+        let local = back * glam::Mat4::from_cols_array(&r.matrix);
+        assert_eq!((frame * local).to_cols_array(), r.matrix, "placed exactly");
+        let at = local.w_axis;
+        let mut row = object_row(local.to_cols_array(), [at.x, at.y, at.z, 150.0 * r.scale()]);
+        row[58] = helio_mesh_api::set_coordinate_space(0, 2);
+        rows.extend_from_slice(&row);
+    }
+    let world = upload(&g, &s);
+    let mut framed = upload(&g, &s);
+    framed.objects = buf(&g, "objects in a frame", &rows);
+    framed.spaces = Some(buf(
+        &g,
+        "spaces",
+        &[glam::Mat4::IDENTITY, glam::Mat4::IDENTITY, frame].map(|m| m.to_cols_array()),
+    ));
+    let cull = |r: &Resources| {
+        let mut core = VgCullCore::new(
+            &g.device,
+            VgCullConfig {
+                two_phase_occlusion: false,
+                initial_bin_capacity: 8192,
+                tau_px: 2.0,
+                ..Default::default()
+            },
+        );
+        set_camera(&g, r, [31.0, 0.0, 400.0]);
+        r.reset_feedback(&g);
+        begin(&g, &mut core, r);
+        run_phase(&g, &mut core, r, 0);
+        let (out, pages) = collect(&g, &core, r, 0);
+        (out.items, pages.into_iter().collect::<BTreeSet<u32>>())
+    };
+    let want = cull(&world);
+    assert!(!want.0.is_empty());
+    assert_eq!(cull(&framed), want);
+}
+
 #[test]
 fn instances_through_the_real_gcbvh_match_the_reference() {
     use helio_pass_vg_bvh::{BvhMode, VgBvhPass};
@@ -1208,6 +1258,7 @@ fn instances_through_the_real_gcbvh_match_the_reference() {
         &g.queue,
         &r.instances,
         &r.objects,
+        None,
         BvhMode::Rebuild,
     );
     r.bvh_nodes = bvh.nodes_buffer().clone();
@@ -1279,6 +1330,7 @@ fn redistributed_frontier_matches_reference_without_lost_or_duplicate_clusters()
         &g.queue,
         &r.instances,
         &r.objects,
+        None,
         BvhMode::Rebuild,
     );
     r.bvh_nodes = bvh.nodes_buffer().clone();
@@ -1363,6 +1415,7 @@ fn a_tree_of_any_size_is_entered_without_losing_or_repeating_an_instance() {
             &g.queue,
             &r.instances,
             &r.objects,
+            None,
             BvhMode::Rebuild,
         );
         r.bvh_nodes = bvh.nodes_buffer().clone();
@@ -1411,6 +1464,7 @@ fn two_phase_persistent_traversal_splits_the_cut_without_loss() {
         &g.queue,
         &r.instances,
         &r.objects,
+        None,
         BvhMode::Rebuild,
     );
     r.bvh_nodes = bvh.nodes_buffer().clone();
@@ -1783,7 +1837,7 @@ fn root_shortcut_gives_the_same_cut_as_the_full_walk() {
     );
 }
 
-// ── Stability: hysteresis, prefetch, the overdraw valve ────────────────────
+// ── Stability: hysteresis, prefetch, crowded spots ────────────────────
 
 /// One frame (single phase, no occlusion) at `eye`, from the current history.
 fn frame_at(g: &Gpu, core: &mut VgCullCore, r: &Resources, eye: [f32; 3]) -> (PhaseOut, Vec<u32>) {
@@ -1826,7 +1880,6 @@ fn stability_config() -> VgCullConfig {
     VgCullConfig {
         two_phase_occlusion: false,
         initial_bin_capacity: 4096,
-        tile_density_limit: 0.0,
         ..Default::default()
     }
 }
@@ -2030,578 +2083,55 @@ fn prefetch_requests_children_while_the_error_is_within_the_band() {
     assert!(!urgent.is_empty() && urgent.is_subset(&requests));
 }
 
-/// The tile block as it is now (a direct read of `state`).
-fn tile_block(g: &Gpu, core: &VgCullCore) -> Vec<TileValve> {
-    let b = core.buffers();
-    let words = u64::from(b.tile_base()) + u64::from(b.tiles[0] * b.tiles[1] * TILE_WORDS);
-    let all = read_words(g, &b.state, words);
-    TileValveSample::decode(core.frame_index(), b.tiles, &all[b.tile_base() as usize..]).valve
-}
-
+/// A mesh is drawn as fine where dozens of copies share its pixels as where it stands alone: the cut
+/// depends on the view and the mesh, not on what else is there.
 #[test]
-fn overdraw_valve_coarsens_only_the_hot_tiles_stably() {
-    use helio_pass_vg_cull::TILE_SCALE_MAX;
+fn a_crowded_spot_is_drawn_as_fine_as_a_lone_copy() {
     let Some(g) = gpu() else {
         return;
     };
-    // 48 copies of the asset stacked at one place (a hot patch), and one lone
-    // copy far to the side on screen (its tiles are below the limit).
     const STACK: usize = 48;
-    let mut s = scene(false);
-    let make = |x: f32, row: u32| {
-        RefInstance::translated_scaled(
-            [x, 0.0, 0.0],
-            1.0,
-            GpuVgInstance {
-                asset_slot: 0,
-                flags: INST_ENABLED,
-                lod_error_scale: 1.0,
-                object_row: row,
-            },
-        )
-    };
-    s.instances = (0..STACK).map(|i| make(-150.0, i as u32)).collect();
-    s.instances.push(make(700.0, STACK as u32));
-    let r = upload(&g, &s);
     let eye = [-87.0, 0.0, 1500.0];
-    let lone = STACK as u32;
-    let run = |limit: f32, frames: usize| -> (Vec<BTreeSet<Item>>, Vec<f32>, Vec<TileValve>) {
+    let run = |copies: usize| -> BTreeSet<Item> {
+        let mut s = scene(false);
+        s.instances = (0..copies)
+            .map(|i| {
+                RefInstance::translated_scaled(
+                    [-150.0, 0.0, 0.0],
+                    1.0,
+                    GpuVgInstance {
+                        asset_slot: 0,
+                        flags: INST_ENABLED,
+                        lod_error_scale: 1.0,
+                        object_row: i as u32,
+                    },
+                )
+            })
+            .collect();
+        let r = upload(&g, &s);
         let mut core = VgCullCore::new(
             &g.device,
             VgCullConfig {
                 initial_bin_capacity: 1 << 16,
-                tile_density_limit: limit,
                 ..stability_config()
             },
         );
-        let mut sets = Vec::new();
-        for _ in 0..frames {
-            let (out, _) = frame_at(&g, &mut core, &r, eye);
-            sets.push(out.items);
-        }
-        let tiles = tile_block(&g, &core);
-        let scales = tiles.iter().map(|t| t.scale).collect();
-        (sets, scales, tiles)
+        let mut frames = (0..8).map(|_| frame_at(&g, &mut core, &r, eye).0.items);
+        let first = frames.next().unwrap();
+        assert!(frames.all(|f| f == first), "the cut of a still view moves");
+        first
     };
-    let (open, _, tiles) = run(0.0, 2);
-    let hot = tiles.iter().map(TileValve::density).fold(0.0f32, f32::max);
-    assert!(
-        hot > 25.0,
-        "the stacked patch is not hot enough for the test: {hot}"
-    );
-    let triangles = |items: &BTreeSet<Item>, lone_only: bool| -> u32 {
-        triangle_count(
-            &s,
-            &items
-                .iter()
-                .copied()
-                .filter(|i| (i.0 == lone) == lone_only)
-                .collect(),
-        )
-    };
-    let (valved, scales, _) = run(16.0, 40);
-    let last = valved.last().unwrap();
-    assert!(
-        triangles(last, false) * 10 < triangles(&open[1], false) * 9,
-        "the hot stack was not coarsened: {} vs {}",
-        triangles(last, false),
-        triangles(&open[1], false)
-    );
-    // The lone copy is not over the limit: its cut is exactly the unvalved one.
-    let lone_open: BTreeSet<_> = open[1].iter().copied().filter(|i| i.0 == lone).collect();
-    let lone_valved: BTreeSet<_> = last.iter().copied().filter(|i| i.0 == lone).collect();
-    assert_eq!(
-        lone_valved, lone_open,
-        "the valve moved an unrelated instance"
-    );
-    // Stable: the last frames are identical (no oscillation), within the ceiling.
-    let tail = &valved[valved.len() - 8..];
-    assert!(
-        tail.windows(2).all(|w| w[0] == w[1]),
-        "the valve oscillates"
-    );
-    assert!(scales.iter().all(|&g| g <= TILE_SCALE_MAX + 1e-3));
-    assert!(scales.iter().any(|&g| g > 1.5), "no tile coarsened");
-}
-
-/// The watched tile-valve readback (#1642): one sample per watched frame, in
-/// order, delivered without the caller waiting (the non-blocking take sees the
-/// earlier frames while later ones are in flight), decoded as the valve reads
-/// it: each sample's scale is `cs_tiles`' step from the previous sample's scale
-/// and density, and the last sample is the tile block as it is.
-#[test]
-fn the_tile_valve_readback_samples_every_watched_frame_as_the_valve_steps() {
-    use helio_pass_vg_cull::reference::tile_valve_step;
-    use helio_pass_vg_cull::TILE_SCALE_MAX;
-    let Some(g) = gpu() else {
-        return;
-    };
-    // A hot stack (48 copies at one place), so the valve climbs, then holds.
-    let mut s = scene(false);
-    s.instances = (0..48)
-        .map(|row| {
-            RefInstance::translated_scaled(
-                [-150.0, 0.0, 0.0],
-                1.0,
-                GpuVgInstance {
-                    asset_slot: 0,
-                    flags: INST_ENABLED,
-                    lod_error_scale: 1.0,
-                    object_row: row,
-                },
-            )
-        })
-        .collect();
-    let r = upload(&g, &s);
-    let eye = [-87.0, 0.0, 1500.0];
-    let limit = 16.0;
-    let mut core = VgCullCore::new(
-        &g.device,
-        VgCullConfig {
-            initial_bin_capacity: 1 << 16,
-            tile_density_limit: limit,
-            ..stability_config()
-        },
-    );
-    // Two unwatched frames, then 24 watched ones.
-    for _ in 0..2 {
-        frame_at(&g, &mut core, &r, eye);
-    }
-    const WATCHED: u64 = 24;
-    core.watch_tile_valve(WATCHED as u32);
-    let mut samples = Vec::new();
-    for _ in 0..WATCHED {
-        frame_at(&g, &mut core, &r, eye);
-        samples.extend(core.take_tile_valve_samples());
-    }
-    let early = samples.len();
-    assert!(early > 0, "nothing arrived before the blocking read");
-    samples.extend(core.tile_valve_samples_blocking(&g.device));
-    assert_eq!(
-        samples.last().map(|s| &s.valve),
-        Some(&tile_block(&g, &core)),
-        "the last sample is not the tile block"
-    );
-    // Past the watch, frames record nothing.
-    frame_at(&g, &mut core, &r, eye);
-    assert!(core.tile_valve_samples_blocking(&g.device).is_empty());
-    let frames: Vec<u64> = samples.iter().map(|s| s.frame).collect();
-    assert_eq!(
-        frames,
-        (3..3 + WATCHED).collect::<Vec<_>>(),
-        "missing or out-of-order frames"
-    );
-
-    let tiles = core.buffers().tiles;
-    for pair in samples.windows(2) {
-        let (a, b) = (&pair[0], &pair[1]);
-        assert_eq!(a.tiles, tiles);
-        for (t, (ta, tb)) in a.valve.iter().zip(&b.valve).enumerate() {
-            let want = tile_valve_step(ta, ta.density(), limit);
-            assert!(
-                (tb.scale - want.scale).abs() <= want.scale * 1e-5
-                    && (tb.park - want.park).abs() <= want.park * 1e-5
-                    && tb.step == want.step,
-                "frame {} tile {t}: {tb:?} after {ta:?} at density {}, the valve's step gives {want:?}",
-                b.frame,
-                ta.density()
-            );
-        }
-    }
-    let last = samples.last().unwrap();
-    let peak = last.valve.iter().map(|t| t.scale).fold(1.0f32, f32::max);
-    assert!(
-        peak > 1.5 && peak <= TILE_SCALE_MAX,
-        "the stack did not engage the valve: {peak}"
-    );
-}
-
-/// One valve step on the GPU with a test-written estimate: tile `tile` gets
-/// `density` triangles per covered pixel (a full tile), every other tile none,
-/// and nothing is drawn (no instances), so `cs_tiles` steps from exactly that.
-/// Returns the tile's valve after the frame.
-fn valve_frame(
-    g: &Gpu,
-    core: &mut VgCullCore,
-    r: &Resources,
-    tile: u32,
-    density: f32,
-) -> TileValve {
-    use helio_pass_vg_cull::{tile_word, TILE_FIXED, TILE_PIXELS};
-    let mut inputs = r.inputs();
-    inputs.instance_count = 0;
-    core.begin_frame(
-        &g.device,
-        &g.queue,
-        &VgCullFrame {
-            width: W,
-            height: H,
-        },
-        &inputs,
-    );
-    let b = core.buffers().clone();
-    let word = |w: u32| u64::from(b.tile_base() + tile * TILE_WORDS + w) * 4;
-    let fixed = |v: f32| (v * TILE_FIXED).round() as u32;
-    g.queue.write_buffer(
-        &b.state,
-        word(tile_word::TRIANGLES),
-        bytemuck::cast_slice(&[fixed(density * TILE_PIXELS), fixed(TILE_PIXELS)]),
-    );
-    let mut enc = g.device.create_command_encoder(&Default::default());
-    {
-        let mut rec = CommandRecorder::from_encoder(&mut enc);
-        core.record_phase(&mut rec, &g.device, &g.queue, &r.camera, &inputs, None, 0);
-    }
-    g.queue.submit([enc.finish()]);
-    tile_block(g, core)[tile as usize]
-}
-
-/// The cut is discrete: one group swapping can move a tile's density across the
-/// whole dead band, and then no scale puts the tile in it. On the forest scene
-/// the valve cycled between the two sides of such a cliff on a still camera
-/// (32x: 3.4 triangles per pixel, 30.4x: 28) in hundreds of tiles (#1642). A tile
-/// that falls under the band right after coarsening parks: it holds while its
-/// density stays, and a content change releases it. Driven through `cs_tiles`
-/// on the GPU with a model density per scale, and checked step by step against
-/// the reference.
-#[test]
-fn the_valve_parks_at_a_cliff_in_the_cut_and_settles() {
-    use helio_pass_vg_cull::reference::tile_valve_step;
-    use helio_pass_vg_cull::{TILE_STEP_COARSEN, TILE_STEP_HOLD};
-    let Some(g) = gpu() else {
-        return;
-    };
-    let s = scene(false);
-    let r = upload(&g, &s);
-    let limit = 16.0;
-    let config = VgCullConfig {
-        tile_density_limit: limit,
-        initial_bin_capacity: 1 << 12,
-        ..stability_config()
-    };
-    const TILE: u32 = 5;
-    // Runs `frames` frames of `plant` (density from the scale the frame's cut
-    // used), checking each step against the reference; returns the scales.
-    let run =
-        |core: &mut VgCullCore, prev: &mut TileValve, frames: usize, plant: &dyn Fn(f32) -> f32| {
-            let mut scales = Vec::new();
-            for _ in 0..frames {
-                let d = plant(prev.scale);
-                let got = valve_frame(&g, core, &r, TILE, d);
-                let want = tile_valve_step(prev, d, limit);
-                assert!(
-                    (got.scale - want.scale).abs() <= want.scale * 1e-5
-                        && (got.park - want.park).abs() <= want.park * 1e-4
-                        && got.step == want.step,
-                    "GPU {got:?} vs reference {want:?} after {prev:?} at density {d}"
-                );
-                *prev = got;
-                scales.push(got.scale);
-            }
-            scales
-        };
-    let reversals = |scales: &[f32]| {
-        let dirs: Vec<i32> = scales
-            .windows(2)
-            .filter(|w| w[0] != w[1])
-            .map(|w| if w[1] > w[0] { 1 } else { -1 })
-            .collect();
-        dirs.windows(2).filter(|w| w[0] != w[1]).count()
-    };
-
-    // A cliff: finer than 25.5x the tile reads 20.5 per pixel (over the band's
-    // upper edge, 20), coarser 8.6 (under its lower edge, 12.8).
-    let cliff = |g: f32| if g < 25.5 { 20.5 } else { 8.6 };
-    let mut core = VgCullCore::new(&g.device, config.clone());
-    let mut prev = TileValve {
-        scale: 1.0,
-        ..Default::default()
-    };
-    let scales = run(&mut core, &mut prev, 120, &cliff);
-    let tail = &scales[60..];
-    assert_eq!(
-        reversals(tail),
-        0,
-        "the valve cycles at the cliff: {tail:?}"
-    );
-    assert!(
-        prev.park > 0.0 && prev.scale >= 25.5,
-        "not parked on the coarse side: {prev:?}"
-    );
-
-    // The content changes (the camera moved, the tile got cheap): the park is
-    // released and the tile relaxes.
-    let cheap = |_: f32| 2.0;
-    let scales = run(&mut core, &mut prev, 30, &cheap);
-    assert_eq!(prev.park, 0.0, "a content change did not release the park");
-    assert!(scales.windows(2).all(|w| w[1] <= w[0]) && scales[29] < scales[0] * 0.5);
-
-    // A continuous density (here ~ g^-1.5) never parks: it settles in the band.
-    let smooth = |g: f32| 400.0 * g.powf(-1.5);
-    let mut core = VgCullCore::new(&g.device, config);
-    let mut prev = TileValve {
-        scale: 1.0,
-        ..Default::default()
-    };
-    let scales = run(&mut core, &mut prev, 120, &smooth);
-    assert_eq!(
-        reversals(&scales),
-        0,
-        "a smooth density oscillated: {scales:?}"
-    );
-    let d = smooth(prev.scale);
-    assert!(
-        (limit / 1.25..=limit * 1.25).contains(&d) && prev.park == 0.0,
-        "settled outside the band or parked: density {d} at {prev:?}"
-    );
-    assert!(prev.step == TILE_STEP_HOLD || prev.step == TILE_STEP_COARSEN);
-}
-
-// ── Viewport resizes and the tile estimate ─────────────────────────────────
-
-fn tile_grid(w: u32, h: u32) -> [u32; 2] {
-    [
-        w.max(1).div_ceil(helio_pass_vg_cull::TILE_SIZE),
-        h.max(1).div_ceil(helio_pass_vg_cull::TILE_SIZE),
-    ]
-}
-
-/// One cull frame at screen size `w` x `h` with an explicit `inputs`.
-fn sized_frame(
-    g: &Gpu,
-    core: &mut VgCullCore,
-    r: &Resources,
-    inputs: &VgCullInputs<'_>,
-    (w, h): (u32, u32),
-    eye: [f32; 3],
-) -> (PhaseOut, Vec<u32>) {
-    set_camera(g, r, eye);
-    r.reset_feedback(g);
-    core.begin_frame(
-        &g.device,
-        &g.queue,
-        &VgCullFrame {
-            width: w,
-            height: h,
-        },
-        inputs,
-    );
-    let phases = if core.config.two_phase_occlusion {
-        2
-    } else {
-        1
-    };
-    let mut merged: Option<(PhaseOut, Vec<u32>)> = None;
-    for phase in 0..phases {
-        let mut enc = g.device.create_command_encoder(&Default::default());
-        {
-            let mut rec = CommandRecorder::from_encoder(&mut enc);
-            core.record_phase(
-                &mut rec, &g.device, &g.queue, &r.camera, inputs, None, phase,
-            );
-        }
-        g.queue.submit([enc.finish()]);
-        // The items of every phase of the frame.
-        let (out, requests) = collect(g, core, r, phase as usize);
-        match &mut merged {
-            None => merged = Some((out, requests)),
-            Some((all, _)) => all.items.extend(out.items),
-        }
-    }
-    merged.expect("at least one phase")
-}
-
-/// The viewport is resized repeatedly, to tiny sizes and back, with a frame
-/// rendered at each size (two-phase, so both phases' buffers are exercised). The
-/// per-tile block lives in the `state` buffer, which `with_tiles` replaces on
-/// every grid change; after each frame the buffers the passes publish must be the
-/// ones for the new grid, sized for it, readable in full, and the estimate must be
-/// in range (#1645). Any validation error panics through the uncaptured-error
-/// handler.
-#[test]
-fn viewport_resizes_keep_the_tile_block_in_step_with_the_screen() {
-    use helio_pass_vg_cull::TILE_SCALE_MAX;
-    let Some(g) = gpu() else {
-        return;
-    };
-    let s = scene(false);
-    let r = upload(&g, &s);
-    let mut core = VgCullCore::new(
-        &g.device,
-        VgCullConfig {
-            initial_bin_capacity: 1 << 14,
-            ..Default::default()
-        },
-    );
-    assert!(core.config.two_phase_occlusion && core.config.tile_density_limit > 0.0);
-    let sizes = [
-        (1920, 1080),
-        (640, 360),
-        (1, 1),
-        (16, 16),
-        (17, 33),
-        (3, 2000),
-        (1920, 1080),
-        (320, 180),
-        (2561, 1441),
-        (1920, 1080),
-    ];
-    let mut covered_frames = 0;
-    for (i, &(w, h)) in sizes.iter().enumerate() {
-        let eye = [-87.0, 0.0, 600.0 + 100.0 * i as f32];
-        let (out, _) = sized_frame(&g, &mut core, &r, &r.inputs(), (w, h), eye);
-        let grid = tile_grid(w, h);
-        let b = core.buffers();
-        assert_eq!(b.tiles, grid, "{w}x{h}: the buffers are for the old grid");
-        let words = u64::from(b.tile_base()) + u64::from(TILE_WORDS) * u64::from(grid[0] * grid[1]);
-        assert_eq!(
-            b.state.size(),
-            words * 4,
-            "{w}x{h}: the state buffer is not sized for the grid"
-        );
-        let ro_words =
-            u64::from(b.history_words) + u64::from(TILE_WORDS) * u64::from(grid[0] * grid[1]);
-        assert_eq!(
-            b.history_ro.size(),
-            (ro_words * 4).max(16),
-            "{w}x{h}: the read-only history copy is not sized for the grid"
-        );
-        let tiles = tile_block(&g, &core);
-        assert_eq!(tiles.len() as u32, grid[0] * grid[1]);
-        for t in &tiles {
-            assert!(
-                (1.0..=TILE_SCALE_MAX + 1e-3).contains(&t.scale),
-                "{w}x{h}: tile scale {}",
-                t.scale
-            );
-        }
-        let estimated: f32 = tiles.iter().map(|t| t.triangles).sum();
-        let emitted_tris: u32 = out
-            .items
+    let lone = run(1);
+    assert!(!lone.is_empty());
+    let crowd = run(STACK);
+    for copy in 0..STACK as u32 {
+        let own: BTreeSet<Item> = crowd
             .iter()
-            .map(|&(_, slot, _)| s.dag.clusters[s.dag.index_of(slot)].tri_count())
-            .sum();
-        // A tile estimate can only be missing triangles (clusters wider than the
-        // estimate's limit or off screen), never invent them.
-        assert!(
-            estimated <= emitted_tris as f32 * 1.01 + 1.0,
-            "{w}x{h}: estimate {estimated} for {emitted_tris} emitted triangles"
-        );
-        if w >= 320 && h >= 180 && !out.items.is_empty() {
-            covered_frames += 1;
-        }
+            .filter(|i| i.0 == copy)
+            .map(|&(_, slot, bin)| (0, slot, bin))
+            .collect();
+        assert_eq!(own, lone, "copy {copy}");
     }
-    assert!(covered_frames >= 4, "the scene was never visible");
-}
-
-// ── The estimate's limit on cluster size ───────────────────────────────────
-
-/// `TILE_MAX_PX` in the shader.
-const TILE_MAX_PX: f32 = 64.0;
-
-/// The longer side in pixels of the rectangle a cluster's box covers on screen
-/// (`bound_rect` over its corners); infinite when it reaches the near plane.
-fn projected_side_px(v: &RefView, inst: &RefInstance, c: &GpuCluster) -> f32 {
-    let b = RefBox::new(inst, &bounds_of(c));
-    let focal = v.proj_y * 0.5 * v.screen_height;
-    let (mut lo, mut hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
-    for corner in 0..8 {
-        let sign = |i: usize| if corner >> i & 1 == 0 { -1.0 } else { 1.0 };
-        let p: [f32; 3] = std::array::from_fn(|k| {
-            b.center[k] + (0..3).map(|i| sign(i) * b.axes[i][k]).sum::<f32>()
-        });
-        let d = v.view_depth(p);
-        if d <= v.near {
-            return f32::INFINITY;
-        }
-        for a in 0..2 {
-            let side =
-                v.view[a] * p[0] + v.view[4 + a] * p[1] + v.view[8 + a] * p[2] + v.view[12 + a];
-            lo[a] = lo[a].min(side * focal / d);
-            hi[a] = hi[a].max(side * focal / d);
-        }
-    }
-    (hi[0] - lo[0]).max(hi[1] - lo[1])
-}
-
-/// A cluster whose box covers a rectangle wider than `TILE_MAX_PX` pixels is
-/// left out of the tile estimate (it cannot make a tile hot: at most
-/// `CLUSTER_MAX_TRIS` triangles along four tiles or more), and every smaller one
-/// is counted. So the estimate is the triangles of the emitted clusters within
-/// the limit, however many large clusters there are (#1646).
-#[test]
-fn the_tile_estimate_leaves_out_clusters_wider_than_the_limit() {
-    let Some(g) = gpu() else {
-        return;
-    };
-    // Two copies at different scales: at one distance their clusters straddle the
-    // limit.
-    let mut s = scene(false);
-    s.instances.truncate(2);
-    let r = upload(&g, &s);
-    // How the emitted clusters at a view split by projected size.
-    let split = |items: &BTreeSet<Item>, v: &RefView| -> (u32, u32, u32) {
-        let (mut small, mut large, mut large_clusters) = (0, 0, 0);
-        for &(i, slot, _) in items {
-            let c = &s.dag.clusters[s.dag.index_of(slot)];
-            if projected_side_px(v, &s.instances[i as usize], c) > TILE_MAX_PX {
-                large += c.tri_count();
-                large_clusters += 1;
-            } else {
-                small += c.tri_count();
-            }
-        }
-        (small, large, large_clusters)
-    };
-    // Sweep the distance on one core: at every frame the estimate must be the
-    // clusters within the limit and nothing more; across the sweep there must be
-    // frames with clusters within the limit and frames with only large ones (the
-    // synthetic DAG rarely mixes both in one cut; when it does the same bound holds).
-    let mut core = VgCullCore::new(
-        &g.device,
-        VgCullConfig {
-            initial_bin_capacity: 1 << 14,
-            ..stability_config()
-        },
-    );
-    let (mut mixed, mut all_large, mut counted) = (0, 0, 0);
-    let mut z = 20.0f32;
-    while z < 4000.0 {
-        let eye = [-87.0, 0.0, z];
-        let v = set_camera(&g, &r, eye);
-        let (out, _) = frame_at(&g, &mut core, &r, eye);
-        let (small, large, large_clusters) = split(&out.items, &v);
-        let estimated: f32 = tile_block(&g, &core).iter().map(|t| t.triangles).sum();
-        // Counted: the small ones (less what falls off screen). Not counted: the large.
-        assert!(
-            estimated <= small as f32 * 1.01 + 1.0,
-            "z {z:.0}: the estimate {estimated} includes large clusters ({small} small, {large} large)"
-        );
-        if small > 0 {
-            counted += 1;
-            if large > 0 {
-                mixed += 1;
-            }
-            println!(
-                "mixed z {z:.0}: {small} triangles in clusters within {TILE_MAX_PX} px, {large} in {large_clusters} larger ones, estimated {estimated:.1}"
-            );
-            assert!(
-                estimated >= small as f32 * 0.5,
-                "z {z:.0}: lost the small clusters"
-            );
-        }
-        if small == 0 && large > 0 {
-            all_large += 1;
-            assert!(
-                estimated < 1.0,
-                "z {z:.0}: all-large frame estimated {estimated}"
-            );
-        }
-        z *= 1.07;
-    }
-    println!("frames with small clusters: {counted} (mixed with large: {mixed}), only large: {all_large}");
-    assert!(counted > 0, "no frame had clusters within the limit");
-    assert!(all_large > 0, "no frame had only large clusters");
 }
 
 #[test]
@@ -2624,7 +2154,6 @@ fn a_frame_that_names_its_demand_grows_ahead_of_it_and_loses_nothing() {
     let v = set_camera(&g, &r, [31.0, 0.0, 400.0]);
     let (want, _) = expected(&s, &v, 0.01, VgMode::Auto);
     assert!(want.len() > 16, "the starting bins cannot hold the view");
-    // The first frame also sizes the tile block for the screen.
     begin(&g, &mut core, &r);
     let state = core.buffers().state.clone();
     let demand = VgCullDemand {
@@ -2792,7 +2321,6 @@ fn composed_core(g: &Gpu, report: bool) -> VgCullCore {
         VgCullConfig {
             two_phase_occlusion: false,
             initial_bin_capacity: 4096,
-            tile_density_limit: 0.0,
             prefetch_factor: 1.0,
             report,
             ..Default::default()
@@ -3117,7 +2645,6 @@ fn the_clade_report_counts_the_instances_it_does_not_walk() {
         VgCullConfig {
             two_phase_occlusion: false,
             initial_bin_capacity: 4096,
-            tile_density_limit: 0.0,
             prefetch_factor: 1.0,
             report: true,
             impostor_switch: switch,
@@ -3950,7 +3477,7 @@ fn in_a_still_view_the_early_phase_hides_what_arrived_surfaces_cover() {
     );
     let depth = target(
         wgpu::TextureFormat::Depth32Float,
-        wgpu::TextureUsages::COPY_SRC,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
     );
     let (color_view, depth_view) = (
         color.create_view(&Default::default()),
@@ -4307,7 +3834,7 @@ fn a_composed_cluster_is_emitted_only_when_its_span_of_ranks_meets_the_drawn_one
 
 // ── Cull scopes (`clade.cull`): the same picture, less tested ────────────────
 
-/// A cull against this frame's depth, one phase, no valve, `scope` asked for.
+/// A cull against this frame's depth, one phase, `scope` asked for.
 fn scoped_core(g: &Gpu, scope: VgCullScope) -> VgCullCore {
     let mut core = VgCullCore::new(
         &g.device,
@@ -4316,7 +3843,6 @@ fn scoped_core(g: &Gpu, scope: VgCullScope) -> VgCullCore {
             current_hiz: true,
             scope,
             initial_bin_capacity: 4096,
-            tile_density_limit: 0.0,
             prefetch_factor: 1.0,
             ..Default::default()
         },
@@ -4537,7 +4063,6 @@ fn a_cull_scope_that_overflows_falls_back_to_full() {
             initial_bin_capacity: 16,
             max_bin_capacity: 16,
             tau_px: 0.01,
-            tile_density_limit: 0.0,
             ..Default::default()
         },
     );

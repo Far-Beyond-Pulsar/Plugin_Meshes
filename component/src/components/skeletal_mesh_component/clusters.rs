@@ -3,7 +3,9 @@
 //! Its finest level of detail with the joints that move each vertex: the levels a file holds
 //! below it are the skin cache's, which still poses what shadows and rays read. A cluster names
 //! a section by its place among the mesh's object rows, and those are of the level shown, so a
-//! mesh whose levels do not have the same sections is drawn classically.
+//! mesh whose levels do not have the same sections is drawn classically. So is one with morph
+//! targets: a cluster's vertices are posed by its joints alone, and its error is that of the
+//! shape it was built from.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -58,12 +60,16 @@ fn parents(asset: &SkeletalMeshAsset, rest: &RestPose) -> Vec<u32> {
 }
 
 impl Clusters {
-    /// Those of `asset`, read from the file at `source`; `None` where its levels do not agree.
+    /// Those of `asset`, read from the file at `source`; `None` where its levels do not agree
+    /// or morph targets change its shape.
     pub(super) fn of(
         asset: &SkeletalMeshAsset,
         rest: &RestPose,
         source: &str,
     ) -> Option<Arc<Self>> {
+        if !asset.morph_targets.is_empty() {
+            return None;
+        }
         let lod = asset.lods.first().filter(|lod| lod.indices.len() >= 3)?;
         let slots = |lod: &MeshLod| {
             lod.sections
@@ -98,6 +104,7 @@ impl Clusters {
     }
 
     /// Where the cluster data is kept.
+    #[cfg(any(feature = "gpu", test))]
     pub fn file(&self) -> PathBuf {
         skeletal_assets::skmesh::clusters_file(&self.mesh)
     }
@@ -161,6 +168,7 @@ mod tests {
                     material_slot,
                 })
                 .collect(),
+            morphs: Vec::new(),
         }
     }
 

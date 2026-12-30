@@ -133,8 +133,7 @@ fn disjoint_canopy_selection_tracks_screen_size() {
     // 63,200 triangles here (0.98 of the near selection). Since revision 12 the
     // stored error is the true deviation, with no density relaxation, so a card
     // is only dropped once the gap it leaves is under tau; the mid-distance
-    // selection keeps about two thirds of the near one, and the rest of the
-    // overdraw is the runtime's per-tile valve.
+    // selection keeps about two thirds of the near one.
     assert!(
         s[1] * 5 < s[0] * 4,
         "mid-distance foliage failed to coarsen: {s:?}"

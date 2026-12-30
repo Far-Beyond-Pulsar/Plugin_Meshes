@@ -1,4 +1,4 @@
-//! The plant fidelity measure (`.agents/CLADE_PLAN.md`, section 1.2).
+//! The plant fidelity measure (`docs/public/docs/engine-dev/geometry/clade.md`, section 1.2).
 //!
 //! A [`Plant`] is prototypes and placements: an asset authored as instances keeps its structure
 //! (no expansion in memory: each placement is transformed while it is drawn), a flat mesh is one
@@ -913,7 +913,7 @@ pub struct Fidelity {
     pub p99: f64,
 }
 
-/// The thresholds of `.agents/CLADE_PLAN.md` section 1.2 (per camera).
+/// The thresholds of `docs/public/docs/engine-dev/geometry/clade.md` section 1.2 (per camera).
 #[derive(Clone, Copy, Debug)]
 pub struct Thresholds {
     pub min_iou: f64,
@@ -973,7 +973,7 @@ pub fn reduce(img: &Image, k: u32) -> Image {
 /// blocks (detail a viewer cannot resolve at a glance; the parity passes' 8x8 means are coarser).
 pub const SCALES: [u32; 3] = [1, 2, 4];
 
-/// The gate's floor rule (`.agents/CLADE_PLAN.md`, M0): a representation is within the floor when it is no
+/// The gate's floor rule (`docs/public/docs/engine-dev/geometry/clade.md`, M0): a representation is within the floor when it is no
 /// worse than the full plant seen from an eye moved a quarter pixel ([`quarter_pixel_moved`]) on IoU,
 /// colour mean and p99, and its area is within [`Thresholds::PLAN`]'s 1.5%.
 pub fn within_floor(m: &Fidelity, floor: &Fidelity) -> bool {

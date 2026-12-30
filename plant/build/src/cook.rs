@@ -1,4 +1,4 @@
-//! The cook's level chains (`.agents/CLADE_PLAN.md`, cook stage 6, as revised in "As built").
+//! The cook's level chains (`docs/public/docs/engine-dev/geometry/clade.md`, cook stage 6, as revised in "As built").
 //!
 //! Every level is real geometry. Every prototype of a plant (a mesh of the instanced source,
 //! [`crate::source::Shape::Pieces`]: a leaf, a spray, a twig, a branch, the trunk) gets its

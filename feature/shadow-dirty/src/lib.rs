@@ -75,9 +75,8 @@ fn late_count_changed(last: &mut u32, count: u32, on_gpu: bool) -> bool {
 pub struct ShadowDirtyPass {
     decls: Vec<PortDecl>,
     ports: ShadowDirtyPorts,
-    /// `casters`, `detect`, `faces`, `finish` (see `shadow_dirty.wgsl`), run in
-    /// that order.
-    pipelines: [helio_core::shader::DeferredCompute; 4],
+    /// The [`STAGES`], run in that order.
+    pipelines: [helio_core::shader::DeferredCompute; STAGES.len()],
     #[allow(dead_code)]
     bgl: wgpu::BindGroupLayout,
 
@@ -128,8 +127,26 @@ pub struct ShadowDirtyPass {
     /// shader), one entry each, and how many.
     changed_buf: wgpu::Buffer,
     changed_count_buf: wgpu::Buffer,
+    /// How many workgroups `touch` and `reach` take, written by `pairs` from
+    /// what changed this frame, and the bind group it writes them through.
+    pair_args: wgpu::Buffer,
+    pair_args_bind_group: wgpu::BindGroup,
     /// The reach buffer when no skin cache publishes one: never asks.
     no_skin_reach: wgpu::Buffer,
+}
+
+/// The entry points of `shadow_dirty.wgsl`, in the order they run.
+const STAGES: [&str; 7] = [
+    "casters", "detect", "faces", "pairs", "touch", "reach", "finish",
+];
+/// The stage that binds `pair_args` to write it.
+const PAIRS: usize = 3;
+
+/// How many workgroups a stage takes.
+enum Groups {
+    Count(u32),
+    /// The arguments at this offset of `pair_args`.
+    Pairs(u64),
 }
 
 impl ShadowDirtyPass {
@@ -346,25 +363,41 @@ impl ShadowDirtyPass {
             immediate_size: 0,
         });
 
-        let pipeline = |entry_point: &'static str| {
+        // `pairs` alone binds the dispatch arguments: a dispatch may not bind
+        // for writing what it is sized by.
+        let pair_args_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ShadowDirty Pairs BGL"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let pairs_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ShadowDirty Pairs PL"),
+            bind_group_layouts: &[Some(&bgl), Some(&pair_args_bgl)],
+            immediate_size: 0,
+        });
+
+        let pipelines = std::array::from_fn(|stage| {
+            let entry_point = STAGES[stage];
             helio_core::shader::create_compute_pipeline_deferred(
                 device,
                 wgpu::ComputePipelineDescriptor {
                     label: Some(entry_point),
-                    layout: Some(&pl),
+                    layout: Some(if stage == PAIRS { &pairs_pl } else { &pl }),
                     module: &shader,
                     entry_point: Some(entry_point),
                     compilation_options: Default::default(),
                     cache: None,
                 },
             )
-        };
-        let pipelines = [
-            pipeline("casters"),
-            pipeline("detect"),
-            pipeline("faces"),
-            pipeline("finish"),
-        ];
+        });
 
         // ── Buffers ───────────────────────────────────────────────────────────
 
@@ -415,6 +448,21 @@ impl ShadowDirtyPass {
             mapped_at_creation: false,
         });
 
+        let pair_args = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ShadowDirty/PairArgs"),
+            size: 24,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+            mapped_at_creation: false,
+        });
+        let pair_args_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ShadowDirty Pairs BG"),
+            layout: &pair_args_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: pair_args.as_entire_binding(),
+            }],
+        });
+
         let (decls, ports) = ShadowDirtyPorts::declared(Vec::new());
         Self {
             decls,
@@ -422,6 +470,8 @@ impl ShadowDirtyPass {
             pipelines,
             changed_buf,
             changed_count_buf,
+            pair_args,
+            pair_args_bind_group,
             no_skin_reach: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ShadowDirty/NoSkinReach"),
                 size: (std::mem::size_of::<helio_mesh_api::SkinReachHeader>()
@@ -650,14 +700,25 @@ impl RenderPass for ShadowDirtyPass {
             });
             pass.set_bind_group(0, bg, &[]);
             // Dispatches in one pass run in order with their storage writes
-            // visible to the next: casters -> detect -> faces -> finish.
-            for (pipeline, groups) in
-                self.pipelines
-                    .iter()
-                    .zip([caster_groups, draw_groups, face_groups, 1])
-            {
+            // visible to the next.
+            let groups = [
+                Groups::Count(caster_groups),
+                Groups::Count(draw_groups),
+                Groups::Count(face_groups),
+                Groups::Count(1),
+                Groups::Pairs(0),
+                Groups::Pairs(12),
+                Groups::Count(1),
+            ];
+            for (stage, (pipeline, groups)) in self.pipelines.iter().zip(groups).enumerate() {
                 pass.set_pipeline(pipeline);
-                pass.dispatch_workgroups(groups, 1, 1);
+                if stage == PAIRS {
+                    pass.set_bind_group(1, &self.pair_args_bind_group, &[]);
+                }
+                match groups {
+                    Groups::Count(groups) => pass.dispatch_workgroups(groups, 1, 1),
+                    Groups::Pairs(at) => pass.dispatch_workgroups_indirect(&self.pair_args, at),
+                }
             }
         }
         ctx.end_gpu_scope(&mut cmds, "Shadow Dirty: detect");

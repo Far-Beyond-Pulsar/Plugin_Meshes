@@ -65,11 +65,11 @@ struct VertexOutput {
 @group(0) @binding(16) var<storage, read> vg_composed_parts: VgComposedTable;
 // The frame's G-buffer targets, written as storage.
 @group(0) @binding(17) var out_albedo: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(18) var out_normal: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(18) var out_normal: texture_storage_2d<r32uint, write>;
 @group(0) @binding(19) var out_orm: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(20) var out_emissive: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(21) var out_sss: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(22) var out_extra: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(20) var out_emissive: texture_storage_2d<r32uint, write>;
+@group(0) @binding(21) var out_lobes: texture_storage_2d<rg32uint, write>;
+@group(0) @binding(22) var out_specular: texture_storage_2d<r32uint, write>;
 @group(0) @binding(23) var out_velocity: texture_storage_2d<rgba16float, write>;
 // Binding 24 (`vg_poses`) is declared by the text of `helio_vg_format::skin`.
 
@@ -200,13 +200,31 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // +x / +y neighbours (the pixel ray differentials).
     let size = vec2<f32>(f32(params.width), f32(params.height));
     let centre = vec2<f32>(px) + vec2<f32>(0.5);
-    let bary = vgs_bary_steps(c0, c1, c2, vgs_pixel_ndc(centre, size), vec2<f32>(2.0, -2.0) / size);
+    let ndc = vgs_pixel_ndc(centre, size);
+    let ndc_step = vec2<f32>(2.0, -2.0) / size;
+    let cells = vg_is_cells(cluster);
+    var bary = VgsBary(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    // From a cell's middle to the pixel, across its square.
+    var across = vec3<f32>(0.0);
+    if cells {
+        let per_ndc = c0.w / vec2<f32>(cam.proj[0][0], cam.proj[1][1]);
+        let to = (ndc - c0.xy / c0.w) * per_ndc;
+        across = vec3<f32>(cam.view[0].x, cam.view[1].x, cam.view[2].x) * to.x + vec3<f32>(cam.view[0].y, cam.view[1].y, cam.view[2].y) * to.y;
+    } else {
+        bary = vgs_bary_steps(c0, c1, c2, ndc, ndc_step);
+    }
     let bc = bary.at;
     let b = vgs_covered_bary(bc);
     let bx = bc + bary.dx;
     let by = bc + bary.dy;
     material_duv_dx = a0.uv0 * bary.dx.x + a1.uv0 * bary.dx.y + a2.uv0 * bary.dx.z;
     material_duv_dy = a0.uv0 * bary.dy.x + a1.uv0 * bary.dy.y + a2.uv0 * bary.dy.z;
+    if cells {
+        // As much of the texture as the surface has that fills the pixel.
+        let pixel = abs(ndc_step) * c0.w / vec2<f32>(cam.proj[0][0], cam.proj[1][1]) / max(vg_cell_scale(transform), 1.0e-30);
+        material_duv_dx = vec2<f32>(pixel.x * vg_cell_uv_density(cluster), 0.0);
+        material_duv_dy = vec2<f32>(0.0, pixel.y * vg_cell_uv_density(cluster));
+    }
     // An upscaled view reads finer levels (`UpscaleOptions`).
     let texture_footprint = exp2(bitcast<f32>(cam.view_info.x));
     material_duv_dx *= texture_footprint;
@@ -222,7 +240,7 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
 
     var input: VertexOutput;
     input.clip_position = vec4<f32>(centre, textureLoad(resolved_depth, ipx, 0).x, 1.0);
-    input.world_position = w0 * b.x + w1 * b.y + w2 * b.z;
+    input.world_position = w0 * b.x + w1 * b.y + w2 * b.z + across;
     input.world_normal = normalize(normal_mat * (a0.normal * b.x + a1.normal * b.y + a2.normal * b.z));
     let n_c = normalize(normal_mat * (a0.normal * bc.x + a1.normal * bc.y + a2.normal * bc.z));
     material_dn_dx = normalize(normal_mat * (a0.normal * bx.x + a1.normal * bx.y + a2.normal * bx.z)) - n_c;
@@ -237,7 +255,7 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // own previous transform included).
     let p = p0 * b.x + p1 * b.y + p2 * b.z;
     let before = before0 * b.x + before1 * b.y + before2 * b.z;
-    input.prev_clip_position = cam.prev_view_proj * (space_prev * (prev_model * vec4<f32>(before, 1.0)));
+    input.prev_clip_position = cam.prev_view_proj * (space_prev * (prev_model * vec4<f32>(before, 1.0)) + vec4<f32>(across, 0.0));
     let moved = any(prev_model[0] != transform[0]) || any(prev_model[1] != transform[1])
         || any(prev_model[2] != transform[2]) || any(prev_model[3] != transform[3])
         || any(space_prev[0] != space[0]) || any(space_prev[1] != space[1])
@@ -251,9 +269,15 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // The classic fragment's `mesh_face`: a back face of a two-sided material
     // turns its normal (and the tangent frame's handedness) toward the viewer,
     // with the gradients of the normal.
-    if (material.flags & MATERIAL_FLAG_DOUBLE_SIDED) != 0u
-        && !vgs_front_facing(c0, c1, c2, vgs_transform_mirrored(transform, cam.view_info.y)
-            != ((row_flags & VGS_OBJ_REVERSED) != 0u)) {
+    let reversed = (row_flags & VGS_OBJ_REVERSED) != 0u;
+    var front: bool;
+    if cells {
+        front = (vg_cell_turned(a0.normal, space * transform, vg_toward_eye(cam.view, cam.proj, cam.position_near.xyz, w0)) > 0.0) != reversed;
+    } else {
+        front = vgs_front_facing(c0, c1, c2, vgs_transform_mirrored(transform, cam.view_info.y) != reversed);
+    }
+    // A cell has no back (`vg_cell_place.wgsl`).
+    if (cells || (material.flags & MATERIAL_FLAG_DOUBLE_SIDED) != 0u) && !front {
         input.world_normal = -input.world_normal;
         input.bitangent_sign = -input.bitangent_sign;
         material_dn_dx = -material_dn_dx;
@@ -321,10 +345,10 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // encoding of the surface (`gbuffer_surface_texels`, `//!use frame_surface`).
     let t = gbuffer_surface_texels(surface);
     textureStore(out_albedo, px, t.albedo);
-    textureStore(out_normal, px, t.normal);
+    textureStore(out_normal, px, vec4<u32>(t.normal, 0u, 0u, 0u));
     textureStore(out_orm, px, t.orm);
-    textureStore(out_emissive, px, t.emissive);
-    textureStore(out_sss, px, t.sss);
-    textureStore(out_extra, px, t.extra);
+    textureStore(out_emissive, px, vec4<u32>(t.emissive, 0u, 0u, 0u));
+    textureStore(out_lobes, px, vec4<u32>(t.lobes, 0u, 0u));
+    textureStore(out_specular, px, vec4<u32>(t.specular, 0u, 0u, 0u));
     textureStore(out_velocity, px, compute_velocity(input));
 }

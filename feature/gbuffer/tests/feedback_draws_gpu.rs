@@ -12,7 +12,8 @@ use wgpu::util::DeviceExt;
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let adapter = pollster::block_on(
-        wgpu::Instance::default().request_adapter(&wgpu::RequestAdapterOptions::default()),
+        wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env())
+            .request_adapter(&wgpu::RequestAdapterOptions::default()),
     )
     .ok()?;
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()

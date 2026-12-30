@@ -26,7 +26,7 @@ use crate::cut_out_micromaps::{CutOut, Micromaps};
 
 /// What one BLAS is: the loaded geometry, each traced section's first index, index count and
 /// opacity, and what decides the parts of each that is a cut-out (empty: of none).
-pub(crate) type SharedKey = (u128, Vec<(u32, u32, bool)>, Vec<Option<CutOut>>);
+pub(crate) type SharedKey = (u128, Arc<[(u32, u32, bool)]>, Vec<Option<CutOut>>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SharedState {

@@ -1,4 +1,4 @@
-//! What the cook chooses for one plant (`.agents/CLADE_PLAN.md`, "As built", M8): the twig cap, the
+//! What the cook chooses for one plant (`docs/public/docs/engine-dev/geometry/clade.md`, "As built", M8): the twig cap, the
 //! foliage thinning size, the survivors' enlargement exponents and the twig width ([`PlantTuning`]),
 //! stored in the `.clade` header and read by the decision ([`PieceKind::plant`]).
 //!

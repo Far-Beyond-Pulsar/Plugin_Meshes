@@ -1,4 +1,4 @@
-//! Preparing a plant's Clade (`.agents/CLADE_PLAN.md`, section 3.2): the editor's and the
+//! Preparing a plant's Clade (`docs/public/docs/engine-dev/geometry/clade.md`, section 3.2): the editor's and the
 //! packager's side, never a game's.
 //!
 //! ```text
@@ -94,7 +94,7 @@ pub fn current_composed(
 const HIERARCHY_LOG_PROTOTYPES: usize = 64;
 
 /// The findings source of one plant's gate: one a plant source, by its path, so a plant's failures
-/// are replaced by its next cook's and cleared when one passes (`.agents/PROBLEMS.md`).
+/// are replaced by its next cook's and cleared when one passes (`docs/public/docs/engine-dev/foundations/problems.md`).
 fn gate_source(source: &Path) -> String {
     format!("Clade cook#{}", source.to_string_lossy().replace('\\', "/"))
 }

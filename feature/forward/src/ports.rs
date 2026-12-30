@@ -1,5 +1,6 @@
 //! What each role of the forward program declares ([`ForwardLitPorts`]).
 
+use helio_core::frame_values::COORDINATE_SPACES;
 use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Ports, Texture, Value};
 use helio_core::render_environment::{RenderEnvironment, ENVIRONMENT};
 use helio_frame_api::color::SCENE_COLOR;
@@ -34,6 +35,7 @@ pub(crate) struct ForwardIo {
     pub(crate) skin: Port<Buffer>,
     pub(crate) skin_rows: Port<Buffer>,
     pub(crate) cut_away: Port<Buffer>,
+    pub(crate) spaces: Port<Buffer>,
     pub(crate) materials: Port<Buffer>,
     pub(crate) table: Opt<Value<helio_mats::table::MaterialTable>>,
     pub(crate) lit: Option<LitIo>,
@@ -58,6 +60,7 @@ impl ForwardIo {
             skin: io.scene(helio_mesh_api::SKIN_CACHE),
             skin_rows: io.scene(helio_mesh_api::SKIN_CACHE_ROWS),
             cut_away: io.scene(helio_mesh_api::MESH_CUT_AWAY),
+            spaces: io.host(COORDINATE_SPACES.name, COORDINATE_SPACES),
             materials: io.scene(helio_mats::MATERIALS),
             table: io.maybe("material_textures", helio_mats::MATERIAL_TABLE),
             lit: shading.then(|| LitIo {

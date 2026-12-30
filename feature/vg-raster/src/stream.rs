@@ -44,6 +44,8 @@ pub struct PoolEntry {
     pub uvs: Option<Vec<[f32; 2]>>,
     /// Several parts (`GpuCluster::FLAG_PARTS`): the first part row and one byte a vertex.
     pub parts: Option<(u32, Vec<u8>)>,
+    /// Volume cells (`GpuCluster::FLAG_CELLS`): their size, and an attribute row a vertex.
+    pub cells: Option<(f32, Vec<[u8; 16]>)>,
 }
 
 /// Collects clusters, then [`PagePool::build`] writes the page.
@@ -79,6 +81,7 @@ impl PagePool {
             instance,
             uvs: None,
             parts: None,
+            cells: None,
         });
         (self.entries.len() - 1) as u32
     }
@@ -115,6 +118,22 @@ impl PagePool {
         index
     }
 
+    /// Append a cluster of volume cells of `size`: where each is, and its
+    /// `helio_vg_format::cell_record`.
+    pub fn push_cells(
+        &mut self,
+        cells: &[([f32; 3], [u8; 16])],
+        size: f32,
+        material: u32,
+        instance: u32,
+    ) -> u32 {
+        let positions: Vec<[f32; 3]> = cells.iter().map(|c| c.0).collect();
+        let tris: Vec<[u8; 3]> = (0..cells.len() as u8).map(|v| [v; 3]).collect();
+        let index = self.push(&positions, &tris, material, instance);
+        self.entries[index as usize].cells = Some((size, cells.iter().map(|c| c.1).collect()));
+        index
+    }
+
     /// Gives cluster `index` uv0 per vertex (a composed cluster drawn by the masked kernels).
     pub fn set_uvs(&mut self, index: u32, uvs: &[[f32; 2]]) {
         let entry = &mut self.entries[index as usize];
@@ -127,6 +146,9 @@ impl PagePool {
             .entries
             .iter()
             .map(|e| {
+                if let Some((_, records)) = &e.cells {
+                    return Some(records.clone());
+                }
                 e.uvs.as_ref().map(|uvs| {
                     uvs.iter()
                         .map(|uv| {
@@ -154,7 +176,12 @@ impl PagePool {
             .collect();
         let parts: Vec<Option<(u32, Vec<u8>)>> =
             self.entries.iter().map(|e| e.parts.clone()).collect();
-        let page = TestPage::build_with_parts(0, &clusters, &parts);
+        let mut page = TestPage::build_with_parts(0, &clusters, &parts);
+        for (i, e) in self.entries.iter().enumerate() {
+            if let Some((size, _)) = e.cells {
+                page.make_cells(i, size, 1.0);
+            }
+        }
         let visible = self
             .entries
             .iter()

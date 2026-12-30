@@ -47,7 +47,7 @@ const GLASS_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
 /// The glass back faces ([`TransparentPass`] owns them): a depth and a normal
 /// image of one layer, two with concave glass. Made only while the scene has
-/// glass, 8 bytes a pixel a layer.
+/// glass bodies ([`row_is_glass_body`]), 8 bytes a pixel a layer.
 struct GlassBack {
     size: [u32; 2],
     /// Every layer, as the transparent surfaces read them.
@@ -290,12 +290,22 @@ fn lamp_model(lamps: &Option<ForwardLamps>) -> ForwardLampModel {
     }
 }
 
-/// Whether a material row (`helio_mats::MaterialRow`'s bytes) is glass.
+/// The glass a material row (`helio_mats::MaterialRow`'s bytes) describes.
+fn row_glass(row: &[u8]) -> Option<helio_mats::MaterialGlass> {
+    let row = row.get(..std::mem::size_of::<helio_mats::MaterialRow>())?;
+    bytemuck::pod_read_unaligned::<helio_mats::MaterialRow>(row).glass()
+}
+
+/// Whether a material row is glass.
 fn row_is_glass(row: &[u8]) -> bool {
-    // `flags` is the row's 19th word (`MATERIAL_FLAGS_WORD`).
-    row.get(72..76)
-        .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
-        .is_some_and(|flags| flags & helio_mats::FLAG_SPECULAR_TRANSMISSION != 0)
+    row_glass(row).is_some()
+}
+
+/// Whether a material row is glass with a volume: only its light crosses a
+/// body and leaves it by a back face (`transparent_glass_path`). Thin glass
+/// has none to find.
+fn row_is_glass_body(row: &[u8]) -> bool {
+    row_glass(row).is_some_and(|glass| glass.thickness > 0.0)
 }
 
 #[repr(C)]
@@ -376,6 +386,9 @@ const LAMPS_FIRST_BINDING: u32 = 13;
 /// their frame, their records, then the light grid.
 const PROBES_FIRST_BINDING: u32 = 18;
 
+/// Where the coordinate spaces are in group 0 (`shaders/transparent.wgsl`).
+const SPACES_BINDING: u32 = 21;
+
 /// A uniform of the frame's (its sky, its probes), `size` bytes, at `binding` of group 0.
 fn sky_entry(binding: u32, size: u64) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
@@ -391,7 +404,7 @@ fn sky_entry(binding: u32, size: u64) -> wgpu::BindGroupLayoutEntry {
 }
 
 type TransparentBindGroup0Key = (
-    [wgpu::Buffer; 7],
+    [wgpu::Buffer; 8],
     [wgpu::TextureView; 4],
     Option<BoundLamps>,
     Option<([wgpu::Buffer; 2], wgpu::TextureView)>,
@@ -452,10 +465,10 @@ pub struct TransparentPass {
     /// By (reversed winding, second layer).
     back_pipelines: helio_core::compile::Variants<(bool, bool), helio_core::shader::DeferredRender>,
     back_layout: wgpu::PipelineLayout,
-    /// The glass back faces, while the scene has glass.
+    /// The glass back faces, while the scene has glass bodies.
     glass_back: Option<GlassBack>,
-    /// Whether the materials hold a glass row.
-    glass: helio_core::SceneBufferLiveness,
+    /// Whether the materials hold a glass body's row.
+    glass_bodies: helio_core::SceneBufferLiveness,
     /// Bound as the glass back faces and their normals where there are none:
     /// 1x1, one layer, depth 0 (sky), which reads as "no back face".
     no_glass_back: wgpu::TextureView,
@@ -646,6 +659,16 @@ impl TransparentPass {
             ),
             // Terrain sun-occlusion clipmap frame uniform (`//!use sun_occlusion`).
             sky_entry(12, helio_light_api::SUN_OCCLUSION_FRAME_BYTES),
+            wgpu::BindGroupLayoutEntry {
+                binding: SPACES_BINDING,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ];
         if lamps.is_some() {
             scene_entries.extend(ForwardLamps::layout_entries(LAMPS_FIRST_BINDING));
@@ -896,7 +919,7 @@ impl TransparentPass {
             back_pipelines: Default::default(),
             back_layout,
             glass_back: None,
-            glass: helio_core::SceneBufferLiveness::with_row_predicate(row_is_glass),
+            glass_bodies: helio_core::SceneBufferLiveness::with_row_predicate(row_is_glass_body),
             no_glass_back,
             no_glass_normals,
             shadows,
@@ -1662,7 +1685,7 @@ impl RenderPass for TransparentPass {
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         if self.role == helio_mats::ProgramRole::Shading {
             // Read back only when the material rows change.
-            self.glass.update(
+            self.glass_bodies.update(
                 ctx.device,
                 ctx.queue,
                 ctx.ports.rows(self.io.scene.materials),
@@ -1738,7 +1761,7 @@ impl RenderPass for TransparentPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        if !self.scene_has_glass(ctx) {
+        if !self.scene_has_glass_bodies(ctx) {
             self.release_glass_back();
         }
         let drew = self.record(ctx)?;
@@ -1832,16 +1855,16 @@ impl TransparentPass {
         }
     }
 
-    /// Whether the scene's materials hold glass: scene content, not what is
+    /// Whether the scene's materials hold glass bodies: scene content, not what is
     /// on screen. The last read-back answer while a changed table's is on its
-    /// way, and no before the first, so a scene without glass never allocates;
-    /// glass that appears is drawn unmeasured (no back face) for those frames.
-    fn scene_has_glass(&self, ctx: &PassContext) -> bool {
+    /// way, and no before the first, so a scene without them never allocates;
+    /// one that appears is drawn unmeasured (no back face) for those frames.
+    fn scene_has_glass_bodies(&self, ctx: &PassContext) -> bool {
         ctx.rows(self.io.scene.materials)
             .and_then(|materials| {
-                self.glass
+                self.glass_bodies
                     .answer(&materials)
-                    .or_else(|| self.glass.last_answer())
+                    .or_else(|| self.glass_bodies.last_answer())
             })
             .unwrap_or(false)
     }
@@ -2155,10 +2178,11 @@ impl TransparentPass {
             ctx.buffer(self.io.frame.sky_frame),
             ctx.buffer(self.io.frame.sky_table),
             ctx.buffer(self.io.frame.sun_frame),
+            ctx.buffer(self.io.spaces),
         ];
-        // The glass back faces this pass draws, while the scene has glass (the
+        // The glass back faces this pass draws, while the scene has glass bodies (the
         // feedback role draws none).
-        let glass = !feedback && self.scene_has_glass(ctx);
+        let glass = !feedback && self.scene_has_glass_bodies(ctx);
         if glass {
             self.glass_back_for(ctx.device, [ctx.width, ctx.height]);
         }
@@ -2260,6 +2284,10 @@ impl TransparentPass {
                     wgpu::BindGroupEntry {
                         binding: 12,
                         resource: bg0_key.0[6].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: SPACES_BINDING,
+                        resource: bg0_key.0[7].as_entire_binding(),
                     },
                 ];
                 if let Some(lamps) = &bg0_key.2 {

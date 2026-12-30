@@ -1,4 +1,4 @@
-//! Clade file formats (`.agents/CLADE_PLAN.md`).
+//! Clade file formats (`docs/public/docs/engine-dev/geometry/clade.md`).
 //!
 //! - [`source`]: the instanced plant source (`.plantsrc`), the cook's input. A plant is
 //!   pieces (meshes) gathered into prototypes (a twig or branch with its leaves, or a trunk)

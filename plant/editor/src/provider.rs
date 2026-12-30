@@ -1,5 +1,5 @@
 //! The editor provider: the `.plantsrc` and `.clade` file types and the Clade editor that opens
-//! them (`.agents/CLADE_EDITOR_PLAN.md`, section 2).
+//! them (`docs/public/docs/engine-dev/geometry/clade-editor-plan.md`, section 2).
 //!
 //! Both types are produced by tools, never created from the menu (an empty `default_content`).
 //! Both package as they are (`copy_file_for_cook`), as before they had a file type. A `.clade`

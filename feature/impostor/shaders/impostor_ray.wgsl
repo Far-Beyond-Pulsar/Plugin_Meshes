@@ -118,8 +118,8 @@ fn impostor_dissolved_at(inst: GpuInstanceData, pixel: vec2<u32>) -> bool {
     if globals.dissolve_band <= 0.0 || (inst.flags & INSTANCE_FLAG_IMPOSTOR_ALONE) != 0u {
         return false;
     }
-    let center = (coordinate_spaces[instance_coordinate_space(inst.flags)] * vec4<f32>(inst.bounds.xyz, 1.0)).xyz;
-    let ratio = mesh_impostor_switch_ratio(cameras[0], inst.bounds.w, distance(center, cameras[0].position_near.xyz),
+    let sphere = placed_sphere(coordinate_spaces[instance_coordinate_space(inst.flags)], inst.bounds);
+    let ratio = mesh_impostor_switch_ratio(cameras[0], sphere.w, distance(sphere.xyz, cameras[0].position_near.xyz),
         globals.screen.y, globals.switch_pixels);
     let level = mesh_dissolve_level(ratio, globals.dissolve_band);
     return !mesh_dissolve_keeps_impostor(pixel, mesh_dissolve_key(inst.bounds.xyz), cameras[0], globals.frame, level);

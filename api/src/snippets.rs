@@ -88,7 +88,9 @@ pub const OBJECT_ROW_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_object_row", "shaders/object_row.wgsl");
 
 /// `Section` and `MaterialKey` in WGSL (`//!use mesh_join_rows`): the rows of a mesh instance the
-/// meshes' scene join reads (its sections, its materials' keys), for every kernel that reads them.
+/// meshes' scene join reads (its sections, its materials' keys), for every kernel that reads them,
+/// and `row_position`, where the row written for it stands. A reader comes after the shared join
+/// declarations (`helio_scene_join::join_source`).
 pub const MESH_JOIN_ROWS_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_join_rows", "shaders/mesh_join_rows.wgsl");
 

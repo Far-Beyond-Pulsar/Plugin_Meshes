@@ -227,8 +227,8 @@ fn mesh_switch_ratio_of(inst: GpuInstanceData) -> f32 {
     if (inst.flags & INSTANCE_FLAG_IMPOSTOR_READY) == 0u {
         return -1.0;
     }
-    let center = (coordinate_spaces[instance_coordinate_space(inst.flags)] * vec4<f32>(inst.bounds.xyz, 1.0)).xyz;
-    return mesh_impostor_switch_ratio(cameras[0], inst.bounds.w, distance(center, cameras[0].position_near.xyz),
+    let sphere = placed_sphere(coordinate_spaces[instance_coordinate_space(inst.flags)], inst.bounds);
+    return mesh_impostor_switch_ratio(cameras[0], sphere.w, distance(sphere.xyz, cameras[0].position_near.xyz),
         globals.screen_height, MESH_SWITCH_SIZE * globals.render_scale);
 }
 
@@ -494,6 +494,13 @@ fn mesh_feedback(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32
     return mesh_surface(mesh_face(vertex, front, material), material, material_tex, content_to_drawn, eye);
 }
 
+// What a debug view of the material paints: a colour that reflects no light of its own lobe, `orm` its
+// occlusion, roughness and metalness.
+fn mesh_debug_surface(albedo: vec4<f32>, normal: vec3<f32>, orm: vec3<f32>) -> SurfaceData {
+    return SurfaceData(albedo, normal, orm.x, orm.y, orm.z, vec3<f32>(0.0), vec3<f32>(0.0), albedo.a,
+                       0u, vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.0);
+}
+
 fn mesh_fragment(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32>, eye: vec3<f32>) -> GBufferOutput {
     scene_texture_footprint = exp2(bitcast<f32>(cameras[0].view_info.x));
     let material = material_at(vertex.material_id);
@@ -504,31 +511,13 @@ fn mesh_fragment(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32
     // DEBUG MODE 1: Show the shared UV reference texture across UV0.
     if globals.debug_mode == 1u {
         let grid = textureSample(uv_reference_texture, uv_reference_sampler, input.tex_coords);
-        return GBufferOutput(
-            vec4<f32>(grid.rgb, 1.0),
-            vec4<f32>(0.0, 0.0, 1.0, 0.0),
-            vec4<f32>(0.0),
-            vec4<f32>(0.0),
-            vec2<f32>(0.0),
-            vec4<f32>(0.0),
-            vec4<f32>(0.0),
-            compute_velocity(input)
-        );
+        return gbuffer_output(mesh_debug_surface(vec4<f32>(grid.rgb, 1.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 0.0)), vec2<f32>(0.0), compute_velocity(input));
     }
 
     // DEBUG MODE 2: Show texture sample directly
     if globals.debug_mode == 2u {
         let base_sample = sample_texture(material_tex.base_color, input.tex_coords, vec4<f32>(1.0));
-        return GBufferOutput(
-            vec4<f32>(base_sample.rgb, 1.0),
-            vec4<f32>(0.0, 0.0, 1.0, 0.0),
-            vec4<f32>(0.0),
-            vec4<f32>(0.0),
-            vec2<f32>(0.0),
-            vec4<f32>(0.0),
-            vec4<f32>(0.0),
-            compute_velocity(input)
-        );
+        return gbuffer_output(mesh_debug_surface(vec4<f32>(base_sample.rgb, 1.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 0.0)), vec2<f32>(0.0), compute_velocity(input));
     }
 
     // DEBUG MODE 3: Geometry normals only (skip normal mapping)
@@ -540,16 +529,7 @@ fn mesh_fragment(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32
         let orm_sample = sample_texture(material_tex.roughness_metallic, uv, vec4<f32>(1.0));
         let roughness = clamp(material.roughness_metallic.x * orm_sample.g, 0.045, 1.0);
         let metallic = clamp(material.roughness_metallic.y * orm_sample.b, 0.0, 1.0);
-        return GBufferOutput(
-            vec4<f32>(albedo.rgb, albedo.a),
-            vec4<f32>(N_geom, 0.0),
-            vec4<f32>(1.0, roughness, metallic, 0.0),
-            vec4<f32>(0.0),
-            vec2<f32>(0.0),
-            vec4<f32>(0.0),
-            vec4<f32>(0.0),
-            compute_velocity(input)
-        );
+        return gbuffer_output(mesh_debug_surface(vec4<f32>(albedo.rgb, albedo.a), N_geom, vec3<f32>(1.0, roughness, metallic)), vec2<f32>(0.0), compute_velocity(input));
     }
 
     var surface = mesh_tinted(mesh_surface(input, material, material_tex, content_to_drawn, eye), input.tint);

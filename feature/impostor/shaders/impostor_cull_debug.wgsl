@@ -43,9 +43,9 @@ const SHADOW_MIXED: u32 = 4u;
 // How the sun's cascades draw instance `index`.
 fn shadow_use(index: u32) -> u32 {
     let inst = instances[index];
-    let space = coordinate_spaces[instance_coordinate_space(inst.flags)];
-    let center = (space * vec4<f32>(inst.bounds.xyz, 1.0)).xyz;
-    let radius = inst.bounds.w * max(length(space[0].xyz), max(length(space[1].xyz), length(space[2].xyz)));
+    let sphere = placed_sphere(coordinate_spaces[instance_coordinate_space(inst.flags)], inst.bounds);
+    let center = sphere.xyz;
+    let radius = sphere.w;
     var bits = 0u;
     if inst.object_row < arrayLength(&representation) {
         bits = representation[inst.object_row];

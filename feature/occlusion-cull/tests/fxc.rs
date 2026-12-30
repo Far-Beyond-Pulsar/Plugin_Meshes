@@ -14,20 +14,20 @@ fn compute_shaders_compile_under_fxc() {
     let sources: Vec<(&str, String)> = vec![
         (
             "occlusion_cull",
-            include_str!("../shaders/occlusion_cull.wgsl").to_string(),
+            helio_core::shader::resolve_with(
+                include_str!("../shaders/occlusion_cull.wgsl"),
+                &[helio_mesh_api::DRAW_ROWS_SNIPPET],
+            )
+            .to_string(),
         ),
         (
             "compact_ranges",
-            include_str!("../shaders/compact_ranges.wgsl").to_string(),
+            helio_core::shader::resolve(include_str!("../shaders/compact_ranges.wgsl")).to_string(),
         ),
     ];
     let mut failures = Vec::new();
     for (name, src) in sources {
-        failures.extend(fxc::fxc_failures(
-            &fxc_exe,
-            name,
-            &helio_core::shader::resolve(&src),
-        ));
+        failures.extend(fxc::fxc_failures(&fxc_exe, name, &src));
     }
     // The occurrences through portal chains, with the snippets it composes.
     failures.extend(fxc::fxc_failures(

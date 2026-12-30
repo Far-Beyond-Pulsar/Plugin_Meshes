@@ -112,6 +112,54 @@ fn proxy_triangles_match_the_reader() {
     }
 }
 
+/// Where the cut is of volume cells the proxy has a leaf for each: rays and the classic drawers find
+/// a crown that hides as much as its leaves do, and the cut table counts and measures the same.
+#[test]
+fn cells_are_leaves_in_a_proxy() {
+    let mesh = common::crown(40_000, 0.02);
+    let source =
+        VgeoBytes::new(build_vgeo(&mesh.input(), &BuildOptions::default()).unwrap()).unwrap();
+    let table = measure_cuts(&source, None).unwrap();
+    let triangles = |p: &ProxyBuild| -> Vec<[[f32; 3]; 3]> {
+        p.indices
+            .chunks_exact(3)
+            .map(|t| [t[0], t[1], t[2]].map(|i| p.positions[i as usize]))
+            .collect()
+    };
+    let leaves = build_proxy(&source, &ProxyOptions::fallback(0.0), None).unwrap();
+    let all = common::hidden(&triangles(&leaves), &[]);
+    for relative in [0.03f32, 0.06, 0.12, 0.2] {
+        let options = ProxyOptions {
+            relative_error: relative,
+            largest_error: f32::MAX,
+            ..ProxyOptions::fallback(0.0)
+        };
+        let proxy = build_proxy(&source, &options, None).unwrap();
+        let share = common::hidden(&triangles(&proxy), &[]) / all;
+        println!(
+            "{relative}: {} triangles hide {share:.3}",
+            proxy.triangle_count()
+        );
+        assert!((share - 1.0).abs() < 0.15, "at {relative} it hides {share}");
+        assert!(table.triangles_at(proxy.error) as usize >= proxy.triangle_count());
+        assert_eq!(proxy.sections.len(), 2, "both materials");
+        for t in proxy.indices.chunks_exact(3) {
+            let p = [t[0], t[1], t[2]].map(|i| proxy.positions[i as usize]);
+            let n = helio_vg_format::VertexAttr::decode(&proxy.records[t[0] as usize])
+                .unwrap()
+                .normal;
+            let (a, b): ([f32; 3], [f32; 3]) = (
+                std::array::from_fn(|k| p[1][k] - p[0][k]),
+                std::array::from_fn(|k| p[2][k] - p[0][k]),
+            );
+            let facing = n[0] * (a[1] * b[2] - a[2] * b[1])
+                + n[1] * (a[2] * b[0] - a[0] * b[2])
+                + n[2] * (a[0] * b[1] - a[1] * b[0]);
+            assert!(facing > 0.0, "a leaf turned away from its normal");
+        }
+    }
+}
+
 /// The trace proxy without UVs: the test assets' attributes are their
 /// positions, not the runtime's 16-byte records ([`ATTR_STRIDE`]).
 fn untextured_trace() -> ProxyOptions {

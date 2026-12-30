@@ -95,7 +95,10 @@ impl IndirectDispatchPass {
             device,
             "IndirectDispatch Shader",
             helio_core::include_wgsl!("../shaders/indirect_dispatch.wgsl"),
-            &[helio_mesh_api::REPRESENTATION_SNIPPET],
+            &[
+                helio_mesh_api::DRAW_ROWS_SNIPPET,
+                helio_mesh_api::REPRESENTATION_SNIPPET,
+            ],
         );
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {

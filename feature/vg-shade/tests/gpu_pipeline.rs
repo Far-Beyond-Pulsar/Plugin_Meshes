@@ -152,7 +152,7 @@ fn resolve_bin_shade_and_final_depth() {
     }
     let inv = vp.inverse();
     let mut expect: Vec<Option<Expect>> = (0..N * N).map(|_| None).collect();
-    let mut hw_vis = vec![u32::MAX; (N * N) as usize];
+    let mut hw_vis = vec![0u32; (N * N) as usize];
     let mut hw_depth = vec![0f32; (N * N) as usize];
     let mut sw_keys = vec![0u32; (N * N * 2) as usize];
     let mut classic = vec![0f32; (N * N) as usize];
@@ -222,29 +222,30 @@ fn resolve_bin_shade_and_final_depth() {
             wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
         )
     };
+    use helio_frame_api::gbuffer as G;
     use wgpu::TextureFormat as F;
     let albedo = target("albedo", F::Rgba8Unorm);
-    let normal = target("normal", F::Rgba16Float);
+    let normal = target("normal", G::NORMAL_FORMAT);
     let orm = target("orm", F::Rgba8Unorm);
-    let emissive = target("emissive", F::Rgba16Float);
+    let emissive = target("emissive", G::EMISSIVE_FORMAT);
     let surface_tag = texture(
         device,
         "lightmap uv",
         F::Rg16Float,
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
     );
-    let sss = target("sss", F::Rgba16Float);
-    let extra = target("extra", F::Rgba16Float);
+    let lobes = target("lobes", G::LOBES_FORMAT);
+    let specular = target("specular", G::SPECULAR_FORMAT);
     let velocity = target("velocity", F::Rgba16Float);
     let v = |t: &wgpu::Texture| t.create_view(&Default::default());
-    let (albedo_v, normal_v, orm_v, emissive_v, surface_v, sss_v, extra_v, velocity_v) = (
+    let (albedo_v, normal_v, orm_v, emissive_v, surface_v, lobes_v, specular_v, velocity_v) = (
         v(&albedo),
         v(&normal),
         v(&orm),
         v(&emissive),
         v(&surface_tag),
-        v(&sss),
-        v(&extra),
+        v(&lobes),
+        v(&specular),
         v(&velocity),
     );
     let hw_vis_v = v(&hw_vis_tex);
@@ -316,8 +317,8 @@ fn resolve_bin_shade_and_final_depth() {
             orm: &orm_v,
             emissive: &emissive_v,
             surface_tag: &surface_v,
-            sss: &sss_v,
-            extra: &extra_v,
+            lobes: &lobes_v,
+            specular: &specular_v,
             velocity: &velocity_v,
             depth: &scene_depth_v,
         },
@@ -417,8 +418,9 @@ fn resolve_bin_shade_and_final_depth() {
 
     // ── shaded G-buffer ──
     let albedo_px = read_texture(&gpu, &albedo, 4, wgpu::TextureAspect::All);
-    let normal_px = read_texture(&gpu, &normal, 8, wgpu::TextureAspect::All);
+    let normal_px = read_texture(&gpu, &normal, 4, wgpu::TextureAspect::All);
     let orm_px = read_texture(&gpu, &orm, 4, wgpu::TextureAspect::All);
+    let specular_px = read_texture(&gpu, &specular, 4, wgpu::TextureAspect::All);
     let lm_px = read_texture(&gpu, &surface_tag, 4, wgpu::TextureAspect::All);
     let velocity_px = read_texture(&gpu, &velocity, 8, wgpu::TextureAspect::All);
     let near = |a: f32, b: f32, tol: f32, what: &str, i: usize| {
@@ -433,11 +435,20 @@ fn resolve_bin_shade_and_final_depth() {
                 for (k, want) in [0.8f32, 0.4, 0.2, 1.0].into_iter().enumerate() {
                     near(f32::from(rgba[k]) / 255.0, want, 1.5 / 255.0, "albedo", i);
                 }
-                let n = f16s(&normal_px, i);
+                let n = helio_frame_api::rays::stream::unpack_unit(u32::from_le_bytes(
+                    normal_px[i * 4..i * 4 + 4].try_into().unwrap(),
+                ));
                 near(n[0], 0.0, 0.01, "normal.x", i);
                 near(n[1], 0.0, 0.01, "normal.y", i);
                 near(n[2], 1.0, 0.01, "normal.z", i);
-                near(n[3], 0.04 + (0.8 - 0.04) * 0.1, 0.01, "F0.r", i);
+                let f0 = u32::from_le_bytes(specular_px[i * 4..i * 4 + 4].try_into().unwrap());
+                near(
+                    (f0 & 0x3ff) as f32 / 1023.0,
+                    0.04 + (0.8 - 0.04) * 0.1,
+                    0.01,
+                    "F0.r",
+                    i,
+                );
                 near(
                     f32::from(orm_px[i * 4 + 1]) / 255.0,
                     0.5,
@@ -511,8 +522,8 @@ fn resolve_bin_shade_and_final_depth() {
         orm: &orm_v,
         emissive: &emissive_v,
         surface_tag: &surface_v,
-        sss: &sss_v,
-        extra: &extra_v,
+        lobes: &lobes_v,
+        specular: &specular_v,
         velocity: &velocity_v,
         depth: &scene_depth_v,
     };

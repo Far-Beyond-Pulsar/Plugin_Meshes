@@ -11,6 +11,7 @@ fn validate(label: &str, src: &str, caps: Capabilities) -> Result<naga::Module, 
         src,
         &[
             helio_portal_api::PORTAL_CHAIN_SNIPPET,
+            helio_mesh_api::DRAW_ROWS_SNIPPET,
             helio_mesh_api::REPRESENTATION_SNIPPET,
         ],
     );
@@ -55,6 +56,28 @@ fn sw_raster_requires_exactly_the_int64_min_max_capabilities() {
 fn all_modules_validate_with_all_capabilities() {
     for (label, src) in shaders::all_sources() {
         validate(label, &src, Capabilities::all()).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+/// Several depth maps in one pass: valid with the clip distances it asks the device for, and only
+/// then.
+#[test]
+fn the_tiles_of_a_depth_map_need_clip_distances_alone() {
+    let expanded = helio_mats::MaterialBindingConfig {
+        mode: helio_mats::MaterialBindingMode::Expanded,
+        max_textures: 11,
+    };
+    for src in [
+        shaders::depth_solid_source(true),
+        shaders::depth_masked_source(expanded, true),
+    ] {
+        assert!(validate("tiles", &src, base_caps()).is_err());
+        let module =
+            validate("tiles", &src, Capabilities::CLIP_DISTANCES).unwrap_or_else(|e| panic!("{e}"));
+        assert!(module
+            .entry_points
+            .iter()
+            .any(|e| e.name == "vs_depth_tiles"));
     }
 }
 

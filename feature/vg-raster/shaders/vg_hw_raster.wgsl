@@ -37,7 +37,11 @@ fn vs_main(
     @builtin(instance_index) draw_instance: u32,
     @location(0) bin_first: u32,
 ) -> VsOut {
-    let ii = draw_instance + bin_first;
+    return hw_vertex(vi, draw_instance + bin_first);
+}
+
+// Vertex `vi` of visible cluster `ii`.
+fn hw_vertex(vi: u32, ii: u32) -> VsOut {
     var out: VsOut;
     // Outside the clip volume and degenerate: discarded by clipping.
     out.pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);

@@ -23,10 +23,11 @@ fn naga_module(src: &str) -> naga::Module {
 
 #[test]
 fn build_shader_validates() {
-    // The object row resolved as the pass resolves it.
+    // With the snippets the pass resolves it with.
     let src = format!(
-        "{NODES_WGSL}\n{}\n{BUILD_WGSL}",
-        helio_mesh_api::OBJECT_ROW_SNIPPET.source
+        "{NODES_WGSL}\n{}\n{}\n{BUILD_WGSL}",
+        helio_mesh_api::OBJECT_ROW_SNIPPET.source,
+        helio_mesh_api::DRAW_ROWS_SNIPPET.source
     );
     let module = naga_module(&src);
     let entries: Vec<&str> = module

@@ -79,14 +79,17 @@ fn safe_inverse(v: f32) -> f32 {
 }
 
 /// Where last frame had what is now placed in `slot`: the row `cs_retire` took
-/// down when it was this instance's, else `now` (a new row has not moved).
+/// down when it was this instance's in the same coordinate space, else `now`
+/// (a new row has not moved; one of another space is relative to something else).
 fn kept_transform(
     slot: u32,
     row: u32,
     generation: u32,
+    flags: u32,
     now: array<array<f32, 4>, 4>,
 ) -> array<array<f32, 4>, 4> {
-    if objects_out[slot].mesh_slot == row && objects_out[slot].index_count == generation {
+    if objects_out[slot].mesh_slot == row && objects_out[slot].index_count == generation
+        && instance_coordinate_space(objects_out[slot].flags) == instance_coordinate_space(flags) {
         return objects_out[slot].prev_transform;
     }
     return now;
@@ -126,11 +129,27 @@ fn cs_join_meshes(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = transforms[owner];
     let rotation = object_rotation(t);
     let scale = object_scale(t);
+    var flags = 0u;
+    if row < arrayLength(&mesh_flags) {
+        flags = mesh_flags[row];
+    }
+    // The space this object is drawn in (instance flags bits 8-15, see
+    // `helio_mesh_api::set_coordinate_space`): its nearest rigid frame.
+    if owner < arrayLength(&spaces) {
+        flags = (flags & ~0xFF00u) | ((spaces[owner] & 0xFFu) << 8u);
+        // Static means "never moves": inside a rigid frame an object is fixed only
+        // relative to the frame, and the frame moves, so caches that key on a
+        // fixed world transform (static shadow casters, ray-tracing instances)
+        // must treat it as movable.
+        if spaces[owner] != 0u {
+            flags = flags | 8u; // INSTANCE_FLAG_MOVABLE
+        }
+    }
     // Relative to the frame's world origin, in two steps: an object near the
     // camera is near the origin, so `object - hi` is exact, and what remains
     // is small. At Earth radius one f32 step is 0.5 m; a world-space model
     // matrix would snap every vertex to it.
-    let position = object_relative(t, u.origin_hi, u.origin_lo);
+    let position = row_position(t, instance_coordinate_space(flags), u.origin_hi, u.origin_lo);
     let c0 = rotation[0] * scale.x;
     let c1 = rotation[1] * scale.y;
     let c2 = rotation[2] * scale.z;
@@ -150,31 +169,15 @@ fn cs_join_meshes(@builtin(global_invocation_id) gid: vec3<u32>) {
         array<f32, 4>(n2.x, n2.y, n2.z, 0.0),
     );
 
-    // World bounding sphere: the local center through the model matrix, the
-    // local radius scaled by the largest axis scale (conservative under
-    // non-uniform scale).
+    // Bounding sphere in the row's space: the local center through the model
+    // matrix, the local radius scaled by the largest axis scale (conservative
+    // under non-uniform scale).
     var local = array<f32, 4>(0.0, 0.0, 0.0, 0.5);
     if row < arrayLength(&mesh_bounds) {
         local = mesh_bounds[row];
     }
     let abs_scale = abs(scale);
     let largest = max(abs_scale.x, max(abs_scale.y, abs_scale.z));
-    var flags = 0u;
-    if row < arrayLength(&mesh_flags) {
-        flags = mesh_flags[row];
-    }
-    // The space this object is drawn in (instance flags bits 8-15, see
-    // `helio_mesh_api::set_coordinate_space`): its nearest rigid frame.
-    if owner < arrayLength(&spaces) {
-        flags = (flags & ~0xFF00u) | ((spaces[owner] & 0xFFu) << 8u);
-        // Static means "never moves": inside a rigid frame an object is fixed only
-        // relative to the frame, and the frame moves, so caches that key on a
-        // fixed world transform (static shadow casters, ray-tracing instances)
-        // must treat it as movable.
-        if spaces[owner] != 0u {
-            flags = flags | 8u; // INSTANCE_FLAG_MOVABLE
-        }
-    }
 
     for (var s = 0u; s < draws.count; s = s + 1u) {
         let slot = draws.offset + s;
@@ -182,11 +185,7 @@ fn cs_join_meshes(@builtin(global_invocation_id) gid: vec3<u32>) {
             break;
         }
         let section = sections[slot];
-        // A tile's own sphere, or the instance's.
-        var sphere = local;
-        if section.bounds[3] > 0.0 {
-            sphere = section.bounds;
-        }
+        let sphere = section_sphere(section, local);
         let center = rotation * (vec3<f32>(sphere[0], sphere[1], sphere[2]) * scale) + position;
         let radius = max(sphere[3] * largest, 0.0);
         // A section whose material does not exist yet (the frame its mesh was
@@ -213,7 +212,7 @@ fn cs_join_meshes(@builtin(global_invocation_id) gid: vec3<u32>) {
             material_row,
             generation,
             model,
-            kept_transform(slot, row, generation, model),
+            kept_transform(slot, row, generation, flags, model),
             normal_mat,
             array<f32, 4>(center.x, center.y, center.z, radius),
             section.index_count,

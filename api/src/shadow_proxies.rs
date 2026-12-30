@@ -167,6 +167,8 @@ pub struct ClusterCasterFrame<'a> {
     pub objects: &'a wgpu::Buffer,
     /// [`crate::SKIN_POSES`]; `None`: nothing is skinned.
     pub poses: Option<&'a wgpu::Buffer>,
+    /// The frame's coordinate spaces (`helio_core::frame_values::COORDINATE_SPACES`).
+    pub spaces: &'a wgpu::Buffer,
     /// The `materials` rows and the texture table the cut-outs are tested with.
     pub materials: &'a wgpu::Buffer,
     pub textures: helio_mats::MaterialTextureBindings<'a>,
@@ -205,8 +207,8 @@ pub trait ClusterCasterDrawer: Send + Sync {
     /// their layers are drawn again. Asked once a frame.
     fn stale_faces(&self, stale: &mut dyn FnMut(usize));
 
-    /// Records `faces`, each a cull and a depth pass of its own. Called once a frame at most, with
-    /// the faces of every layer.
+    /// Records `faces`, those of one layer together. Called once a frame at most, with the faces of
+    /// every layer.
     fn draw(
         &self,
         frame: &ClusterCasterFrame<'_>,

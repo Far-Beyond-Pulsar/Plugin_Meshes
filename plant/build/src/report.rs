@@ -1,4 +1,4 @@
-//! What the cook decided for each piece, and why (`.agents/CLADE_EDITOR_PLAN.md`, phase C0).
+//! What the cook decided for each piece, and why (`docs/public/docs/engine-dev/geometry/clade-editor-plan.md`, phase C0).
 //!
 //! The `.clade` keeps only the levels the cook accepted. The ones it refused, and the numbers that
 //! refused them, exist only while the cook runs: [`crate::cook::cook_asset_reported`] returns them

@@ -23,6 +23,8 @@
 //! This crate registers nothing itself: the plugin's root crate
 //! (`meshes_plugin`) submits every registration above, in one place.
 
+/// The geometry of a mesh file a component names.
+pub mod asset_geometry;
 #[cfg(feature = "gpu")]
 mod drawing;
 #[cfg(feature = "gpu")]
@@ -55,6 +57,7 @@ pub mod copy_budget;
 mod cut_out_micromaps;
 #[cfg(feature = "gpu")]
 mod detail_memory;
+#[cfg(feature = "gpu")]
 mod entity_map;
 #[cfg(feature = "gpu")]
 mod expected_geometry;
@@ -102,6 +105,8 @@ pub mod mesh_cache;
 pub mod mesh_files;
 #[cfg(feature = "gpu")]
 pub mod mesh_materials;
+#[cfg(feature = "gpu")]
+mod mesh_places;
 pub mod mesh_spatial;
 #[cfg(feature = "gpu")]
 pub mod mesh_tiling;
@@ -124,6 +129,7 @@ mod pose_table;
 mod proxy_pool;
 #[cfg(feature = "gpu")]
 pub mod ray_scene;
+#[cfg(feature = "gpu")]
 mod ray_standins;
 #[cfg(feature = "gpu")]
 mod ray_table;
@@ -138,6 +144,8 @@ mod shared_blas;
 pub mod skin_cache;
 #[cfg(feature = "gpu")]
 mod small_vg_findings;
+/// A mesh bent along a path.
+pub mod spline_mesh;
 mod stored_geometry;
 /// How far a mesh matters, for a level that streams.
 pub mod streaming;

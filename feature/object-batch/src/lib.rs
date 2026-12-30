@@ -81,9 +81,9 @@ const INSTANCE_BYTES: u64 = 208;
 /// Matches `shaders/object_batch.wgsl`'s `GpuInstanceAabbOut` -- 32 bytes (min, pad, max, pad),
 /// the layout `indirect_dispatch.wgsl` reads as `GpuAabb`.
 const AABB_BYTES: u64 = 32;
-/// Matches `shaders/object_batch.wgsl`'s `PrevRow` -- 80 bytes (transform +
-/// identity vec4).
-const PREV_ROW_BYTES: u64 = 80;
+/// Matches `shaders/object_batch.wgsl`'s `PrevRow` -- 84 bytes (transform +
+/// five identity words).
+const PREV_ROW_BYTES: u64 = 84;
 /// Matches `shaders/object_batch.wgsl`'s `GpuRangeOut` -- 20 bytes.
 const RANGE_BYTES: u64 = 20;
 /// Matches `shaders/object_batch.wgsl`'s `DrawIndexedIndirectArgsOut` -- 20
@@ -611,6 +611,7 @@ impl ObjectBatchPass {
             &[
                 helio_mats::MATERIAL_ROW_SNIPPET,
                 helio_mesh_api::OBJECT_ROW_SNIPPET,
+                helio_mesh_api::DRAW_ROWS_SNIPPET,
                 helio_mesh_api::REPRESENTATION_ROWS_SNIPPET,
             ],
         );

@@ -1,4 +1,4 @@
-//! The hierarchy above a plant's pieces (`.agents/CLADE_PERF_PLAN.md`, R2 and the cook side of R8).
+//! The hierarchy above a plant's pieces (`docs/public/docs/engine-dev/geometry/clade-performance.md`, R2 and the cook side of R8).
 //!
 //! The cook's level chains ([`crate::cook`]) end at each piece's coarsest level, so a prototype (a
 //! branch with its twigs and leaves) costs its pieces however small it is on screen, and a plant

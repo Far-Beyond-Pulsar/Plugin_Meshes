@@ -9,6 +9,7 @@ use std::sync::{PoisonError, RwLock};
 use helio_mesh_api::PackedVertex;
 use pulsar_scenedb::AssetId;
 
+#[cfg(any(feature = "gpu", test))]
 use crate::mesh_cache::MeshLocalBounds;
 
 /// The bytes loading the mesh file at `source` takes at its height beyond what

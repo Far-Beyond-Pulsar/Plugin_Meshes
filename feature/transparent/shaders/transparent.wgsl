@@ -105,6 +105,10 @@ struct Globals {
 // in group 0 because group 1 holds the bindless texture array, and wgpu
 // forbids a uniform buffer in the same bind group as a binding array).
 @group(0) @binding(12) var<uniform> sun_occlusion_frame: SunOcclusionFrame;
+// The coordinate spaces the instances are placed in
+// (`instance_coordinate_space`), 0 the world's. 13 to 20 are the lamps' and the
+// probes' (`lamps.wgsl`, `surroundings_probes.wgsl`).
+@group(0) @binding(21) var<storage, read> coordinate_spaces: array<mat4x4<f32>>;
 
 @group(1) @binding(0) var<storage, read> lights:              array<GpuLight>;
 @group(1) @binding(1) var<storage, read> light_zbin_data:     array<u32>;
@@ -160,8 +164,12 @@ fn vs_main(vertex: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u
     let local_position = skinned.position;
     let local_normal = skinned.normal;
     let local_tangent = skinned.tangent;
-    let world_pos = inst.transform * vec4<f32>(local_position, 1.0);
-    let normal_mat = mat3x3<f32>(
+    // As the G-buffer's meshes: the row, then its coordinate space, whose
+    // rotation turns the normals and tangents too.
+    let space = coordinate_spaces[instance_coordinate_space(inst.flags)];
+    let space_rot = mat3x3<f32>(space[0].xyz, space[1].xyz, space[2].xyz);
+    let world_pos = space * (inst.transform * vec4<f32>(local_position, 1.0));
+    let normal_mat = space_rot * mat3x3<f32>(
         inst.normal_mat_0.xyz,
         inst.normal_mat_1.xyz,
         inst.normal_mat_2.xyz,
@@ -176,7 +184,7 @@ fn vs_main(vertex: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u
     out.bitangent_sign = unpack4x8snorm(vertex.tangent).w;
     out.material_id    = inst.material_id;
     out.world_scale    = (length(inst.transform[0].xyz) + length(inst.transform[1].xyz)
-        + length(inst.transform[2].xyz)) / 3.0;
+        + length(inst.transform[2].xyz)) / 3.0 * length(space[0].xyz);
     return out;
 }
 
@@ -356,6 +364,17 @@ fn transparent_behind(uv: vec2<f32>, surface_depth: f32, exit: vec3<f32>, dir: v
     return out;
 }
 
+// The ray that crosses thin glass, straight on along the view: what is behind
+// is what the surface's own pixel shows, at its depth sample, so there is
+// nothing to march for.
+fn transparent_straight_behind(uv: vec2<f32>, surface_depth: f32, dir: vec3<f32>) -> Behind {
+    let seen = transparent_depth_at(uv);
+    if helio_is_sky(seen) { return Behind(uv, 1.0e6, 1.0e6, 0.0, dir); }
+    let behind = helio_world_from_depth(cameras[0].view_proj_inv, uv, seen);
+    let surface = helio_world_from_depth(cameras[0].view_proj_inv, uv, surface_depth);
+    return Behind(uv, length(behind - surface), helio_view_depth(cameras[0].proj, seen), 0.0, dir);
+}
+
 // How far light crosses a glass body entering at this front face (x: the
 // distance to the nearest back face behind it, metres) and which back-face
 // layer that face is in (y: 0 the first, 1 the second). x is -1 where no back
@@ -523,6 +542,7 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
         // out (a sphere's chord: the exit normal the entry normal mirrored
         // about the ray).
         var dir = -V;
+        var straight = true;
         var exit = input.world_position;
         var path = 0.0;
         if thickness > 0.0 {
@@ -545,7 +565,8 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
             dir = select(reflect(inside, -n_exit), out_dir, dot(out_dir, out_dir) > 0.5);
             // Behind both back-face layers: a hollow body's far wall, a wall
             // (straight through), not a body.
-            if measured.x < -1.5 && measured.x > -2.5 { dir = -V; }
+            straight = measured.x < -1.5 && measured.x > -2.5;
+            if straight { dir = -V; }
         }
         // The colour tints the light that crosses the body once. A body with a
         // volume is its front faces: the whole colour there. Thin glass is
@@ -557,7 +578,12 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
         through = transmits * (vec3<f32>(1.0) - lobe) * clamp(tint, vec3<f32>(0.0), vec3<f32>(1.0));
 
         if globals.refraction != 0u {
-            let behind = transparent_behind(surface_uv, input.clip_position.z, exit, dir);
+            var behind: Behind;
+            if straight {
+                behind = transparent_straight_behind(surface_uv, input.clip_position.z, dir);
+            } else {
+                behind = transparent_behind(surface_uv, input.clip_position.z, exit, dir);
+            }
             // A rough surface blurs what it lets through: its lobe's width
             // (about alpha times the index's bending, twice for a wall's two
             // faces) over the distance to what is behind, in pixels where

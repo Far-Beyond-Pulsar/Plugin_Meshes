@@ -1,5 +1,5 @@
 //! How a scene shows its Clades apart from the project's settings: what an editor's private scene of one
-//! plant asks for (`.agents/CLADE_EDITOR_PLAN.md`). It is scene data, a component of that scene alone, never a
+//! plant asks for (`docs/public/docs/engine-dev/geometry/clade-editor-plan.md`). It is scene data, a component of that scene alone, never a
 //! setting: no file and no other scene of the session sees it, a write wakes the scene's renderer like any
 //! other, and it ends with the scene.
 

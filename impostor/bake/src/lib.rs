@@ -1,4 +1,4 @@
-//! The CPU side of a mesh impostor bake (plan: `.agents/MESH_IMPOSTOR_PLAN.md`,
+//! The CPU side of a mesh impostor bake (plan: `docs/public/docs/engine-dev/geometry/mesh-impostors.md`,
 //! Phase 2).
 //!
 //! No GPU here: [`plan`] says which views an atlas holds, [`Bvh`] orders the

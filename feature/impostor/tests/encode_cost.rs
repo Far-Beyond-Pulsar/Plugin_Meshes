@@ -12,7 +12,7 @@ const RUNS: usize = 20;
 
 #[test]
 fn recording_a_draw_per_band_and_slot_costs_more_than_one_per_slot() {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         force_fallback_adapter: true,

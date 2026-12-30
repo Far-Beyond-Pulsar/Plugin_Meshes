@@ -3,7 +3,7 @@
 //! This half is the file (`.meshinstances`), which a build without a GPU reads
 //! too; its record is in [`crate::instance_record`], the rows the passes read are in
 //! [`crate::instance_set_rows`]. The format is described, with a writer for
-//! scripts, in Pulsar-Native's `.agents/MESH_INSTANCE_SETS.md`.
+//! scripts, in Pulsar-Native's `docs/public/docs/engine-dev/geometry/mesh-instance-sets.md`.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
@@ -425,7 +425,7 @@ mod tests {
         );
     }
 
-    /// Written by the script of `.agents/MESH_INSTANCE_SETS.md`.
+    /// Written by the script of `docs/public/docs/engine-dev/geometry/mesh-instance-sets.md`.
     #[test]
     fn a_file_a_script_wrote_is_read() {
         let mut reader = Cursor::new(include_bytes!("../tests/script.meshinstances"));

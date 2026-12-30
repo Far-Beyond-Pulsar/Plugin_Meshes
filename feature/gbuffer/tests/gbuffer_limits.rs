@@ -5,7 +5,7 @@
 use helio_pass_gbuffer::GBufferPass;
 
 fn default_device() -> Option<wgpu::Device> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
     let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: wgpu::Features::empty(),
@@ -45,7 +45,7 @@ fn the_shading_and_feedback_passes_build_at_the_default_limits() {
 /// The portal occurrence draw binds the vertex stage's 8 mesh buffers and the
 /// occurrence list and portal chains: 10 against the default 8. Pre-existing
 /// (not the texture entry buffer, which is fragment-only); the fix moves a
-/// frame or mesh contract (`.agents/TEXTURE_STREAMING.md`, T-2).
+/// frame or mesh contract (`docs/public/docs/engine-dev/memory/texture-streaming.md`, T-2).
 #[test]
 #[ignore = "T-2: the portal occurrence vertex stage needs 10 storage buffers; needs an owner decision"]
 fn the_portal_occurrence_layout_builds_at_the_default_limits() {

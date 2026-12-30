@@ -1,4 +1,4 @@
-//! The thinning rules of plant pieces (`.agents/CLADE_PLAN.md`, section 3.5 L3, and "As built",
+//! The thinning rules of plant pieces (`docs/public/docs/engine-dev/geometry/clade.md`, section 3.5 L3, and "As built",
 //! M2): a stable rank per piece, the density a piece is drawn at from its projected size, the
 //! enlargement that keeps a thinned set's expected covered area, and the per-frame rotation that
 //! lets the temporal pass resolve every piece. The cook's CPU twin and the GPU cull use these; the
@@ -180,7 +180,7 @@ pub const TWIG_PX: [f32; 3] = [1.0, 0.75, 0.5];
 /// default `max_boost` of 3: code `c` (1..=3) is `2 + 2 c`.
 pub const MAX_BOOSTS: [f32; 3] = [4.0, 6.0, 8.0];
 
-/// What the cook chose for one plant (`.agents/CLADE_PLAN.md`, "As built", M8), as the decision reads
+/// What the cook chose for one plant (`docs/public/docs/engine-dev/geometry/clade.md`, "As built", M8), as the decision reads
 /// it. [`PlantTuning::NONE`] decides bit for bit as before per-plant values existed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlantTuning {
@@ -332,7 +332,7 @@ impl PlantTuning {
 }
 
 /// The draw-time settings of the decision (the `clade` group once its pass registers it;
-/// defaults measured in `.agents/CLADE_PLAN.md`, "As built", M2).
+/// defaults measured in `docs/public/docs/engine-dev/geometry/clade.md`, "As built", M2).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tuning {
     /// A piece's level is the cheapest whose error projects under this many pixels.
@@ -349,7 +349,7 @@ pub struct Tuning {
 }
 
 impl Tuning {
-    /// The quality-first defaults, measured in `.agents/CLADE_PLAN.md` ("As built", M2 and M8): with
+    /// The quality-first defaults, measured in `docs/public/docs/engine-dev/geometry/clade.md` ("As built", M2 and M8): with
     /// temporal rotation and the plant's cooked exponents ([`PlantTuning`]), beech_B and hazel_B
     /// stay within the quarter-pixel floor at all 48 cameras while beech at its hand-over draws about
     /// 347 k triangles (twigs widened up to 16 times). 1 px of error on leaves fails the floor.

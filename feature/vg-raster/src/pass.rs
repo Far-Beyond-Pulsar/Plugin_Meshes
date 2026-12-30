@@ -4,6 +4,7 @@ use crate::abi::{self, VgRasterParams, TILE_SIZE};
 use crate::shaders;
 use helio_core::compile::Compiling;
 use helio_core::CommandRecorder;
+use wgpu::util::DeviceExt as _;
 
 /// Format of the visibility target: `vis_pack(visible_cluster, tri)` per pixel.
 pub const VIS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
@@ -136,6 +137,9 @@ pub struct VgRasterInputs<'a> {
     /// The pose table of skinned instances (`helio_vg_format::skin`); `None` binds a zero row,
     /// and they are drawn at rest.
     pub poses: Option<&'a wgpu::Buffer>,
+    /// The frame's coordinate spaces (`helio_core::frame_values::COORDINATE_SPACES`), which place
+    /// what is in a rigid frame; `None`: every row is the frame's own.
+    pub spaces: Option<&'a wgpu::Buffer>,
     /// `abi::HW_DRAWS` x `DrawIndirectArgs`, at this byte offset, each with
     /// `first_instance` 0.
     pub hw_indirect: &'a wgpu::Buffer,
@@ -196,7 +200,7 @@ pub struct VgTargets {
     pub height: u32,
     pub tiles_x: u32,
     pub tiles_y: u32,
-    /// `R32Uint`, cleared to [`abi::VIS_EMPTY`]; Tier 1 `vis_pack` ids.
+    /// `R32Uint`; Tier 1 `vis_pack` ids, meaningful where [`Self::depth`] is not 0.
     pub vis: wgpu::Texture,
     pub vis_view: wgpu::TextureView,
     /// `Depth32Float`, cleared to 0 (reversed-Z); Tier 1 depth.
@@ -420,6 +424,7 @@ pub(crate) fn module(device: &wgpu::Device, label: &str, src: String) -> wgpu::S
         src.as_str(),
         &[
             helio_portal_api::PORTAL_CHAIN_SNIPPET,
+            helio_mesh_api::DRAW_ROWS_SNIPPET,
             helio_mesh_api::REPRESENTATION_SNIPPET,
         ],
     )
@@ -514,6 +519,8 @@ pub struct VgRaster {
     /// (`helio_vg_format::instance_context_stand_in`: one row, not written), and as the
     /// poses while there are none (rows of the rest pose).
     context_stand_in: wgpu::Buffer,
+    /// Bound as the coordinate spaces of a frame that has none.
+    no_spaces: wgpu::Buffer,
 }
 
 struct MaskedPipelines {
@@ -675,6 +682,8 @@ impl VgRaster {
             e.push(storage_entry(9, vis, true));
             // 10: the poses of skinned instances.
             e.push(storage_entry(10, vis, true));
+            // 12: the frame's coordinate spaces.
+            e.push(storage_entry(12, vis, true));
             e
         };
         let bgl0_vertex = bgl(device, "VG Raster G0 (vertex)", &group0(v));
@@ -863,6 +872,11 @@ impl VgRaster {
                     mapped_at_creation: false,
                 }),
             ),
+            no_spaces: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("VG No Spaces"),
+                contents: bytemuck::bytes_of(&helio_vg_format::COORDINATE_SPACES_STAND_IN),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
             // A new buffer is zero: one row no cull wrote.
             context_stand_in: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("VG Raster Instance Context Stand-in"),
@@ -1066,6 +1080,7 @@ impl VgRaster {
             .unwrap_or((&self.composed_stand_in.0, &self.composed_stand_in.1));
         let contexts = i.contexts.unwrap_or(&self.context_stand_in);
         let poses = i.poses.unwrap_or(&self.context_stand_in);
+        let spaces = i.spaces.unwrap_or(&self.no_spaces);
         let g0 = |layout: &wgpu::BindGroupLayout, params_buf: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("VG Raster G0"),
@@ -1082,6 +1097,7 @@ impl VgRaster {
                     bind(8, composed.1),
                     bind(9, contexts),
                     bind(10, poses),
+                    bind(12, spaces),
                 ],
             })
         };
@@ -1124,12 +1140,7 @@ impl VgRaster {
                 }
                 let (color_load, depth_load) = if phase == 0 && at == 0 {
                     (
-                        wgpu::LoadOp::Clear(wgpu::Color {
-                            r: abi::VIS_EMPTY as f64,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 0.0,
-                        }),
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         wgpu::LoadOp::Clear(helio_core::depth::CLEAR),
                     )
                 } else {

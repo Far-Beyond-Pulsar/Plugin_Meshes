@@ -61,7 +61,7 @@ pub fn metres(m: f32) -> String {
 }
 
 /// A file's size, in decimal megabytes as the plan's tables count them
-/// (`.agents/CLADE_PLAN.md`). The one place the editor writes a size on disk.
+/// (`docs/public/docs/engine-dev/geometry/clade.md`). The one place the editor writes a size on disk.
 pub fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1e6)
 }

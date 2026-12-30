@@ -1,4 +1,4 @@
-//! Which levels the cook keeps: acceptance by rendered coverage (`.agents/CLADE_PLAN.md`,
+//! Which levels the cook keeps: acceptance by rendered coverage (`docs/public/docs/engine-dev/geometry/clade.md`,
 //! cook stage 6, "L1 ... accept the lowest triangle count whose coverage IoU clears a bound").
 //!
 //! A level's geometric error says how far its surface moved, not what it covers: a simplified
@@ -18,7 +18,7 @@
 //! fidelity gate's floor rule, per piece. A level that fails is dropped from the chain; the
 //! choice then keeps a finer one at that distance.
 //!
-//! Bounds on the covered area were measured and rejected (`.agents/CLADE_PLAN.md`, "As
+//! Bounds on the covered area were measured and rejected (`docs/public/docs/engine-dev/geometry/clade.md`, "As
 //! built", M8): per piece, the area a level covers does not predict the plant's. A bound of
 //! 0.5 to 1.5% on the sum, or 5 to 15% in the worst single direction, refuses the scanned beech's
 //! coarse leaf levels (its hand-over cost 348 k -> 1.3 to 3.1 M triangles) though the plant passes

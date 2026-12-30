@@ -1,4 +1,4 @@
-//! Virtual-geometry offline builder (plan: `.agents/plans/virtual-geometry.md`,
+//! Virtual-geometry offline builder (plan: `docs/public/docs/engine-dev/geometry/virtual-geometry.md`,
 //! section 2.1 / task T2).
 //!
 //! Pure CPU: an indexed triangle mesh goes in, a `.vgeo` byte blob comes out
@@ -10,7 +10,8 @@
 //! { [`partition`] (`meshopt_partitionClusters`), [`simplify`] toward half
 //! the triangles with the group border locked, attribute-aware quadrics,
 //! optimal vertex placement and an error limit (see [`dag`]), split,
-//! [`deviation`] } -> [`pack::write_vgeo`].
+//! [`deviation`] } -> [`pack::write_vgeo`]. Loose leaves go on as volume [`cells`] once
+//! those are fewer.
 //!
 //! Error metric: every group's error is a rigorous two-sided Hausdorff bound
 //! between its simplified surface and the original (level-0) surface it
@@ -20,6 +21,7 @@
 //! the collapses.
 
 pub mod batch;
+mod cells;
 mod charts;
 mod cluster;
 mod dag;
@@ -42,6 +44,7 @@ mod widen;
 #[cfg(target_arch = "wasm32")]
 mod wasm_cpp_alloc;
 
+pub use cells::Cells;
 pub use dag::{build_dag, ClusterNode, Dag, Group, Stage, NONE};
 pub use explain::explain;
 pub use file::{
@@ -81,7 +84,10 @@ pub use skin::Skin;
 /// Revision 22 (21 is taken by work not yet merged) leaves out specks, such as closed leaf
 /// stalks, also from groups that simplified well enough, and measures a two-sided sheet
 /// as wide as one side.
-pub const COOK_REVISION: u32 = 22;
+/// Revision 26 (23 to 25 were never merged) goes on in volume cells where the loose pieces of a
+/// mesh take fewer of them, with trunks once they are thinner than a cell, and lets clusters
+/// that waited two levels move further.
+pub const COOK_REVISION: u32 = 26;
 
 pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {
     header.asset.flags >> 16 == COOK_REVISION

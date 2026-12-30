@@ -1,4 +1,4 @@
-//! Where a plant's cook stands, for the Clade editor's toolbar (`.agents/CLADE_EDITOR_PLAN.md`): one plain
+//! Where a plant's cook stands, for the Clade editor's toolbar (`docs/public/docs/engine-dev/geometry/clade-editor-plan.md`): one plain
 //! snapshot of the preparation task `clade_prepare` runs, read from the task queue without blocking it.
 //!
 //! The data comes from two places. The queue's own task snapshot gives the state, the phase, the progress,
@@ -7,7 +7,7 @@
 //! `TaskContext::set_details` ([`Details`]): the cook's key, its outputs, whether the report sidecar was
 //! written, the layer it applied, the edits that found no placement, and whether the hierarchy above the
 //! pieces passed its gate (each failure by its title; the Problems panel has them as findings). Nothing here is a static: the queue
-//! is the one source, so there is no second copy to disagree with it (`.agents/BUILD_LESSONS.md`, per-image
+//! is the one source, so there is no second copy to disagree with it (`docs/public/docs/engine-dev/building/build-lessons.md`, per-image
 //! statics).
 //!
 //! The editor calls [`snapshot`] off the UI thread on its own tick; it takes the queue's lock for the time

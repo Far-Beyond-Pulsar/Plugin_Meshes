@@ -66,6 +66,9 @@ struct Globals {
 @group(0) @binding(15) var ltc_table: texture_2d<f32>;
 @group(0) @binding(16) var sun_transmittance_map: texture_2d<f32>;
 @group(0) @binding(17) var<uniform> sun_transmittance_frame: SunTransmittanceFrame;
+// The coordinate spaces the instances are placed in
+// (`instance_coordinate_space`), 0 the world's.
+@group(0) @binding(18) var<storage, read> coordinate_spaces: array<mat4x4<f32>>;
 
 // The draw's instances can be cut away (`helio_mesh_api::RASTER_FLAG_CUT_AWAY`
 // of its segment).
@@ -118,15 +121,19 @@ fn vs_main(v: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u32) -
     let local_position = skinned.position;
     let local_normal = skinned.normal;
     let local_tangent = skinned.tangent;
-    let world_pos  = inst.transform * vec4<f32>(local_position, 1.0);
+    // As the G-buffer's meshes: the row, then its coordinate space, whose
+    // rotation turns the normals and tangents too.
+    let space      = coordinate_spaces[instance_coordinate_space(inst.flags)];
+    let space_rot  = mat3x3<f32>(space[0].xyz, space[1].xyz, space[2].xyz);
+    let world_pos  = space * (inst.transform * vec4<f32>(local_position, 1.0));
 
-    let normal_mat = mat3x3<f32>(
+    let normal_mat = space_rot * mat3x3<f32>(
         inst.normal_mat_0.xyz,
         inst.normal_mat_1.xyz,
         inst.normal_mat_2.xyz,
     );
 
-    let model_mat3 = mat3x3<f32>(
+    let model_mat3 = space_rot * mat3x3<f32>(
         inst.transform[0].xyz,
         inst.transform[1].xyz,
         inst.transform[2].xyz,

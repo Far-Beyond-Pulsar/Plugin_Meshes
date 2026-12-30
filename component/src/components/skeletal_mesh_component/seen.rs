@@ -73,7 +73,8 @@ fn counts(span: f32) -> f32 {
     }
 }
 
-fn now() -> u32 {
+/// The time as [`Seen`] tells it: milliseconds, never 0.
+pub(crate) fn now() -> u32 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     (START.get_or_init(Instant::now).elapsed().as_millis() as u32).max(1)
 }

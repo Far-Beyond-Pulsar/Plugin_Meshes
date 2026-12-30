@@ -1,8 +1,10 @@
 //! What the meshes plugin registers for a game (and the editor): every
 //! runtime contribution, grouped by the engine seam it plugs into.
 
+use engine_backend::scene::asset_geometry::AssetGeometryRegistration;
 use engine_backend::scene::game_hooks::{
-    AssetChangedRegistration, AssetLinksChangedRegistration, ContentReportRegistration,
+    AssetChangedRegistration, AssetLinksChangedRegistration, AssetReadAheadRegistration,
+    ContentReportRegistration,
 };
 use engine_backend::scene::pick::PickRegistration;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
@@ -11,7 +13,8 @@ use helio_component::components::MovabilityRegistration;
 use helio_component::skinning::{SkeletalPoseAccess, SkinnedMeshAccess};
 use meshes_component::components::{self, SkeletalMeshComponent};
 use meshes_component::{
-    InstancedMeshComponent, LODComponent, StaticMeshComponent, VirtualGeometryComponent,
+    InstancedMeshComponent, LODComponent, SplineMeshComponent, StaticMeshComponent,
+    VirtualGeometryComponent,
 };
 use plugin_editor_api::AssetKind;
 
@@ -27,6 +30,12 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         })
         .class::<SkeletalMeshComponent>(ClassSpec::default())
         .class::<InstancedMeshComponent>(ClassSpec::default())
+        // Editor data: what it bakes is shown by the static mesh placed with it.
+        .class::<SplineMeshComponent>(ClassSpec {
+            requires: &["StaticMeshComponent"],
+            streams: Some(|_| Some(0.0)),
+            ..ClassSpec::default()
+        })
         // These two tune the object's mesh and reach no further than it.
         .class::<LODComponent>(ClassSpec {
             streams: Some(|_| Some(0.0)),
@@ -48,6 +57,15 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     });
 
     // ── Scene ───────────────────────────────────────────────────────────────
+
+    // The geometry of a mesh file named by a component that shows none of it:
+    // a collider's, and the navmesh that walks on it.
+    p.add(AssetGeometryRegistration {
+        origin: p.origin(),
+        extension: "mesh",
+        version: meshes_component::asset_geometry::mesh_asset_version,
+        read: meshes_component::asset_geometry::mesh_asset_geometry,
+    });
 
     // What an object's mesh instances author fixes the object.
     p.add(MovabilityRegistration {
@@ -107,6 +125,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "meshes.skeletal_asset_links",
         relink: components::relink_skeletal_meshes,
+    });
+
+    // A level's loader thread finds the meshes' files before they are attached.
+    p.add(AssetReadAheadRegistration {
+        origin: p.origin(),
+        name: "meshes.asset_read_ahead",
+        read: components::read_assets_ahead,
     });
 
     // A skinned mesh reads its skeleton's rest pose with its asset.

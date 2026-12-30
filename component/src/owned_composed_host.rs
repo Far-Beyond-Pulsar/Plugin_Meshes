@@ -1,6 +1,6 @@
 //! Owned meshes drawn as composed virtual-geometry instances (`helio_mesh_api::owned_composed`):
 //! the meshes' side of a Clade drawn near through virtual geometry
-//! (`.agents/CLADE_PLAN.md`, "As built", M3; `.agents/CLADE_PERF_PLAN.md`, "As built, P6b").
+//! (`docs/public/docs/engine-dev/geometry/clade.md`, "As built", M3; `docs/public/docs/engine-dev/geometry/clade-performance.md`, "As built, P6b").
 //!
 //! ```text
 //! holder of mesh `trees/beech_B/beech_B.mesh`

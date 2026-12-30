@@ -1,4 +1,4 @@
-//! The cooked Clade, `.clade` version 1 (`.agents/CLADE_PLAN.md`, section 3.3 as revised in
+//! The cooked Clade, `.clade` version 1 (`docs/public/docs/engine-dev/geometry/clade.md`, section 3.3 as revised in
 //! "As built", M2).
 //!
 //! The source's three levels kept as authored (meshes, prototypes of placed meshes, placements of

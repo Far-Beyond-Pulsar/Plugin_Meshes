@@ -127,16 +127,6 @@ impl<T> EntityMap<T> {
         &mut self.links[before]
     }
 
-    /// Holds nothing any more, and keeps its memory.
-    pub fn clear(&mut self) {
-        for entity in &self.keys {
-            self.heads[entity.index() as usize] = NONE;
-        }
-        self.keys.clear();
-        self.values.clear();
-        self.links.clear();
-    }
-
     pub fn retain(&mut self, mut keep: impl FnMut(&Entity, &mut T) -> bool) {
         // From the end: a removal moves only values already looked at.
         for at in (0..self.keys.len()).rev() {
@@ -147,37 +137,43 @@ impl<T> EntityMap<T> {
         }
     }
 
-    /// What `each` says of every value held of `entities`, `together` values at
-    /// a time on every core. One named twice is asked once. The answers are in no
-    /// particular order, in a list for each `together`.
-    pub fn par_each<R: Send>(
+    /// What `each` says of every value held of the entities `asked` names, and
+    /// of what is given with each, `together` values at a time on every core. One
+    /// named twice is asked once. The answers are in no particular order, in a
+    /// list for each `together`.
+    pub fn par_each<A: Copy + Send + Sync, R: Send>(
         &mut self,
-        entities: &[Entity],
+        asked: impl IntoIterator<Item = (Entity, A)>,
         together: usize,
-        each: impl Fn(&Entity, &mut T) -> R + Sync,
+        each: impl Fn(&Entity, &mut T, A) -> R + Sync,
     ) -> Vec<Vec<R>>
     where
         T: Send,
     {
-        let mut places: Vec<usize> = entities.iter().filter_map(|e| self.place(e)).collect();
+        let asked = asked.into_iter();
+        let mut places: Vec<(usize, A)> = asked
+            .filter_map(|(entity, with)| Some((self.place(&entity)?, with)))
+            .collect();
         // A whole crowd is named in the order it is held already.
-        places.sort_unstable();
-        places.dedup();
+        places.sort_unstable_by_key(|(at, _)| *at);
+        places.dedup_by_key(|(at, _)| *at);
         let (keys, mut rest, mut first) = (&self.keys, &mut self.values[..], 0);
         let mut parts = Vec::new();
         for places in places.chunks(together) {
-            let end = places[places.len() - 1] + 1;
+            let end = places[places.len() - 1].0 + 1;
             let (values, after) = rest.split_at_mut(end - first);
             parts.push((places, first, values));
             (rest, first) = (after, end);
         }
-        parts
-            .into_par_iter()
-            .map(|(places, first, values)| {
-                let one = |&at: &usize| each(&keys[at], &mut values[at - first]);
-                places.iter().map(one).collect()
-            })
-            .collect()
+        let part = |(places, first, values): (&[(usize, A)], usize, &mut [T])| {
+            let one = |&(at, with): &(usize, A)| each(&keys[at], &mut values[at - first], with);
+            places.iter().map(one).collect()
+        };
+        // Not worth waking another core.
+        if parts.len() == 1 {
+            return parts.into_iter().map(part).collect();
+        }
+        parts.into_par_iter().map(part).collect()
     }
 
     /// The entities, in the order of [`Self::iter_mut`].
@@ -199,6 +195,13 @@ impl<T> EntityMap<T> {
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&Entity, &mut T)> {
         self.keys.iter().zip(&mut self.values)
+    }
+
+    pub fn par_iter_mut(&mut self) -> impl IndexedParallelIterator<Item = (&Entity, &mut T)>
+    where
+        T: Send,
+    {
+        self.keys.par_iter().zip(&mut self.values)
     }
 }
 
@@ -253,15 +256,17 @@ mod tests {
         // Asked together: each once, however often it is named, and in place.
         let mut named: Vec<Entity> = entities.iter().rev().step_by(2).copied().collect();
         named.extend_from_within(..5);
-        let add = |entity: &Entity, value: &mut u32| {
-            *value += 1;
+        let add = |entity: &Entity, value: &mut u32, more: u32| {
+            *value += more;
             (*entity, *value)
         };
-        let answers = map.par_each(&named, 3, add);
+        let more = |entity: &Entity| entity.index() + 1;
+        let asked = named.iter().map(|entity| (*entity, more(entity)));
+        let answers = map.par_each(asked, 3, add);
         let mut expected = HashMap::new();
         for entity in named {
             if let Some(value) = model.get(&entity) {
-                expected.insert(entity, value + 1);
+                expected.insert(entity, value + more(&entity));
             }
         }
         assert!(answers.iter().all(|part| part.len() <= 3) && answers.len() > 3);
@@ -271,6 +276,6 @@ mod tests {
         model.extend(expected);
         let held: HashMap<Entity, u32> = map.iter().map(|(e, v)| (*e, *v)).collect();
         assert_eq!(held, model);
-        assert!(map.par_each(&[], 3, add).is_empty());
+        assert!(map.par_each([], 3, add).is_empty());
     }
 }

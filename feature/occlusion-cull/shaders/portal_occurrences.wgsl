@@ -66,9 +66,9 @@ fn occurs(inst: GpuInstanceData, chain: GpuPortalChain) -> bool {
     if slot != chain.destination_space {
         return false;
     }
-    let space = coordinate_spaces[slot];
-    let center = (space * vec4<f32>(inst.bounds.xyz, 1.0)).xyz;
-    let radius = inst.bounds.w;
+    let sphere = placed_sphere(coordinate_spaces[slot], inst.bounds);
+    let center = sphere.xyz;
+    let radius = sphere.w;
     for (var s = 0u; s < chain.stage_count; s += 1u) {
         let local = (stages[chain.first_stage + s].content_to_local * vec4<f32>(center, 1.0)).xyz;
         if local.z < -radius {

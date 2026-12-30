@@ -422,7 +422,7 @@ mod tests {
     }
 
     /// Portals do not draw composed plants (Plugin_Meshes#54; Pulsar-Native's
-    /// `.agents/CLADE_PLAN.md`, "Portals (not built)"): composed instances are published rows
+    /// `docs/public/docs/engine-dev/geometry/clade.md`, "Portals (not built)"): composed instances are published rows
     /// with composed parts, and the run drawn through chains binds neither.
     #[test]
     fn composed_instances_are_not_drawn_through_portals() {

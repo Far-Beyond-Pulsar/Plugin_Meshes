@@ -5,7 +5,7 @@
 //! three sizes that matter follow. Sizes are in display pixels; the host part converts them for its
 //! renderer ([`CladeSettings::at_scale`]). At the default render scale (0.75) the defaults are
 //! `helio_clade_format::thinning::Tuning::DEFAULT` (the measured, quality-first values of
-//! `.agents/CLADE_PLAN.md`, "As built", M2) to a few percent, with temporal rotation off (a still
+//! `docs/public/docs/engine-dev/geometry/clade.md`, "As built", M2) to a few percent, with temporal rotation off (a still
 //! camera draws identical frames). Every one is read each frame, so all apply at once.
 
 use helio_clade_format::thinning::Tuning;

@@ -977,7 +977,7 @@ impl App {
                 display: None,
                 memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             }),
-            _ => wgpu::Instance::new(helio_core::wgpu_instance_descriptor()),
+            _ => wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env()),
         };
         let surface = instance
             .create_surface(window.clone())

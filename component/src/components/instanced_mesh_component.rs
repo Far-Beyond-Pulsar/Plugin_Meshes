@@ -2,7 +2,7 @@
 //! the mesh, its materials and a set of a `.meshinstances` file
 //! (`helio_mesh_api::instance_sets`); `crate::instanced_mesh_host` loads the
 //! set onto the GPU and `helio-pass-instance-sets` draws it. Description:
-//! Pulsar-Native's `.agents/MESH_INSTANCE_SETS.md`.
+//! Pulsar-Native's `docs/public/docs/engine-dev/geometry/mesh-instance-sets.md`.
 
 use super::{MeshAssetPath, StaticMeshMaterialSlots};
 use engine_class_derive::{engine_class, world_component};

@@ -221,7 +221,7 @@ frame); the log does not record which capture host the other runs used.
 | Tau 4 | 123 ms | |
 | Tau 16 | 43 ms | `forest-overview` shot |
 | `tile_scale_min` node gating | 177 ms | 5 M jobs; early cull 116 ms, early raster 35 ms, deferred lighting 16 ms, GI 4.5 ms; 8.9 M clusters tested, 570k visible overflow |
-| Valve at 32x scale, 8 triangles per pixel | 79 ms | cull 52 ms, raster 3.9 ms, 30 M triangles selected, no overflow. Now the defaults (`TILE_SCALE_MAX` 32, `tile_density_limit` 8) |
+| Valve at 32x scale, 8 triangles per pixel | 79 ms | cull 52 ms, raster 3.9 ms, 30 M triangles selected, no overflow |
 | Rounds 8, redistribute every 4 waves | 37 ms | cull 7.7 ms (47 ms with 4 rounds / 8 waves, which also dropped 59 to 970 jobs): the cost was load imbalance in the last round |
 | Rounds 16, redistribute every 8 waves | 35 ms | cull 6.0 ms ground, 10.2 ms overview; deferred lighting 15.5 ms and GI 4.4 ms were now the largest passes |
 | Lighting fix (sky table read through its binding) | | deferred lighting 16.6 to 0.4 ms, GI 4.2 to 0.2 ms, same frame (see Helio's layered-rewrite "No per-invocation table copies") |
@@ -234,20 +234,14 @@ overflow instead of 30 M; whether the sections or the snapshot cause that is
 open and must be settled by the next capture.
 
 Where the cost was: the early cull's hierarchy walk (383 of 430 ms), with
-160 M triangles selected for about 2 M pixels. The per-tile overdraw valve
-(`tile_density_limit`, see "Triangle selection and tau" in VG_STRESS.md)
-applied only to the group and cluster decisions, so the hierarchy nodes above
-saturated tiles were still walked.
+160 M triangles selected for about 2 M pixels. The valve in the table (a limit on
+the triangles of each 16x16 tile, which coarsened what covered it) was removed
+later: trees coarsen by their own stored error now (Plant Detail, and the volume
+cells of loose leaves), and the limit left coarse meshes among fine ones.
 
 What the cull now does (`feature/vg-cull/shaders/vg_cull.wgsl` and
 `vg/stream/shaders/vg_stream_feedback.wgsl`):
 
-- **Node gating by the valve.** A hierarchy node stops the descent when its
-  projected error is under `tau * TAU_HOLD * tile_scale_min`, the smallest
-  valve scale over the tiles its sphere covers. Every cluster below lies
-  inside the node's sphere, so its own scale is never smaller and the cut
-  stays coverage-complete; a distant tree on one saturated tile is skipped
-  whole.
 - **No redundant atomics on monotone bits.** The page request, used and
   urgent bitsets (`helio-vg-stream`) and the cull's history and hysteresis
   marks only accumulate between ordered resets, so each helper reads the bit
@@ -287,8 +281,8 @@ representation cost (see Known limits).
   not a clipmap or virtual-texture terrain.
 - **No aggregate foliage tier.** Distant trees are still their own cluster
   hierarchies down to the roots; there is no impostor or aggregate
-  representation (no voxel or aggregate foliage representation), which is why the
-  valve and tau dominate the far-field cost.
+  representation (no voxel or aggregate foliage representation), which is why
+  tau dominates the far-field cost.
 - **No CLAS/PTLAS.** Cluster and partitioned TLAS acceleration structures
   ([DirectX preview](https://devblogs.microsoft.com/directx/clas-ptlas-preview/))
   are not available through wgpu yet.

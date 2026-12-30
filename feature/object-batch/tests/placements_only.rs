@@ -121,7 +121,7 @@ fn read(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Buffer) -> Vec<u
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -524,4 +524,8 @@ fn a_moved_static_caster_raises_the_static_move_count() {
     rows[0].transform = translation(0.0, 0.0, 7.0);
     assert_eq!(run(&mut pass, &rows), 1, "a static one");
     assert_eq!(run(&mut pass, &rows), 1, "once a move");
+    // The same transform in another coordinate space is another place.
+    rows[0].flags = helio_mesh_api::set_coordinate_space(rows[0].flags, 1);
+    assert_eq!(run(&mut pass, &rows), 2, "a static one that changed frames");
+    assert_eq!(run(&mut pass, &rows), 2, "once a change");
 }

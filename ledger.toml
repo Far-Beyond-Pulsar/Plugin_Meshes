@@ -13,8 +13,8 @@ category = "Rendering"
 world_registered = true
 own_gpu_columns = false
 owner = "meshes_component::components::instanced_mesh_component"
-disposition = "render, mesh instance sets (.agents/MESH_INSTANCE_SETS.md): one mesh, its materials and one set of a .meshinstances file, drawn at every record with no object or component an instance. crate::instanced_mesh_host reads the records onto the GPU and publishes mesh_set_records, mesh_set_cells, mesh_sets, mesh_set_draws and mesh_set_proxies; helio-pass-instance-sets culls and lists them for the virtual-geometry run (VgRun::SETS), the classic G-buffer drawer and the shadow atlas. Not declared unfinished (no tracking issue)"
-target_contract = ".agents/MESH_INSTANCE_SETS.md"
+disposition = "render, mesh instance sets (docs/public/docs/engine-dev/geometry/mesh-instance-sets.md): one mesh, its materials and one set of a .meshinstances file, drawn at every record with no object or component an instance. crate::instanced_mesh_host reads the records onto the GPU and publishes mesh_set_records, mesh_set_cells, mesh_sets, mesh_set_draws and mesh_set_proxies; helio-pass-instance-sets culls and lists them for the virtual-geometry run (VgRun::SETS), the classic G-buffer drawer and the shadow atlas. Not declared unfinished (no tracking issue)"
+target_contract = "docs/public/docs/engine-dev/geometry/mesh-instance-sets.md"
 test = "plugins/installed/tests/mesh_instance_sets.rs; plugins/vendor/meshes/feature/instance-sets/tests/gpu.rs"
 status = "verified"
 
@@ -30,12 +30,23 @@ test = "plugins/installed/tests/render_acceptance.rs (authored_mesh_lod_changes_
 status = "verified"
 
 [[class]]
+name = "SplineMeshComponent"
+category = "Rendering"
+world_registered = true
+own_gpu_columns = false
+owner = "meshes_component::components::spline_mesh_component"
+disposition = "editor data: the source mesh, forward axis, scale and roll of a mesh bent along the object's spline. The editor bakes it into an ordinary mesh asset (meshes_component::spline_mesh) that the object's StaticMeshComponent shows, so nothing of it is drawn or run in a game"
+target_contract = "docs/public/docs/guides/game-dev/splines.md"
+test = "plugins/vendor/meshes/component/src/spline_mesh.rs (tests)"
+status = "unverified"
+
+[[class]]
 name = "VirtualGeometryComponent"
 category = "Rendering"
 world_registered = true
 own_gpu_columns = true
 owner = "meshes_component::components::virtual_geometry_component"
-disposition = "render, virtual geometry (.agents/plans/virtual-geometry.md): optional per-instance overrides (enabled, tier lock, lod error scale, force root only, shadow caster) for a static mesh's virtual-geometry rendering; a mesh without it uses the global defaults. Its derived VgOverrideGpu row is written on every insert, write, removal and replay; the VirtualGeometryInstances derivation joins it on the GPU to the owner's mesh instances. A VG-active instance's authored LODComponent is inert (plan item 7). The default deferred graph draws it (helio-presets virtual_geometry): VirtualGeometryHost builds and streams the mesh's .vgeo, and the cluster passes shade into the G-buffer. Not declared unfinished (no tracking issue)"
+disposition = "render, virtual geometry (docs/public/docs/engine-dev/geometry/virtual-geometry.md): optional per-instance overrides (enabled, tier lock, lod error scale, force root only, shadow caster) for a static mesh's virtual-geometry rendering; a mesh without it uses the global defaults. Its derived VgOverrideGpu row is written on every insert, write, removal and replay; the VirtualGeometryInstances derivation joins it on the GPU to the owner's mesh instances. A VG-active instance's authored LODComponent is inert (plan item 7). The default deferred graph draws it (helio-presets virtual_geometry): VirtualGeometryHost builds and streams the mesh's .vgeo, and the cluster passes shade into the G-buffer. Not declared unfinished (no tracking issue)"
 target_contract = "Phase 4; 09-component-structure-and-graph-boundary.md"
 test = "plugins/vendor/meshes/component/src/components/virtual_geometry_component.rs (tests); plugins/vendor/meshes/tests/virtual_geometry_instances_gpu.rs; plugins/installed/tests/virtual_geometry_acceptance.rs"
 status = "verified"
@@ -89,7 +100,7 @@ registered = false
 writer = "StaticMeshComponent's third GPU registration (its cut-away box, zero while not cut away), on every insert, write, removal and replay; no register_gpu_columns call names it, so SceneDB registers the column at the first write"
 owner = "meshes_component::components::static_mesh_draw"
 disposition = "keep: the box the G-buffer and forward drawers cut a mesh by (Pulsar-Native#2464); a row of its own so the skinned mesh's draw row needs none"
-target_contract = "Pulsar-Native#2464; .agents/RENDER_GRAPH.md"
+target_contract = "Pulsar-Native#2464; docs/public/docs/engine-dev/rendering/render-graph.md"
 test = "plugins/vendor/meshes/tests/scene_join_rows.rs"
 status = "verified"
 
@@ -110,7 +121,7 @@ status = "verified"
 [[schema]]
 type = "SkeletalMeshComponent"
 path = "meshes_component::components::skeletal_mesh_component::SkeletalMeshComponent"
-buffers = ["builtin_mesh_index", "builtin_mesh_vertex", "skeletal_skin_vertices"]
+buffers = ["builtin_mesh_index", "builtin_mesh_vertex", "skeletal_morphs", "skeletal_skin_vertices"]
 clears_on_remove = true
 releases_var_len = true
 registered = true
@@ -255,7 +266,7 @@ producers = []
 consumers = ["helio-pass-instance-sets", "meshes_component"]
 owner = "meshes_component::instanced_mesh_host (InstancedMeshPublisher scene derivation output)"
 disposition = "keep: the placements of every loaded mesh instance set, 32 bytes each as in the .meshinstances file; the one copy the engine holds"
-target_contract = ".agents/MESH_INSTANCE_SETS.md"
+target_contract = "docs/public/docs/engine-dev/geometry/mesh-instance-sets.md"
 test = "plugins/vendor/meshes/feature/instance-sets/tests/gpu.rs; plugins/installed/tests/mesh_instance_sets.rs"
 status = "verified"
 
@@ -265,7 +276,7 @@ producers = []
 consumers = ["helio-pass-instance-sets", "meshes_component"]
 owner = "meshes_component::instanced_mesh_host (InstancedMeshPublisher scene derivation output)"
 disposition = "keep: up to 64 neighbouring records each: the unit the sets are culled by (MeshSetCell)"
-target_contract = ".agents/MESH_INSTANCE_SETS.md"
+target_contract = "docs/public/docs/engine-dev/geometry/mesh-instance-sets.md"
 test = "plugins/vendor/meshes/feature/instance-sets/tests/gpu.rs; plugins/installed/tests/mesh_instance_sets.rs"
 status = "verified"
 
@@ -275,7 +286,7 @@ producers = []
 consumers = ["helio-pass-instance-sets", "meshes_component"]
 owner = "meshes_component::instanced_mesh_host (InstancedMeshPublisher scene derivation output)"
 disposition = "keep: one row a set: where its object stands, its mesh, flags and distances (MeshSetRow)"
-target_contract = ".agents/MESH_INSTANCE_SETS.md"
+target_contract = "docs/public/docs/engine-dev/geometry/mesh-instance-sets.md"
 test = "plugins/vendor/meshes/feature/instance-sets/tests/gpu.rs; plugins/installed/tests/mesh_instance_sets.rs"
 status = "verified"
 
@@ -285,7 +296,7 @@ producers = []
 consumers = ["helio-pass-instance-sets", "meshes_component"]
 owner = "meshes_component::instanced_mesh_host (InstancedMeshPublisher scene derivation output)"
 disposition = "keep: one row a group of sets: the corners of the box its small shadow casters are drawn as past a face's budget (MeshSetProxy)"
-target_contract = ".agents/MESH_INSTANCE_SETS.md"
+target_contract = "docs/public/docs/engine-dev/geometry/mesh-instance-sets.md"
 test = "plugins/vendor/meshes/feature/instance-sets/tests/shadow_gpu.rs; plugins/installed/tests/mesh_instance_sets.rs"
 status = "verified"
 
@@ -295,7 +306,7 @@ producers = []
 consumers = ["helio-pass-instance-sets", "meshes_component"]
 owner = "meshes_component::instanced_mesh_host (InstancedMeshPublisher scene derivation output)"
 disposition = "keep: one row a section of the sets of one mesh and materials: its draw in the classic list and in a shadow face (MeshSetDraw)"
-target_contract = ".agents/MESH_INSTANCE_SETS.md"
+target_contract = "docs/public/docs/engine-dev/geometry/mesh-instance-sets.md"
 test = "plugins/vendor/meshes/feature/instance-sets/tests/gpu.rs; plugins/installed/tests/mesh_instance_sets.rs"
 status = "verified"
 
@@ -325,7 +336,7 @@ producers = ["StaticMeshCut"]
 consumers = ["helio-pass-forward-lit", "helio-pass-gbuffer"]
 owner = "meshes_component::components::static_mesh_draw"
 disposition = "keep: a mesh instance's cut-away box (helio_mesh_api::MESH_CUT_AWAY), read by the drawers of the segments that can be cut"
-target_contract = "Pulsar-Native#2464; .agents/RENDER_GRAPH.md"
+target_contract = "Pulsar-Native#2464; docs/public/docs/engine-dev/rendering/render-graph.md"
 test = "plugins/vendor/meshes/tests/scene_join_rows.rs"
 status = "verified"
 
@@ -355,7 +366,7 @@ producers = ["StaticMeshDraw"]
 consumers = ["meshes_component"]
 owner = "meshes_component::components::static_mesh_draw"
 disposition = "keep: a mesh instance's impostor atlas identity, four u32 words, zero when it has none; the instance derivation finds the atlas's impostor_ready row by it"
-target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
+target_contract = "docs/public/docs/engine-dev/geometry/mesh-impostors.md"
 test = "plugins/installed/tests/impostor_acceptance.rs"
 status = "verified"
 
@@ -387,6 +398,16 @@ owner = "meshes_component::components::skeletal_mesh_component (written); meshes
 disposition = "keep: four joint indices and weights per vertex, parallel to builtin_mesh_vertex so static geometry keeps its vertex layout; only the skin cache reads them"
 target_contract = "SceneDB#84; 03-gpu-reflection-and-rendering.md"
 test = "plugins/vendor/meshes/component/tests/skin_cache.rs (the_skin_cache_poses_settles_and_skips_unchanged_poses)"
+status = "verified"
+
+[[buffer]]
+key = "skeletal_morphs"
+producers = ["SkeletalMeshComponent"]
+consumers = ["meshes_component"]
+owner = "meshes_component::components::skeletal_mesh_component::morphs (written); meshes_component::skin_cache (read)"
+disposition = "keep: for each vertex the morph targets that move it, once a level of detail; empty for a mesh without any; only the skin cache reads them"
+target_contract = "03-gpu-reflection-and-rendering.md"
+test = "plugins/vendor/meshes/component/tests/skin_cache.rs (morph_targets_move_the_vertices_before_the_skin_does)"
 status = "verified"
 
 [[buffer]]
@@ -536,8 +557,8 @@ crate = "helio-pass-impostor"
 in_default_graph = false
 reads = ["classic_suppressed", "directional_lights", "scene_lights"]
 owner = "helio-pass-impostor (the feature registers its own nodes)"
-disposition = "keep: draws far meshes from their atlases into the G-buffer, and bakes those atlases on the GPU for the assets being cooked (.agents/MESH_IMPOSTOR_PLAN.md)"
-target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
+disposition = "keep: draws far meshes from their atlases into the G-buffer, and bakes those atlases on the GPU for the assets being cooked (docs/public/docs/engine-dev/geometry/mesh-impostors.md)"
+target_contract = "docs/public/docs/engine-dev/geometry/mesh-impostors.md"
 test = "plugins/installed/tests/impostor_acceptance.rs"
 status = "verified"
 
@@ -546,8 +567,8 @@ crate = "helio-pass-instance-sets"
 in_default_graph = false
 reads = ["builtin_mesh_index", "builtin_mesh_vertex", "mesh_set_cells", "mesh_set_draws", "mesh_set_proxies", "mesh_set_records", "mesh_sets", "owned_geometry_sections"]
 owner = "helio-pass-instance-sets (the feature registers its own nodes)"
-disposition = "keep: culls the cells and instances of the mesh instance sets for the view and for each shadow face, and lists what is left for the virtual-geometry run, the classic drawer and the shadow atlas (.agents/MESH_INSTANCE_SETS.md)"
-target_contract = ".agents/MESH_INSTANCE_SETS.md"
+disposition = "keep: culls the cells and instances of the mesh instance sets for the view and for each shadow face, and lists what is left for the virtual-geometry run, the classic drawer and the shadow atlas (docs/public/docs/engine-dev/geometry/mesh-instance-sets.md)"
+target_contract = "docs/public/docs/engine-dev/geometry/mesh-instance-sets.md"
 test = "plugins/vendor/meshes/feature/instance-sets/tests/gpu.rs; plugins/installed/tests/mesh_instance_sets.rs"
 status = "verified"
 
@@ -729,7 +750,7 @@ file = "plugins/vendor/meshes/component/src/small_vg_findings.rs"
 count = 4
 owner = "meshes_component::small_vg_findings (SmallVgMeshes)"
 disposition = "keep: the finding for many small meshes on virtual geometry follows the owner, transform, visibility and parent journals, so only what changed is looked at again and no frame walks every instance"
-target_contract = "Pulsar-Native#2232; .agents/PROBLEMS.md"
+target_contract = "Pulsar-Native#2232; docs/public/docs/engine-dev/foundations/problems.md"
 test = "the tests in plugins/vendor/meshes/component/src/small_vg_findings.rs"
 status = "verified"
 
@@ -823,7 +844,7 @@ producers = []
 consumers = ["helio-pass-shadow", "helio-pass-vg", "helio-pass-vg-bvh", "meshes_component"]
 owner = "meshes plugin (virtual geometry instances; contract helio_mesh_api::VG_INSTANCE_ROWS)"
 disposition = "keep: the virtual-geometry instances, read through the meshes' contract const since p22"
-target_contract = "Phase 3; .agents/PLUGIN_SYSTEM.md"
+target_contract = "Phase 3; docs/public/docs/engine-dev/foundations/plugin-system.md"
 test = "plugins/installed/tests/virtual_geometry_acceptance.rs"
 status = "verified"
 
@@ -860,6 +881,16 @@ test = "plugins/vendor/meshes/component/tests/skin_cache.rs (the_skin_cache_pose
 status = "verified"
 
 [[buffer]]
+key = "skin_poses"
+producers = []
+consumers = ["helio-pass-shadow", "helio-pass-vg", "meshes_component"]
+owner = "helio_mesh_api (contract SKIN_POSES); written by meshes_component::skin_cache"
+disposition = "keep: the pose table virtual geometry poses its clusters by"
+target_contract = "SceneDB#84; 03-gpu-reflection-and-rendering.md"
+test = "plugins/vendor/meshes/feature/vg/tests/skinned.rs"
+status = "verified"
+
+[[buffer]]
 key = "static_object_owners"
 producers = []
 consumers = ["helio-pass-gbuffer", "helio-pass-object-batch"]
@@ -877,14 +908,14 @@ file = "plugins/vendor/meshes/component/src/impostor_host.rs"
 count = 4
 owner = "meshes_component::impostor_host (ImpostorHost)"
 disposition = "keep: one cursor over the static meshes: which instances want which atlas follows what changed, an overflow scans them all"
-target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
+target_contract = "docs/public/docs/engine-dev/geometry/mesh-impostors.md"
 test = "plugins/vendor/meshes/component/src/impostor_host.rs (the_instances_follow_the_change_journal)"
 status = "verified"
 
 [[site]]
 pattern = "change-cursor"
 file = "plugins/vendor/meshes/component/src/ray_scene.rs"
-count = 10
+count = 9
 owner = "meshes_component::ray_scene (WorldRayScene)"
 disposition = "keep: independent cursors over the meshes, their materials, owners, visibility, hierarchy, transforms and spaces; a change re-evaluates or re-places only the meshes it touches, an overflow looks at everything"
 target_contract = "Phase 5; 04-state-notifications.md"
@@ -915,10 +946,10 @@ status = "unverified"
 [[site]]
 pattern = "asset-pump"
 file = "plugins/vendor/meshes/component/src/virtual_geometry_host.rs"
-count = 1
+count = 2
 owner = "plugins/vendor/meshes/component/src/virtual_geometry_host.rs"
-disposition = "keep: asset preparation pumps the prepared rows into the host (.agents/ASSET_PREPARATION.md)"
-target_contract = ".agents/ASSET_PREPARATION.md"
+disposition = "keep: asset preparation pumps the prepared rows into the host (docs/public/docs/engine-dev/rendering/asset-preparation.md)"
+target_contract = "docs/public/docs/engine-dev/rendering/asset-preparation.md"
 test = "none: no named test covers this site"
 status = "unverified"
 
@@ -927,8 +958,8 @@ pattern = "change-cursor"
 file = "plugins/vendor/meshes/component/src/impostor_owned.rs"
 count = 2
 owner = "plugins/vendor/meshes/component/src/impostor_owned.rs"
-disposition = "keep: impostor-owned rows advance the scene change cursor (.agents/MESH_IMPOSTOR_PLAN.md)"
-target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
+disposition = "keep: impostor-owned rows advance the scene change cursor (docs/public/docs/engine-dev/geometry/mesh-impostors.md)"
+target_contract = "docs/public/docs/engine-dev/geometry/mesh-impostors.md"
 test = "none: no named test covers this site"
 status = "unverified"
 
@@ -937,8 +968,8 @@ pattern = "mirror-replay"
 file = "plugins/vendor/meshes/component/src/impostor_prepare.rs"
 count = 1
 owner = "plugins/vendor/meshes/component/src/impostor_prepare.rs"
-disposition = "keep: preparation replays mirror changes into the impostor store (.agents/ASSET_PREPARATION.md)"
-target_contract = ".agents/ASSET_PREPARATION.md"
+disposition = "keep: preparation replays mirror changes into the impostor store (docs/public/docs/engine-dev/rendering/asset-preparation.md)"
+target_contract = "docs/public/docs/engine-dev/rendering/asset-preparation.md"
 test = "none: no named test covers this site"
 status = "unverified"
 
@@ -948,7 +979,7 @@ file = "plugins/vendor/meshes/component/src/lod_findings.rs"
 count = 6
 owner = "meshes_component::lod_findings"
 disposition = "keep: the LOD problems are recomputed only when a LOD, mesh or owner changed"
-target_contract = ".agents/LOD.md"
+target_contract = "docs/public/docs/engine-dev/geometry/lod.md"
 test = "none: no test names this row"
 status = "unverified"
 
@@ -978,7 +1009,7 @@ file = "plugins/vendor/meshes/component/src/instanced_mesh_host.rs"
 count = 8
 owner = "meshes_component::instanced_mesh_host"
 disposition = "keep: independent cursors of the mesh instance sets (components, owners, transforms, parents, visibility), so a frame with no change compares counters"
-target_contract = ".agents/MESH_INSTANCE_SETS.md"
+target_contract = "docs/public/docs/engine-dev/geometry/mesh-instance-sets.md"
 test = "plugins/vendor/meshes/component/src/instanced_mesh_host.rs (tests module)"
 status = "unverified"
 
@@ -998,7 +1029,7 @@ producers = []
 consumers = ["helio-pass-vg", "meshes_component"]
 owner = "meshes plugin (virtual geometry instances; contract helio_mesh_api::MESH_PLANT_LIST)"
 disposition = "keep: the mesh objects drawn as composed plants this frame, one MeshPlantRow each, written by the VG instance derivation and read by the run"
-target_contract = "Phase 3; .agents/PLUGIN_SYSTEM.md"
+target_contract = "Phase 3; docs/public/docs/engine-dev/foundations/plugin-system.md"
 test = "plugins/installed/tests/mesh_object_clade.rs (a_mesh_object_with_a_clade_draws_it_and_off_restores_the_mesh)"
 status = "verified"
 
@@ -1008,6 +1039,16 @@ producers = []
 consumers = ["helio-pass-vg", "meshes_component"]
 owner = "meshes plugin (virtual geometry instances; contract helio_mesh_api::MESH_PLANT_COUNT)"
 disposition = "keep: how many rows of mesh_plant_list are live, written by the VG instance derivation and read by the run"
-target_contract = "Phase 3; .agents/PLUGIN_SYSTEM.md"
+target_contract = "Phase 3; docs/public/docs/engine-dev/foundations/plugin-system.md"
 test = "plugins/installed/tests/mesh_object_clade.rs (a_mesh_object_with_a_clade_draws_it_and_off_restores_the_mesh)"
 status = "verified"
+
+[[site]]
+pattern = "change-cursor"
+file = "plugins/vendor/meshes/component/src/mesh_places.rs"
+count = 3
+owner = "meshes_component::mesh_places (where a renderer's meshes are)"
+disposition = "keep: the owner, parent and transform journals say which meshes moved, so a place is made again only for those"
+target_contract = "docs/public/docs/engine-dev/rendering/render-graph.md"
+test = "none: no named test covers this site"
+status = "unverified"

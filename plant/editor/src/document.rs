@@ -1,5 +1,5 @@
 //! The Clade editor's document: one plant's files read and summarised, with no UI
-//! (`.agents/CLADE_EDITOR_PLAN.md`).
+//! (`docs/public/docs/engine-dev/geometry/clade-editor-plan.md`).
 //!
 //! ```text
 //! <name>.plantsrc   the instanced source (read, decoded)            -> Document::source

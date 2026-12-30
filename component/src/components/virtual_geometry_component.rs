@@ -1,5 +1,5 @@
 //! Per-instance virtual-geometry tuning (plan:
-//! `.agents/plans/virtual-geometry.md` section 3 items 2 and 7).
+//! `docs/public/docs/engine-dev/geometry/virtual-geometry.md` section 3 items 2 and 7).
 //!
 //! Whether a mesh uses virtual geometry at all is the static mesh's own
 //! `virtual_geometry` property (seeded from its mesh asset when placed), not

@@ -1,4 +1,4 @@
-//! The instanced plant source, `.plantsrc` version 1, or 2 when a material holds its opacity (`.agents/CLADE_PLAN.md`, "As built",
+//! The instanced plant source, `.plantsrc` version 1, or 2 when a material holds its opacity (`docs/public/docs/engine-dev/geometry/clade.md`, "As built",
 //! M1 "The instanced source format").
 //!
 //! Three levels, the structure plant libraries and generators author:
@@ -41,7 +41,7 @@ pub const VERSION: u32 = 1;
 pub const VERSION_OPACITY: u32 = 2;
 /// The file extension (`beech_B.plantsrc`).
 pub const EXTENSION: &str = "plantsrc";
-/// The largest source file written or read (`.agents/DISK_USAGE.md`): 512 MiB. The largest
+/// The largest source file written or read (`docs/public/docs/engine-dev/foundations/disk-usage.md`): 512 MiB. The largest
 /// measured source, beech A, is 15 MB.
 pub const MAX_SOURCE_BYTES: u64 = 512 << 20;
 

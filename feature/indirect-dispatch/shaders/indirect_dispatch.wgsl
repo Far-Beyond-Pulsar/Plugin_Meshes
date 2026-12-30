@@ -1,4 +1,5 @@
 //!use helio_prelude
+//!use mesh_draw_rows
 //!use mesh_representation
 // GPU frustum culling + indirect draw command generation.
 // O(1) CPU cost: one dispatch, all culling on GPU.
@@ -14,33 +15,6 @@ struct CullUniforms {
     _pad0: u32,
 }
 
-struct GpuInstance {
-    model_0:      vec4<f32>,  //   0
-    model_1:      vec4<f32>,  //  16
-    model_2:      vec4<f32>,  //  32
-    model_3:      vec4<f32>,  //  48
-    normal_0:     vec4<f32>,  //  64
-    normal_1:     vec4<f32>,  //  80
-    normal_2:     vec4<f32>,  //  96
-    bounds:       vec4<f32>,  // 112 — xyz = world-space center, w = world-space radius
-    prev_model_0: vec4<f32>,  // 128
-    prev_model_1: vec4<f32>,  // 144
-    prev_model_2: vec4<f32>,  // 160
-    prev_model_3: vec4<f32>,  // 176
-    mesh_id:      u32,        // 192
-    material_id:  u32,        // 196
-    flags:        u32,        // 200
-    _pad:         u32,        // 204
-}
-
-struct GpuDrawCall {
-    index_count:    u32,
-    first_index:    u32,
-    vertex_offset:  i32,
-    first_instance: u32,  // base index into instances[] for this batch
-    instance_count: u32,  // number of consecutive instances
-}
-
 struct GpuAabb {
     min:   vec3<f32>,
     _pad0: f32,
@@ -48,17 +22,9 @@ struct GpuAabb {
     _pad1: f32,
 }
 
-struct DrawIndexedIndirect {
-    index_count:    u32,
-    instance_count: u32,
-    first_index:    u32,
-    base_vertex:    i32,
-    first_instance: u32,
-}
-
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(1) var<uniform>            cull:       CullUniforms;
-@group(0) @binding(2) var<storage, read>      instances:  array<GpuInstance>;
+@group(0) @binding(2) var<storage, read>      instances:  array<GpuInstanceData>;
 @group(0) @binding(3) var<storage, read>      draw_calls: array<GpuDrawCall>;
 @group(0) @binding(4) var<storage, read>      aabbs:     array<GpuAabb>;
 @group(0) @binding(5) var<storage, read_write> indirect:  array<DrawIndexedIndirect>;
@@ -124,14 +90,6 @@ fn aabb_in_frustum(min: vec3<f32>, max: vec3<f32>) -> bool {
     return true;
 }
 
-/// Mirrors `libhelio::INSTANCE_FLAG_ALWAYS_VISIBLE`.
-const INSTANCE_FLAG_ALWAYS_VISIBLE: u32 = 4u;
-/// Mirrors `helio_mesh_api::INSTANCE_FLAG_CLASSIC_SUPPRESSED`: another
-/// renderer (virtual geometry) draws this instance in the main view.
-const INSTANCE_FLAG_CLASSIC_SUPPRESSED: u32 = 16u;
-/// Mirrors `helio_mesh_api::INSTANCE_FLAG_IMPOSTOR_READY`.
-const INSTANCE_FLAG_IMPOSTOR_READY: u32 = 128u;
-
 struct TransformedAabb {
     lo: vec3<f32>,
     hi: vec3<f32>,
@@ -158,44 +116,31 @@ fn transform_aabb(lo: vec3<f32>, hi: vec3<f32>, m: mat4x4<f32>) -> TransformedAa
 }
 
 struct InstanceTestResult {
-    visible:      bool,
-    world_center: vec3<f32>,  // bounds.xyz mapped through the instance's coordinate space
+    visible: bool,
+    sphere:  vec4<f32>,  // the bounding sphere mapped through the instance's coordinate space
 }
 
-/// `inst.bounds`/`aabb` are authored in the instance's *local* (pre-space) frame,
-/// same as `inst.transform` — see `GpuInstanceData`. Slot 0 (world space,
-/// identity) is the overwhelming common case and takes the exact same path
-/// this test always has; only an instance tagged with a real sublevel/portal
-/// coordinate space (see `libhelio::coordinate_space`) pays the extra mapping.
-fn test_instance(inst: GpuInstance, aabb: GpuAabb) -> InstanceTestResult {
-    let space_id = (inst.flags >> 8u) & 0xFFu;
-    if !helio_camera_sees_space(cameras[0], space_id) {
-        return InstanceTestResult(false, inst.bounds.xyz);
-    }
-    let aabb_degenerate = all(aabb.min == aabb.max);
-
-    if space_id == 0u {
-        // Common case: byte-identical to the pre-coordinate-space behavior.
-        if (inst.flags & INSTANCE_FLAG_ALWAYS_VISIBLE) != 0u {
-            return InstanceTestResult(true, inst.bounds.xyz);
-        }
-        let aabb_visible = aabb_in_frustum(aabb.min, aabb.max);
-        let sphere_visible = sphere_in_frustum(inst.bounds.xyz, inst.bounds.w);
-        let visible = select(sphere_visible, aabb_visible, !aabb_degenerate);
-        return InstanceTestResult(visible, inst.bounds.xyz);
-    }
-
+/// `inst.bounds` and `aabb` are relative to the instance's coordinate space, as
+/// `inst.transform` is (`GpuInstanceData`). Slot 0 is the frame itself, so only an
+/// instance in another space has its box measured again.
+fn test_instance(inst: GpuInstanceData, aabb: GpuAabb) -> InstanceTestResult {
+    let space_id = instance_coordinate_space(inst.flags);
     let space = coordinate_spaces[space_id];
-    let world_center = (space * vec4<f32>(inst.bounds.xyz, 1.0)).xyz;
+    let sphere = placed_sphere(space, inst.bounds);
+    if !helio_camera_sees_space(cameras[0], space_id) {
+        return InstanceTestResult(false, sphere);
+    }
     if (inst.flags & INSTANCE_FLAG_ALWAYS_VISIBLE) != 0u {
-        return InstanceTestResult(true, world_center);
+        return InstanceTestResult(true, sphere);
     }
-    if aabb_degenerate {
-        return InstanceTestResult(sphere_in_frustum(world_center, inst.bounds.w), world_center);
+    if all(aabb.min == aabb.max) {
+        return InstanceTestResult(sphere_in_frustum(sphere.xyz, sphere.w), sphere);
     }
-    let world_aabb = transform_aabb(aabb.min, aabb.max, space);
-    let visible = aabb_in_frustum(world_aabb.lo, world_aabb.hi);
-    return InstanceTestResult(visible, world_center);
+    if space_id == 0u {
+        return InstanceTestResult(aabb_in_frustum(aabb.min, aabb.max), sphere);
+    }
+    let placed = transform_aabb(aabb.min, aabb.max, space);
+    return InstanceTestResult(aabb_in_frustum(placed.lo, placed.hi), sphere);
 }
 
 @compute @workgroup_size(64)
@@ -223,7 +168,7 @@ fn main(
         // A ready impostor draws it in this view instead (the impostor cull
         // asks the same function).
         if (inst.flags & INSTANCE_FLAG_IMPOSTOR_READY) != 0u
-            && mesh_impostor_takes(cameras[0], result.world_center, inst.bounds.w, cull.view_height, cull.impostor_switch) {
+            && mesh_impostor_takes(cameras[0], result.sphere.xyz, result.sphere.w, cull.view_height, cull.impostor_switch) {
             continue;
         }
         if result.visible {
@@ -238,7 +183,7 @@ fn main(
             // fails to set this flag.
             //
             // It is evaluated at the bounding sphere's *centre* (mapped through the
-            // instance's coordinate space, `result.world_center` — see `test_instance`),
+            // instance's coordinate space, `result.sphere` — see `test_instance`),
             // which is why a large object needs the opt-out: the ground plane's centre is
             // the world origin, so as soon as the camera looks away from the origin
             // `clip_pos.w <= 0.0`, the test is skipped, nothing sets `wg_nonsubpixel`, and
@@ -248,7 +193,7 @@ fn main(
             if (inst.flags & INSTANCE_FLAG_ALWAYS_VISIBLE) != 0u {
                 atomicStore(&wg_nonsubpixel, 1u);
             } else {
-                let clip_pos = cameras[0].view_proj * vec4<f32>(result.world_center, 1.0);
+                let clip_pos = cameras[0].view_proj * vec4<f32>(result.sphere.xyz, 1.0);
                 // A frustum-visible sphere whose centre is behind the eye can
                 // still cover a substantial part of the screen (this is
                 // common for the cathedral's large origin-centred meshes
@@ -258,7 +203,7 @@ fn main(
                 if clip_pos.w <= 0.0 {
                     atomicStore(&wg_nonsubpixel, 1u);
                 } else {
-                    let r_ndc = abs(inst.bounds.w * cameras[0].proj[1][1] / clip_pos.w);
+                    let r_ndc = abs(result.sphere.w * cameras[0].proj[1][1] / clip_pos.w);
                     if r_ndc >= 0.001 {
                         atomicStore(&wg_nonsubpixel, 1u);
                     }

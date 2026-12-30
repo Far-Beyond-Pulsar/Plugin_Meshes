@@ -22,6 +22,8 @@ pub struct Triangle<'a> {
     pub poses: Option<&'a [u8]>,
     pub view: Mat4,
     pub proj: Mat4,
+    /// The flags of its material (`helio_mats::FLAG_DOUBLE_SIDED`).
+    pub material_flags: u32,
     /// The view-projection of the frame before.
     pub prev_vp: Mat4,
     /// Where the corners are, where they were the frame before, and their normals.
@@ -92,11 +94,9 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
         }),
         storage,
     );
-    let materials = init(
-        "materials",
-        bytemuck::cast_slice(&material([0.8, 0.4, 0.2, 1.0], 0)),
-        storage,
-    );
+    let mut material = material([0.8, 0.4, 0.2, 1.0], 0);
+    material[18] = t.material_flags;
+    let materials = init("materials", bytemuck::cast_slice(&material), storage);
     let mut spaces = vec![0f32; 256 * 16];
     spaces[..16].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
     let coordinate_spaces = init("spaces", bytemuck::cast_slice(&spaces), storage);
@@ -127,7 +127,7 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
     // ── the raster's result and what the shade must write, on the CPU ──
     let clips = t.world.map(|v| cpu_ref::clip(view, proj, v));
     let inv = vp.inverse();
-    let mut hw_vis = vec![u32::MAX; (N * N) as usize];
+    let mut hw_vis = vec![0u32; (N * N) as usize];
     let mut hw_depth = vec![0f32; (N * N) as usize];
     let mut want: Vec<Option<(Vec2, Vec3)>> = vec![None; (N * N) as usize];
     for y in 0..N {
@@ -170,6 +170,7 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
     let hw_depth_tex = depth_texture(gpu, "hw depth", &hw_depth);
     let scene_depth_tex = depth_texture(gpu, "scene depth", &vec![0.0; (N * N) as usize]);
 
+    use helio_frame_api::gbuffer as G;
     use wgpu::TextureFormat as F;
     let target = |label: &str, format| {
         texture(
@@ -180,27 +181,27 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
         )
     };
     let albedo = target("albedo", F::Rgba8Unorm);
-    let normal_tex = target("normal", F::Rgba16Float);
+    let normal_tex = target("normal", G::NORMAL_FORMAT);
     let orm = target("orm", F::Rgba8Unorm);
-    let emissive = target("emissive", F::Rgba16Float);
+    let emissive = target("emissive", G::EMISSIVE_FORMAT);
     let surface_tag = texture(
         device,
         "surface tag",
         F::Rg16Float,
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
     );
-    let sss = target("sss", F::Rgba16Float);
-    let extra = target("extra", F::Rgba16Float);
+    let lobes = target("lobes", G::LOBES_FORMAT);
+    let specular = target("specular", G::SPECULAR_FORMAT);
     let velocity = target("velocity", F::Rgba16Float);
     let v = |t: &wgpu::Texture| t.create_view(&Default::default());
-    let (albedo_v, normal_v, orm_v, emissive_v, surface_v, sss_v, extra_v, velocity_v) = (
+    let (albedo_v, normal_v, orm_v, emissive_v, surface_v, lobes_v, specular_v, velocity_v) = (
         v(&albedo),
         v(&normal_tex),
         v(&orm),
         v(&emissive),
         v(&surface_tag),
-        v(&sss),
-        v(&extra),
+        v(&lobes),
+        v(&specular),
         v(&velocity),
     );
     let hw_vis_v = v(&hw_vis_tex);
@@ -257,8 +258,8 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
             orm: &orm_v,
             emissive: &emissive_v,
             surface_tag: &surface_v,
-            sss: &sss_v,
-            extra: &extra_v,
+            lobes: &lobes_v,
+            specular: &specular_v,
             velocity: &velocity_v,
             depth: &scene_depth_v,
         },
@@ -271,7 +272,7 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
     gpu.queue.submit([encoder.finish()]);
 
     let velocity_px = read_texture(gpu, &velocity, 8, wgpu::TextureAspect::All);
-    let normal_px = read_texture(gpu, &normal_tex, 8, wgpu::TextureAspect::All);
+    let normal_px = read_texture(&gpu, &normal_tex, 4, wgpu::TextureAspect::All);
     let (mut worst_motion, mut worst_normal) = (0.0f32, 0.0f32);
     for (i, want) in want.iter().enumerate() {
         let got = f16s(&velocity_px, i);
@@ -282,7 +283,9 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
         worst_motion = worst_motion.max((Vec2::new(got[0], got[1]) - *moved).length());
         // Valid (2), moving by itself (1).
         assert_eq!(got[3], 3.0, "pixel {i}: the motion's marker");
-        let n = f16s(&normal_px, i);
+        let n = helio_frame_api::rays::stream::unpack_unit(u32::from_le_bytes(
+            normal_px[i * 4..i * 4 + 4].try_into().unwrap(),
+        ));
         worst_normal = worst_normal.max((Vec3::new(n[0], n[1], n[2]) - *normal).length());
     }
     Shaded {

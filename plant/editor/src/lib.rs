@@ -1,5 +1,5 @@
 //! The Clade editor (`pulsar.meshes`): a plant's original mesh beside its Clade, its building blocks and pieces, and
-//! what each costs from a distance (`.agents/CLADE_EDITOR_PLAN.md`).
+//! what each costs from a distance (`docs/public/docs/engine-dev/geometry/clade-editor-plan.md`).
 //!
 //! - [`document`]: the plant's files read and summarised; [`distance`]: what a plant draws from a distance (also the
 //!   MCP tools' numbers); [`model`]: what the editor shows, as plain data, and its pictures. No UI in these;

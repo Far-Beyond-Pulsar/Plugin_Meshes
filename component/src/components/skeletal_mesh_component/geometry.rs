@@ -7,7 +7,7 @@
 //! (`MeshLod::screen_size_threshold`), so everything that draws, poses or
 //! traces it works on that many vertices and knows of no levels.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use helio_mesh_api::{PackedVertex, SkinVertex};
 use pulsar_scenedb::{Entity, World};
@@ -29,6 +29,7 @@ pub(super) struct Level {
     vertices: Arc<[PackedVertex]>,
     indices: Arc<[u32]>,
     skin: Arc<[SkinVertex]>,
+    morphs: Arc<[u32]>,
     sections: Vec<MeshSection>,
     /// SceneDB's keyed mesh pools use this identity to make the geometry
     /// resident exactly once per source mesh while poses change separately.
@@ -74,6 +75,7 @@ impl Level {
             vertices: vertices.collect(),
             indices: lod.indices.as_slice().into(),
             skin: skin.collect(),
+            morphs: super::morphs::words(lod).into(),
             sections: sections.collect(),
             key,
         }
@@ -97,6 +99,7 @@ impl SkeletalMeshComponent {
         self.vertices = shown.vertices.clone();
         self.indices = shown.indices.clone();
         self.skin_vertices = shown.skin.clone();
+        self.morph_words = shown.morphs.clone();
         self.mesh_sections.clone_from(&shown.sections);
         self.geometry_key = shown.key;
     }
@@ -115,21 +118,43 @@ impl SkeletalMeshComponent {
         let levels = self.levels.iter().enumerate().skip(1);
         levels.take_while(|(i, level)| coarser(*i, level)).count()
     }
+
+    /// The level for how large it was last drawn, if it shows another.
+    pub(super) fn level_due(&self) -> Option<usize> {
+        if self.levels.len() < 2 {
+            return None;
+        }
+        let level = self.level_for(self.seen.size()?);
+        (level != self.level).then_some(level)
+    }
 }
 
-/// Every skinned mesh shows the level of detail for how large it was last
-/// drawn. One nothing draws keeps its finest.
+/// The skinned meshes of a world whose renderers drew them at a size that asks
+/// for another level of detail.
+#[derive(Default)]
+struct LevelsDue(Mutex<Vec<Entity>>);
+
+/// Give `meshes` the level of detail for how large they were last drawn, the
+/// next time the scene is written ([`choose_skinned_levels`]).
+#[cfg(any(feature = "gpu", test))]
+pub(crate) fn ask_for_levels(world: &World, meshes: Vec<Entity>) {
+    if !meshes.is_empty() {
+        let due = world.extension::<LevelsDue>();
+        let mut due = due.0.lock().unwrap_or_else(PoisonError::into_inner);
+        due.extend(meshes);
+    }
+}
+
+/// Every skinned mesh a renderer asked it for shows the level of detail for how
+/// large it was last drawn. One nothing draws keeps its finest.
 pub fn choose_skinned_levels(world: &mut World) {
-    let changed: Vec<(Entity, usize)> = world
-        .query::<&SkeletalMeshComponent>()
-        .filter(|(_, mesh)| mesh.levels.len() > 1)
-        .filter_map(|(entity, mesh)| {
-            let level = mesh.level_for(mesh.seen.size()?);
-            (level != mesh.level).then_some((entity, level))
-        })
-        .collect();
-    for (entity, level) in changed {
-        if let Some(mut mesh) = world.get_mut::<SkeletalMeshComponent>(entity) {
+    let due = world.extension::<LevelsDue>();
+    let due = std::mem::take(&mut *due.0.lock().unwrap_or_else(PoisonError::into_inner));
+    for entity in due {
+        let mesh = world.get::<SkeletalMeshComponent>(entity);
+        if let Some(level) = mesh.and_then(SkeletalMeshComponent::level_due)
+            && let Some(mut mesh) = world.get_mut::<SkeletalMeshComponent>(entity)
+        {
             mesh.show_level(level);
         }
     }
@@ -163,10 +188,11 @@ impl pulsar_scenedb::Subsystem for SkinnedLevels {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn mesh(thresholds: &[f32]) -> SkeletalMeshComponent {
+    /// A mesh with a level for each threshold, that shows the finest.
+    pub(crate) fn mesh(thresholds: &[f32]) -> SkeletalMeshComponent {
         let mut asset = SkeletalMeshAsset::new(None);
         asset.lods = thresholds
             .iter()
@@ -176,6 +202,7 @@ mod tests {
                 vertices: vec![Default::default(); 9 - i],
                 indices: vec![0, 1, 2],
                 sections: Vec::new(),
+                morphs: Vec::new(),
             })
             .collect();
         let mut mesh = SkeletalMeshComponent::default();
@@ -193,6 +220,7 @@ mod tests {
             let seen = &world.get::<SkeletalMeshComponent>(entity).unwrap().seen;
             seen.forget();
             seen.note(span, true);
+            ask_for_levels(&world, vec![entity]);
             choose_skinned_levels(&mut world);
             let mesh = world.get::<SkeletalMeshComponent>(entity).unwrap();
             assert_eq!(mesh.vertices.len(), 9 - mesh.level());

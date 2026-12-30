@@ -168,7 +168,7 @@ fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
     if (bits & REPRESENTATION_IMPOSTOR_FIRST) == 0u { return; }
     let slot = bits >> REPRESENTATION_SLOT_SHIFT;
     let space = coordinate_spaces[instance_coordinate_space(inst.flags)];
-    let radius = inst.bounds.w * max(length(space[0].xyz), max(length(space[1].xyz), length(space[2].xyz)));
+    let radius = placed_sphere(space, inst.bounds).w;
     var texels = 0u;
     if slot < min(params.revision.y, MESH_TRACED_SLOTS) { texels = traced_descs[slot].square; }
     if !mesh_traced_caster(inst.flags, bits, radius, texels) {

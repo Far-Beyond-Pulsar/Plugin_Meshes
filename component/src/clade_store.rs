@@ -1,5 +1,5 @@
 //! Where a plant's cooked Clade (`.clade`, `helio_clade_format::cooked`) is kept
-//! (`.agents/CLADE_PLAN.md`, section 3.8).
+//! (`docs/public/docs/engine-dev/geometry/clade.md`, section 3.8).
 //!
 //! A cooked plant lives beside its instanced source: `beech_B.plantsrc` -> `beech_B.clade`, part of
 //! the project and shipped with it. It is rewritten in place when the source, the cook revision or
@@ -14,7 +14,7 @@
 //! # A plant with no source beside its mesh
 //!
 //! [`source_for`] gives every mesh a plant source: the `.plantsrc` beside it, else one derived from the
-//! mesh itself (`.agents/CLADE_PERF_PLAN.md`, R4a, "As built, P6").
+//! mesh itself (`docs/public/docs/engine-dev/geometry/clade-performance.md`, R4a, "As built, P6").
 //!
 //! ```text
 //! source_for(mesh)                       two small reads: the stamp, the mesh's metadata
@@ -510,7 +510,7 @@ pub fn source_in(project: &Path, mesh: &Path, name: &str) -> PlantSourceFor {
 }
 
 /// The plant source of the mesh at `mesh_asset` (project-relative): the one beside the mesh, else the one
-/// derived from the mesh (`.agents/CLADE_PERF_PLAN.md`, R4a). `None` without an open project.
+/// derived from the mesh (`docs/public/docs/engine-dev/geometry/clade-performance.md`, R4a). `None` without an open project.
 ///
 /// Cheap enough for the thread that makes a holder: it reads a stamp and the mesh's metadata. Every mesh
 /// has a source this way, a failure the Problems panel lists, or no leaves (listed there too); the mesh is

@@ -1179,6 +1179,7 @@ impl RenderPass for MeshShadowDrawer {
                             instances: &instances.buffer,
                             objects: &objects.buffer,
                             poses: poses.as_ref().map(|rows| &rows.buffer),
+                            spaces: &spaces,
                             materials,
                             textures,
                         };

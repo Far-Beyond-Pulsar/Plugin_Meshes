@@ -103,9 +103,9 @@ fn caster(region: u32, index: u32) -> Caster {
     let live = min(batch_counts[jobs.live], min(jobs.capacity, arrayLength(&casters)));
     if index >= live { return Caster(false, 0.0); }
     let inst = instances[casters[index].first_instance];
-    let space = coordinate_spaces[instance_coordinate_space(inst.flags)];
-    let center = (space * vec4f(inst.bounds.xyz, 1.0)).xyz;
-    let radius = inst.bounds.w * max(length(space[0].xyz), max(length(space[1].xyz), length(space[2].xyz)));
+    let sphere = placed_sphere(coordinate_spaces[instance_coordinate_space(inst.flags)], inst.bounds);
+    let center = sphere.xyz;
+    let radius = sphere.w;
     if (inst.flags & INSTANCE_FLAG_ALWAYS_VISIBLE) == 0u
         && !sphere_vs_frustum(center, radius, extract_frustum_planes(shadow_matrices[job.x].mat)) {
         return Caster(false, radius);
@@ -167,8 +167,7 @@ fn casts_proxy(region: u32, inst: GpuInstanceData, radius: f32) -> u32 {
 /// Whether `inst`, which no proxy casts for, casts from its clusters: the view
 /// draws it as virtual geometry too.
 fn casts_clusters(inst: GpuInstanceData) -> bool {
-    return inst.object_row < jobs.clusters && (inst.flags & INSTANCE_FLAG_CLASSIC_SUPPRESSED) != 0u
-        && instance_coordinate_space(inst.flags) == 0u;
+    return inst.object_row < jobs.clusters && (inst.flags & INSTANCE_FLAG_CLASSIC_SUPPRESSED) != 0u;
 }
 
 /// Whether the region's slice holds `inst`. A hash of what places the caster

@@ -23,17 +23,17 @@ use helio_core::PortReads;
 use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput, TlasManager};
 use helio_frame_api::rays::stream::SurfaceDetail;
 use helio_frame_api::rays::stream::{
-    self, MASK_ALL, MASK_MOVABLE, MASK_STATIC, RayClass, SPACE_ANY, SceneHit, SceneRay,
-    SceneSurface, Stream, StreamBuffers, TracerId, space_of_slot, way_through,
+    self, space_of_slot, way_through, RayClass, SceneHit, SceneRay, SceneSurface, Stream,
+    StreamBuffers, TracerId, MASK_ALL, MASK_MOVABLE, MASK_STATIC, SPACE_ANY,
 };
 use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
-    RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED, RAY_SPACE_GROUP, RayInstance,
-    RayTransform,
+    RayInstance, RayTransform, RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED,
+    RAY_SPACE_GROUP,
 };
 use helio_pass_mesh_rays::surfaces::MeshHitScene;
 use helio_pass_mesh_rays::{
-    HitPrograms, MeshHitSurfaces, MeshRayScene, MeshRayTracer, StreamBindings, payload,
+    payload, HitPrograms, MeshHitSurfaces, MeshRayScene, MeshRayTracer, StreamBindings,
 };
 use wgpu::util::DeviceExt;
 
@@ -46,7 +46,7 @@ struct Gpu {
 fn gpu() -> Option<&'static Gpu> {
     static GPU: std::sync::OnceLock<Option<Gpu>> = std::sync::OnceLock::new();
     GPU.get_or_init(|| {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
         if !adapter
             .features()
@@ -1377,7 +1377,11 @@ fn cut_outs_stop_rays_only_where_their_alpha_passes() {
         gpu,
         64,
         |x, y| {
-            if (x / 8 + y / 8) % 2 == 0 { 255 } else { 0 }
+            if (x / 8 + y / 8) % 2 == 0 {
+                255
+            } else {
+                0
+            }
         },
     );
     let quads = [cut_out(20.0), floor];
@@ -1901,6 +1905,65 @@ fn a_ray_does_not_meet_the_copy_of_the_surface_it_leaves() {
                 Some(at) => assert!((t - at).abs() < 1e-3, "ray {k} stopped at {t}, not {at}"),
             }
         }
+    }
+}
+
+/// A ray that leaves its surface through the surface's own copy still meets what stands past it,
+/// whichever of the two a traversal comes to first: a shadow ray ends at the first it meets.
+#[test]
+fn a_ray_past_its_own_copy_meets_what_stands_behind_it() {
+    let Some(gpu) = gpu() else { return };
+    let up = Vec3::new(0.7, 0.1, 0.5).normalize();
+    let mut quads = Vec::new();
+    let mut cases = Vec::new();
+    for k in 0..64u32 {
+        let x = 100.0 * k as f32;
+        let height = 0.1 + 0.15 * (k % 16) as f32;
+        let at = |z: f32, copy_error: f32| Quad {
+            copy_error,
+            transform: Mat4::from_scale_rotation_translation(
+                Vec3::splat(20.0),
+                Quat::IDENTITY,
+                Vec3::new(x, 0.0, z),
+            ),
+            ..Default::default()
+        };
+        let mut pair = [at(0.0, 0.001), at(height, 0.0)];
+        // The rows' order and a third of them alone, so that no one order of the tree does.
+        if k % 2 == 1 {
+            pair.reverse();
+        }
+        quads.extend(pair);
+        if k % 3 == 0 {
+            quads.push(at(-3.0, 0.0));
+        }
+        cases.push((
+            ray(Vec3::new(x, 0.1, -0.01), up, 50.0, 0.0, MASK_ALL),
+            (height + 0.01) / up.z,
+        ));
+    }
+    let scene = scene(gpu, &quads);
+    let table = materials(gpu, &quad_rows(&quads, &[material(0.4, 0.0)]));
+    let rays: Vec<SceneRay> = cases.iter().map(|(ray, _)| *ray).collect();
+    for class in [RayClass::Nearest, RayClass::Occlusion] {
+        let traced = trace(
+            gpu,
+            class,
+            &rays,
+            rays.len() as u32,
+            None,
+            None,
+            Some(&scene),
+            Some(&table),
+            1,
+        );
+        let wrong: Vec<_> = cases
+            .iter()
+            .enumerate()
+            .filter(|(k, (_, at))| (traced.hits[*k].t - at).abs() >= 1e-3)
+            .map(|(k, (_, at))| (k, traced.hits[k].t, *at))
+            .collect();
+        assert!(wrong.is_empty(), "{class:?}: ray, stopped, wall: {wrong:?}");
     }
 }
 
@@ -2681,7 +2744,7 @@ fn a_glow_only_surface_is_dark_to_diffuse_hits_and_glows_at_full_detail() {
 #[test]
 #[ignore = "a measurement; run by hand"]
 fn hit_surface_cost() {
-    let mut descriptor = helio_core::wgpu_instance_descriptor();
+    let mut descriptor = helio_core::wgpu_instance_descriptor().with_env();
     // Measurement: wgpu's indirect-call validation (a dispatch and two
     // barriers before every indirect dispatch) off.
     if std::env::var_os("BENCH_NO_INDIRECT_VALIDATION").is_some() {
@@ -3337,10 +3400,9 @@ fn without_ground_rows_every_query_misses() {
         .map(|i| down_from(Vec3::new(i as f32 * 0.2 - 7.0, 3.0, 1.0), 10.0))
         .collect();
     let hits = answer_ground(gpu, &scene, &queries);
-    assert!(
-        hits.iter()
-            .all(|h| *h == helio_foliage_api::GpuGroundHit::MISS)
-    );
+    assert!(hits
+        .iter()
+        .all(|h| *h == helio_foliage_api::GpuGroundHit::MISS));
 }
 
 // ── In a graph ──────────────────────────────────────────────────────────────
@@ -3349,7 +3411,7 @@ mod graph {
     use super::*;
     use helio_core::graph::ports::{Contract, Io, Port, PortDecl, Ports, Texture, Value};
     use helio_core::{PassContext, PassIo, PrepareContext, RenderPass, Result as HelioResult};
-    use helio_feature_api::{Feature, FeatureRegistrar, pass_node};
+    use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
     use helio_frame_api::{FrameNode, Slot};
     use helio_mats::host_rows::MaterialComponent;
     use helio_mesh_host::ray_tracing::SceneDbRayTracing;
@@ -3638,7 +3700,7 @@ mod graph {
     /// ray's room face with its surface (the material table's roughness).
     #[test]
     fn a_stream_in_a_mesh_scene_s_graph_is_answered_by_the_meshes() {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let Ok(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -4245,21 +4307,19 @@ mod graph {
     }
 
     /// What the deferred lighting reads the surface from: the G-buffer's
-    /// albedo, normal, ORM, emissive, SSS and extra targets.
+    /// albedo, normal, ORM, emissive, lobes and specular targets.
     struct AtPixelsIo {
         material: helio_frame_api::gbuffer::GBufferReads,
-        sss: Port<Texture>,
-        extra: Port<Texture>,
+        emissive: Port<Texture>,
         surfaces: Port<Value<wgpu::Buffer>>,
     }
 
     impl Ports for AtPixelsIo {
         fn declare(io: &mut Io) -> Self {
-            use helio_frame_api::gbuffer::{EXTRA, GBufferReads, SSS};
+            use helio_frame_api::gbuffer::{GBufferReads, EMISSIVE};
             Self {
                 material: GBufferReads::declare(io),
-                sss: io.read(SSS.name, SSS),
-                extra: io.read(EXTRA.name, EXTRA),
+                emissive: io.read(EMISSIVE.name, EMISSIVE),
                 surfaces: io.offer("at_pixels", AT_PIXELS),
             }
         }
@@ -4284,11 +4344,11 @@ mod graph {
 //!use frame_surface
 //!use frame_ray_surface
 @group(0) @binding(0) var albedo: texture_2d<f32>;
-@group(0) @binding(1) var normal: texture_2d<f32>;
+@group(0) @binding(1) var normal: texture_2d<u32>;
 @group(0) @binding(2) var orm: texture_2d<f32>;
-@group(0) @binding(3) var emissive: texture_2d<f32>;
-@group(0) @binding(4) var sss: texture_2d<f32>;
-@group(0) @binding(5) var extra: texture_2d<f32>;
+@group(0) @binding(3) var emissive: texture_2d<u32>;
+@group(0) @binding(4) var lobes: texture_2d<u32>;
+@group(0) @binding(5) var specular: texture_2d<u32>;
 @group(0) @binding(6) var<storage, read> pixels: array<vec2<u32>>;
 @group(0) @binding(7) var<storage, read_write> surfaces: array<SceneSurface>;
 @compute @workgroup_size(64)
@@ -4297,8 +4357,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let dims = textureDimensions(albedo);
     let p = vec2<i32>(pixels[id.x] * dims / vec2<u32>(64u));
     let s = gbuffer_surface_at(GBufferSurfaceTexels(
-        textureLoad(albedo, p, 0), textureLoad(normal, p, 0), textureLoad(orm, p, 0),
-        textureLoad(emissive, p, 0), textureLoad(sss, p, 0), textureLoad(extra, p, 0)));
+        textureLoad(albedo, p, 0), textureLoad(normal, p, 0).x, textureLoad(orm, p, 0),
+        textureLoad(emissive, p, 0).x, textureLoad(lobes, p, 0).xy, textureLoad(specular, p, 0).x));
     surfaces[id.x] = scene_surface_pack(s, s.normal);
 }
 ";
@@ -4333,7 +4393,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                             binding,
                             visibility: wgpu::ShaderStages::COMPUTE,
                             ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                // Albedo and ORM are colours, the rest words.
+                                sample_type: if matches!(binding, 0 | 2) {
+                                    wgpu::TextureSampleType::Float { filterable: false }
+                                } else {
+                                    wgpu::TextureSampleType::Uint
+                                },
                                 view_dimension: wgpu::TextureViewDimension::D2,
                                 multisampled: false,
                             },
@@ -4502,9 +4567,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 material.albedo,
                 material.normal,
                 material.orm,
-                material.emissive,
-                self.io.sss,
-                self.io.extra,
+                self.io.emissive,
+                material.lobes,
+                material.specular,
             ]
             .map(|port| ctx.view(port));
             let mut entries: Vec<wgpu::BindGroupEntry<'_>> = views
@@ -4611,7 +4676,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     /// box.
     #[test]
     fn a_hit_s_surface_is_the_g_buffer_s_at_the_same_pixel() {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let Ok(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -5018,7 +5083,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
         /// A device with ray queries (none: the test returns).
         fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
-            let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+            let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
             let adapter =
                 pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,
@@ -5465,7 +5530,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             let mut scene = scene_db(&device, &queue);
             // Bright where u < 1/2, dark past it.
             let texture = register_texture(&scene.world, &device, &queue, 64, |x, _| {
-                if x < 32 { [255; 4] } else { [16, 16, 16, 255] }
+                if x < 32 {
+                    [255; 4]
+                } else {
+                    [16, 16, 16, 255]
+                }
             });
             let (centre, normal, u_axis, side) = (Vec3::new(0.0, 2.0, 0.0), -Vec3::Y, Vec3::X, 1.0);
             spawn_square(
@@ -5668,12 +5737,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     "{what}: {e} against {reference} (se {se})"
                 );
                 let light = samples.iter().find(|s| s.found()).expect("a sample").light;
-                assert!(
-                    samples
-                        .iter()
-                        .filter(|s| s.found())
-                        .all(|s| s.light == light)
-                );
+                assert!(samples
+                    .iter()
+                    .filter(|s| s.found())
+                    .all(|s| s.light == light));
                 light
             };
             let culled = sample_at(

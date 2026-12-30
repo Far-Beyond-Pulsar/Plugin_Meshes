@@ -20,7 +20,6 @@ mod vg_stress_cook;
 mod vg_stress_loading;
 /// Self-provisioning of the scan meshes (shared with `build.rs`).
 mod vg_stress_prep;
-mod vg_stress_valve;
 mod vg_stress_data {
     pub mod dims;
     pub mod forest;
@@ -71,7 +70,6 @@ const VG_ASSET_READY: BufferKey = BufferKey::of("vg_asset_ready");
 /// Bytes of a `vg_asset_ready` row.
 const READY_ROW_BYTES: u64 = std::mem::size_of::<VgAssetReadyRow>() as u64;
 const CLASSIC_SUPPRESSED: BufferKey = BufferKey::of("classic_suppressed");
-const SCENE_OBJECTS_STRUCTURE: BufferKey = BufferKey::of("scene_objects_structure");
 const VG_FLAGS: u32 = INST_ENABLED | INST_SHADOW_CASTER | INST_LOD_SUPPRESS | INST_CONE_CULL;
 /// The demo presents the scanned assets together on one metre-based stress
 /// grid. Normalize their imported height to this scene height while
@@ -345,11 +343,11 @@ impl SceneDerivation for SceneVgDerivation {
                     Self::handle(&self.classic, 4, self.content_generation, self.buffer_epoch),
                 ),
                 (
-                    SCENE_OBJECTS_STRUCTURE,
+                    helio_mesh_api::OBJECTS_STRUCTURE.key(),
                     BufferHandle {
                         buffer: self.structure_marker.clone(),
                         epoch: 1,
-                        row_bytes: 16,
+                        row_bytes: 0,
                         content_generation: structure,
                     },
                 ),
@@ -517,22 +515,6 @@ fn main() {
         }
         return;
     }
-    if let Some(dir) = vg_stress_valve::check_requested(&args) {
-        match vg_stress_valve::check_dir(&dir) {
-            Ok((report, passed)) => {
-                print!("{report}");
-                if !passed {
-                    eprintln!("[Valve check] FAILED: {}", dir.display());
-                    std::process::exit(1);
-                }
-            }
-            Err(e) => {
-                eprintln!("[Valve check] {e}");
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
     if prepare_requested() {
         return prepare();
     }
@@ -687,11 +669,6 @@ impl ApplicationHandler for App {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| runtime.settings().page_budget_mb);
-        let tile_density_limit = std::env::var("VG_STRESS_TILE_DENSITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or_else(|| runtime.settings().tile_density_limit);
         let crowded_error = std::env::var("VG_STRESS_PLANT_DETAIL")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
@@ -713,7 +690,6 @@ impl ApplicationHandler for App {
             tau_px: tau,
             mode,
             page_budget_mb,
-            tile_density_limit,
             crowded_error,
             sw_edge_px,
             sw_edge_masked_px,

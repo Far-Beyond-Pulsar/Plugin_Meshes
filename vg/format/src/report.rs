@@ -1,5 +1,5 @@
 //! The Clade frame report: the counters the near-plant cull writes while a report is requested
-//! (`.agents/CLADE_EDITOR_PLAN.md`, 3.3), read back two frames late through the cull's existing
+//! (`docs/public/docs/engine-dev/geometry/clade-editor-plan.md`, 3.3), read back two frames late through the cull's existing
 //! asynchronous state read-back. The words sit in the cull's `state` buffer from
 //! `helio_pass_vg_cull::state::REPORT`; the cull writes them only under `VGC_FLAG_REPORT`, so with
 //! no report requested they are zero and the cull's output is unchanged.

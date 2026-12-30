@@ -1,4 +1,4 @@
-//! The Clade fidelity harness (`.agents/CLADE_PLAN.md`, section 1.2) on real plants.
+//! The Clade fidelity harness (`docs/public/docs/engine-dev/geometry/clade.md`, section 1.2) on real plants.
 //!
 //! `m0_measure` (ignored: it reads plants outside the repository) measures representations of a
 //! plant against the full plant at the plan's 48 cameras (8 yaws, 2 pitches, the hand-over and
@@ -788,7 +788,7 @@ fn the_budget_study_reads_the_edit_layer_beside_the_source() {
     assert_eq!(edit_layer(&dir.join("no_layer.plantsrc")), Layer::default());
 }
 
-/// The M2 budget study (`.agents/CLADE_PLAN.md`, "As built", M2): the cook's level chains with
+/// The M2 budget study (`docs/public/docs/engine-dev/geometry/clade.md`, "As built", M2): the cook's level chains with
 /// bark split into its pieces (`CLADE_SPLIT`, default 1), each configuration of
 /// `CLADE_CONFIGS` against the full plant at the plan's 48 cameras, judged on the picture the
 /// temporal pass resolves (16 jittered frames; a temporal configuration draws a different subset

@@ -260,6 +260,25 @@ fn the_back_face_pipelines_build_with_their_normal_targets() {
     });
 }
 
+/// Back faces are drawn for glass that has a volume. A pane, a bulb and a wine
+/// glass modelled as a thin wall have none to find.
+#[test]
+fn only_a_glass_with_a_volume_is_a_body() {
+    let glass = |weight, thickness| {
+        let row = helio_mats::MaterialRow::zeroed().with_glass(helio_mats::MaterialGlass {
+            weight,
+            ior: 1.5,
+            thickness,
+            absorption: [0.0; 3],
+        });
+        let bytes = bytemuck::bytes_of(&row);
+        (row_is_glass(bytes), row_is_glass_body(bytes))
+    };
+    assert_eq!(glass(0.9, 0.0), (true, false));
+    assert_eq!(glass(0.9, 0.05), (true, true));
+    assert_eq!(glass(0.0, 0.05), (false, false));
+}
+
 /// A scene without glass has no glass back faces: the graph declares none, the
 /// pass makes none, and drops them when the glass goes.
 #[test]

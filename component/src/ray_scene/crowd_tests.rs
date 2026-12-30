@@ -6,6 +6,7 @@
 use glam::{Mat4, Vec3};
 use helio_component::skinning::SharedPose;
 use helio_mesh_api::{PackedVertex, SkinVertex};
+use pulsar_scene_model::Transform;
 use pulsar_scenedb::gpu::{EngineGpuContext, RegionClassConfig, SceneGpuConfig};
 
 use super::*;
@@ -13,7 +14,7 @@ use crate::components::{show_own_pose, show_shared_pose, show_shared_poses};
 use crate::mesh_cache::MeshSection;
 
 fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
     let rays = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
     if !adapter.features().contains(rays) {
@@ -93,10 +94,24 @@ impl Stage {
     /// A character `far` metres from the eye.
     fn character_at(&mut self, far: f64) -> Entity {
         let entity = self.character();
-        let owner = self.world.get::<ComponentOwner>(entity).unwrap().entity();
-        let mut place = self.world.get_mut::<Transform>(owner).unwrap();
-        place.get_mut().position = [far, 0.0, 0.0];
+        self.walk_to(entity, [far, 0.0, 0.0]);
         entity
+    }
+
+    fn walk_to(&mut self, character: Entity, position: [f64; 3]) {
+        let owner = self.world.get::<ComponentOwner>(character).unwrap();
+        let owner = owner.entity();
+        let mut place = self.world.get_mut::<Transform>(owner).unwrap();
+        place.get_mut().position = position;
+    }
+
+    /// Where the instance of `character` stands in the TLAS, if it is traced.
+    fn traced_at(&self, character: Entity) -> Option<[f32; 3]> {
+        let entry = self.rays.entries.get(&character)?;
+        let slot = entry.state.as_ref().ok()?.slot?;
+        assert_eq!(self.rays.slots[slot], character);
+        let rows = self.rays.instances[slot].transform;
+        Some([rows[3], rows[7], rows[11]])
     }
 
     /// Whether `entity` shows a shared pose and is traced in that one.
@@ -157,10 +172,11 @@ impl Stage {
             DVec3::ZERO,
             DVec3::ZERO,
             self.settings,
-            &self.skins,
+            &mut self.skins,
             &skinned,
             &mut encoder,
         );
+        self.rays.upload();
         self.rays.record(&mut encoder, &self.stats);
         self.queue.submit([encoder.finish()]);
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
@@ -186,7 +202,11 @@ impl Stage {
 
 fn pose(up: f32) -> Arc<SharedPose> {
     let bone = Mat4::from_translation(Vec3::Y * up).to_cols_array_2d();
-    Arc::new(SharedPose::new(["a".to_string()].into(), vec![bone]))
+    Arc::new(SharedPose::new(
+        ["a".to_string()].into(),
+        vec![bone],
+        Default::default(),
+    ))
 }
 
 #[test]
@@ -224,7 +244,13 @@ fn a_crowd_traces_one_blas_for_each_pose() {
 
     // One comes closer and has its own again.
     let own = vec![Mat4::from_translation(Vec3::X).to_cols_array_2d()];
-    show_own_pose(&mut stage.world, crowd[0], high.bones.clone(), own);
+    show_own_pose(
+        &mut stage.world,
+        crowd[0],
+        high.bones.clone(),
+        own,
+        Default::default(),
+    );
     stage.frames(3, 6);
     assert_eq!((stage.blases(), traced(&stage)), ((2, 1), 3));
 
@@ -242,32 +268,73 @@ fn a_crowd_traces_one_blas_for_each_pose() {
     assert_eq!(stage.blases(), (0, 0));
 }
 
-/// A pose is built and traced in the frame it is first shown.
+/// A pose is built and traced in the frame it is first shown, however many show it.
 #[test]
 fn a_shared_pose_is_traced_in_the_frame_that_shows_it() {
     let Some(mut stage) = Stage::new() else {
         eprintln!("skipping: no GPU adapter with ray queries available");
         return;
     };
-    let crowd: Vec<Entity> = (0..3).map(|_| stage.character()).collect();
+    let crowd: Vec<Entity> = (0..250).map(|_| stage.character()).collect();
     stage.frame();
-    stage.frames(2, 3);
+    stage.frames(2, 250);
     for step in 0..5 {
         let shown = pose(step as f32);
         for entity in &crowd {
             show_shared_pose(&mut stage.world, *entity, &shown);
         }
-        stage.frames(1, 3);
+        stage.frames(1, 250);
         for entity in &crowd {
             assert!(stage.traced_as_shown(*entity), "step {step}");
         }
-        // Their rows read the new pose's vertices.
-        let vertex = stage.skins.instance(crowd[0]).unwrap().cache_vertex;
+        // Their rows read the vertices they are drawn from.
+        let vertex = stage.skins.drawn_vertex(crowd[0]).unwrap();
         let rows = stage.rays.table.rows();
         for (slot, instance) in stage.rays.instances.iter().enumerate() {
             let row = rows[instance.custom_data as usize];
             assert_eq!((row.skinned_vertex, row.instance), (vertex, slot as u32));
         }
+    }
+}
+
+/// Everyone moves in one frame and some of them out of reach: whoever leaves
+/// the TLAS, and so whichever slots change hands, each that stays is traced
+/// where it went.
+#[test]
+fn those_who_stay_are_traced_where_they_went_as_others_leave() {
+    let Some(mut stage) = Stage::new() else {
+        eprintln!("skipping: no GPU adapter with ray queries available");
+        return;
+    };
+    let crowd: Vec<Entity> = (0..12).map(|_| stage.character()).collect();
+    stage.frame();
+    stage.frames(2, 12);
+    let leaves: [fn(usize) -> bool; 4] = [
+        |at| at < 6,
+        |at| at >= 6,
+        |at| at % 2 == 0,
+        |at| at % 3 != 0,
+    ];
+    for (round, leaves) in leaves.into_iter().enumerate() {
+        // So far off that a character is too small to be traced.
+        let to = |at: usize| {
+            let far = if leaves(at) { 10_000.0 } else { 0.0 };
+            [far, round as f64, at as f64]
+        };
+        for (at, entity) in crowd.iter().enumerate() {
+            stage.walk_to(*entity, to(at));
+        }
+        let stay = (0..crowd.len()).filter(|at| !leaves(*at)).count();
+        // Those who came back may join a frame later.
+        stage.frame();
+        for (at, entity) in crowd.iter().enumerate() {
+            if let Some(place) = stage.traced_at(*entity) {
+                assert!(!leaves(at), "round {round}: {at} is out of reach");
+                assert_eq!(place.map(f64::from), to(at), "round {round}: {at}");
+            }
+        }
+        stage.frame();
+        stage.frames(1, stay);
     }
 }
 
@@ -320,6 +387,79 @@ fn the_nearest_are_refit_first() {
     assert_eq!(stage.rays.late_poses(), (0, None));
 }
 
+/// A character drawn as clusters is a cut of its finest level: its rows say so, whatever level it is
+/// traced as, and say it no more once it is drawn as it is traced.
+#[test]
+fn a_ray_knows_that_a_character_is_drawn_as_clusters() {
+    use skeletal_assets::skmesh::{MeshLod, MeshSection, SkinnedVertex};
+    let Some(mut stage) = Stage::new() else {
+        eprintln!("skipping: no GPU adapter with ray queries available");
+        return;
+    };
+    let lod = |top: f32, screen_size_threshold: f32| MeshLod {
+        screen_size_threshold,
+        vertices: [
+            [-1.0, 0.0, -1.0],
+            [1.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, top, 0.0],
+        ]
+        .map(|position| SkinnedVertex {
+            position,
+            normal: [0.0, 1.0, 0.0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        })
+        .into(),
+        indices: vec![0, 3, 1, 1, 3, 2, 2, 3, 0],
+        sections: vec![MeshSection {
+            first_index: 0,
+            index_count: 9,
+            material_slot: 0,
+        }],
+        morphs: Vec::new(),
+    };
+    let mut asset = (*stage.asset).clone();
+    asset.lods = vec![lod(0.25, 1.0), lod(0.0, 0.5)];
+    let who = stage.character();
+    let mut mesh = stage.world.get_mut::<SkeletalMeshComponent>(who).unwrap();
+    mesh.hold(&asset);
+    mesh.set_palette(vec![Mat4::IDENTITY.to_cols_array_2d()]);
+    drop(mesh);
+    let row = |stage: &Stage| {
+        let Some(Ok(traced)) = stage.rays.entries.get(&who).map(|e| &e.state) else {
+            panic!("not traced");
+        };
+        assert_eq!(traced.rows[0].copy_error, 0.0);
+        let mesh = stage.world.get::<SkeletalMeshComponent>(who).unwrap();
+        (is_cut(&traced.rows), mesh.level())
+    };
+    stage.frame();
+    stage.frames(2, 1);
+    assert_eq!(row(&stage), (true, 0), "traced as its finest level");
+
+    let small = |stage: &mut Stage| {
+        let mesh = stage.world.get::<SkeletalMeshComponent>(who).unwrap();
+        assert!(mesh.drawn_as(0.1, true), "another level is due");
+        crate::components::ask_for_levels(&stage.world, vec![who]);
+        crate::components::choose_skinned_levels(&mut stage.world);
+    };
+    small(&mut stage);
+    stage.frames(3, 1);
+    assert_eq!(row(&stage), (true, 1), "traced as the flat one");
+
+    let clusters = |stage: &mut Stage, on: bool| {
+        let mut mesh = stage.world.get_mut::<SkeletalMeshComponent>(who).unwrap();
+        mesh.virtual_geometry = on;
+    };
+    clusters(&mut stage, false);
+    stage.frames(2, 1);
+    assert_eq!(row(&stage), (false, 1), "drawn as it is traced");
+    clusters(&mut stage, true);
+    stage.frames(2, 1);
+    assert_eq!(row(&stage), (true, 1), "and as clusters again");
+}
+
 /// What a crowd costs the thread that prepares a frame, where everyone moves
 /// and goes on to another shared pose every frame:
 ///
@@ -344,9 +484,8 @@ fn what_a_crowd_costs_to_prepare() {
             .collect();
         show_shared_poses(&mut stage.world, &shown);
         for (at, entity) in crowd.iter().enumerate() {
-            let owner = stage.world.get::<ComponentOwner>(*entity).unwrap().entity();
-            let mut place = stage.world.get_mut::<Transform>(owner).unwrap();
-            place.get_mut().position = [(at % 100) as f64, 0.0, (at / 100 + frame % 9) as f64];
+            let place = [(at % 100) as f64, 0.0, (at / 100 + frame % 9) as f64];
+            stage.walk_to(*entity, place);
         }
         stage.world.flush_gpu_mirror(&stage.queue);
         let mut encoder = stage.device.create_command_encoder(&Default::default());
@@ -366,12 +505,13 @@ fn what_a_crowd_costs_to_prepare() {
             DVec3::ZERO,
             DVec3::ZERO,
             RayTracingSettings::default(),
-            &stage.skins,
+            &mut stage.skins,
             &skinned,
             &mut encoder,
         );
         time(1, from);
         let from = Instant::now();
+        stage.rays.upload();
         stage.rays.record(&mut encoder, &stage.stats);
         time(2, from);
         stage.queue.submit([encoder.finish()]);
