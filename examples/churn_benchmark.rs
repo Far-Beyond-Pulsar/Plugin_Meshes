@@ -534,14 +534,14 @@ impl AppState {
 
             if let Some(body) = self.physics_bodies.get_mut(variant.body_handle) {
                 body.set_position(
-                    Isometry::from_parts(
-                        Translation::from(Vector::new(pos.x, pos.y, pos.z)),
-                        UnitQuaternion::from_euler_angles(0.0, phase * 1.37, 0.0),
+                    Pose::from_parts(
+                        Vector::new(pos.x, pos.y, pos.z),
+                        Rotation::from_rotation_y(phase * 1.37),
                     ),
                     true,
                 );
-                body.set_linvel(Vector::zeros(), true);
-                body.set_angvel(Vector::zeros(), true);
+                body.set_linvel(Vector::ZERO, true);
+                body.set_angvel(Vector::ZERO, true);
             }
         }
     }
@@ -549,7 +549,7 @@ impl AppState {
     fn step_physics(&mut self, dt: f32) {
         self.physics_integration.dt = dt;
         PhysicsPipeline::new().step(
-            &Vector::y_axis(),
+            Vector::Y,
             &self.physics_integration,
             &mut self.physics_forces,
             &mut self.physics_broad_phase,
@@ -559,7 +559,6 @@ impl AppState {
             &mut self.physics_impulse_joints,
             &mut self.physics_multibody_joint_set,
             &mut self.physics_ccd_solver,
-            None,
             &(),
             &(),
         );
@@ -570,14 +569,14 @@ impl AppState {
             if let Some(body) = self.physics_bodies.get(variant.body_handle) {
                 let pos = body.position();
                 let translation = glam::Vec3::new(
-                    pos.translation.vector.x,
-                    pos.translation.vector.y,
-                    pos.translation.vector.z,
+                    pos.translation.x,
+                    pos.translation.y,
+                    pos.translation.z,
                 );
                 let rotation = glam::Quat::from_xyzw(
-                    pos.rotation.i,
-                    pos.rotation.j,
-                    pos.rotation.k,
+                    pos.rotation.x,
+                    pos.rotation.y,
+                    pos.rotation.z,
                     pos.rotation.w,
                 );
                 let transform = glam::Mat4::from_translation(translation)

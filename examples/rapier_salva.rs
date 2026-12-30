@@ -30,7 +30,7 @@ use v3_demo_common::{
 use helio::{Camera, Renderer, RendererBuilder, RendererConfig};
 use salva3d::{
     kernel::CubicSplineKernel,
-    object::{Boundary, Fluid},
+    object::{interaction_groups::InteractionGroups, Boundary, Fluid},
     solver::{Akinci2013SurfaceTension, DFSPHSolver, XSPHViscosity},
     LiquidWorld,
 };
@@ -53,7 +53,7 @@ struct FluidParticle {
 // Direct shared state (no message passing!)
 struct PhysicsSharedState {
     // Double-buffered positions for rendering
-    position_buffers: [Mutex<Vec<salva3d::math::Point<f32>>>; 2],
+    position_buffers: [Mutex<Vec<salva3d::math::Vector<f32>>>; 2],
     read_index: AtomicUsize,
 
     // Timing: track when physics last updated (for latency measurement)
@@ -62,7 +62,7 @@ struct PhysicsSharedState {
     // Command state (checked directly by physics thread)
     pending_spawns: Mutex<
         Vec<(
-            Vec<salva3d::math::Point<f32>>,
+            Vec<salva3d::math::Vector<f32>>,
             Vec<salva3d::math::Vector<f32>>,
             std::time::Instant,
         )>,
@@ -84,7 +84,7 @@ impl PhysicsSharedState {
     }
 
     // Called by physics thread: write positions to write buffer, then atomically swap
-    fn write_positions(&self, positions: Vec<salva3d::math::Point<f32>>) {
+    fn write_positions(&self, positions: Vec<salva3d::math::Vector<f32>>) {
         let now = std::time::Instant::now();
         let write_idx = 1 - self.read_index.load(Ordering::Acquire);
         *self.position_buffers[write_idx].lock().unwrap() = positions;
@@ -93,7 +93,7 @@ impl PhysicsSharedState {
     }
 
     // Called by render thread: read from read buffer (no contention!)
-    fn read_positions(&self) -> Vec<salva3d::math::Point<f32>> {
+    fn read_positions(&self) -> Vec<salva3d::math::Vector<f32>> {
         let read_idx = self.read_index.load(Ordering::Acquire);
         self.position_buffers[read_idx].lock().unwrap().clone()
     }
@@ -107,7 +107,7 @@ impl PhysicsSharedState {
     // Main thread: request spawn (timestamp for latency tracking)
     fn request_spawn(
         &self,
-        positions: Vec<salva3d::math::Point<f32>>,
+        positions: Vec<salva3d::math::Vector<f32>>,
         velocities: Vec<salva3d::math::Vector<f32>>,
     ) {
         self.pending_spawns.lock().unwrap().push((
@@ -121,7 +121,7 @@ impl PhysicsSharedState {
     fn take_pending_spawns(
         &self,
     ) -> Vec<(
-        Vec<salva3d::math::Point<f32>>,
+        Vec<salva3d::math::Vector<f32>>,
         Vec<salva3d::math::Vector<f32>>,
         std::time::Instant,
     )> {
@@ -179,6 +179,7 @@ fn physics_thread(shared_state: Arc<PhysicsSharedState>, particle_radius: f32) {
         DFSPHSolver::<CubicSplineKernel>::new(),
         particle_radius,
         smoothing_factor,
+        1.0,
     );
 
     // Create boundaries
@@ -191,7 +192,7 @@ fn physics_thread(shared_state: Arc<PhysicsSharedState>, particle_radius: f32) {
     for x in (-100..=100).map(|i| i as f32 * spacing) {
         for z in (-100..=100).map(|i| i as f32 * spacing) {
             if x.abs() <= container_size && z.abs() <= container_size {
-                boundary_positions.push(salva3d::math::Point::new(x, 0.0, z));
+                boundary_positions.push(salva3d::math::Vector::new(x, 0.0, z));
             }
         }
     }
@@ -203,19 +204,19 @@ fn physics_thread(shared_state: Arc<PhysicsSharedState>, particle_radius: f32) {
         }
         for z in (-100..=100).map(|i| i as f32 * spacing) {
             if z.abs() <= container_size {
-                boundary_positions.push(salva3d::math::Point::new(-container_size, y, z));
-                boundary_positions.push(salva3d::math::Point::new(container_size, y, z));
+                boundary_positions.push(salva3d::math::Vector::new(-container_size, y, z));
+                boundary_positions.push(salva3d::math::Vector::new(container_size, y, z));
             }
         }
         for x in (-100..=100).map(|i| i as f32 * spacing) {
             if x.abs() <= container_size {
-                boundary_positions.push(salva3d::math::Point::new(x, y, -container_size));
-                boundary_positions.push(salva3d::math::Point::new(x, y, container_size));
+                boundary_positions.push(salva3d::math::Vector::new(x, y, -container_size));
+                boundary_positions.push(salva3d::math::Vector::new(x, y, container_size));
             }
         }
     }
 
-    let boundary = Boundary::new(boundary_positions);
+    let boundary = Boundary::new(boundary_positions, InteractionGroups::default());
     liquid_world.add_boundary(boundary);
 
     let gravity = salva3d::math::Vector::new(0.0, -9.81, 0.0);
@@ -250,6 +251,7 @@ fn physics_thread(shared_state: Arc<PhysicsSharedState>, particle_radius: f32) {
                 DFSPHSolver::<CubicSplineKernel>::new(),
                 particle_radius,
                 smoothing_factor,
+                1.0,
             );
 
             // Recreate boundaries
@@ -257,7 +259,7 @@ fn physics_thread(shared_state: Arc<PhysicsSharedState>, particle_radius: f32) {
             for x in (-100..=100).map(|i| i as f32 * spacing) {
                 for z in (-100..=100).map(|i| i as f32 * spacing) {
                     if x.abs() <= container_size && z.abs() <= container_size {
-                        boundary_positions.push(salva3d::math::Point::new(x, 0.0, z));
+                        boundary_positions.push(salva3d::math::Vector::new(x, 0.0, z));
                     }
                 }
             }
@@ -267,18 +269,18 @@ fn physics_thread(shared_state: Arc<PhysicsSharedState>, particle_radius: f32) {
                 }
                 for z in (-100..=100).map(|i| i as f32 * spacing) {
                     if z.abs() <= container_size {
-                        boundary_positions.push(salva3d::math::Point::new(-container_size, y, z));
-                        boundary_positions.push(salva3d::math::Point::new(container_size, y, z));
+                        boundary_positions.push(salva3d::math::Vector::new(-container_size, y, z));
+                        boundary_positions.push(salva3d::math::Vector::new(container_size, y, z));
                     }
                 }
                 for x in (-100..=100).map(|i| i as f32 * spacing) {
                     if x.abs() <= container_size {
-                        boundary_positions.push(salva3d::math::Point::new(x, y, -container_size));
-                        boundary_positions.push(salva3d::math::Point::new(x, y, container_size));
+                        boundary_positions.push(salva3d::math::Vector::new(x, y, -container_size));
+                        boundary_positions.push(salva3d::math::Vector::new(x, y, container_size));
                     }
                 }
             }
-            let boundary = Boundary::new(boundary_positions);
+            let boundary = Boundary::new(boundary_positions, InteractionGroups::default());
             liquid_world.add_boundary(boundary);
             accumulator = 0.0;
             eprintln!("[Physics] Reset complete");
@@ -295,7 +297,7 @@ fn physics_thread(shared_state: Arc<PhysicsSharedState>, particle_radius: f32) {
                 max_latency = max_latency.max(spawn_latency);
                 total_spawned += positions.len();
 
-                let mut fluid = Fluid::new(positions, particle_radius, 1000.0);
+                let mut fluid = Fluid::new(positions, particle_radius, 1000.0, InteractionGroups::default());
                 fluid
                     .nonpressure_forces
                     .push(Box::new(XSPHViscosity::new(0.5, 0.0)));
@@ -832,7 +834,7 @@ impl AppState {
                     (z as f32 - horizontal_size as f32 * 0.5 + 0.5) * spacing,
                 );
                 let pos = spawn_pos + offset;
-                positions.push(salva3d::math::Point::new(pos.x, pos.y, pos.z));
+                positions.push(salva3d::math::Vector::new(pos.x, pos.y, pos.z));
                 velocities.push(initial_velocity);
             }
         }
