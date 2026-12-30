@@ -568,7 +568,7 @@ fn build_masked(device: &wgpu::Device, spec: &MaskedSpec) -> MaskedPipelines {
     let hw_bgl1 = bgl(
         device,
         "VG HW Masked G1 (alpha)",
-        &helio_mats::vg_alpha::layout_entries(spec.binding, 0, f),
+        &helio_mats::vg_alpha::drawing_layout_entries(spec.binding, 0, f),
     );
     let hw_mod = module(
         device,
@@ -1115,7 +1115,7 @@ impl VgRaster {
                         &wgpu::BindGroupDescriptor {
                             label: Some("VG HW Masked alpha"),
                             layout: &m.hw_bgl1,
-                            entries: &helio_mats::vg_alpha::bind_entries(
+                            entries: &helio_mats::vg_alpha::drawing_bind_entries(
                                 self.binding,
                                 0,
                                 mi.materials,
