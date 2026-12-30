@@ -3477,7 +3477,7 @@ fn in_a_still_view_the_early_phase_hides_what_arrived_surfaces_cover() {
     );
     let depth = target(
         wgpu::TextureFormat::Depth32Float,
-        wgpu::TextureUsages::COPY_SRC,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
     );
     let (color_view, depth_view) = (
         color.create_view(&Default::default()),

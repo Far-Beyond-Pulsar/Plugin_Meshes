@@ -506,10 +506,9 @@ impl VgShadeKernels {
 ///
 /// Contracts with the neighbouring passes (all reversed-Z, full resolution):
 ///
-/// - `hw_vis`: `R32Uint`, `vis_pack(visible_cluster, tri)` per pixel,
-///   [`INVALID`] where the HW raster drew nothing. `hw_depth`: the depth it
-///   was tested against (`Depth32Float`). May be the same texture as
-///   `scene_depth` (a shared depth buffer): equal depth keeps VG.
+/// - `hw_vis`: `R32Uint`, `vis_pack(visible_cluster, tri)` per pixel. `hw_depth`:
+///   the HW raster's own depth (`Depth32Float`), 0 where it drew nothing, which
+///   no id says. A depth equal to `scene_depth` keeps VG.
 /// - `sw_keys`: one 64-bit key per pixel,
 ///   `raster_key(depth, id)` = `depth_bits << 32 | id`, i.e. little-endian
 ///   words `[id, depth_bits]`; a zero depth word is "empty".

@@ -60,9 +60,9 @@ pub const fn raster_columns(run: &VgRun) -> VgRasterColumns {
 /// What the shading reads.
 #[derive(Clone)]
 pub struct VgRasterFrameData {
-    /// `R32Uint` Tier 1 ids (`abi::VIS_EMPTY` where nothing was drawn).
+    /// `R32Uint` Tier 1 ids, meaningful where [`Self::depth`] is not 0.
     pub vis: wgpu::TextureView,
-    /// Tier 1 `Depth32Float` (reversed-Z).
+    /// Tier 1 `Depth32Float` (reversed-Z), 0 where nothing was drawn.
     pub depth: wgpu::TextureView,
     /// Tier 2 keys, `width * height` of `vec2<u32>{id, depth bits}`.
     pub sw_keys: wgpu::Buffer,

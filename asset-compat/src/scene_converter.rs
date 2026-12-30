@@ -291,10 +291,39 @@ pub struct MeshInstance {
 /// Most placements [`crate::LoadConfig::keep_instances`] returns.
 pub const MAX_INSTANCES: usize = 1_000_000;
 
-/// The world transform and skin of every node drawing each mesh. A node the
-/// source hides draws nothing, so a mesh only hidden nodes name has an entry
-/// with no placement.
+/// The world transform and skin of every node drawing each mesh.
 fn mesh_placements(scene: &Scene) -> HashMap<usize, Vec<(glam::Mat4, Option<usize>)>> {
+    placements(scene, |node| node.mesh)
+}
+
+/// The scene's lights, one for each node that has one. A light on no node
+/// stands at the origin, unturned.
+fn placed_lights(scene: &Scene, config: &crate::LoadConfig) -> Vec<helio_light_api::GpuLight> {
+    let placed = placements(scene, |node| node.light);
+    let scale = glam::Mat4::from_scale(config.import_scale);
+    let unit = config.import_scale.abs().max_element();
+    let fbx = scene.extensions.contains::<light_converter::FbxLights>();
+    let mut rows = Vec::with_capacity(scene.lights.len());
+    for (index, light) in scene.lights.iter().enumerate() {
+        let at = placed
+            .get(&index)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[(glam::Mat4::IDENTITY, None)]);
+        rows.extend(at.iter().map(|&(world, _)| {
+            let world = scale * world;
+            light_converter::convert_light(light, &light_converter::LightPlace { world, unit, fbx })
+        }));
+    }
+    rows
+}
+
+/// The world transform and skin of every node that has each of what `of` names.
+/// A node the source hides shows nothing, so what only hidden nodes name has an
+/// entry with no placement.
+fn placements(
+    scene: &Scene,
+    of: impl Fn(&solid_rs::scene::Node) -> Option<usize>,
+) -> HashMap<usize, Vec<(glam::Mat4, Option<usize>)>> {
     let mut placements: HashMap<usize, Vec<(glam::Mat4, Option<usize>)>> = HashMap::new();
     // Iterative DFS: (node_id, parent_world_mat, hidden by an ancestor)
     let mut stack: Vec<(solid_rs::scene::NodeId, glam::Mat4, bool)> = scene
@@ -312,8 +341,8 @@ fn mesh_placements(scene: &Scene) -> HashMap<usize, Vec<(glam::Mat4, Option<usiz
         let node_mat_ws = glam::Mat4::from_cols_array(&node_mat.to_cols_array());
         let world = parent_world * node_mat_ws;
         let hidden = parent_hidden || node.extensions.get::<solid_rs::scene::Hidden>().is_some();
-        if let Some(mesh_idx) = node.mesh {
-            let instances = placements.entry(mesh_idx).or_default();
+        if let Some(index) = of(node) {
+            let instances = placements.entry(index).or_default();
             if !hidden {
                 instances.push((world, node.skin));
             }
@@ -572,11 +601,7 @@ pub fn convert_scene(
             textures,
             materials,
             material_sources: collect_material_sources(scene, base_dir),
-            lights: scene
-                .lights
-                .iter()
-                .filter_map(light_converter::convert_light)
-                .collect(),
+            lights: placed_lights(scene, config),
             cameras: scene
                 .cameras
                 .iter()
@@ -699,11 +724,7 @@ pub fn convert_scene(
         let all: Vec<&ConvertedMesh> = meshes.iter().collect();
         let sectioned = merge_sectioned(scene.name.clone(), &all);
 
-        let lights = scene
-            .lights
-            .iter()
-            .filter_map(light_converter::convert_light)
-            .collect::<Vec<_>>();
+        let lights = placed_lights(scene, config);
         let cameras = scene
             .cameras
             .iter()
@@ -726,11 +747,7 @@ pub fn convert_scene(
         });
     }
 
-    let lights = scene
-        .lights
-        .iter()
-        .filter_map(light_converter::convert_light)
-        .collect::<Vec<_>>();
+    let lights = placed_lights(scene, config);
     let cameras = scene
         .cameras
         .iter()

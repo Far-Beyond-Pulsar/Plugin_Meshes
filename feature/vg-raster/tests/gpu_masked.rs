@@ -1,6 +1,6 @@
 //! Headless GPU tests of the alpha-masked raster tiers: a quad with a
 //! checkerboard alpha texture. Discarded pixels must show the background
-//! (`VIS_EMPTY` / no SW key), kept pixels the cluster, for the hardware masked
+//! (the cleared depth / no SW key), kept pixels the cluster, for the hardware masked
 //! pipeline and the 64-bit atomic software masked kernel, for two-sided and
 //! single-sided materials. Skips (passes) when no adapter can be created.
 
@@ -12,6 +12,8 @@ use helio_pass_vg_raster::stream::PagePool;
 use helio_pass_vg_raster::*;
 use helio_vg_format::{GpuVgInstance, INST_ENABLED};
 use wgpu::util::DeviceExt;
+
+mod common;
 
 const W: u32 = 64;
 const H: u32 = 64;
@@ -106,40 +108,6 @@ fn read_buffer(g: &Gpu, src: &wgpu::Buffer, size: u64) -> Vec<u8> {
     enc.copy_buffer_to_buffer(src, 0, &rb, 0, size);
     g.queue.submit([enc.finish()]);
     map(g, &rb)
-}
-
-fn read_vis(g: &Gpu, tex: &wgpu::Texture) -> Vec<u32> {
-    let bpr = W * 4;
-    let rb = g.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("vis readback"),
-        size: (bpr * H) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut enc = g.device.create_command_encoder(&Default::default());
-    enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &rb,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(bpr),
-                rows_per_image: Some(H),
-            },
-        },
-        wgpu::Extent3d {
-            width: W,
-            height: H,
-            depth_or_array_layers: 1,
-        },
-    );
-    g.queue.submit([enc.finish()]);
-    bytemuck::cast_slice(&map(g, &rb)).to_vec()
 }
 
 /// A flat n x n grid of triangles on plane z, spanning [x0, x0+size] x [y0, y0+size].
@@ -340,7 +308,7 @@ fn expected(px: u32, py: u32) -> Option<bool> {
 }
 
 struct Run {
-    vis: Vec<u32>,
+    vis: Vec<Option<u32>>,
     sw_keys: Vec<[u32; 2]>,
 }
 
@@ -445,7 +413,7 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
     let keys: Vec<u32> =
         bytemuck::cast_slice(&read_buffer(g, &targets.sw_keys, (W * H * 8) as u64)).to_vec();
     Run {
-        vis: read_vis(g, &targets.vis),
+        vis: common::tier1_ids(&g.device, &g.queue, &targets),
         sw_keys: keys.chunks(2).map(|c| [c[0], c[1]]).collect(),
     }
 }
@@ -526,7 +494,7 @@ fn hardware_masked_discards_checker_holes() {
     let r = run(&g, &s, &alpha, false);
     check(
         "hw masked",
-        |x, y| r.vis[(y * W + x) as usize] != VIS_EMPTY,
+        |x, y| r.vis[(y * W + x) as usize].is_some(),
         false,
         false,
     );
@@ -544,7 +512,7 @@ fn hardware_masked_two_sided_keeps_back_faces_and_single_sided_drops_them() {
     let r = run(&g, &back, &two, false);
     check(
         "hw masked back, two-sided",
-        |x, y| r.vis[(y * W + x) as usize] != VIS_EMPTY,
+        |x, y| r.vis[(y * W + x) as usize].is_some(),
         false,
         false,
     );
@@ -553,7 +521,7 @@ fn hardware_masked_two_sided_keeps_back_faces_and_single_sided_drops_them() {
     let r = run(&g, &back, &one, false);
     check(
         "hw masked back, single-sided",
-        |x, y| r.vis[(y * W + x) as usize] != VIS_EMPTY,
+        |x, y| r.vis[(y * W + x) as usize].is_some(),
         false,
         true,
     );
@@ -562,7 +530,7 @@ fn hardware_masked_two_sided_keeps_back_faces_and_single_sided_drops_them() {
     let r = run(&g, &front, &one, false);
     check(
         "hw masked front, single-sided",
-        |x, y| r.vis[(y * W + x) as usize] != VIS_EMPTY,
+        |x, y| r.vis[(y * W + x) as usize].is_some(),
         false,
         false,
     );
@@ -691,7 +659,7 @@ fn depth_map(
         raster.draw(&mut pass, &groups, &state, 0);
     }
     g.queue.submit([enc.finish()]);
-    read_vis(g, &depth)
+    common::texels(&g.device, &g.queue, &depth)
         .into_iter()
         .map(f32::from_bits)
         .collect()
@@ -722,7 +690,8 @@ fn a_depth_map_holds_the_cut_out_from_both_sides() {
     }
 }
 
-/// A cell shades what it is drawn on in a still view, from behind too.
+/// A cell shades what it is drawn on in a still view, from behind too. No side of a cell runs
+/// through the centres of pixels: which of those it holds is each raster's rounding.
 #[test]
 fn a_depth_map_holds_the_pixels_a_cell_keeps() {
     let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
@@ -731,8 +700,8 @@ fn a_depth_map_holds_the_pixels_a_cell_keeps() {
         let raster = helio_pass_vg_raster::depth::VgDepthRaster::new(&g.device);
         let cells = |normal_z| {
             [
-                cell(12.4, 20.0, 0.6, normal_z, [0.0; 2]),
-                cell(40.0, 22.7, 1.0, normal_z, [0.0; 2]),
+                cell(12.4, 20.3, 0.6, normal_z, [0.0; 2]),
+                cell(40.2, 22.7, 1.0, normal_z, [0.0; 2]),
             ]
         };
         let material = material_resources(&g, false, false);
@@ -774,7 +743,7 @@ fn software_masked_discards_checker_holes() {
         false,
     );
     // Nothing from Tier 1.
-    assert!(r.vis.iter().all(|v| *v == VIS_EMPTY));
+    assert!(r.vis.iter().all(Option::is_none));
     // The surviving key carries the masked cluster's id (visible index 0).
     let some = r.sw_keys.iter().find(|k| k[1] != 0).unwrap();
     assert_eq!(some[0] >> 7, 0);
@@ -832,7 +801,7 @@ fn cells_drawn(
     let hardware: Vec<Option<u32>> = run(g, &s, material, false)
         .vis
         .iter()
-        .map(|&v| (v != VIS_EMPTY).then_some(v & 127))
+        .map(|v| v.map(|v| v & 127))
         .collect();
     if g.int64 {
         let software: Vec<Option<u32>> = run(g, &s, material, true)

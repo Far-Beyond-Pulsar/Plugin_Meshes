@@ -112,7 +112,7 @@ fn a_graph_material_shades_virtual_geometry_with_its_graph() {
 
     // The hardware raster's result, simulated on the CPU.
     let inv = vp.inverse();
-    let mut hw_vis = vec![u32::MAX; (N * N) as usize];
+    let mut hw_vis = vec![0u32; (N * N) as usize];
     let mut hw_depth = vec![0f32; (N * N) as usize];
     let mut covered = vec![false; (N * N) as usize];
     for y in 0..N {

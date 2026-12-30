@@ -12,6 +12,8 @@ use helio_pass_vg_raster::*;
 use helio_vg_format::{GpuVgInstance, INST_ENABLED};
 use wgpu::util::DeviceExt;
 
+mod common;
+
 const W: u32 = 64;
 const H: u32 = 64;
 
@@ -135,40 +137,6 @@ fn map(g: &Gpu, rb: &wgpu::Buffer) -> Vec<u8> {
     v
 }
 
-fn read_texture(g: &Gpu, tex: &wgpu::Texture, aspect: wgpu::TextureAspect) -> Vec<u32> {
-    let bpr = W * 4; // 256: already aligned
-    let rb = g.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("tex readback"),
-        size: (bpr * H) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut enc = g.device.create_command_encoder(&Default::default());
-    enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &rb,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(bpr),
-                rows_per_image: Some(H),
-            },
-        },
-        wgpu::Extent3d {
-            width: W,
-            height: H,
-            depth_or_array_layers: 1,
-        },
-    );
-    g.queue.submit([enc.finish()]);
-    bytemuck::cast_slice(&map(g, &rb)).to_vec()
-}
-
 struct Scene {
     pool: PagePool,
     built: BuiltPool,
@@ -190,15 +158,17 @@ fn scene() -> Scene {
 /// Cluster A in surface family `hw_family`, seen from behind when `behind`.
 fn scene_of(hw_family: usize, behind: bool) -> Scene {
     let mut pool = PagePool::default();
-    // A: HW cluster, 4x4 grid (32 tris) at z = -2, nonzero offsets keep pixel
-    // centers off triangle edges. At z=-2 with a 90 deg fov, ndc = x / 2.
-    let (p, mut t) = grid(-1.013, -0.987, 2.0, -2.0, 4);
+    // A: HW cluster, 4x4 grid (32 tris) at z = -2, offsets, here and
+    // below, that keep every pixel centre off the triangles' edges, the diagonals too
+    // (x + y at a corner is no whole number of pixels): a vertex rounded the other way
+    // moves no centre across one. At z=-2 with a 90 deg fov, ndc = x / 2.
+    let (p, mut t) = grid(-1.013, -0.981, 2.0, -2.0, 4);
     if behind {
         t.iter_mut().for_each(|t| t.swap(1, 2));
     }
     pool.push(&p, &t, 0, 0);
     // B: SW cluster, 8x8 grid (128 tris) of ~1.5 px triangles at z = -1.
-    let (p, t) = grid(-0.4017, -0.3983, 0.8, -1.0, 8);
+    let (p, t) = grid(-0.4017, -0.3943, 0.8, -1.0, 8);
     pool.push(&p, &t, 0, 0);
     // C: SW cluster overlapping B, farther (z = -1.5): loses where B covers.
     let (p, t) = grid(-0.3011, -0.2989, 1.0, -1.5, 8);
@@ -343,7 +313,7 @@ fn vis_pack(c: u32, t: u32) -> u32 {
 }
 
 struct Output {
-    vis: Vec<u32>,
+    vis: Vec<Option<u32>>,
     depth: Vec<f32>,
     keys: Vec<u64>,
     tile_counters: Vec<u32>,
@@ -475,8 +445,8 @@ fn run_counting(g: &Gpu, s: &Scene, force_fallback: bool, count_tiles: bool) -> 
         bytemuck::cast_slice(&read_buffer(g, b, n * 4)).to_vec()
     };
     Output {
-        vis: read_texture(g, &targets.vis, wgpu::TextureAspect::All),
-        depth: read_texture(g, &targets.depth, wgpu::TextureAspect::DepthOnly)
+        vis: common::tier1_ids(&g.device, &g.queue, &targets),
+        depth: common::texels(&g.device, &g.queue, &targets.depth)
             .into_iter()
             .map(f32::from_bits)
             .collect(),
@@ -484,7 +454,7 @@ fn run_counting(g: &Gpu, s: &Scene, force_fallback: bool, count_tiles: bool) -> 
         tile_counters: u32s(&targets.tile_counters, tiles * 2),
         stats: u32s(&targets.stats, stat::COUNT as u64),
         fallback: raster.uses_tile_fallback(),
-        hiz: read_texture(g, &hiz, wgpu::TextureAspect::All)
+        hiz: common::texels(&g.device, &g.queue, &hiz)
             .into_iter()
             .map(f32::from_bits)
             .collect(),
@@ -516,36 +486,17 @@ fn check_tier1(s: &Scene, o: &Output) {
     let mut covered = 0;
     let mut mismatch = 0;
     for i in 0..(W * H) as usize {
-        let expect = hw_ref.keys[i] != 0;
-        let got = o.vis[i] != VIS_EMPTY;
-        covered += expect as u32;
-        if expect != got || (expect && o.vis[i] != hw_ref.keys[i] as u32) {
-            mismatch += 1;
-        }
-        if got {
+        let expect = (hw_ref.keys[i] != 0).then_some(hw_ref.keys[i] as u32);
+        covered += u32::from(expect.is_some());
+        mismatch += u32::from(expect != o.vis[i]);
+        if let Some(id) = o.vis[i] {
             assert_eq!(
-                helio_vg_format::vis_cluster(o.vis[i]),
+                helio_vg_format::vis_cluster(id),
                 PAD,
-                "Tier 1 drew a non-HW cluster: pixel ({},{}) vis {:#x} fallback {}",
+                "Tier 1 drew a non-HW cluster: pixel ({},{}) vis {id:#x} fallback {}",
                 i % W as usize,
                 i / W as usize,
-                o.vis[i],
                 o.fallback
-            );
-            assert!(
-                o.depth[i] > 0.0,
-                "pixel {} ({},{}) vis {:#x} depth {} fallback {}",
-                i,
-                i % 64,
-                i / 64,
-                o.vis[i],
-                o.depth[i],
-                o.fallback
-            );
-        } else {
-            assert_eq!(
-                o.depth[i], 0.0,
-                "depth must stay cleared where nothing was drawn"
             );
         }
     }
@@ -616,7 +567,7 @@ fn the_two_sided_family_keeps_back_faces() {
         return;
     };
     let front = run(&g, &scene(), true);
-    let covered = |o: &Output| -> Vec<bool> { o.vis.iter().map(|&v| v != VIS_EMPTY).collect() };
+    let covered = |o: &Output| -> Vec<bool> { o.vis.iter().map(Option::is_some).collect() };
     let want = covered(&front);
     assert!(want.iter().any(|&c| c));
     for behind in [false, true] {
@@ -650,14 +601,7 @@ fn raster_matches_reference() {
         check_tier1(&s, &atomic);
         check_tier2(&s, &atomic);
         check_hiz(&atomic);
-        // Both kernels draw the same triangle at every pixel, its depth to a few roundings (an adapter
-        // may fuse or reorder either kernel's sums).
-        let diff = atomic
-            .keys
-            .iter()
-            .zip(&fallback.keys)
-            .filter(|(a, b)| **a as u32 != **b as u32 || (**a >> 32).abs_diff(**b >> 32) > 4)
-            .count();
+        let (diff, _) = common::keys_that_differ(&atomic.keys, &fallback.keys);
         assert_eq!(
             diff, 0,
             "atomic and tiled kernels disagree at {diff} pixels"
@@ -685,7 +629,7 @@ fn a_rigid_frame_places_what_it_holds() {
         glam::vec4(600.0, 20.0, -90.0, 1.0),
     ));
     let framed = run(&g, &s, false);
-    assert!(world.vis.iter().any(|&v| v != VIS_EMPTY));
+    assert!(world.vis.iter().any(Option::is_some));
     assert_eq!(framed.vis, world.vis);
     assert_eq!(framed.depth, world.depth);
     assert_eq!(framed.keys, world.keys);
@@ -711,7 +655,7 @@ fn walking_spans_draws_what_testing_every_pixel_draws() {
     };
     let mut s = scene();
     let mut pool = PagePool::default();
-    let (p, t) = grid(-1.013, -0.987, 2.0, -2.0, 4);
+    let (p, t) = grid(-1.013, -0.981, 2.0, -2.0, 4);
     pool.push(&p, &t, 0, 0);
     // Four clusters of 42 loose triangles, 1 to 60 pixels across (z = -1: ndc = x).
     for _ in 0..4 {

@@ -64,6 +64,12 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 - **Its examples and GPU tests** draw whole scenes, so they also use the plugins for lights, materials, bake, view icons, GI and sky.
   The plugin itself does not need them.
 
+## Lights of a source file
+
+`helio-asset-compat` gives a source's lights as `ConvertedScene::lights`, one row for each visible node
+that has one: it stands where the node does and shines where the node points, in the scene's axes and
+at the import scale. The editor's import makes meshes, materials and animations of a source, and no lights.
+
 ## Animated models without a skin
 
 A `.glb` whose animations move plain nodes (hinges, doors, landing gear) imports as a static

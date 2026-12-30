@@ -21,16 +21,16 @@
 //! # Contract for the shade
 //!
 //! * `VgTargets::vis` (`R32Uint`): Tier 1 id word `vis_pack(visible_cluster,
-//!   tri)` = `cluster << 7 | tri`; cleared to [`abi::VIS_EMPTY`]
-//!   (`0xffffffff`, so visible-cluster index `2^25-1` is reserved).
-//! * `VgTargets::depth` (`Depth32Float`): Tier 1 depth, cleared to 0, reversed-Z.
+//!   tri)` = `cluster << 7 | tri`. No id says "nothing here": the depth does.
+//! * `VgTargets::depth` (`Depth32Float`): Tier 1 depth, reversed-Z; 0 where
+//!   Tier 1 drew nothing.
 //! * `VgTargets::sw_keys`: `width*height` 64-bit keys, `depth_bits << 32 | id`,
 //!   0 = empty; **read as `array<vec2<u32>>`: `.x` = id, `.y` = depth bits** in
 //!   both kernel modes. The visible-cluster index inside the id is the index
 //!   into the *visible list* (same space as Tier 1). The key's depth was
 //!   already tested against Tier 1 depth, so `vis_resolve` picks per pixel:
 //!   SW key present => nearer of `bitcast<f32>(key.y)` and the Tier 1 depth
-//!   (SW wins ties it passed). All depths are reversed-Z, larger = nearer.
+//!   (Tier 1 wins ties). All depths are reversed-Z, larger = nearer.
 //!
 //! # Inputs (reconciled in T10a)
 //!
