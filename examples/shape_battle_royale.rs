@@ -606,7 +606,7 @@ impl AppState {
         self.physics_integration.dt = dt;
         // Single step
         rapier3d::pipeline::PhysicsPipeline::new().step(
-            &Vector::y_axis(),
+            Vector::Y,
             &self.physics_integration,
             &mut self.physics_forces,
             &mut self.physics_broad_phase,
@@ -616,7 +616,6 @@ impl AppState {
             &mut self.physics_impulse_joints,
             &mut self.physics_multibody_joint_set,
             &mut self.physics_ccd_solver,
-            None,
             &(),
             &(),
         );
@@ -635,9 +634,11 @@ impl AppState {
 
             if let Some(body) = self.physics_bodies.get(shape.body_handle) {
                 // Convert rigibody pose to glam mat4 for rendering.
-                let m = body.position().to_homogeneous();
-                let mat: [f32; 16] = m.as_slice().try_into().unwrap();
-                let trans = glam::Mat4::from_cols_array(&mat);
+                let pose = body.position();
+                let trans = glam::Mat4::from_rotation_translation(
+                    glam::Quat::from_array(pose.rotation.to_array()),
+                    glam::Vec3::from_array(pose.translation.to_array()),
+                );
                 let _ = update_object_transform(
                     &mut self.scene_db.world,
                     &mut self.renderer,
@@ -645,9 +646,9 @@ impl AppState {
                     trans,
                 );
 
-                let pos = body.position().translation.vector;
+                let pos = body.position().translation;
                 let radial_dist = glam::Vec3::new(pos.x, 0.0, pos.z).length();
-                let speed = body.linvel().norm();
+                let speed = body.linvel().length();
 
                 if radial_dist > ARENA_RADIUS || speed < 0.8 {
                     shape.eliminated = true;
