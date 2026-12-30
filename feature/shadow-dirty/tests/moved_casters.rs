@@ -224,6 +224,7 @@ impl Rig {
             batch_port,
             views_port,
             batch: ObjectBatchFrameData {
+                structure_changed: false,
                 instances: instances.clone(),
                 aabbs: draws.clone(),
                 draw_calls: draws.clone(),

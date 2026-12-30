@@ -1193,6 +1193,7 @@ fn clusters_are_drawn_with_the_view_a_held_or_swapped_face_shows() {
         &queue,
         &ball,
         Draw::Clusters {
+            carried: false,
             file: &file,
             detail: FINEST,
             triangles: Some(32),
@@ -1269,6 +1270,7 @@ fn faces_beyond_the_listed_ones_hold_what_moves_in_the_frame_a_caster_comes() {
         &queue,
         &ball,
         Draw::Clusters {
+            carried: false,
             file: &file,
             detail: FINEST,
             triangles: None,

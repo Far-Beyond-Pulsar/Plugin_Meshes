@@ -20,8 +20,8 @@
 //! many at rest: the mean of the changes whose frames were all timed (`timed`).
 //!
 //! For a before and after, copy this file into a checkout from before new casters
-//! were drawn in the frame they come: the meshes plugin at 4987b9ceb together with
-//! the lights plugin at e5ff79768. Run old, new and old again, and compare
+//! were drawn in the frame they come (the parents of Plugin_Meshes#227 and
+//! Plugin_Lights#83 on main). Run old, new and old again, and compare
 //! `window` as well as `change`: the same redraws may come frames later there.
 
 use meshes_examples::v3_demo_common;
