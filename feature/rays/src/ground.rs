@@ -291,6 +291,12 @@ impl RenderPass for MeshGroundPass {
         "MeshGround"
     }
 
+    /// A member while the scene has foliage types: only their placement asks for a ground, and
+    /// without them its queries are not published.
+    fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
+        scene.holds_rows(helio_foliage_api::FOLIAGE_TYPES.name())
+    }
+
     fn ports(&self) -> &[PortDecl] {
         &self.decls
     }
