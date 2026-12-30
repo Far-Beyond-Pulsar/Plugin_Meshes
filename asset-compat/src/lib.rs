@@ -6,6 +6,7 @@
 
 mod bvh;
 mod camera_converter;
+mod fbx_guard;
 pub mod gltf_materials;
 mod ies;
 mod light_converter;
@@ -205,6 +206,7 @@ pub fn load_scene_file_with_config<P: AsRef<Path>>(
     );
     log::info!("Detected extension: {}", extension);
 
+    fbx_guard::check_file(path, extension)?;
     let registry = import_registry();
 
     // Load the scene
@@ -394,6 +396,7 @@ pub fn load_scene_file_with_values<P: AsRef<Path>>(
         extension
     );
 
+    fbx_guard::check_file(path, extension)?;
     let registry = import_registry();
     // A glTF names its `.bin` and textures relative to the file, and
     // configured loading passes no base directory. The engine-package loader reads
@@ -458,6 +461,9 @@ pub fn load_scene_bytes_with_config(
     let mut options = solid_rs::traits::LoadOptions::default();
     options.base_dir = base_dir.map(Path::to_path_buf);
 
+    if format_id.eq_ignore_ascii_case("fbx") {
+        fbx_guard::check(bytes)?;
+    }
     let mut solid_scene = registry
         .load_from(Cursor::new(bytes), format_id, &options)
         .map_err(AssetError::Solid)?;
