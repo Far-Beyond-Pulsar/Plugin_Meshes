@@ -606,7 +606,11 @@ fn two_joints() -> Arc<SkeletalMeshAsset> {
 fn shared_pose(by: Vec3) -> Arc<SharedPose> {
     let bone = Mat4::from_translation(by).to_cols_array_2d();
     let bones = ["a".to_string(), "b".to_string()];
-    Arc::new(SharedPose::new(bones.into(), vec![bone; 2]))
+    Arc::new(SharedPose::new(
+        bones.into(),
+        vec![bone; 2],
+        Default::default(),
+    ))
 }
 
 /// Instances that show one shared pose draw one range, skinned once; one that
@@ -680,7 +684,13 @@ fn a_shared_pose_is_skinned_once_for_all_that_show_it() {
 
     // Its own pose again: skinned for itself, with no motion.
     let own = Mat4::from_translation(Vec3::X * 5.0).to_cols_array_2d();
-    show_own_pose(&mut world, crowd[4], high.bones.clone(), vec![own; 2]);
+    show_own_pose(
+        &mut world,
+        crowd[4],
+        high.bones.clone(),
+        vec![own; 2],
+        Default::default(),
+    );
     frame.update(&world, &mut cache);
     assert_eq!((cache.len(), cache.frame_counts()), (3, (1, 3)));
     assert_eq!(of(&cache, 4).shared, None);
@@ -1046,4 +1056,128 @@ fn skin_cache_cost() {
             median(3)
         );
     }
+}
+
+// ── Morph targets ───────────────────────────────────────────────────────────
+
+/// [`loaded_mesh`] with a target `smile`, which moves the second vertex up
+/// and turns it from +z to +x, and a target `blink`, which moves the third.
+fn morphing_mesh() -> SkeletalMeshComponent {
+    let mut asset = SkeletalMeshAsset::clone(&two_joints());
+    asset.morph_targets = vec!["smile".into(), "blink".into()];
+    let mut mesh = loaded_mesh(&Arc::new(asset));
+    let up = 1.0f32.to_bits();
+    // Half of (1, 0, -1), in 511ths.
+    let turn = 256 | (((-256i32) as u32) & 1023) << 20;
+    // Where each vertex's entries begin and the last end, then the entries.
+    mesh.morph_words = [4, 4, 9, 14, 0, 0, 0, up, turn, 1, 0, up, 0, 0].into();
+    mesh.geometry_key = MeshGeometryKey(8);
+    mesh
+}
+
+/// Both bones moved by `by`, with the morph targets' curves at `curves`.
+fn face(mesh: &mut SkeletalMeshComponent, by: Vec3, curves: &[(&str, f32)]) {
+    let bones: Arc<[String]> = ["a".to_string(), "b".to_string()].into();
+    let curves = curves.iter().map(|(name, v)| (name.to_string(), *v));
+    let bone = Mat4::from_translation(by).to_cols_array_2d();
+    mesh.show_pose_with(bones, vec![bone; 2], Arc::new(curves.collect()));
+}
+
+/// A morph target moves its vertices before the skin does, with the motion
+/// from its weight before, in an own and in a shared pose; one at 0 is the
+/// mesh as it was.
+#[test]
+fn morph_targets_move_the_vertices_before_the_skin_does() {
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let frame = Frame {
+        device: device.clone(),
+        queue: queue.clone(),
+    };
+    let mut world = mirrored_world(&device, &queue);
+    let (a, still) = (world.spawn(), world.spawn());
+    let mut mesh = morphing_mesh();
+    face(&mut mesh, Vec3::ZERO, &[]);
+    world.insert(still, mesh.clone());
+    face(&mut mesh, Vec3::ZERO, &[("smile", 0.5), ("speed", 9.0)]);
+    world.insert(a, mesh);
+    let mut cache = SkinCache::new(device.clone());
+    frame.update(&world, &mut cache);
+
+    let is = |cache: &SkinCache, instance, now: [Vec3; 3], before: [Vec3; 3]| {
+        let got = frame.vertices(cache, instance);
+        assert_eq!(got.len(), 3);
+        for (i, v) in got.iter().enumerate() {
+            assert!(close(v.position, now[i]), "{i}: {v:?}, want {}", now[i]);
+            assert!(
+                close(v.previous, before[i]),
+                "{i}: {v:?}, was {}",
+                before[i]
+            );
+        }
+        Vec3::from(helio_frame_api::rays::stream::unpack_unit(got[1].normal))
+    };
+    let at = |by: Vec3, smile: f32, blink: f32| {
+        [
+            by,
+            by + Vec3::new(1.0, 0.0, smile),
+            by + Vec3::new(2.0, blink, 0.0),
+        ]
+    };
+    let rest = at(Vec3::ZERO, 0.0, 0.0);
+    assert!(is(&cache, still, rest, rest).distance(Vec3::Z) < 1e-4);
+    // Its first pose has no motion, and the normal is half way.
+    let half = at(Vec3::ZERO, 0.5, 0.0);
+    let normal = is(&cache, a, half, half);
+    assert!(normal.distance(Vec3::new(1.0, 0.0, 1.0).normalize()) < 0.01);
+
+    // Only the face moves: the motion is the targets' alone.
+    face(
+        &mut world.get_mut::<SkeletalMeshComponent>(a).unwrap(),
+        Vec3::ZERO,
+        &[("smile", 1.0), ("blink", 2.0)],
+    );
+    frame.update(&world, &mut cache);
+    assert_eq!(cache.frame_counts(), (1, 3), "the still one is not posed");
+    let full = at(Vec3::ZERO, 1.0, 2.0);
+    assert!(is(&cache, a, full, half).distance(Vec3::X) < 0.01);
+
+    // Then the bones too, and one target goes back to 0.
+    face(
+        &mut world.get_mut::<SkeletalMeshComponent>(a).unwrap(),
+        Vec3::X * 5.0,
+        &[("blink", 1.0)],
+    );
+    frame.update(&world, &mut cache);
+    is(&cache, a, at(Vec3::X * 5.0, 0.0, 1.0), full);
+
+    // The same again costs nothing; what is set on the mesh wins.
+    frame.update(&world, &mut cache);
+    assert_eq!(cache.frame_counts(), (0, 0));
+    (world.get_mut::<SkeletalMeshComponent>(a).unwrap()).set_morph_target("blink", Some(0.0));
+    frame.update(&world, &mut cache);
+    is(
+        &cache,
+        a,
+        at(Vec3::X * 5.0, 0.0, 0.0),
+        at(Vec3::X * 5.0, 0.0, 1.0),
+    );
+
+    // One pose for both: the one with a target of its own is another shape.
+    let bones: Arc<[String]> = ["a".to_string(), "b".to_string()].into();
+    let curves = [("smile".to_string(), 1.0), ("blink".to_string(), 1.0)];
+    let pose = Arc::new(SharedPose::new(
+        bones,
+        vec![Mat4::from_translation(Vec3::Y).to_cols_array_2d(); 2],
+        Arc::new(curves.into()),
+    ));
+    for instance in [a, still] {
+        show_shared_pose(&mut world, instance, &pose);
+    }
+    frame.update(&world, &mut cache);
+    let (open, shut) = (at(Vec3::Y, 1.0, 0.0), at(Vec3::Y, 1.0, 1.0));
+    is(&cache, a, open, open);
+    is(&cache, still, shut, shut);
 }

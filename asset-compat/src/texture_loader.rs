@@ -104,8 +104,11 @@ fn image_path_candidates(path: &str, base_dir: &Path) -> Vec<PathBuf> {
     let candidate = PathBuf::from(path);
     let mut base_candidates = Vec::new();
 
-    // 1. Try the path exactly as embedded in the file.
-    if candidate.is_absolute() {
+    // 1. Try the path exactly as embedded in the file, but do not reach for
+    //    another computer because a model names one.
+    if path.starts_with("\\\\") || path.starts_with("//") {
+        // Its file name is still looked for below.
+    } else if candidate.is_absolute() {
         push_unique_path(&mut base_candidates, candidate.clone());
     } else {
         push_unique_path(&mut base_candidates, base_dir.join(&candidate));
@@ -321,6 +324,21 @@ pub fn locate_texture_file(
         ImageSource::Uri(path) => resolve_image_path(path, base_dir).ok(),
         ImageSource::Embedded { .. } => None,
     }
+}
+
+/// What the source calls the image of `scene.textures[texture_index]`: its file as
+/// named there, or the name of an image inside the source.
+pub(crate) fn texture_name(scene: &Scene, texture_index: usize) -> String {
+    let texture = scene.textures.get(texture_index);
+    let image = texture.and_then(|texture| scene.images.get(texture.image_index));
+    let named = match image.map(|image| (&image.source, &image.name)) {
+        Some((ImageSource::Uri(path), _)) if !path.is_empty() => path,
+        Some((_, name)) if !name.is_empty() => name,
+        _ => return format!("image {}", texture_index + 1),
+    };
+    // The folders are those of the computer that made the model.
+    let name = named.rsplit(['/', '\\']).next().unwrap_or(named);
+    name.to_owned()
 }
 
 pub fn load_texture_upload(
