@@ -455,7 +455,9 @@ fn instanced_parts(
                 name: name.clone(),
                 vertices,
                 indices,
-                material_index: primitive.material_index,
+                material_index: primitive
+                    .material_index
+                    .filter(|&index| index < scene.materials.len()),
                 source_mesh: mesh_idx,
                 instance: 0,
                 source_name: name.clone(),
@@ -734,7 +736,9 @@ pub fn convert_scene(
                     name: mesh_name,
                     vertices,
                     indices,
-                    material_index: primitive.material_index,
+                    material_index: primitive
+                        .material_index
+                        .filter(|&index| index < scene.materials.len()),
                     source_mesh: mesh_idx,
                     instance,
                     source_name: source_name.clone(),
