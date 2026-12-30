@@ -40,6 +40,7 @@ gpu = [
     "dep:meshopt",
     "dep:helio-clade-format",
     "dep:asset_import",
+    "dep:helio-light-api",
     "dep:image",
     "dep:wgpu",
     "helio-mats/instances",
@@ -82,6 +83,8 @@ helio-mesh-api = { path = "../api", default-features = false }
 helio-frame-api = { workspace = true, optional = true }
 helio-mats = { path = "../../materials/api", default-features = false }
 helio-asset-compat = { workspace = true, optional = true }
+# The kinds of light in the rows `helio-asset-compat` gives of a source.
+helio-light-api = { workspace = true, optional = true }
 helio-pass-forward-lit = { workspace = true, optional = true }
 helio-pass-gbuffer = { workspace = true, optional = true }
 helio-impostor-bake = { workspace = true, optional = true }

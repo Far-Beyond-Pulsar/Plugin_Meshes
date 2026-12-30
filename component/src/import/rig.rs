@@ -154,6 +154,7 @@ pub fn import_rigs(
         outputs,
         surfaces,
         parts,
+        ..Default::default()
     })
 }
 
@@ -498,8 +499,7 @@ fn import_rig(
     Ok(Imported {
         asset: mesh_at.path,
         outputs,
-        surfaces: Vec::new(),
-        parts: Vec::new(),
+        ..Default::default()
     })
 }
 
