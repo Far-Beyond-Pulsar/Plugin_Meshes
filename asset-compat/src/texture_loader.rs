@@ -326,6 +326,21 @@ pub fn locate_texture_file(
     }
 }
 
+/// What the source calls the image of `scene.textures[texture_index]`: its file as
+/// named there, or the name of an image inside the source.
+pub(crate) fn texture_name(scene: &Scene, texture_index: usize) -> String {
+    let texture = scene.textures.get(texture_index);
+    let image = texture.and_then(|texture| scene.images.get(texture.image_index));
+    let named = match image.map(|image| (&image.source, &image.name)) {
+        Some((ImageSource::Uri(path), _)) if !path.is_empty() => path,
+        Some((_, name)) if !name.is_empty() => name,
+        _ => return format!("image {}", texture_index + 1),
+    };
+    // The folders are those of the computer that made the model.
+    let name = named.rsplit(['/', '\\']).next().unwrap_or(named);
+    name.to_owned()
+}
+
 pub fn load_texture_upload(
     scene: &Scene,
     texture_index: usize,

@@ -353,7 +353,7 @@ impl GltfDocument {
             None if buffer == 0 && self.is_glb => self.bin.clone()?,
             Some(uri) if uri.starts_with("data:") => decode_base64(uri.split_once(";base64,")?.1)?,
             Some(uri) => {
-                let file = gltf_uri::path_inside(&percent_decode(uri))?;
+                let file = gltf_uri::path_inside(&gltf_uri::decode(uri))?;
                 engine_fs::virtual_fs::read_file(&self.dir.join(file)).ok()?
             }
             None => return None,
@@ -371,7 +371,7 @@ impl GltfDocument {
             .flatten()
             .filter_map(|buffer| buffer["uri"].as_str())
             .filter(|uri| !uri.starts_with("data:"))
-            .map(|uri| gltf_uri::path_inside(&percent_decode(uri)))
+            .map(|uri| gltf_uri::path_inside(&gltf_uri::decode(uri)))
             .collect()
     }
 
@@ -521,26 +521,7 @@ fn write_glb(path: &Path, json: &[u8], bin: Option<&[u8]>) -> bool {
 /// one the document holds, and for one named by a path of its own.
 fn image_path(image: &Value) -> Option<PathBuf> {
     let uri = image["uri"].as_str()?;
-    gltf_uri::relative_path(&percent_decode(uri)).filter(|_| !uri.starts_with("data:"))
-}
-
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let Some(hex) = text.get(i + 1..i + 3)
-            && let Ok(value) = u8::from_str_radix(hex, 16)
-        {
-            out.push(value);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    gltf_uri::relative_path(&gltf_uri::decode(uri)).filter(|_| !uri.starts_with("data:"))
 }
 
 fn decode_base64(text: &str) -> Option<Vec<u8>> {
@@ -690,7 +671,7 @@ mod tests {
     #[test]
     fn base64_decodes() {
         assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
-        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(gltf_uri::decode("a%20b"), "a b");
     }
 
     /// A folder with `model/` and what `write` puts in it.
@@ -802,7 +783,7 @@ mod tests {
         }));
         assert_eq!(doc.image_bytes(0), None);
         assert_eq!(doc.triangles(), None);
-        assert_eq!(percent_decode("%é%2"), "%é%2");
-        assert_eq!(percent_decode("a%20"), "a ");
+        assert_eq!(gltf_uri::decode("%é%2"), "%é%2");
+        assert_eq!(gltf_uri::decode("a%20"), "a ");
     }
 }
