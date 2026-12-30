@@ -68,7 +68,12 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 
 `helio-asset-compat` gives a source's lights as `ConvertedScene::lights`, one row for each visible node
 that has one: it stands where the node does and shines where the node points, in the scene's axes and
-at the import scale. The editor's import makes meshes, materials and animations of a source, and no lights.
+at the import scale. `ConvertedScene::light_sources` names each by its nodes, the same on every read, and gives
+the range the source sets, if any.
+
+The importer hands them on as neutral `plugin_editor_api::SourceLamp`s (`import/placed.rs`), with the components
+that show its meshes. An import companion, such as the lights plugin's, makes components of the lamps, and the import
+writes a class that places everything (`asset_import::model_class`). This plugin names no light component.
 
 ## Animated models without a skin
 
