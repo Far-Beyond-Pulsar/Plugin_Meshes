@@ -7,10 +7,6 @@
 //!use mesh_shadow_pages
 const MAX_FACES: u32 = 1536u;
 
-/// Minimum world-space displacement (metres) that counts as a "move".
-/// Set to ~0.1 mm — below floating point noise threshold at scene scale.
-const MOVE_EPSILON: f32 = 0.0001;
-
 // ── Structs ───────────────────────────────────────────────────────────────────
 
 
@@ -21,17 +17,22 @@ struct ShadowDirtyUniforms {
     face_count: u32,
     /// Non-zero: track the pages a moved caster touches. Zero: all pages.
     pages: u32,
-    /// Non-zero: the movable casters are drawn with a count read back late, and
-    /// that count changed.
-    late_count_changed: u32,
-    _pad: u32,
+    /// Non-zero: every face's movable casters are redrawn, wherever they changed:
+    /// `history` starts empty, or the casters are drawn with a count read back
+    /// late and that count changed.
+    every_face: u32,
+    /// The number of this dispatch, from 1.
+    frame: u32,
 }
 
 // ── Bindings ──────────────────────────────────────────────────────────────────
 
 @group(0) @binding(0) var<storage, read>         instances:      array<GpuInstanceData>;
 @group(0) @binding(1) var<storage, read>          movable_draws:  array<DrawIndexedIndirect>;
-@group(0) @binding(2) var<storage, read_write>    prev_positions: array<Previous>;
+/// The movable casters as the last dispatch saw them, by the object's row
+/// (`GpuInstanceData::object_row`): the order of `movable_draws` is another one
+/// whenever the batch is built again, an object's row stays.
+@group(0) @binding(2) var<storage, read_write>    history: array<Previous>;
 @group(0) @binding(3) var<storage, read>          shadow_matrices:    array<LightMatrix>;
 /// Per-face dirty flag (0 = clean, 1 = dirty). Also used as clear-draw count by ShadowPass.
 @group(0) @binding(4) var<storage, read_write>    face_dirty:     array<atomic<u32>>;
@@ -45,13 +46,12 @@ struct ShadowDirtyUniforms {
 /// Per-caster flags written by ShadowMatrixPass when a light matrix changes.
 @group(0) @binding(7) var<storage, read_write>     light_dirty:    array<atomic<u32>>;
 
+/// `hash`: what the caster draws and where, then the dispatch that saw it (0: none).
 struct Previous { bounds:vec4f, hash:vec4u }
 @group(0) @binding(8) var<storage,read> spaces:array<mat4x4f>;
 /// Object Batch's GPU counts, written this frame (`ObjectBatchFrameData::
 /// draw_counts_gpu`); word 2 is the movable shadow-caster count.
 @group(0) @binding(9) var<storage,read> batch_counts:array<u32>;
-/// The movable count the last dispatch saw. Only invocation 0 touches it.
-@group(0) @binding(10) var<storage,read_write> last_movable_count:array<u32>;
 
 /// Per-face 8x8 page masks of the dynamic layer, two words per face (rows 0-3
 /// then rows 4-7; bit `row * 8 + column`, rows counted up from the bottom of
@@ -106,9 +106,10 @@ fn dirty_all(face:u32) {
     atomicStore(&face_geom_count[2u*MAX_FACES+face],transmissive_count());
 }
 
-/// A movable draw whose instances changed this frame: the bounds it has now
+/// A movable caster that came, went or changed this frame: the bounds it has now
 /// and the ones it had, kept for `touch` to test against every face's frustum.
-struct Changed { bounds: vec4f, previous: vec4f, has_previous: vec4u }
+/// `has`: whether it has bounds now, and whether it had.
+struct Changed { bounds: vec4f, previous: vec4f, has: vec4u }
 @group(0) @binding(12) var<storage, read_write> changed: array<Changed>;
 @group(0) @binding(13) var<storage, read_write> changed_count: array<atomic<u32>>;
 
@@ -116,66 +117,75 @@ fn face_total() -> u32 { return min(uniforms.face_count, arrayLength(&shadow_mat
 
 // The work is seven small dispatches in this order, so no thread loops over
 // every face or every caster:
-//   casters -> detect -> faces -> pairs -> touch -> reach -> finish
+//   casters -> detect -> vanished -> faces -> pairs -> touch -> reach
 
 /// One thread per light caster (six faces): a face whose matrix changed (its
-/// bit of the caster's word) is dirtied in both layers; a change in the movable caster count dirties every face's
-/// dynamic layer (a caster added or removed shifts every later draw's slot,
-/// and a removed one's silhouette must be erased). Where the draws take a count
-/// read back late, they are dirtied again once that count has changed: a face
-/// drawn before then was drawn with the old one.
+/// bit of the caster's word) is dirtied in both layers. A movable caster that
+/// comes, goes or moves dirties only the faces that see it (`touch`), unless
+/// the frame asks for all (`every_face`).
 @compute @workgroup_size(64)
 fn casters(@builtin(global_invocation_id) gid:vec3u) {
     let caster=gid.x;let count=face_total();
     if caster*6u>=count {return;}
-    let force_dirty_all=movable_count()!=last_movable_count[0] || uniforms.late_count_changed!=0u;
     let moved=atomicExchange(&light_dirty[caster],0u);
     for(var f=caster*6u;f<min(caster*6u+6u,count);f++) {
-        if (moved&(1u<<(f-caster*6u)))!=0u {dirty_all(f);} else if force_dirty_all {dirty_dynamic(f);}
+        if (moved&(1u<<(f-caster*6u)))!=0u {dirty_all(f);} else if uniforms.every_face!=0u {dirty_dynamic(f);}
     }
 }
 
-/// One thread per movable draw: hash its instances and, if they changed, add
-/// it to the changed list.
+fn add_changed(entry:Changed) {
+    let slot=atomicAdd(&changed_count[0],1u);
+    if slot<arrayLength(&changed) {changed[slot]=entry;}
+}
+
+/// One thread per movable draw, which is one object's: hash what it draws and,
+/// if that changed or the object is new, add it to the changed list.
 @compute @workgroup_size(64)
 fn detect(@builtin(global_invocation_id) gid:vec3u) {
     let tid=gid.x;
-    if tid>=min(movable_count(),arrayLength(&movable_draws)) || tid>=arrayLength(&prev_positions) {return;}
-    let draw=movable_draws[tid];var hash=draw.instance_count^draw.index_count^draw.first_instance;
-    var lo=vec3f(3e38);var hi=vec3f(-3e38);
-    for(var i=0u;i<draw.instance_count;i++) {
-        let inst=instances[draw.first_instance+i];
-        let space=spaces[(inst.flags>>8u)&255u];
-        hash=hash_matrix(space*inst.transform,hash);
-        hash=(hash^inst.flags^inst.mesh_id^inst.material_id)*16777619u;
-        if (inst.flags&INSTANCE_FLAG_SKINNED)!=0u && inst.mesh_id<arrayLength(&skin_cache_rows) {
-            hash=(hash^skin_cache_rows[inst.mesh_id].pose)*16777619u;
-        }
-        let sphere=placed_sphere(space,inst.bounds);
-        let center=sphere.xyz;
-        let radius=sphere.w;
-        lo=min(lo,center-vec3f(radius));hi=max(hi,center+vec3f(radius));
-        // Listed whether it changed or not: a still caster a face reaches
-        // must stay skinned.
-        if (inst.flags&INSTANCE_FLAG_SKINNED)!=0u && skin_reach.enabled!=0u {
-            let entry=atomicAdd(&skin_reach.count,1u);
-            if entry<arrayLength(&skin_reach.entries) {
-                skin_reach.entries[entry].sphere=vec4f(center,radius);
-                skin_reach.entries[entry].mesh_id=inst.mesh_id;
-                atomicStore(&skin_reach.entries[entry].hit,0u);
-            }
+    if tid>=min(movable_count(),arrayLength(&movable_draws)) {return;}
+    let draw=movable_draws[tid];
+    if draw.instance_count==0u {return;}
+    let inst=instances[draw.first_instance];
+    let row=inst.object_row;
+    if row>=arrayLength(&history) {return;}
+    // Not `first_instance`: an object that comes or goes shifts the others'.
+    var hash=((draw.index_count^2166136261u)*16777619u)^draw.first_index;
+    hash=(hash*16777619u)^bitcast<u32>(draw.base_vertex);
+    let space=spaces[instance_coordinate_space(inst.flags)];
+    hash=hash_matrix(space*inst.transform,hash);
+    hash=(hash^inst.flags^inst.mesh_id^inst.material_id)*16777619u;
+    if (inst.flags&INSTANCE_FLAG_SKINNED)!=0u && inst.mesh_id<arrayLength(&skin_cache_rows) {
+        hash=(hash^skin_cache_rows[inst.mesh_id].pose)*16777619u;
+    }
+    let bounds=placed_sphere(space,inst.bounds);
+    // Listed whether it changed or not: a still caster a face reaches
+    // must stay skinned.
+    if (inst.flags&INSTANCE_FLAG_SKINNED)!=0u && skin_reach.enabled!=0u {
+        let entry=atomicAdd(&skin_reach.count,1u);
+        if entry<arrayLength(&skin_reach.entries) {
+            skin_reach.entries[entry].sphere=bounds;
+            skin_reach.entries[entry].mesh_id=inst.mesh_id;
+            atomicStore(&skin_reach.entries[entry].hit,0u);
         }
     }
-    var bounds=vec4f(0);
-    if draw.instance_count>0u {bounds=vec4f((lo+hi)*0.5,length(hi-lo)*0.5);}
-    let previous=prev_positions[tid];
-    prev_positions[tid]=Previous(bounds,vec4u(hash,0,0,0));
-    if previous.hash.x==hash && all(previous.bounds==bounds) {return;}
-    let slot=atomicAdd(&changed_count[0],1u);
-    if slot<arrayLength(&changed) {
-        let has_previous=select(0u,1u,previous.bounds.w>0.0 || previous.hash.x!=0u);
-        changed[slot]=Changed(bounds,previous.bounds,vec4u(has_previous,0u,0u,0u));
-    }
+    let previous=history[row];
+    history[row]=Previous(bounds,vec4u(hash,uniforms.frame,0u,0u));
+    let seen=previous.hash.y!=0u;
+    if seen && previous.hash.x==hash && all(previous.bounds==bounds) {return;}
+    add_changed(Changed(bounds,previous.bounds,vec4u(1u,select(0u,1u,seen),0u,0u)));
+}
+
+/// One thread per object row: a caster that `detect` saw last time and not now
+/// has gone, and its silhouette must be erased.
+@compute @workgroup_size(64)
+fn vanished(@builtin(global_invocation_id) gid:vec3u) {
+    let row=gid.x;
+    if row>=arrayLength(&history) {return;}
+    let seen=history[row].hash.y;
+    if seen==0u || seen==uniforms.frame {return;}
+    add_changed(Changed(vec4f(0),history[row].bounds,vec4u(0u,1u,0u,0u)));
+    history[row]=Previous(vec4f(0),vec4u(0u));
 }
 
 /// One thread per face: keep a face that was dirtied earlier and deferred by
@@ -226,7 +236,7 @@ fn pair_caster(group:vec3u,local:vec3u)->u32 {
     return (group.z*AXIS_GROUPS+group.x)*PAIR_CASTERS+local.x;
 }
 
-/// One thread per changed draw and face: dirty the pages of the face the draw
+/// One thread per changed caster and face: dirty the pages of the face the caster
 /// touches. Test both positions: moving OUT of a page must erase the old
 /// silhouette there. Anything else in the face keeps its cached depth.
 @compute @workgroup_size(PAIR_CASTERS,PAIR_FACES)
@@ -240,15 +250,17 @@ fn touch(
     // Nothing is left to add to a face that is redrawn whole.
     if face_has(f,ALL_PAGES) {return;}
     let c=changed[i];
-    let has_previous=c.has_previous.x!=0u;
+    let has_bounds=c.has.x!=0u;
+    let has_previous=c.has.y!=0u;
     let m=shadow_matrices[f].mat;
     let planes=extract_frustum_planes(m);
-    let now=sphere_vs_frustum(c.bounds.xyz,c.bounds.w,planes);
+    let now=has_bounds && sphere_vs_frustum(c.bounds.xyz,c.bounds.w,planes);
     let before=has_previous && sphere_vs_frustum(c.previous.xyz,c.previous.w,planes);
     if !(now || before) {return;}
     var pages=ALL_PAGES;
     if uniforms.pages!=0u {
-        pages=sphere_pages(m,c.bounds.xyz,c.bounds.w);
+        pages=vec2u(0u);
+        if has_bounds {pages|=sphere_pages(m,c.bounds.xyz,c.bounds.w);}
         if has_previous {pages|=sphere_pages(m,c.previous.xyz,c.previous.w);}
     }
     // A crowd dirties the same few pages: only the first of it writes them.
@@ -276,10 +288,4 @@ fn reach(
     if sphere_vs_frustum(sphere.xyz,sphere.w,extract_frustum_planes(shadow_matrices[f].mat)) {
         atomicStore(&skin_reach.entries[i].hit,1u);
     }
-}
-
-/// After every other thread has read the last count: remember this frame's.
-@compute @workgroup_size(1)
-fn finish() {
-    last_movable_count[0]=movable_count();
 }

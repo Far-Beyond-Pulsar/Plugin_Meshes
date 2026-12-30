@@ -13,7 +13,7 @@ const MAX_FACES: usize = helio_light_api::MAX_SHADOW_FACES;
 fn casters(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    late_count_changed: u32,
+    every_face: u32,
 ) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let source = helio_core::shader::resolve_with(
         include_str!("../../shadow-dirty/shaders/shadow_dirty.wgsl"),
@@ -52,13 +52,12 @@ fn casters(
     let dirty = storage(&[0; FACES]);
     let counts = storage(&vec![0; 3 * MAX_FACES]);
     let uniforms = buffer(
-        &[FACES as u32, 1, late_count_changed, 0],
+        &[FACES as u32, 1, every_face, 1],
         wgpu::BufferUsages::UNIFORM,
     );
     let light_dirty = storage(&[0]);
     // One live movable caster, as in the frame before.
     let batch_counts = storage(&[1, 0, 1, 0]);
-    let last_count = storage(&[1]);
     let pages = storage(&[0; FACES * 2]);
     let entries = [
         (3, &matrices),
@@ -67,7 +66,6 @@ fn casters(
         (6, &uniforms),
         (7, &light_dirty),
         (9, &batch_counts),
-        (10, &last_count),
         (11, &pages),
     ]
     .map(|(binding, buffer)| wgpu::BindGroupEntry {

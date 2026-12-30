@@ -1,5 +1,7 @@
-//! GPU invalidation of cached shadow faces. Hashes all instances in each draw,
-//! including transforms and coordinate spaces, and tests both old and new bounds.
+//! GPU invalidation of cached shadow faces. Hashes every movable caster, its
+//! transform and coordinate space included, and tests the bounds it had and the
+//! ones it has against every face: a caster that comes, goes or moves redraws the
+//! faces that see it and no other.
 //! Dirty bits remain set until the bounded shadow scheduler renders their tile.
 
 use bytemuck::{Pod, Zeroable};
@@ -24,6 +26,9 @@ const WORKGROUP_SIZE: u32 = 64;
 /// Bytes of one `Changed` entry in the shader (three 16-byte vectors).
 const CHANGED_BYTES: usize = 48;
 
+/// Bytes of one `Previous` entry in the shader (two 16-byte vectors).
+const HISTORY_BYTES: u64 = 32;
+
 // ── Uniforms ──────────────────────────────────────────────────────────────────
 
 #[repr(C)]
@@ -33,10 +38,12 @@ struct ShadowDirtyUniforms {
     /// Non-zero: track which pages of a face a moved caster touches
     /// (`ShadowBudget::page_invalidation`). Zero dirties every page.
     pages: u32,
-    /// Non-zero: the movable casters are drawn with a count read back late, and
+    /// Non-zero: every face's movable casters are redrawn. The history of the
+    /// casters starts empty, or they are drawn with a count read back late, and
     /// that count changed.
-    late_count_changed: u32,
-    _pad: u32,
+    every_face: u32,
+    /// The number of this dispatch, from 1.
+    frame: u32,
 }
 
 /// The pass's ports.
@@ -83,15 +90,11 @@ pub struct ShadowDirtyPass {
     /// Uniform buffer holding per-frame parameters.
     uniform_buf: wgpu::Buffer,
 
-    /// Previous-frame bounds and hash of each movable draw call.
-    /// Layout: `array<Previous>` indexed by draw-call index (NOT instance index),
-    /// sized for every draw the batch can produce; only the first live-count
-    /// entries are valid.
-    prev_positions_buf: wgpu::Buffer,
-
-    /// The movable caster count the last dispatch saw (one `u32`, GPU-only):
-    /// a change dirties every face.
-    last_movable_count_buf: wgpu::Buffer,
+    /// The bounds and hash each movable caster had in the last dispatch
+    /// ([`HISTORY_BYTES`] each), by its object row. `None`: starts empty.
+    history: Option<wgpu::Buffer>,
+    /// Dispatches so far.
+    frame: u32,
 
     /// Per-face dirty flag: 0 = clean, 1 = dirty (atomic u32 array, MAX_SHADOW_FACES entries).
     /// Shared with `ShadowPass` — published via `Arc` so the shadow pass can bind it.
@@ -123,7 +126,7 @@ pub struct ShadowDirtyPass {
     bind_group: Option<wgpu::BindGroup>,
     bind_group_key: Option<[wgpu::Buffer; 9]>,
 
-    /// Movable draws whose instances changed this frame (`Changed` in the
+    /// Movable casters that came, went or changed this frame (`Changed` in the
     /// shader), one entry each, and how many.
     changed_buf: wgpu::Buffer,
     changed_count_buf: wgpu::Buffer,
@@ -137,10 +140,10 @@ pub struct ShadowDirtyPass {
 
 /// The entry points of `shadow_dirty.wgsl`, in the order they run.
 const STAGES: [&str; 7] = [
-    "casters", "detect", "faces", "pairs", "touch", "reach", "finish",
+    "casters", "detect", "vanished", "faces", "pairs", "touch", "reach",
 ];
 /// The stage that binds `pair_args` to write it.
-const PAIRS: usize = 3;
+const PAIRS: usize = 4;
 
 /// How many workgroups a stage takes.
 enum Groups {
@@ -210,7 +213,7 @@ impl ShadowDirtyPass {
                     },
                     count: None,
                 },
-                // 2: prev_positions (read-write storage)
+                // 2: the casters' history (read-write storage)
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -287,18 +290,7 @@ impl ShadowDirtyPass {
                     },
                     count: None,
                 },
-                // 10: the movable count the last dispatch saw
-                wgpu::BindGroupLayoutEntry {
-                    binding: 10,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                // 12: movable draws that changed this frame
+                // 12: movable casters that changed this frame
                 wgpu::BindGroupLayoutEntry {
                     binding: 12,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -408,33 +400,12 @@ impl ShadowDirtyPass {
             mapped_at_creation: false,
         });
 
-        // prev_positions: one vec4f per movable draw slot.
-        // MAX_SHADOW_FACES is a safe upper bound — scenes rarely have
-        // more than a few dozen movable shadow casters.
-        let prev_positions_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ShadowDirty/PrevPositions"),
-            size: (MAX_SHADOW_FACES * 32) as u64, // 256 × vec4f
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        // Starts at u32::MAX, which no live count equals: the first dispatch
-        // dirties every face.
-        let last_movable_count_buf = wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("ShadowDirty/LastMovableCount"),
-                contents: &u32::MAX.to_le_bytes(),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        );
-
         let face_dirty_buf = dirty_buffers.face_dirty;
         let face_geom_count_buf = dirty_buffers.face_geom_count;
         let face_pages_buf = dirty_buffers.face_pages;
 
-        // One `Changed` (48 bytes) per movable draw slot; grown with the draw
-        // capacity in `execute`.
+        // One `Changed` (48 bytes) per object row; grown with the rows in
+        // `execute`.
         let changed_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ShadowDirty/Changed"),
             size: (MAX_SHADOW_FACES * CHANGED_BYTES) as u64,
@@ -482,8 +453,8 @@ impl ShadowDirtyPass {
             }),
             bgl,
             uniform_buf,
-            prev_positions_buf,
-            last_movable_count_buf,
+            history: None,
+            frame: 0,
             face_dirty_buf,
             face_geom_count_buf,
             face_pages_buf,
@@ -525,19 +496,13 @@ impl RenderPass for ShadowDirtyPass {
             self.control.notify_casters_changed();
         }
 
-        // Every movable draw the batch can produce this frame; the live count
-        // is read on the GPU.
+        // Every movable draw the batch can produce this frame, and every object
+        // row; the live count is read on the GPU.
         let draw_capacity = batch.group_capacity;
         let spaces = ctx.buffer(self.ports.spaces);
-        let required = u64::from(draw_capacity.max(1)) * 32;
-        if required > self.prev_positions_buf.size() {
-            self.prev_positions_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Shadow draw history"),
-                size: required.next_power_of_two(),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.bind_group_key = None;
+        let required = u64::from(draw_capacity.max(1)) * HISTORY_BYTES;
+        if self.history.as_ref().is_some_and(|h| h.size() < required) {
+            self.history = None;
         }
         let changed_required = (u64::from(draw_capacity.max(1)) + 1) * CHANGED_BYTES as u64;
         if changed_required > self.changed_buf.size() {
@@ -555,8 +520,23 @@ impl RenderPass for ShadowDirtyPass {
         if face_count == 0 {
             return Ok(());
         }
-        // The live movable caster count, and whether it changed, are GPU-only:
-        // see `last_movable_count_buf`.
+        // What a new history lacks could have gone in the same frame: every face
+        // is redrawn.
+        let new_history = self.history.is_none();
+        let history = self
+            .history
+            .get_or_insert_with(|| {
+                self.bind_group_key = None;
+                ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ShadowDirty/History"),
+                    size: required.next_power_of_two(),
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                })
+            })
+            .clone();
+        // 0 stands for a caster never seen.
+        self.frame = self.frame.checked_add(1).unwrap_or(1);
         let (count, on_gpu) = batch.shadow_movable_draws();
         let late_count_changed =
             late_count_changed(&mut self.late_movable_count, count, on_gpu.is_some());
@@ -566,8 +546,8 @@ impl RenderPass for ShadowDirtyPass {
             bytemuck::bytes_of(&ShadowDirtyUniforms {
                 face_count: face_count.min(MAX_SHADOW_FACES as u32),
                 pages: u32::from(shadow_data.budget.page_invalidation),
-                late_count_changed: u32::from(late_count_changed),
-                _pad: 0,
+                every_face: u32::from(new_history || late_count_changed),
+                frame: self.frame,
             }),
         );
         let matrices = shadow_data
@@ -624,7 +604,7 @@ impl RenderPass for ShadowDirtyPass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: self.prev_positions_buf.as_entire_binding(),
+                        resource: history.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -649,10 +629,6 @@ impl RenderPass for ShadowDirtyPass {
                     wgpu::BindGroupEntry {
                         binding: 9,
                         resource: batch.draw_counts_gpu.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 10,
-                        resource: self.last_movable_count_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 11,
@@ -680,14 +656,13 @@ impl RenderPass for ShadowDirtyPass {
         // Pending dirty bits survive until ShadowPass services their tile.
 
         // Dispatch enough threads to cover every movable draw the batch can
-        // produce; threads past this frame's live count return at once.
-        // At least one thread, so a change to an empty movable set still
-        // passes through the force-dirty path.
+        // produce, and every object row; threads past this frame's live count
+        // return at once.
         let draw_groups = draw_capacity.max(1).div_ceil(WORKGROUP_SIZE);
         let face_groups = face_count.div_ceil(WORKGROUP_SIZE).max(1);
         let caster_groups = face_count.div_ceil(6).div_ceil(WORKGROUP_SIZE).max(1);
 
-        // The changed-draw list starts empty each frame.
+        // The list of changed casters starts empty each frame.
         cmds.clear_buffer(&self.changed_count_buf, 0, None);
         // The listed casters too (`SkinReachHeader::count`); the head's
         // `enabled` is the skin cache's.
@@ -704,11 +679,11 @@ impl RenderPass for ShadowDirtyPass {
             let groups = [
                 Groups::Count(caster_groups),
                 Groups::Count(draw_groups),
+                Groups::Count(draw_groups),
                 Groups::Count(face_groups),
                 Groups::Count(1),
                 Groups::Pairs(0),
                 Groups::Pairs(12),
-                Groups::Count(1),
             ];
             for (stage, (pipeline, groups)) in self.pipelines.iter().zip(groups).enumerate() {
                 pass.set_pipeline(pipeline);
