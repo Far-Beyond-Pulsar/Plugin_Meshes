@@ -950,6 +950,10 @@ fn a_cell_has_no_back() {
 fn a_cell_has_the_shape_of_what_is_in_it() {
     use helio_vg_format::{cell_cover, cell_footprint, cell_record, cell_shape, CellShape};
     const EDGE: f32 = 20.0;
+    // The cell's pixel: no edge of a rectangle runs through a pixel's centre there. A graphics card
+    // places corners on a grid of 1/256 pixel, so whose a centre nearer to an edge is, it decides.
+    const AT: [f32; 2] = [37.0, 28.0];
+    const CLEAR: f32 = 2.0 / 256.0;
     let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let Some(g) = gpu() else { return };
     let material = material_resources(&g, false, true);
@@ -965,7 +969,7 @@ fn a_cell_has_the_shape_of_what_is_in_it() {
         Vec3::new(0.1, 0.0, 1.0),
     ] {
         for cover in [0.1f32, 0.3, 0.8] {
-            let (mut leaf, axis) = (cell(37.0, 29.0, cover, 1.0, [0.0; 2]), axis.normalize());
+            let (mut leaf, axis) = (cell(AT[0], AT[1], cover, 1.0, [0.0; 2]), axis.normalize());
             let look = helio_vg_format::VertexAttr {
                 normal: axis.any_orthonormal_vector().to_array(),
                 tangent: axis.to_array(),
@@ -992,13 +996,18 @@ fn a_cell_has_the_shape_of_what_is_in_it() {
             let half = shown.size.map(|s| 0.5 * EDGE * s);
             let beyond = |i: usize| {
                 let (x, y) = ((i as u32 % W) as f32 + 0.5, (i as u32 / W) as f32 + 0.5);
-                let (x, y, [c, s]) = (x - 37.0, 29.0 - y, shown.along);
+                let (x, y, [c, s]) = (x - AT[0], AT[1] - y, shown.along);
                 ((x * c + y * s).abs() - half[0]).max((y * c - x * s).abs() - half[1])
             };
 
+            assert!(
+                (0..(W * H) as usize).all(|i| beyond(i).abs() > CLEAR),
+                "{axis}, {cover}: an edge runs through a pixel's centre"
+            );
+
             let drawn = cells_drawn(&g, &material, &[leaf], EDGE);
             for i in (0..drawn.len()).filter(|&i| drawn[i].is_some()) {
-                assert!(beyond(i) < 0.02, "{axis}, {cover}: {i} is out of {shown:?}");
+                assert!(beyond(i) < 0.0, "{axis}, {cover}: {i} is out of {shown:?}");
             }
             let inside = (0..drawn.len()).filter(|&i| beyond(i) < 0.0).count() as f32;
             let count = drawn.iter().flatten().count() as f32;
