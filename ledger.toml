@@ -30,6 +30,17 @@ test = "plugins/installed/tests/render_acceptance.rs (authored_mesh_lod_changes_
 status = "verified"
 
 [[class]]
+name = "SplineMeshComponent"
+category = "Rendering"
+world_registered = true
+own_gpu_columns = false
+owner = "meshes_component::components::spline_mesh_component"
+disposition = "editor data: the source mesh, forward axis, scale and roll of a mesh bent along the object's spline. The editor bakes it into an ordinary mesh asset (meshes_component::spline_mesh) that the object's StaticMeshComponent shows, so nothing of it is drawn or run in a game"
+target_contract = "docs/public/docs/guides/game-dev/splines.md"
+test = "plugins/vendor/meshes/component/src/spline_mesh.rs (tests)"
+status = "unverified"
+
+[[class]]
 name = "VirtualGeometryComponent"
 category = "Rendering"
 world_registered = true

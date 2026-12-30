@@ -1,0 +1,197 @@
+{
+ "asset": {
+  "version": "2.0"
+ },
+ "extensionsUsed": [
+  "KHR_lights_punctual"
+ ],
+ "scene": 0,
+ "scenes": [
+  {
+   "nodes": [
+    0,
+    1,
+    2,
+    3,
+    5
+   ]
+  }
+ ],
+ "nodes": [
+  {
+   "name": "Wall",
+   "mesh": 0
+  },
+  {
+   "name": "Lamp A",
+   "translation": [
+    0,
+    1,
+    0
+   ],
+   "extensions": {
+    "KHR_lights_punctual": {
+     "light": 0
+    }
+   }
+  },
+  {
+   "name": "Lamp B",
+   "translation": [
+    0,
+    1,
+    5
+   ],
+   "extensions": {
+    "KHR_lights_punctual": {
+     "light": 0
+    }
+   }
+  },
+  {
+   "name": "Room",
+   "translation": [
+    10,
+    0,
+    0
+   ],
+   "rotation": [
+    0,
+    0.7071067811865476,
+    0,
+    0.7071067811865476
+   ],
+   "scale": [
+    2,
+    2,
+    2
+   ],
+   "children": [
+    4
+   ]
+  },
+  {
+   "name": "Spot",
+   "translation": [
+    1,
+    2,
+    3
+   ],
+   "extensions": {
+    "KHR_lights_punctual": {
+     "light": 1
+    }
+   }
+  },
+  {
+   "name": "Sun",
+   "rotation": [
+    -0.5,
+    0,
+    0,
+    0.8660254037844387
+   ],
+   "extensions": {
+    "KHR_lights_punctual": {
+     "light": 2
+    }
+   }
+  }
+ ],
+ "meshes": [
+  {
+   "name": "Wall",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 0
+     },
+     "indices": 1
+    }
+   ]
+  }
+ ],
+ "extensions": {
+  "KHR_lights_punctual": {
+   "lights": [
+    {
+     "name": "Bulb",
+     "type": "point",
+     "color": [
+      1,
+      0.5,
+      0.25
+     ],
+     "intensity": 120
+    },
+    {
+     "name": "Beam",
+     "type": "spot",
+     "color": [
+      0.25,
+      0.5,
+      1
+     ],
+     "intensity": 300,
+     "range": 20,
+     "spot": {
+      "innerConeAngle": 0.2617993877991494,
+      "outerConeAngle": 0.5235987755982988
+     }
+    },
+    {
+     "name": "Daylight",
+     "type": "directional",
+     "color": [
+      1,
+      1,
+      0.5
+     ],
+     "intensity": 5000
+    }
+   ]
+  }
+ },
+ "buffers": [
+  {
+   "byteLength": 44,
+   "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAABAAIAAAA="
+  }
+ ],
+ "bufferViews": [
+  {
+   "buffer": 0,
+   "byteOffset": 0,
+   "byteLength": 36
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 36,
+   "byteLength": 6
+  }
+ ],
+ "accessors": [
+  {
+   "bufferView": 0,
+   "componentType": 5126,
+   "count": 3,
+   "type": "VEC3",
+   "min": [
+    0,
+    0,
+    0
+   ],
+   "max": [
+    1,
+    1,
+    0
+   ]
+  },
+  {
+   "bufferView": 1,
+   "componentType": 5123,
+   "count": 3,
+   "type": "SCALAR"
+  }
+ ]
+}
