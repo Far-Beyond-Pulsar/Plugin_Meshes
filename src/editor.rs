@@ -2,9 +2,11 @@
 //! its level editor entries, the asset browser's thumbnails and the Clade
 //! editor (`clade_editor`).
 
-use meshes_editor::{level_editor, thumbnails};
+use meshes_editor::{level_editor, spline_mesh, thumbnails};
 use ui_common::asset_thumbnails::ThumbnailRendererRegistration;
-use ui_level_editor::extend::{CreateEntry, ObjectIconRegistration};
+use ui_level_editor::extend::{
+    CreateEntry, ObjectIconRegistration, PlayHook, PropertyFollowUp, SaveHook,
+};
 
 // The authored LOD levels edit as a reflected list (one card per level).
 // A type attachment (no origin): it stays with the type it hints.
@@ -38,6 +40,13 @@ macro_rules! model_thumbnails {
     )*};
 }
 
+/// The material assets of the slots of the `.mesh` at `path`.
+fn slot_materials(path: &std::path::Path) -> Option<Vec<String>> {
+    let (_, slots, _) = meshes_component::mesh_cache::read_metadata(path)?;
+    let materials = slots.into_iter().map(|slot| slot.material_asset);
+    Some(materials.filter(|material| !material.is_empty()).collect())
+}
+
 /// Everything the plugin registers for the editor.
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     // ── Level editor ────────────────────────────────────────────────────────
@@ -51,6 +60,33 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     });
 
     primitive_entries!(p; 0, 1, 2, 3);
+
+    // The materials a `.mesh` gives its slots, so deleting one says who uses it.
+    p.add(pulsar_content::AssetReferenceReader {
+        origin: p.origin(),
+        extension: "mesh",
+        read: slot_materials,
+    });
+
+    // A spline mesh bakes when edited, and follows its curve at a save and at Play.
+    for property in ["source", "forward_axis", "scale", "roll_start", "roll_end"] {
+        p.add(PropertyFollowUp {
+            origin: p.origin(),
+            class_name: meshes_component::SPLINE_MESH_COMPONENT,
+            property,
+            follow: spline_mesh::property_edited,
+        });
+    }
+    p.add(SaveHook {
+        origin: p.origin(),
+        id: "meshes.spline_mesh",
+        before_save: spline_mesh::before_save,
+    });
+    p.add(PlayHook {
+        origin: p.origin(),
+        id: "meshes.spline_mesh",
+        before_play: spline_mesh::before_play,
+    });
 
     // The impostor's bake state on the mesh's card.
     p.add(pulsar_world_registry::ComponentStatusRegistration {

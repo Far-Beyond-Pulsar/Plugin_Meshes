@@ -13,6 +13,7 @@ mod lut;
 mod material_converter;
 mod mesh_converter;
 mod rig_converter;
+mod rig_morphs;
 mod scene_converter;
 mod tangents;
 mod texture_loader;
@@ -32,10 +33,13 @@ pub use rig_converter::{
     extract_rigs, unrigged_animations, ImportedBone, ImportedClip, ImportedInterpolation,
     ImportedJoint, ImportedKey, ImportedLod, ImportedRig, ImportedTrack, RigSection, RigVertex,
 };
+pub use rig_morphs::{ImportedCurve, RigMorphDelta};
 pub use scene_converter::{
     convert_scene, ConvertedMesh, ConvertedMeshSection, ConvertedScene, ConvertedSectionedMesh,
-    MaterialCoverage, MaterialFactors, MaterialImage, MaterialSource, MeshInstance,
+    LightSource, MaterialCoverage, MaterialFactors, MaterialImage, MaterialSource, MeshInstance,
 };
+/// Which files a glTF may name.
+pub use solid_gltf::uri as gltf_uri;
 pub use tangents::{corner_tangents, Corner, CornerTangent};
 pub use texture_loader::TextureSemantic;
 

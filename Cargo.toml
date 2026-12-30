@@ -33,7 +33,7 @@ dll = ["editor", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 # Preparing meshes (impostor atlases): the editor and packaging. A game is
 # built without it.
 prepare = ["gpu", "meshes_component/prepare", "dep:asset_preparation"]
-editor = ["prepare", "dep:meshes_editor", "dep:clade_editor", "dep:pulsar_mcp", "dep:engine_state", "dep:helio-clade-format", "dep:plugin_manager", "dep:ui_level_editor", "dep:ui_common", "dep:ui", "dep:pulsar_scene_model", "meshes_component/editor", "plugin_editor_api/editor", "dep:rust-i18n"]
+editor = ["prepare", "dep:meshes_editor", "dep:clade_editor", "dep:pulsar_mcp", "dep:engine_state", "dep:helio-clade-format", "dep:plugin_manager", "dep:ui_level_editor", "dep:pulsar_content", "dep:ui_common", "dep:ui", "dep:pulsar_scene_model", "meshes_component/editor", "plugin_editor_api/editor", "dep:rust-i18n"]
 
 [dependencies]
 rust-i18n = { workspace = true, optional = true }
@@ -77,6 +77,8 @@ image = { workspace = true, optional = true }
 serde_json = { workspace = true }
 # The `examples/` folder it provides (`engine_fs::FileProvider`).
 engine_fs = { workspace = true }
+# The reader of what a `.mesh` names, for the delete warning.
+pulsar_content = { workspace = true, optional = true }
 # The editor's extension points.
 ui_level_editor = { workspace = true, optional = true }
 ui_common = { workspace = true, optional = true }

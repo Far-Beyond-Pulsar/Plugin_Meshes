@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use engine_class_derive::{engine_class, register_scene_props_applier, world_component};
+use helio_component::skinning::PoseCurves;
 use helio_mesh_api::PackedVertex;
 use pulsar_reflection::{
     AssetKind, AssetRef, ScenePropsProjector, SkeletalMeshAssetKind, SkeletonAssetKind,
@@ -39,6 +40,7 @@ pub const SKELETAL_SKIN_HANDLES_BUFFER: &str = "skeletal_skin_vertices::handles"
 pub use helio_mesh_api::SkinVertex;
 
 mod links;
+mod morphs;
 pub use links::relink_skeletal_meshes;
 mod pose_holder;
 pub use pose_holder::{drive_held_bones, held_pose, release_held_bones, set_animated_meshes};
@@ -111,10 +113,13 @@ pub struct SkeletalMeshComponent {
     /// is the only authority; the component never stores a skeleton ref.
     #[serde(skip)]
     pub mesh_skeleton: Option<AssetRef<SkeletonAssetKind>>,
+    /// The file [`Self::mesh`] resolved to.
+    #[serde(skip)]
+    mesh_file: Option<ProjectFile>,
     /// The file [`Self::mesh_skeleton`] resolved to: what tells a changed
     /// skeleton file.
     #[serde(skip)]
-    skeleton_file: Option<PathBuf>,
+    skeleton_file: Option<ProjectFile>,
     /// The loaded mesh's skeleton at rest.
     #[serde(skip)]
     rest_pose: Arc<rest_pose::RestPose>,
@@ -129,6 +134,9 @@ pub struct SkeletalMeshComponent {
     /// What virtual geometry would draw of the loaded mesh; `None` where it cannot.
     #[serde(skip)]
     clusters: Option<Arc<clusters::Clusters>>,
+    /// What sets the weights of the mesh's morph targets, and the weights.
+    #[serde(skip)]
+    morphs: morphs::Morphs,
     /// How large its renderers last had it.
     #[serde(skip)]
     seen: seen::Seen,
@@ -184,6 +192,11 @@ pub struct SkeletalMeshComponent {
     #[gpu(buffer = "skeletal_skin_vertices", mirror = Once, content_id = "geometry_key", shared)]
     #[serde(skip)]
     pub skin_vertices: Arc<[SkinVertex]>,
+    /// The vertices the mesh's morph targets move ([`morphs`]).
+    // `helio_mesh_api::SKIN_MORPHS`, pinned like the skin vertices.
+    #[gpu(buffer = "skeletal_morphs", mirror = Once, content_id = "geometry_key", shared)]
+    #[serde(skip)]
+    pub morph_words: Arc<[u32]>,
     /// The joint palette the pose gives: one matrix a joint, the joint's
     /// bone in the pose times its inverse bind. The skin cache uploads it, with
     /// those of every other mesh it poses, in the frame that shows it: a pose
@@ -209,12 +222,14 @@ impl Default for SkeletalMeshComponent {
             mesh: Default::default(),
             mesh_asset_id: Default::default(),
             mesh_skeleton: Default::default(),
+            mesh_file: Default::default(),
             skeleton_file: Default::default(),
             rest_pose: Default::default(),
             skin_bounds: Default::default(),
             levels: Default::default(),
             level: 0,
             clusters: None,
+            morphs: Default::default(),
             seen: Default::default(),
             joint_bones: Default::default(),
             diagnostics: Default::default(),
@@ -230,6 +245,7 @@ impl Default for SkeletalMeshComponent {
             vertices: Default::default(),
             indices: Default::default(),
             skin_vertices: Default::default(),
+            morph_words: Default::default(),
             bone_palette: Default::default(),
             previous_palette: Default::default(),
         }
@@ -245,11 +261,22 @@ impl ScenePropsProjector for SkeletalMeshComponent {
     }
 }
 
+/// The file an asset link resolved to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProjectFile {
+    path: PathBuf,
+    /// As levels name files: from the project's folder, the same on every
+    /// machine.
+    name: String,
+}
+
 /// A pose on a mesh ([`SkeletalMeshComponent::posed`]).
 struct Posed {
     /// The bone of the pose that moves each joint.
     joint_bones: Arc<[Option<u32>]>,
     palette: Vec<[[f32; 4]; 4]>,
+    /// Of each morph target, as [`SkeletalMeshComponent::morph_weights`].
+    weights: Vec<f32>,
     /// Where it is, if it moved.
     bounds: Option<[f32; 4]>,
 }
@@ -261,12 +288,69 @@ struct Posed {
 impl SkeletalMeshComponent {}
 
 impl SkeletalMeshComponent {
+    /// The files its shape at rest is read from, as paths in the project: its
+    /// mesh, and the skeleton that names. A link that leads to no file, or to
+    /// two, is given as its id. No file has that name, so no version is found
+    /// and no reach is stated.
+    pub(crate) fn shape_files(&self) -> Vec<String> {
+        fn named(file: &Option<ProjectFile>, id: &str) -> String {
+            file.as_ref()
+                .map_or(id, |file| file.name.as_str())
+                .to_owned()
+        }
+        let mesh = self.mesh.as_ref();
+        let mesh = mesh.map(|link| named(&self.mesh_file, link.as_str()));
+        let skeleton = self.mesh_skeleton.as_ref();
+        let skeleton = skeleton.map(|link| named(&self.skeleton_file, link.as_str()));
+        mesh.into_iter().chain(skeleton).collect()
+    }
+
+    /// Where those files are, its mesh first, and again the id of a skeleton that
+    /// leads to none: a mesh without a skeleton has another shape. `None` without
+    /// a mesh file.
+    pub(crate) fn shape_paths(&self) -> Option<Vec<&Path>> {
+        let mesh = self.mesh_file.as_ref()?.path.as_path();
+        let skeleton = self.mesh_skeleton.as_ref().map(|link| {
+            let file = self.skeleton_file.as_ref();
+            file.map_or(Path::new(link.as_str()), |file| file.path.as_path())
+        });
+        Some(std::iter::once(mesh).chain(skeleton).collect())
+    }
+
+    /// How far the mesh in its file goes from its object's origin at rest, in
+    /// the object's units. `None` where there is none to show, for a file that by
+    /// now names another skeleton than [`Self::shape_files`] does, and for one
+    /// whose skeleton's file cannot be read: that may scale it.
+    pub(crate) fn rest_radius(&self) -> Option<f32> {
+        let file = self.mesh_file.as_ref()?;
+        let bytes = engine_fs::virtual_fs::read_file(&file.path).ok()?;
+        let mesh = skeletal_assets::skmesh::SkeletalMeshAsset::decode(&bytes).ok()?;
+        if mesh.skeleton.as_ref().map(|id| id.to_ref()) != self.mesh_skeleton {
+            return None;
+        }
+        let rest = match &self.skeleton_file {
+            Some(file) => rest_pose::RestPose::read(&file.path)?,
+            None => Default::default(),
+        };
+        let mut shown = Self {
+            rest_pose: Arc::new(rest),
+            skin_bounds: Arc::new(bounds::SkinBounds::new(&mesh)),
+            loaded_mesh: Some(Arc::new(mesh)),
+            ..Default::default()
+        };
+        shown.show_pose(Arc::from([]), Vec::new());
+        let [x, y, z, radius] = shown.skin_bounds.posed(&shown.bone_palette, &[])?;
+        Some(glam::Vec3::new(x, y, z).length() + radius)
+    }
+
     /// Rebuild all resolved SceneDB references after a decode or authored edit.
     pub fn attach_assets(&mut self) {
         register_skeletal_mesh_assets();
-        self.mesh_asset_id = asset_id_for_ref(self.mesh.as_ref());
-        self.mesh_skeleton = mesh_skeleton_ref(self.mesh.as_ref());
-        self.skeleton_file = self.mesh_skeleton.as_ref().and_then(path_for_ref);
+        self.mesh_file = self.mesh.as_ref().and_then(file_for_ref);
+        let mesh = self.mesh_file.as_ref().map(|file| file.path.as_path());
+        self.mesh_asset_id = mesh.map_or(AssetId::ZERO, asset_id_of_file);
+        self.mesh_skeleton = mesh.and_then(mesh_skeleton_ref);
+        self.skeleton_file = self.mesh_skeleton.as_ref().and_then(file_for_ref);
         if self.mesh_asset_id.is_zero() {
             self.loaded_mesh = None;
             self.clear_mesh();
@@ -328,39 +412,66 @@ impl SkeletalMeshComponent {
     /// Show `pose` (model-space matrices, `bones` naming each skeleton bone)
     /// and refresh the joint palette: each joint's bone in the pose times the
     /// joint's inverse bind matrix. A bone the pose does not name is at the
-    /// skeleton's rest pose.
+    /// skeleton's rest pose. The curves shown stay.
     pub fn show_pose(&mut self, bones: Arc<[String]>, pose: Vec<[[f32; 4]; 4]>) {
-        let posed = self.posed(&bones, &pose);
-        self.place(bones, pose, posed);
+        self.show_pose_with(bones, pose, self.morphs.curves.clone());
+    }
+
+    /// [`Self::show_pose`] with the pose's `curves`, which weigh the morph
+    /// targets they are named like.
+    pub fn show_pose_with(
+        &mut self,
+        bones: Arc<[String]>,
+        pose: Vec<[[f32; 4]; 4]>,
+        curves: PoseCurves,
+    ) {
+        let posed = self.posed(&bones, &pose, &curves);
+        self.place(bones, pose, curves, posed);
     }
 
     /// What showing `pose` (`bones` naming each) makes of the mesh; `None`
     /// while it has not loaded.
-    fn posed(&self, bones: &Arc<[String]>, pose: &[[[f32; 4]; 4]]) -> Option<Posed> {
+    fn posed(
+        &self,
+        bones: &Arc<[String]>,
+        pose: &[[[f32; 4]; 4]],
+        curves: &PoseCurves,
+    ) -> Option<Posed> {
         self.loaded_mesh.as_ref()?;
         let known = self.joint_bones.as_ref();
         let joint_bones = known
             .filter(|_| Arc::ptr_eq(&self.pose_bones, bones))
             .map_or_else(|| self.joint_bones(bones), Arc::clone);
         let palette = self.palette_of(&joint_bones, pose);
+        let weights = self.weights_with(curves);
         Some(Posed {
-            bounds: self.moved_bounds(&palette),
+            bounds: self.moved_bounds(&palette, &weights),
             joint_bones,
             palette,
+            weights,
         })
     }
 
     /// Show `pose`, `posed` being what [`Self::posed`] made of it.
-    fn place(&mut self, bones: Arc<[String]>, pose: Vec<[[f32; 4]; 4]>, posed: Option<Posed>) {
+    fn place(
+        &mut self,
+        bones: Arc<[String]>,
+        pose: Vec<[[f32; 4]; 4]>,
+        curves: PoseCurves,
+        posed: Option<Posed>,
+    ) {
+        self.morphs.curves = curves;
         self.pose_bones = bones;
         self.pose = pose;
         self.joint_bones = None;
         if let Some(posed) = posed {
             self.joint_bones = Some(posed.joint_bones);
+            self.morphs.weights = posed.weights;
             self.place_palette(posed.palette, posed.bounds);
         } else {
             self.bone_palette.clear();
             self.previous_palette.clear();
+            self.morphs.weights.clear();
         }
     }
 
@@ -405,14 +516,16 @@ impl SkeletalMeshComponent {
     /// before it (none, or another joint count: no motion). A changed palette
     /// moves [`Self::bounds_local`] with it.
     pub fn set_palette(&mut self, current: Vec<[[f32; 4]; 4]>) {
-        let bounds = self.moved_bounds(&current);
+        let bounds = self.moved_bounds(&current, &self.morphs.weights);
         self.place_palette(current, bounds);
     }
 
-    /// Where `palette` puts the mesh, if it is not the one shown now.
-    fn moved_bounds(&self, palette: &[[[f32; 4]; 4]]) -> Option<[f32; 4]> {
-        let changed = palette != self.bone_palette;
-        changed.then(|| self.skin_bounds.posed(palette)).flatten()
+    /// Where `palette` and the morph targets' `weights` put the mesh, if they
+    /// are not the ones shown now.
+    fn moved_bounds(&self, palette: &[[[f32; 4]; 4]], weights: &[f32]) -> Option<[f32; 4]> {
+        let changed = palette != self.bone_palette || weights != self.morphs.weights;
+        let bounds = changed.then(|| self.skin_bounds.posed(palette, weights));
+        bounds.flatten()
     }
 
     fn place_palette(&mut self, current: Vec<[[f32; 4]; 4]>, bounds: Option<[f32; 4]>) {
@@ -429,6 +542,8 @@ impl SkeletalMeshComponent {
         self.vertices = Arc::default();
         self.indices = Arc::default();
         self.skin_vertices = Arc::default();
+        self.morph_words = Arc::default();
+        self.morphs.weights.clear();
         self.levels = Arc::default();
         self.level = 0;
         self.clusters = None;
@@ -539,52 +654,49 @@ pub(crate) fn link_diagnostics(
     out
 }
 
-/// The skeleton the mesh at `mesh` is bound to, read from its header only.
-fn mesh_skeleton_ref(
-    mesh: Option<&AssetRef<SkeletalMeshAssetKind>>,
-) -> Option<AssetRef<SkeletonAssetKind>> {
-    let path = path_for_ref(mesh?)?;
-    match skeletal_assets::skmesh::SkeletalMeshAsset::peek_header_at(&path) {
-        Ok((_, skeleton)) => skeleton.map(|s| s.to_ref()),
-        Err(error) => {
-            tracing::warn!(%error, path = %path.display(), "could not read the skeletal mesh header");
-            None
+/// The skeleton the mesh in the file at `path` is bound to, read from its
+/// header only.
+fn mesh_skeleton_ref(path: &Path) -> Option<AssetRef<SkeletonAssetKind>> {
+    engine_fs::read_ahead::remembered("skmesh.skeleton", path, || {
+        match skeletal_assets::skmesh::SkeletalMeshAsset::peek_header_at(path) {
+            Ok((_, skeleton)) => Some(skeleton.map(|s| s.to_ref())),
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "could not read the skeletal mesh header");
+                None
+            }
         }
-    }
+    })
+    .flatten()
+}
+
+/// [`file_for_ref`], where it is.
+fn path_for_ref<K: AssetKind>(reference: &AssetRef<K>) -> Option<PathBuf> {
+    Some(file_for_ref(reference)?.path)
 }
 
 /// The project file a typed reference resolves to, through the file index.
-fn path_for_ref<K: AssetKind>(reference: &AssetRef<K>) -> Option<PathBuf> {
+fn file_for_ref<K: AssetKind>(reference: &AssetRef<K>) -> Option<ProjectFile> {
     let root = PathBuf::from(engine_state::get_project_path()?);
-    let path = engine_fs::open_project_file_index(&root)
-        .ok()
-        .flatten()
-        .and_then(|index| {
-            index
-                .path_for_asset_id_kind(K::KIND, reference.as_str())
-                .ok()
-                .flatten()
-        });
-    let first_miss = engine_fs::first_unresolved(K::KIND, reference.as_str(), path.is_some());
-    let Some(path) = path else {
-        if first_miss {
-            tracing::warn!(
-                kind = K::KIND,
-                id = reference.as_str(),
-                "skeletal asset id is not indexed in this project"
-            );
-        }
-        return None;
-    };
-    let full_path = root.join(&path);
-    Some(engine_fs::virtual_fs::canonicalize(&full_path).unwrap_or(full_path))
+    let path = engine_fs::asset_file_for_id(&root, K::KIND, reference.as_str())?;
+    let name = engine_fs::asset_path_for_id(&root, K::KIND, reference.as_str())?;
+    let name = name.strip_prefix(&root).unwrap_or(&name);
+    let name = name.to_string_lossy().replace('\\', "/");
+    Some(ProjectFile { path, name })
 }
 
-fn asset_id_for_ref<K: AssetKind>(reference: Option<&AssetRef<K>>) -> AssetId {
-    let Some(path) = reference.and_then(path_for_ref) else {
-        return AssetId::ZERO;
-    };
-    AssetId::declare(K::KIND, &path.to_string_lossy())
+/// Ask what attaching the skinned mesh saved as `data` asks about its files
+/// (`AssetReadAheadRegistration`).
+pub(crate) fn read_skeletal_mesh_ahead(data: &Value) {
+    let mesh = data.get("mesh").and_then(Value::as_str);
+    let mesh = mesh.and_then(AssetRef::<SkeletalMeshAssetKind>::parse);
+    let mesh = mesh.as_ref().and_then(path_for_ref);
+    let skeleton = mesh.as_deref().and_then(mesh_skeleton_ref);
+    skeleton.as_ref().and_then(path_for_ref);
+}
+
+/// The asset of the skinned mesh in the file at `path`.
+fn asset_id_of_file(path: &Path) -> AssetId {
+    AssetId::declare(SKELETAL_MESH_ASSET_KIND, &path.to_string_lossy())
 }
 
 pub fn register_skeletal_mesh_assets() {
@@ -685,6 +797,7 @@ mod authority_tests {
             helio_mesh_api::SKELETAL_SKIN_VERTICES,
             "skeletal_skin_vertices"
         );
+        assert_eq!(helio_mesh_api::SKELETAL_MORPHS, "skeletal_morphs");
     }
 
     const MESH: &str = "11111111-1111-4111-8111-111111111111";

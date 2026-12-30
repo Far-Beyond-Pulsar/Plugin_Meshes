@@ -2,8 +2,10 @@
 //! runtime contribution, grouped by the engine seam it plugs into.
 
 use engine_backend::scene::asset_geometry::AssetGeometryRegistration;
+use engine_backend::scene::content::ContentRegistration;
 use engine_backend::scene::game_hooks::{
-    AssetChangedRegistration, AssetLinksChangedRegistration, ContentReportRegistration,
+    AssetChangedRegistration, AssetLinksChangedRegistration, AssetReadAheadRegistration,
+    ContentReportRegistration,
 };
 use engine_backend::scene::pick::PickRegistration;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
@@ -12,7 +14,8 @@ use helio_component::components::MovabilityRegistration;
 use helio_component::skinning::{SkeletalPoseAccess, SkinnedMeshAccess};
 use meshes_component::components::{self, SkeletalMeshComponent};
 use meshes_component::{
-    InstancedMeshComponent, LODComponent, StaticMeshComponent, VirtualGeometryComponent,
+    InstancedMeshComponent, LODComponent, SplineMeshComponent, StaticMeshComponent,
+    VirtualGeometryComponent,
 };
 use plugin_editor_api::AssetKind;
 
@@ -23,18 +26,32 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.components()
         .class::<StaticMeshComponent>(ClassSpec {
             streams: Some(meshes_component::streaming::static_mesh_reach),
+            scenery: true,
+            reach_assets: Some(meshes_component::streaming::static_mesh_assets),
             as_loaded: Some(meshes_component::streaming::static_mesh_as_loaded),
             ..ClassSpec::default()
         })
-        .class::<SkeletalMeshComponent>(ClassSpec::default())
+        .class::<SkeletalMeshComponent>(ClassSpec {
+            streams: Some(meshes_component::streaming::skeletal_mesh_reach),
+            reach_assets: Some(meshes_component::streaming::skeletal_mesh_assets),
+            ..ClassSpec::default()
+        })
         .class::<InstancedMeshComponent>(ClassSpec::default())
+        // Editor data: what it bakes is shown by the static mesh placed with it.
+        .class::<SplineMeshComponent>(ClassSpec {
+            requires: &["StaticMeshComponent"],
+            streams: Some(|_| Some(0.0)),
+            ..ClassSpec::default()
+        })
         // These two tune the object's mesh and reach no further than it.
         .class::<LODComponent>(ClassSpec {
             streams: Some(|_| Some(0.0)),
+            scenery: true,
             ..ClassSpec::default()
         })
         .class::<VirtualGeometryComponent>(ClassSpec {
             streams: Some(|_| Some(0.0)),
+            scenery: true,
             ..ClassSpec::default()
         });
 
@@ -46,6 +63,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         hit: Some(meshes_component::mesh_hit),
         triangles: Some(meshes_component::mesh_triangles),
         sub_objects: None,
+    });
+    p.add(ContentRegistration {
+        origin: p.origin(),
+        name: "meshes",
+        of: meshes_component::mesh_content,
     });
 
     // ── Scene ───────────────────────────────────────────────────────────────
@@ -117,6 +139,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "meshes.skeletal_asset_links",
         relink: components::relink_skeletal_meshes,
+    });
+
+    // A level's loader thread finds the meshes' files before they are attached.
+    p.add(AssetReadAheadRegistration {
+        origin: p.origin(),
+        name: "meshes.asset_read_ahead",
+        read: components::read_assets_ahead,
     });
 
     // A skinned mesh reads its skeleton's rest pose with its asset.

@@ -182,6 +182,9 @@ pub struct MaterialSource {
     pub name: String,
     pub factors: MaterialFactors,
     pub images: Vec<MaterialImage>,
+    /// What its texture slots name that is no file here: one that was not found
+    /// (as the source names it), or an image inside the source (its name there).
+    pub missing: Vec<(TextureSemantic, String)>,
 }
 
 fn material_factors(material: &solid_rs::scene::Material) -> MaterialFactors {
@@ -204,16 +207,19 @@ fn material_factors(material: &solid_rs::scene::Material) -> MaterialFactors {
 }
 
 /// The name and located image files of each source material, parallel to
-/// `scene.materials`. Slots whose image is embedded or cannot be found are
-/// left out.
+/// `scene.materials`.
 fn collect_material_sources(scene: &Scene, base_dir: &std::path::Path) -> Vec<MaterialSource> {
     scene
         .materials
         .iter()
-        .map(|material| MaterialSource {
-            name: material.name.clone(),
-            factors: material_factors(material),
-            images: [
+        .map(|material| {
+            let mut source = MaterialSource {
+                name: material.name.clone(),
+                factors: material_factors(material),
+                images: Vec::new(),
+                missing: Vec::new(),
+            };
+            for (slot, semantic) in [
                 (&material.base_color_texture, TextureSemantic::BaseColor),
                 (&material.normal_texture, TextureSemantic::Normal),
                 (
@@ -226,24 +232,26 @@ fn collect_material_sources(scene: &Scene, base_dir: &std::path::Path) -> Vec<Ma
                     &material.specular_color_texture,
                     TextureSemantic::SpecularColor,
                 ),
-            ]
-            .into_iter()
-            .filter_map(|(slot, semantic)| {
-                let texture = slot.as_ref()?;
-                let path = crate::texture_loader::locate_texture_file(
-                    scene,
-                    texture.texture_index,
-                    base_dir,
-                )?;
+            ] {
+                let Some(texture) = slot else {
+                    continue;
+                };
+                let index = texture.texture_index;
+                let Some(path) = crate::texture_loader::locate_texture_file(scene, index, base_dir)
+                else {
+                    let name = crate::texture_loader::texture_name(scene, index);
+                    source.missing.push((semantic, name));
+                    continue;
+                };
                 let read = crate::material_converter::convert_texture_ref(texture, semantic);
-                Some(MaterialImage {
+                source.images.push(MaterialImage {
                     semantic,
                     path,
                     uv_channel: read.uv_channel,
                     transform: read.transform,
-                })
-            })
-            .collect(),
+                });
+            }
+            source
         })
         .collect()
 }
@@ -257,6 +265,8 @@ pub struct ConvertedScene {
     /// The source name and image files of each of `materials`.
     pub material_sources: Vec<MaterialSource>,
     pub lights: Vec<helio_light_api::GpuLight>,
+    /// What the source says of each of `lights` that its row cannot.
+    pub light_sources: Vec<LightSource>,
     pub cameras: Vec<CameraData>,
     /// Populated instead of `meshes` when [`crate::LoadConfig::merge_meshes`] is true.
     /// One section per unique material; all sections share one vertex buffer.
@@ -279,6 +289,18 @@ pub struct ConvertedScene {
     pub instances: Vec<MeshInstance>,
 }
 
+/// What a source says of one of [`ConvertedScene::lights`] beside its row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightSource {
+    /// The names of the nodes from the scene's root to the light's own, with
+    /// `/` between them: the same each time the source is read, and unlike any
+    /// other light's.
+    pub key: String,
+    /// The range the source gives, in the import's units. The row has a
+    /// default where it gives none.
+    pub range: Option<f32>,
+}
+
 /// One placement of a mesh of [`ConvertedScene::parts`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshInstance {
@@ -293,38 +315,73 @@ pub const MAX_INSTANCES: usize = 1_000_000;
 
 /// The world transform and skin of every node drawing each mesh.
 fn mesh_placements(scene: &Scene) -> HashMap<usize, Vec<(glam::Mat4, Option<usize>)>> {
-    placements(scene, |node| node.mesh)
+    placements(scene, |node| Some((node.mesh?, node.skin)))
 }
 
-/// The scene's lights, one for each node that has one. A light on no node
-/// stands at the origin, unturned.
-fn placed_lights(scene: &Scene, config: &crate::LoadConfig) -> Vec<helio_light_api::GpuLight> {
-    let placed = placements(scene, |node| node.light);
+/// The scene's lights, one for each node that has one, and what the source
+/// says of each. A light on no node stands at the origin, unturned.
+fn placed_lights(
+    scene: &Scene,
+    config: &crate::LoadConfig,
+) -> (Vec<helio_light_api::GpuLight>, Vec<LightSource>) {
+    let placed = placements(scene, |node| Some((node.light?, Some(node.id))));
     let scale = glam::Mat4::from_scale(config.import_scale);
     let unit = config.import_scale.abs().max_element();
     let fbx = scene.extensions.contains::<light_converter::FbxLights>();
+    let mut keys = std::collections::HashSet::new();
     let mut rows = Vec::with_capacity(scene.lights.len());
+    let mut sources = Vec::with_capacity(scene.lights.len());
     for (index, light) in scene.lights.iter().enumerate() {
         let at = placed
             .get(&index)
             .map(|v| v.as_slice())
             .unwrap_or(&[(glam::Mat4::IDENTITY, None)]);
-        rows.extend(at.iter().map(|&(world, _)| {
+        for &(world, node) in at {
             let world = scale * world;
-            light_converter::convert_light(light, &light_converter::LightPlace { world, unit, fbx })
-        }));
+            let place = light_converter::LightPlace { world, unit, fbx };
+            rows.push(light_converter::convert_light(light, &place));
+            let path = node
+                .map(|node| node_path(scene, node))
+                .unwrap_or_else(|| light_converter::base(light).name.clone());
+            let mut key = path.clone();
+            let mut number = 1;
+            while !keys.insert(key.clone()) {
+                number += 1;
+                key = format!("{path}#{number}");
+            }
+            sources.push(LightSource {
+                key,
+                range: light_converter::range(light).map(|range| range * unit),
+            });
+        }
     }
-    rows
+    (rows, sources)
 }
 
-/// The world transform and skin of every node that has each of what `of` names.
-/// A node the source hides shows nothing, so what only hidden nodes name has an
-/// entry with no placement.
-fn placements(
+/// The names of the nodes from the root to `node`, with `/` between them.
+fn node_path(scene: &Scene, node: solid_rs::scene::NodeId) -> String {
+    let mut names = Vec::new();
+    let mut next = Some(node);
+    // A malformed source may name a node as its own ancestor.
+    while let Some(node) = next.filter(|_| names.len() <= scene.nodes.len()) {
+        let Some(node) = scene.node(node) else { break };
+        // A text FBX keeps the class of an object in its name; a binary one
+        // does not.
+        names.push(node.name.strip_prefix("Model::").unwrap_or(&node.name));
+        next = node.parent;
+    }
+    names.reverse();
+    names.join("/")
+}
+
+/// The world transform of every node `of` gives an index for, under that index
+/// with what else `of` gives. A node the source hides shows nothing, so what
+/// only hidden nodes name has an entry with no placement.
+fn placements<T>(
     scene: &Scene,
-    of: impl Fn(&solid_rs::scene::Node) -> Option<usize>,
-) -> HashMap<usize, Vec<(glam::Mat4, Option<usize>)>> {
-    let mut placements: HashMap<usize, Vec<(glam::Mat4, Option<usize>)>> = HashMap::new();
+    of: impl Fn(&solid_rs::scene::Node) -> Option<(usize, T)>,
+) -> HashMap<usize, Vec<(glam::Mat4, T)>> {
+    let mut placements: HashMap<usize, Vec<(glam::Mat4, T)>> = HashMap::new();
     // Iterative DFS: (node_id, parent_world_mat, hidden by an ancestor)
     let mut stack: Vec<(solid_rs::scene::NodeId, glam::Mat4, bool)> = scene
         .roots
@@ -341,10 +398,10 @@ fn placements(
         let node_mat_ws = glam::Mat4::from_cols_array(&node_mat.to_cols_array());
         let world = parent_world * node_mat_ws;
         let hidden = parent_hidden || node.extensions.get::<solid_rs::scene::Hidden>().is_some();
-        if let Some(index) = of(node) {
+        if let Some((index, with)) = of(node) {
             let instances = placements.entry(index).or_default();
             if !hidden {
-                instances.push((world, node.skin));
+                instances.push((world, with));
             }
         }
         for &child_id in &node.children {
@@ -595,13 +652,15 @@ pub fn convert_scene(
 
     if may_keep && reused && rigs.is_empty() {
         let (parts, instances) = instanced_parts(scene, &mesh_world_transforms, config)?;
+        let (lights, light_sources) = placed_lights(scene, config);
         return Ok(ConvertedScene {
             name: scene.name.clone(),
             meshes: Vec::new(),
             textures,
             materials,
             material_sources: collect_material_sources(scene, base_dir),
-            lights: placed_lights(scene, config),
+            lights,
+            light_sources,
             cameras: scene
                 .cameras
                 .iter()
@@ -724,7 +783,7 @@ pub fn convert_scene(
         let all: Vec<&ConvertedMesh> = meshes.iter().collect();
         let sectioned = merge_sectioned(scene.name.clone(), &all);
 
-        let lights = placed_lights(scene, config);
+        let (lights, light_sources) = placed_lights(scene, config);
         let cameras = scene
             .cameras
             .iter()
@@ -738,6 +797,7 @@ pub fn convert_scene(
             materials,
             material_sources: collect_material_sources(scene, base_dir),
             lights,
+            light_sources,
             cameras,
             sectioned_mesh: Some(sectioned),
             parts,
@@ -747,7 +807,7 @@ pub fn convert_scene(
         });
     }
 
-    let lights = placed_lights(scene, config);
+    let (lights, light_sources) = placed_lights(scene, config);
     let cameras = scene
         .cameras
         .iter()
@@ -761,6 +821,7 @@ pub fn convert_scene(
         materials,
         material_sources: collect_material_sources(scene, base_dir),
         lights,
+        light_sources,
         cameras,
         sectioned_mesh: None,
         parts,

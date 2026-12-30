@@ -17,6 +17,7 @@ use skeletal_assets::animation::{AnimationClip, evaluate_world_transforms};
 use skeletal_assets::assets::{
     AnimSeqAsset, SkeletonAsset, load_animseq_asset, load_skeleton_asset,
 };
+use skeletal_assets::curves::CurveValue;
 use skeletal_assets::math::Vec3;
 use skeletal_assets::skinning::{joint_matrices, skin_lod};
 use skeletal_assets::skmesh::{
@@ -60,8 +61,10 @@ fn base64(bytes: &[u8]) -> String {
 /// - vertex 2 (1,1,0): 25% Root, 75% Arm
 /// - vertex 3 (2,0,0): Arm
 ///
-/// Two animations: `Wave` turns the Arm 90 degrees about Z, `Bob` lifts the
-/// Root one unit up.
+/// Its morph target `smile` lifts vertex 3 by half a unit.
+///
+/// Two animations: `Wave` turns the Arm 90 degrees about Z and smiles, `Bob`
+/// lifts the Root one unit up.
 fn rigged_gltf() -> String {
     let half = std::f32::consts::FRAC_PI_4;
     let parts: Vec<Vec<u8>> = vec![
@@ -86,6 +89,9 @@ fn rigged_gltf() -> String {
         // 7, 8: Bob times and translations
         f32s(&[0.0, 0.5]),
         f32s(&[0.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        // 9: what `smile` adds to the positions, 10: its weights in Wave
+        f32s(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0]),
+        f32s(&[0.0, 1.0]),
     ];
     let mut buffer = Vec::new();
     let mut views = Vec::new();
@@ -118,6 +124,14 @@ fn rigged_gltf() -> String {
         accessor(6, 5126, 2, "VEC4", ""),
         accessor(7, 5126, 2, "SCALAR", r#", "min": [0], "max": [0.5]"#),
         accessor(8, 5126, 2, "VEC3", ""),
+        accessor(
+            9,
+            5126,
+            4,
+            "VEC3",
+            r#", "min": [0, 0, 0], "max": [0, 0.5, 0]"#,
+        ),
+        accessor(10, 5126, 2, "SCALAR", ""),
     ];
     format!(
         r#"{{
@@ -130,13 +144,16 @@ fn rigged_gltf() -> String {
     {{ "name": "Arm", "translation": [1, 0, 0] }}
   ],
   "materials": [ {{ "name": "Skin" }} ],
-  "meshes": [ {{ "name": "BodyMesh", "primitives": [ {{
-    "attributes": {{ "POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2 }}, "indices": 3, "material": 0 }} ] }} ],
+  "meshes": [ {{ "name": "BodyMesh", "extras": {{ "targetNames": ["smile"] }}, "primitives": [ {{
+    "attributes": {{ "POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2 }}, "indices": 3, "material": 0,
+    "targets": [ {{ "POSITION": 9 }} ] }} ] }} ],
   "skins": [ {{ "joints": [1, 2], "inverseBindMatrices": 4 }} ],
   "animations": [
     {{ "name": "Wave",
-       "channels": [ {{ "sampler": 0, "target": {{ "node": 2, "path": "rotation" }} }} ],
-       "samplers": [ {{ "input": 5, "output": 6, "interpolation": "LINEAR" }} ] }},
+       "channels": [ {{ "sampler": 0, "target": {{ "node": 2, "path": "rotation" }} }},
+                     {{ "sampler": 1, "target": {{ "node": 0, "path": "weights" }} }} ],
+       "samplers": [ {{ "input": 5, "output": 6, "interpolation": "LINEAR" }},
+                     {{ "input": 5, "output": 10, "interpolation": "LINEAR" }} ] }},
     {{ "name": "Bob",
        "channels": [ {{ "sampler": 0, "target": {{ "node": 1, "path": "translation" }} }} ],
        "samplers": [ {{ "input": 7, "output": 8, "interpolation": "LINEAR" }} ] }}
@@ -319,6 +336,22 @@ fn a_rigged_model_imports_to_a_skeleton_a_mesh_and_animations_linked_by_id() {
     near(posed[1].position, Vec3::new(1.0, 0.0, 0.0));
     near(posed[3].position, Vec3::new(1.0, 1.0, 0.0));
     near(posed[0].position, Vec3::new(0.0, 1.0, 0.0));
+
+    // Its smile is a curve with the morph target's name, for Wave alone.
+    assert_eq!(mesh.morph_targets, ["smile"]);
+    let [smile] = &mesh.lods[0].morphs[..] else {
+        panic!("one morph target");
+    };
+    assert_eq!(smile.len(), 1, "{smile:?}");
+    assert_eq!((smile[0].vertex, smile[0].position), (3, [0.0, 0.5, 0.0]));
+    let [curve] = &sequences[0].features.curves[..] else {
+        panic!("one curve: {:?}", sequences[0].features.curves);
+    };
+    assert_eq!(curve.name(), "smile");
+    let sampled = [0.0, 0.5, 1.0].map(|time| curve.sample(time));
+    let expected = [0.0, 0.5, 1.0].map(|v| Some(CurveValue::Float(v)));
+    assert_eq!(sampled, expected);
+    assert!(sequences[1].features.curves.is_empty());
 
     // Bob lifts the root, and with it everything.
     let bob = &sequences[1].clip;

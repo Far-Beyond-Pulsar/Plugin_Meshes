@@ -5,6 +5,7 @@
 
 pub mod gltf_extras;
 pub mod instances;
+mod placed;
 #[cfg(feature = "prepare")]
 mod plant;
 pub mod rig;
@@ -68,21 +69,51 @@ impl Importer for ModelImporter {
         let plant = usd && settings.plant;
         let keep = plant || (usd && settings.keep_instances && !settings.combine_meshes);
         let scene = mesh_cache::load_import_scene(source, options, keep)?;
+        let lamps = placed::lamps(&scene);
+        let (surfaces, missing) = surfaces_of(&scene, source, asset, Settings::read(options));
+        let skins: Vec<_> = scene.rigs.iter().map(|rig| rig.source_skin).collect();
+        let animations = match scene.rigs.is_empty() {
+            true => scene.unrigged_animations.join(", "),
+            false => String::new(),
+        };
+        let mut imported = self.write(scene, source, asset, options, previous, plant, surfaces)?;
+        imported.missing = missing;
+        if !animations.is_empty() {
+            imported.missing.push(format!(
+                "animations {animations} (turn on \"Node animations\" to keep them)"
+            ));
+        }
+        imported.model = placed::meshes(&imported, &skins, previous.project_root);
+        imported.lamps = lamps;
+        Ok(imported)
+    }
+    fn assign_default_materials(
+        &self,
+        asset: &Path,
+        assignments: &[(u32, String)],
+    ) -> Result<(), String> {
+        assign_default_materials(asset, assignments)
+    }
+}
+
+impl ModelImporter {
+    /// Write the native assets of `scene`, whose materials are `surfaces`.
+    fn write(
+        &self,
+        scene: helio_asset_compat::ConvertedScene,
+        source: &Path,
+        asset: &Path,
+        options: &OptionValues,
+        previous: &Previous,
+        plant: bool,
+        surfaces: Vec<SourceSurface>,
+    ) -> Result<Imported, String> {
+        let settings = Settings::read(options);
         // A rigged model becomes a linked skeleton, skeletal mesh and
         // animations; anything else is the static mesh it always was.
         if !scene.rigs.is_empty() {
-            let surfaces = surfaces_of(&scene, source, asset, settings);
             rig::import_rigs(&scene, asset, previous, surfaces)
         } else {
-            if !scene.unrigged_animations.is_empty() {
-                tracing::warn!(
-                    source = %source.display(),
-                    animations = scene.unrigged_animations.join(", "),
-                    "the model's animations are not imported: turn on \"Node animations\" in its \
-                     import options to keep them"
-                );
-            }
-            let surfaces = surfaces_of(&scene, source, asset, settings);
             if plant && !scene.instances.is_empty() {
                 #[cfg(feature = "prepare")]
                 return plant::import(&scene, source, asset, options, previous, surfaces);
@@ -97,9 +128,8 @@ impl Importer for ModelImporter {
                 );
                 return mesh_cache::write_static_mesh(scene, asset).map(|asset| Imported {
                     asset,
-                    outputs: Vec::new(),
                     surfaces,
-                    parts: Vec::new(),
+                    ..Default::default()
                 });
             }
             if !scene.instances.is_empty() || (scene.parts.len() > 1 && !settings.combine_meshes) {
@@ -107,18 +137,10 @@ impl Importer for ModelImporter {
             }
             mesh_cache::write_static_mesh(scene, asset).map(|asset| Imported {
                 asset,
-                outputs: Vec::new(),
                 surfaces,
-                parts: Vec::new(),
+                ..Default::default()
             })
         }
-    }
-    fn assign_default_materials(
-        &self,
-        asset: &Path,
-        assignments: &[(u32, String)],
-    ) -> Result<(), String> {
-        assign_default_materials(asset, assignments)
     }
 }
 
@@ -237,6 +259,7 @@ fn import_parts(
         outputs,
         surfaces,
         parts,
+        ..Default::default()
     })
 }
 
@@ -302,13 +325,15 @@ fn factors_of(
 /// is complete as written, so it carries its constants too; for other
 /// formats, images next to the model named after the material fill the roles
 /// the file leaves empty. Slot `i` is source material `i` (the native mesh's
-/// slot `i` where the source became one mesh).
+/// slot `i` where the source became one mesh). Also what of them the import does
+/// without, for the user to read.
 fn surfaces_of(
     scene: &helio_asset_compat::ConvertedScene,
     source: &Path,
     asset: &Path,
     settings: Settings,
-) -> Vec<SourceSurface> {
+) -> (Vec<SourceSurface>, Vec<String>) {
+    let mut missing: Vec<String> = Vec::new();
     // What the loader leaves of a glTF: the extensions a surface keeps and
     // the images the document holds itself.
     let document = gltf_extras::GltfDocument::read(source);
@@ -332,11 +357,15 @@ fn surfaces_of(
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.to_ascii_lowercase().starts_with("usd"));
-    scene
+    let surfaces = scene
         .material_sources
         .iter()
         .enumerate()
         .map(|(slot, material)| {
+            let of_material = match material.name.is_empty() {
+                true => format!("material {}", slot + 1),
+                false => format!("material {}", material.name),
+            };
             let mut surface = SourceSurface {
                 slot: slot as u32,
                 name: material.name.clone(),
@@ -374,12 +403,10 @@ fn surfaces_of(
                     .map(|document| document.material(slot))
                     .unwrap_or_default();
                 if !extras.unsupported.is_empty() {
-                    tracing::warn!(
-                        "material '{}' of {}: its {} layer has no counterpart and is not imported",
-                        material.name,
-                        source.display(),
-                        extras.unsupported.join(", ")
-                    );
+                    let layers = extras.unsupported.join(", ");
+                    missing.push(format!(
+                        "{layers} of {of_material}, which has no counterpart"
+                    ));
                 }
                 let mut factors = factors_of(material.factors, &extras);
                 // A specular-glossiness material (the loader reads none of it):
@@ -405,6 +432,24 @@ fn surfaces_of(
                     };
                     let diffuse_image = resolve(&sg.texture);
                     let specular_image = resolve(&sg.specular_texture);
+                    for (texture, file) in [
+                        (&sg.texture, &diffuse_image),
+                        (&sg.specular_texture, &specular_image),
+                    ] {
+                        let Some(texture) = texture else {
+                            continue;
+                        };
+                        let found = file.as_ref().is_some_and(|file| {
+                            engine_fs::virtual_fs::exists(file).unwrap_or(false)
+                        });
+                        if !found {
+                            let name = match &texture.file {
+                                Some(file) => file.display().to_string(),
+                                None => format!("image {}", texture.image + 1),
+                            };
+                            missing.push(format!("texture {name} of {of_material}"));
+                        }
+                    }
                     let inputs = spec_gloss::Inputs {
                         diffuse_image: diffuse_image.as_deref(),
                         specular_image: specular_image.as_deref(),
@@ -501,12 +546,7 @@ fn surfaces_of(
                             &dir.join(format!("{model_stem}_images")),
                             model_stem,
                         ) else {
-                            tracing::warn!(
-                                "{}: image {} of material '{}' could not be extracted",
-                                source.display(),
-                                embedded.image,
-                                material.name
-                            );
+                            // Said below, with the others the surface lacks.
                             continue;
                         };
                         surface.images.push(SourceImage {
@@ -530,6 +570,18 @@ fn surfaces_of(
                 only_surface,
                 &nearby,
             );
+            for (semantic, name) in &material.missing {
+                let lacks = roles_of(*semantic, settings).iter().any(|&role| {
+                    !surface
+                        .images
+                        .iter()
+                        .any(|image| asset_import::companion::covers(image.role, role))
+                });
+                let text = format!("texture {name} of {of_material}");
+                if lacks && !missing.contains(&text) {
+                    missing.push(text);
+                }
+            }
             for image in &mut surface.images {
                 image.green_down =
                     settings.normals_green_down && image.role == SourceImageRole::Normal;
@@ -539,7 +591,8 @@ fn surfaces_of(
             }
             surface
         })
-        .collect()
+        .collect();
+    (surfaces, missing)
 }
 
 #[cfg(test)]
@@ -624,12 +677,13 @@ mod tests {
         std::fs::write(&source, glb()).unwrap();
         let scene = crate::mesh_cache::load_model_scene(&source, &HashMap::new())
             .expect("a layer-only requirement does not fail the load");
-        let surfaces = surfaces_of(
+        let (surfaces, missing) = surfaces_of(
             &scene,
             &source,
             &dir.join("glass.mesh"),
             Settings::default(),
         );
+        assert_eq!(missing, Vec::<String>::new());
         let surface = &surfaces[0];
         let factors = surface.factors.expect("a glTF states its constants");
         assert_eq!(factors.specular_transmission, 0.5);
