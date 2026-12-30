@@ -2,7 +2,7 @@
 
 use glam::{Mat4, Vec3};
 use helio_light_api::{GpuLight, LightShape, LightType};
-use solid_rs::scene::Light;
+use solid_rs::scene::{Light, LightBase};
 
 /// How far a local light reaches at least where its source says nothing.
 const DEFAULT_RANGE: f32 = 10.0;
@@ -53,14 +53,28 @@ impl LightPlace {
     }
 }
 
-/// `light` as Helio's light row, where `place` puts it.
-pub(crate) fn convert_light(light: &Light, place: &LightPlace) -> GpuLight {
-    let base = match light {
+/// What every kind of light has.
+pub(crate) fn base(light: &Light) -> &LightBase {
+    match light {
         Light::Directional(light) => &light.base,
         Light::Point(light) => &light.base,
         Light::Spot(light) => &light.base,
         Light::Area(light) => &light.base,
-    };
+    }
+}
+
+/// The range the source gives `light`, in the file's unit.
+pub(crate) fn range(light: &Light) -> Option<f32> {
+    match light {
+        Light::Point(light) => light.range,
+        Light::Spot(light) => light.range,
+        Light::Directional(_) | Light::Area(_) => None,
+    }
+}
+
+/// `light` as Helio's light row, where `place` puts it.
+pub(crate) fn convert_light(light: &Light, place: &LightPlace) -> GpuLight {
+    let base = base(light);
     let row = GpuLight {
         color_intensity: [base.color.x, base.color.y, base.color.z, base.intensity],
         shadow_index: u32::MAX,

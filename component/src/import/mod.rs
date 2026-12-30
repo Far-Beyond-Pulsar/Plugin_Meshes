@@ -5,6 +5,7 @@
 
 pub mod gltf_extras;
 pub mod instances;
+mod placed;
 #[cfg(feature = "prepare")]
 mod plant;
 pub mod rig;
@@ -68,6 +69,34 @@ impl Importer for ModelImporter {
         let plant = usd && settings.plant;
         let keep = plant || (usd && settings.keep_instances && !settings.combine_meshes);
         let scene = mesh_cache::load_import_scene(source, options, keep)?;
+        let lamps = placed::lamps(&scene);
+        let skins: Vec<_> = scene.rigs.iter().map(|rig| rig.source_skin).collect();
+        let mut imported = self.write(scene, source, asset, options, previous, plant)?;
+        imported.model = placed::meshes(&imported, &skins, previous.project_root);
+        imported.lamps = lamps;
+        Ok(imported)
+    }
+    fn assign_default_materials(
+        &self,
+        asset: &Path,
+        assignments: &[(u32, String)],
+    ) -> Result<(), String> {
+        assign_default_materials(asset, assignments)
+    }
+}
+
+impl ModelImporter {
+    /// Write the native assets of `scene`.
+    fn write(
+        &self,
+        scene: helio_asset_compat::ConvertedScene,
+        source: &Path,
+        asset: &Path,
+        options: &OptionValues,
+        previous: &Previous,
+        plant: bool,
+    ) -> Result<Imported, String> {
+        let settings = Settings::read(options);
         // A rigged model becomes a linked skeleton, skeletal mesh and
         // animations; anything else is the static mesh it always was.
         if !scene.rigs.is_empty() {
@@ -97,9 +126,8 @@ impl Importer for ModelImporter {
                 );
                 return mesh_cache::write_static_mesh(scene, asset).map(|asset| Imported {
                     asset,
-                    outputs: Vec::new(),
                     surfaces,
-                    parts: Vec::new(),
+                    ..Default::default()
                 });
             }
             if !scene.instances.is_empty() || (scene.parts.len() > 1 && !settings.combine_meshes) {
@@ -107,18 +135,10 @@ impl Importer for ModelImporter {
             }
             mesh_cache::write_static_mesh(scene, asset).map(|asset| Imported {
                 asset,
-                outputs: Vec::new(),
                 surfaces,
-                parts: Vec::new(),
+                ..Default::default()
             })
         }
-    }
-    fn assign_default_materials(
-        &self,
-        asset: &Path,
-        assignments: &[(u32, String)],
-    ) -> Result<(), String> {
-        assign_default_materials(asset, assignments)
     }
 }
 
@@ -237,6 +257,7 @@ fn import_parts(
         outputs,
         surfaces,
         parts,
+        ..Default::default()
     })
 }
 

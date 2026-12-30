@@ -12,7 +12,8 @@ use helio_component::components::MovabilityRegistration;
 use helio_component::skinning::{SkeletalPoseAccess, SkinnedMeshAccess};
 use meshes_component::components::{self, SkeletalMeshComponent};
 use meshes_component::{
-    InstancedMeshComponent, LODComponent, StaticMeshComponent, VirtualGeometryComponent,
+    InstancedMeshComponent, LODComponent, SplineMeshComponent, StaticMeshComponent,
+    VirtualGeometryComponent,
 };
 use plugin_editor_api::AssetKind;
 
@@ -28,6 +29,12 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         })
         .class::<SkeletalMeshComponent>(ClassSpec::default())
         .class::<InstancedMeshComponent>(ClassSpec::default())
+        // Editor data: what it bakes is shown by the static mesh placed with it.
+        .class::<SplineMeshComponent>(ClassSpec {
+            requires: &["StaticMeshComponent"],
+            streams: Some(|_| Some(0.0)),
+            ..ClassSpec::default()
+        })
         // These two tune the object's mesh and reach no further than it.
         .class::<LODComponent>(ClassSpec {
             streams: Some(|_| Some(0.0)),
