@@ -6,6 +6,7 @@
 
 mod bvh;
 mod camera_converter;
+mod fbx_scene;
 pub mod gltf_materials;
 mod ies;
 mod light_converter;
@@ -310,6 +311,10 @@ pub fn options_schema_for_extension(ext: &str) -> Option<OptionsSchema> {
 fn apply_source_options(scene: &mut solid_rs::scene::Scene, format: &str, values: &OptionValues) {
     if format.eq_ignore_ascii_case("fbx") {
         scene.extensions.insert(light_converter::FbxLights);
+        fbx_scene::strip_class_prefixes(scene);
+        // Before any node is turned: the inverse bind matrices then lead from
+        // the mesh to the joint whatever turns the joints.
+        fbx_scene::bind_from_mesh_space(scene);
     }
     if !values.bool_or(IMPORT_ANIMATIONS, true) {
         scene.animations.clear();
