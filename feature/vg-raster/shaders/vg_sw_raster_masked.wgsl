@@ -104,12 +104,14 @@ fn vg_cell_span(s: VgTriSetup, rows: VgCellRows, at: vec2<f32>, y: i32) -> vec2<
     return vec2<i32>(max(first, s.px0), min(last, s.px1));
 }
 
-// Draws the volume cell of vertex `v`, placed at `at` on the screen.
-fn sw_draw_cell(cs: u32, cl: VgCluster, h: VgdPos, m: mat4x4<f32>, v: u32, at: vec4<f32>, size: vec2<f32>, visible: u32, instance: u32, id: u32, count_tiles: bool, anchor: vec2<i32>) {
+// Draws the volume cell of vertex `v`, placed at `at` on the screen, unless its place `uv` is a hole
+// of its surface.
+fn sw_draw_cell(cs: u32, cl: VgCluster, h: VgdPos, m: mat4x4<f32>, v: u32, at: vec4<f32>, uv: vec2<f32>, surface: VgaAlpha, size: vec2<f32>, visible: u32, instance: u32, id: u32, count_tiles: bool, anchor: vec2<i32>) {
     let cell = vg_cell_drawn(cs, cl, h, m, v, vec2<f32>(at.x, size.y - at.y) / size * 2.0 - 1.0);
     let unit = cell.unit / max(at.w, 1.0e-30) * 0.5 * size;
     let s = vg_cell_setup(at, vg_cell_extent(cell) * unit, vec2<i32>(size));
     if (!sw_draws(s)) { return; }
+    if (vga_is_masked(surface) && vga_rejects(surface, vga_alpha_level(surface, uv, 0.0))) { return; }
     if (count_tiles) {
         sw_count_box(s, anchor);
     }
@@ -185,11 +187,11 @@ fn sw_raster_masked_main(
     if (lid < n_tris && vg_is_cells(cl)) {
         // Its three corners are the cell.
         let v = vgd_tri(cs, cl, lid).x;
-        // One whose place is a hole of its surface has nothing.
-        if (v >= n_verts) {
+        if (v < n_verts) {
+            texture_demand_take_turn(idx * 128u + lid, vg_params.frame);
+            sw_draw_cell(cs, cl, h, m, v, sh_pos[v], sh_uv[v], alpha_mat, size_f, first + idx, vis.instance, vg_vis_pack(first + idx, lid), count_tiles, anchor);
+        } else {
             atomicAdd(&stats[VG_STAT_CLIPPED_TRIS], 1u);
-        } else if (!(cuts && vga_rejects(alpha_mat, vga_alpha_level(alpha_mat, sh_uv[v], 0.0)))) {
-            sw_draw_cell(cs, cl, h, m, v, sh_pos[v], size_f, first + idx, vis.instance, vg_vis_pack(first + idx, lid), count_tiles, anchor);
         }
     } else if (lid < n_tris) {
         // An index past the cluster's vertices names a vertex no thread placed:
@@ -297,6 +299,7 @@ fn sw_raster_masked_main(
                         if (hashed) {
                             cut.cutoff = mesh_hashed_threshold(uv, uv_change);
                         }
+                        texture_demand_take_turn(u32(y) * vg_params.width + u32(x), vg_params.frame);
                         if (vga_rejects(cut, vga_alpha_level(alpha_mat, uv, lod))) { continue; }
                     }
                     sw_write(vec2<i32>(x, y), d, id);

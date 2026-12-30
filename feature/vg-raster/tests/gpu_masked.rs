@@ -18,6 +18,8 @@ mod common;
 const W: u32 = 64;
 const H: u32 = 64;
 const CHECKS: u32 = 8;
+/// The texture the material names. Id 0 is the table's fallback, which nothing notes.
+const LEAF: u32 = 1;
 
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -211,7 +213,7 @@ fn material_resources(g: &Gpu, cut_out: bool, double_sided: bool) -> Alpha {
     let white_tex = make_texture(1, 1, &[255, 255, 255, 255]);
     let views: Vec<wgpu::TextureView> = (0..binding.max_textures)
         .map(|i| {
-            if i == 0 {
+            if i == LEAF as usize {
                 checker_tex.create_view(&Default::default())
             } else {
                 white_tex.create_view(&Default::default())
@@ -225,12 +227,12 @@ fn material_resources(g: &Gpu, cut_out: bool, double_sided: bool) -> Alpha {
         ..Default::default()
     });
 
-    // GpuMaterial row (24 words): base color white, tex_base_color = 0, flags.
+    // GpuMaterial row (24 words): base color white, tex_base_color = LEAF, flags.
     let mut material = [0u32; 24];
     for i in 0..4 {
         material[i] = 1.0f32.to_bits();
     }
-    material[12] = 0;
+    material[12] = LEAF;
     material[16] = u32::MAX;
     material[13] = u32::MAX;
     material[14] = u32::MAX;
@@ -315,6 +317,28 @@ struct Run {
 fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
     let raster = VgRaster::new(&g.device, VgRasterConfig::default());
     let mut targets = VgTargets::new(&g.device, W, H, &raster);
+    draw(g, &raster, &mut targets, s, alpha, software, 0, None);
+    let keys: Vec<u32> =
+        bytemuck::cast_slice(&read_buffer(g, &targets.sw_keys, (W * H * 8) as u64)).to_vec();
+    Run {
+        vis: common::tier1_ids(&g.device, &g.queue, &targets),
+        sw_keys: keys.chunks(2).map(|c| [c[0], c[1]]).collect(),
+    }
+}
+
+/// Draws every cluster of `s` as frame `frame` with one tier, between two times written to `times`.
+#[allow(clippy::too_many_arguments, reason = "a test's one draw")]
+fn draw(
+    g: &Gpu,
+    raster: &VgRaster,
+    targets: &mut VgTargets,
+    s: &Scene,
+    alpha: &Alpha,
+    software: bool,
+    frame: u32,
+    times: Option<&wgpu::QuerySet>,
+) {
+    let clusters = s.built.visible.len() as u32;
     let st = wgpu::BufferUsages::STORAGE;
     let mut pages = s.built.bytes.clone();
     while pages.len() % 16 != 0 {
@@ -335,12 +359,12 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
     if !software {
         hw[HW_DRAWS - 1] = DrawIndirectArgs {
             vertex_count: 384,
-            instance_count: 1,
+            instance_count: clusters,
             first_vertex: 0,
             first_instance: 0,
         };
     }
-    let sw_count = u32::from(software);
+    let sw_count = if software { clusters } else { 0 };
     // sw_meta words: [0,1] opaque software bin (empty), [2,3] masked.
     let sw_meta = [0u32, 0, 0, sw_count];
     let mut sw_dispatch = [0u32; 8];
@@ -367,7 +391,7 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
 
     let inputs = VgRasterInputs {
         fade_base: 0,
-        frame: 0,
+        frame,
         render_scale: 1.0,
         camera: &camera,
         view_index: 0,
@@ -407,15 +431,14 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
         clip: None,
     };
     let mut enc = g.device.create_command_encoder(&Default::default());
-    raster.encode(&g.device, &g.queue, &mut enc, &mut targets, &inputs);
-    g.queue.submit([enc.finish()]);
-
-    let keys: Vec<u32> =
-        bytemuck::cast_slice(&read_buffer(g, &targets.sw_keys, (W * H * 8) as u64)).to_vec();
-    Run {
-        vis: common::tier1_ids(&g.device, &g.queue, &targets),
-        sw_keys: keys.chunks(2).map(|c| [c[0], c[1]]).collect(),
+    if let Some(times) = times {
+        enc.write_timestamp(times, 0);
     }
+    raster.encode(&g.device, &g.queue, &mut enc, targets, &inputs);
+    if let Some(times) = times {
+        enc.write_timestamp(times, 1);
+    }
+    g.queue.submit([enc.finish()]);
 }
 
 fn check(label: &str, covered: impl Fn(u32, u32) -> bool, keep_all: bool, none_kept: bool) {
@@ -1023,5 +1046,111 @@ fn a_cell_has_the_shape_of_what_is_in_it() {
                 "{axis}, {cover}: {count} of {inside}, {shown:?}"
             );
         }
+    }
+}
+
+/// The word of the demand buffer that says at which mip the leaf's texture was read.
+fn noted(g: &Gpu, alpha: &Alpha) -> u32 {
+    let words = read_buffer(g, &alpha.demand, u64::from(LEAF + 1) * 4);
+    bytemuck::pod_read_unaligned(&words[LEAF as usize * 4..])
+}
+
+/// The hardware tier writes no memory: a fragment stage that does is run for hidden leaves too. The
+/// compute tier has no early depth test to lose and notes what it reads, a pixel in its turn.
+#[test]
+fn only_the_compute_tier_notes_what_it_reads() {
+    let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(g) = gpu() else { return };
+    for (_, source) in shaders::all_sources()
+        .iter()
+        .filter(|(label, _)| label.contains("hw_raster_masked") || label.contains("depth_masked"))
+    {
+        assert!(!source.contains("read_write"), "a drawing pass writes");
+    }
+    let s = scene(false);
+    let alpha = alpha_resources(&g, true);
+    let raster = VgRaster::new(&g.device, VgRasterConfig::default());
+    let mut targets = VgTargets::new(&g.device, W, H, &raster);
+    draw(&g, &raster, &mut targets, &s, &alpha, false, 0, None);
+    assert_eq!(noted(&g, &alpha), helio_mats::TEXTURE_DEMAND_UNSEEN);
+    if g.int64 {
+        draw(&g, &raster, &mut targets, &s, &alpha, true, 0, None);
+        assert_ne!(noted(&g, &alpha), helio_mats::TEXTURE_DEMAND_UNSEEN);
+    }
+}
+
+/// What a canopy costs each tier: three layers of leaves over the whole of a 1024 by 1024 picture,
+/// the farthest first, and ten times over, so most of it is hidden. Printed as `LEAVES`; run it on one device with `WGPU_BACKEND` `vulkan` and
+/// `dx12` to compare them.
+#[test]
+#[ignore = "a measurement"]
+fn what_layers_of_leaves_cost() {
+    const SIDE: u32 = 1024;
+    const LAYERS: usize = 3;
+    const ACROSS: usize = 4;
+    const TIMES: usize = 10;
+    const ROUNDS: usize = 60;
+    let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(g) =
+        gpu_with(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+    else {
+        return;
+    };
+    let mut pool = PagePool::default();
+    for layer in 0..LAYERS {
+        let z = -3.0 + layer as f32 / LAYERS as f32;
+        let size = -2.0 * z / ACROSS as f32;
+        for i in 0..ACROSS * ACROSS {
+            let at = |n: usize| z + size * n as f32;
+            let (p, uv, t) = grid(at(i % ACROSS), at(i / ACROSS), size, z, 7, false);
+            pool.push_with_uvs(&p, &t, 0, 0, &uv);
+        }
+    }
+    let mut s = scene_with(pool);
+    s.built.visible = s.built.visible.repeat(TIMES);
+    let alpha = alpha_resources(&g, true);
+    let raster = VgRaster::new(&g.device, VgRasterConfig::default());
+    let mut targets = VgTargets::new(&g.device, SIDE, SIDE, &raster);
+    let times = g.device.create_query_set(&wgpu::QuerySetDescriptor {
+        label: Some("times"),
+        ty: wgpu::QueryType::Timestamp,
+        count: 2,
+    });
+    let resolved = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("times"),
+        size: 16,
+        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let backend = g.device.adapter_info().backend;
+    for (tier, software) in [("hardware", false), ("compute", true)] {
+        if software && !g.int64 {
+            continue;
+        }
+        let mut took: Vec<f64> = (0..ROUNDS as u32)
+            .map(|frame| {
+                draw(
+                    &g,
+                    &raster,
+                    &mut targets,
+                    &s,
+                    &alpha,
+                    software,
+                    frame,
+                    Some(&times),
+                );
+                let mut enc = g.device.create_command_encoder(&Default::default());
+                enc.resolve_query_set(&times, 0..2, &resolved, 0);
+                g.queue.submit([enc.finish()]);
+                let ticks: Vec<u64> = bytemuck::pod_collect_to_vec(&read_buffer(&g, &resolved, 16));
+                (ticks[1] - ticks[0]) as f64 * f64::from(g.queue.get_timestamp_period()) / 1.0e6
+            })
+            .collect();
+        took.sort_by(f64::total_cmp);
+        eprintln!(
+            "LEAVES {backend:?} {tier}: {:.3} ms at the median, {:.3} at the least",
+            took[ROUNDS / 2],
+            took[0]
+        );
     }
 }
