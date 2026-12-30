@@ -87,7 +87,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.mesh");
         let corner = |x: f32| {
-            let mut vertex: PackedVertex = bytemuck::Zeroable::zeroed();
+            let mut vertex = PackedVertex::default();
             vertex.position = [x, 0.0, 4.0];
             vertex
         };

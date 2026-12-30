@@ -147,6 +147,7 @@ fn convert_model(path: &Path) -> Option<crate::mesh_cache::MeshAssetUpload> {
         // A mesh asset keeps no texels.
         load_textures: false,
         repair_stretched_uvs: false,
+        vertex_colors: None,
         rig_node_animations: false,
         ..Default::default()
     };

@@ -29,6 +29,9 @@ pub struct Mesh<'a> {
     /// A tangent a vertex, and the bitangent's sign in `w`; zero where the
     /// mesh has none.
     pub tangents: &'a [Vec4],
+    /// A linear colour a vertex, its alpha in `w`; empty where the mesh has
+    /// none, which is white.
+    pub colors: &'a [Vec4],
     pub indices: &'a [u32],
     /// One material slot per triangle.
     pub materials: &'a [u32],

@@ -316,6 +316,10 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     if (row_flags & VGS_OBJ_SET) != 0u {
         material_instance_key = row_vertex_offset + 1u;
     }
+    let colors = vgd_colors(cs, cluster, blk, tri);
+    if any(colors != vec3<u32>(0xffffffffu)) {
+        material_vertex_color = mesh_color(colors.x) * b.x + mesh_color(colors.y) * b.y + mesh_color(colors.z) * b.z;
+    }
     texture_demand_take_turn(point.index, globals.frame);
     var surface = radiant_eval_surface(material, material_tex, material_input);
     // A thin surface lets light through as its row says

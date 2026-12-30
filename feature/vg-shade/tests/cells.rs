@@ -51,6 +51,7 @@ fn a_cell_has_one_normal_and_the_motion_of_its_place() {
             bitangent_sign: 1.0,
             uv0: [0.5; 2],
             uv1: [0.0; 2],
+            color: helio_vg_format::VertexAttr::WHITE,
         };
         let mut page = TestPage::build(
             0,

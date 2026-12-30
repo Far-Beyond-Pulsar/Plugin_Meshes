@@ -301,6 +301,7 @@ pub fn crown(leaves: usize, size: f32) -> TestMesh {
                     bitangent_sign: 1.0,
                     uv0: [u, v],
                     uv1: [0.0; 2],
+                    color: helio_vg_format::VertexAttr::WHITE,
                 }
                 .encode(),
             );

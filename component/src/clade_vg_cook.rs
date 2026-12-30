@@ -145,6 +145,7 @@ fn append_level(
                 bitangent_sign,
                 uv0: v.uv,
                 uv1: [0.0; 2],
+                color: helio_vg_format::VertexAttr::WHITE,
             }
             .encode(),
         );

@@ -20,6 +20,7 @@
 //!use frame_surface
 //!use mesh_draw_rows
 //!use mesh_skinning
+//!use mesh_vertex_color
 //!use frame_ray_stream
 
 // The meshes' forward program: lit in its drawer by the lights' forward
@@ -90,6 +91,7 @@ struct Vertex {
     @location(3) normal:         u32,
     @location(4) tangent:        u32,
     @location(5) tex_coords1:    vec2<f32>,
+    @location(6) color:          u32,  // `mesh_color`
 }
 
 struct VertexOutput {
@@ -104,6 +106,8 @@ struct VertexOutput {
     // The point in the cut-away box's units: inside it where every component is
     // under 1 in size.
     @location(7) cut_coord:      vec3<f32>,
+    // The mesh's vertex colour, linear (`material_vertex_color`).
+    @location(8) vertex_color:   vec4<f32>,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -148,6 +152,7 @@ fn vs_main(v: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u32) -
     out.tex_coords     = v.tex_coords;
     out.tex_coords1    = v.tex_coords1;
     out.material_id    = inst.material_id;
+    out.vertex_color   = mesh_color(v.color);
     out.cut_coord      = vec3<f32>(2.0);
     if MESH_CUT_AWAY {
         let cut = mesh_cut_away[inst.mesh_id];
@@ -172,6 +177,7 @@ fn forward_surface(input: VertexOutput) -> SurfaceData {
     let material = material_at(input.material_id);
     let material_tex = material_texture_data(material,input.material_id);
 
+    material_vertex_color = input.vertex_color;
     let surface = radiant_eval_surface(material, material_tex, MaterialInput(
         input.clip_position, input.world_position, input.world_normal,
         input.world_tangent, input.bitangent_sign, input.tex_coords, input.tex_coords1,

@@ -37,11 +37,15 @@
 
 mod page;
 
+use page::Extra;
+
 /// A stored page: the coding, then the coded bytes.
 const PLAIN: u8 = 0;
 const STREAMS: u8 = 1;
 /// The streams of a skinned page, which has a few more.
 const SKINNED_STREAMS: u8 = 2;
+/// The streams of a painted page, which has the colours' too.
+const COLORED_STREAMS: u8 = 3;
 
 /// zstd's level for a stored page. The planes are nearly free of repeats, so
 /// levels above it find nothing more and cost a cook's time.
@@ -65,9 +69,14 @@ pub fn encode_page(page: &[u8]) -> Vec<u8> {
         out.extend(zstd::bulk::compress(bytes, LEVEL).expect("compressing a page in memory"));
         out
     };
-    if let Some((streams, skinned)) = page::split(page) {
-        if page::join(&streams, skinned, page.len()).as_deref() == Ok(page) {
-            return coded(if skinned { SKINNED_STREAMS } else { STREAMS }, &streams);
+    if let Some((streams, extra)) = page::split(page) {
+        if page::join(&streams, extra, page.len()).as_deref() == Ok(page) {
+            let kind = match extra {
+                Extra::None => STREAMS,
+                Extra::Skin => SKINNED_STREAMS,
+                Extra::Color => COLORED_STREAMS,
+            };
+            return coded(kind, &streams);
         }
     }
     let used = page.len() - page.iter().rev().take_while(|b| **b == 0).count();
@@ -97,7 +106,9 @@ pub fn decode_page(stored: &[u8], page_bytes: usize) -> Result<Vec<u8>, String> 
             page.resize(page_bytes, 0);
             Ok(page)
         }
-        STREAMS | SKINNED_STREAMS => page::join(&bytes, kind == SKINNED_STREAMS, page_bytes),
+        STREAMS => page::join(&bytes, Extra::None, page_bytes),
+        SKINNED_STREAMS => page::join(&bytes, Extra::Skin, page_bytes),
+        COLORED_STREAMS => page::join(&bytes, Extra::Color, page_bytes),
         _ => Err("vgeo: stored page of an unknown coding".into()),
     }
 }

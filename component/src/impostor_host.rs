@@ -438,6 +438,8 @@ pub(crate) struct Source {
     uvs: Vec<Vec2>,
     tangents: Vec<Vec4>,
     pub(crate) indices: Vec<u32>,
+    /// Empty where every vertex is white.
+    colors: Vec<glam::Vec4>,
     /// The slot of each triangle.
     materials: Vec<u32>,
 }
@@ -458,6 +460,7 @@ impl Source {
             normals: &self.normals,
             uvs: &self.uvs,
             tangents: &self.tangents,
+            colors: &self.colors,
             indices: &self.indices,
             materials: &self.materials,
         }
@@ -486,6 +489,11 @@ impl Source {
                 .iter()
                 .map(|v| unpack_normal(v.tangent).extend(v.bitangent_sign()))
                 .collect(),
+            colors: if vertices.iter().all(|v| v.color == PackedVertex::WHITE) {
+                Vec::new()
+            } else {
+                vertices.iter().map(|v| v.linear_color().into()).collect()
+            },
             indices,
             materials,
         }

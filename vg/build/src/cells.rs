@@ -503,7 +503,7 @@ pub(crate) struct Piece {
 /// One cell as a vertex, before it is one.
 pub(crate) struct Placed {
     pos: V3,
-    record: [u8; helio_vg_format::ATTR_STRIDE as usize],
+    record: [u8; helio_vg_format::COLORED_STRIDE as usize],
     piece: u32,
 }
 
@@ -610,7 +610,10 @@ pub(crate) fn lay_out(
                     look.normal = cell.normal(look.normal);
                     Placed {
                         pos: source.vs.inside(cell.place()),
-                        record: helio_vg_format::cell_record(&look, covers[c as usize]),
+                        record: helio_vg_format::colored_record(
+                            helio_vg_format::cell_record(&look, covers[c as usize]),
+                            look.color,
+                        ),
                         piece: source.vs.piece[corners[0] as usize],
                     }
                 })
@@ -630,6 +633,7 @@ fn between(source: &Source, corners: [u32; 3], w: [f32; 3]) -> VertexAttr {
             bitangent_sign: 1.0,
             uv0: [0.0; 2],
             uv1: [0.0; 2],
+            color: VertexAttr::WHITE,
         })
     });
     fn mix<const N: usize>(
@@ -645,6 +649,7 @@ fn between(source: &Source, corners: [u32; 3], w: [f32; 3]) -> VertexAttr {
         bitangent_sign: of[0].bitangent_sign,
         uv0: mix(&of, w, |a| a.uv0),
         uv1: mix(&of, w, |a| a.uv1),
+        color: mix(&of, w, |a| a.color),
     }
 }
 

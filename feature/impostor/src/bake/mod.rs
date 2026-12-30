@@ -42,6 +42,8 @@ pub struct BakePoint {
     pub duv_dy: [f32; 2],
     pub t: f32,
     pub triangle: u32,
+    /// The mesh's vertex colour there, linear.
+    pub color: [f32; 4],
 }
 
 /// What a material is at a [`BakePoint`].
@@ -63,7 +65,7 @@ pub struct BakeResult {
     pub directional: f32,
 }
 
-const _: () = assert!(std::mem::size_of::<BakePoint>() == 96);
+const _: () = assert!(std::mem::size_of::<BakePoint>() == 112);
 const _: () = assert!(std::mem::size_of::<BakeResult>() == 64);
 
 const TRACE_SHADER: &str = include_str!("../../shaders/bake_trace.wgsl");

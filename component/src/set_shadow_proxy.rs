@@ -208,7 +208,7 @@ mod tests {
     fn vertex(position: [f32; 3]) -> PackedVertex {
         PackedVertex {
             position,
-            ..PackedVertex::zeroed()
+            ..PackedVertex::default()
         }
     }
 

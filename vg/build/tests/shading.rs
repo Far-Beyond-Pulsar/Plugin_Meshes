@@ -3,8 +3,8 @@
 //! A flat plane simplifies with zero position error, so any error above the
 //! position floor comes from the shading attributes.
 
-use helio_vg_build::{build_dag, Dag, MeshInput};
-use helio_vg_format::ATTR_STRIDE;
+use helio_vg_build::{build_dag, build_vgeo, BuildOptions, Dag, MeshInput, VgeoReader};
+use helio_vg_format::{colored_record, ATTR_STRIDE, COLORED_STRIDE};
 
 const N: usize = 48;
 
@@ -150,6 +150,7 @@ fn uv_sphere(rings: u32, segments: u32) -> (Vec<[f32; 3]>, Vec<u8>, Vec<u32>) {
                     bitangent_sign: 1.0,
                     uv0: [segment as f32 / segments as f32, ring as f32 / rings as f32],
                     uv1: [segment as f32 / segments as f32, ring as f32 / rings as f32],
+                    color: helio_vg_format::VertexAttr::WHITE,
                 }
                 .encode(),
             );
@@ -194,4 +195,109 @@ fn a_uv_sphere_reduces_to_a_coarse_root() {
         "root {root} of {}",
         dag.source_tris
     );
+}
+
+/// A plane painted `color` at each place, its colour in the records.
+fn painted_plane(color: impl Fn(f32, f32) -> [f32; 4]) -> (Vec<[f32; 3]>, Vec<u8>, Vec<u32>) {
+    let (pos, bytes, idx) = plane(|x, y| ([0.0, 0.0, 1.0], [x, y]));
+    let records = bytes.as_chunks::<{ ATTR_STRIDE as usize }>().0;
+    let painted = pos
+        .iter()
+        .zip(records)
+        .flat_map(|(p, record)| colored_record(*record, color(p[0], p[1])))
+        .collect();
+    (pos, painted, idx)
+}
+
+fn painted_error(color: impl Fn(f32, f32) -> [f32; 4]) -> f32 {
+    let (pos, attributes, idx) = painted_plane(color);
+    let dag = build_dag(&MeshInput {
+        positions: &pos,
+        attributes: &attributes,
+        attribute_stride: COLORED_STRIDE as usize,
+        indices: &idx,
+        tri_material: &[],
+    })
+    .unwrap();
+    dag.groups
+        .iter()
+        .map(|g| g.error)
+        .filter(|e| e.is_finite())
+        .fold(0.0, f32::max)
+}
+
+/// What is painted on a flat plane is all there is to lose: a pattern raises the
+/// error, one colour does not.
+#[test]
+fn colours_the_simplified_surface_cannot_reproduce_raise_the_error() {
+    let plain = painted_error(|_, _| [0.5, 0.2, 0.1, 1.0]);
+    let pattern = painted_error(|x, y| {
+        [
+            0.5 + 0.5 * (12.0 * x).sin(),
+            0.5 + 0.5 * (12.0 * y).sin(),
+            0.0,
+            1.0,
+        ]
+    });
+    assert!(plain < 1e-3, "{plain}");
+    assert!(
+        pattern > 20.0 * plain.max(1e-5),
+        "{pattern} against {plain}"
+    );
+}
+
+/// A painted mesh's colours are in every level, close to the source's, and its pages
+/// are stored as streams (`helio_vg_codec`); one nobody painted holds none, and
+/// white is stored exactly.
+#[test]
+fn a_painted_mesh_keeps_its_colours_in_every_level() {
+    let color = |x: f32, y: f32| [x * 0.8 + 0.1, y * 0.8 + 0.1, 0.5, 1.0];
+    let build = |color: &dyn Fn(f32, f32) -> [f32; 4]| {
+        let (pos, attributes, idx) = painted_plane(color);
+        let input = MeshInput {
+            positions: &pos,
+            attributes: &attributes,
+            attribute_stride: COLORED_STRIDE as usize,
+            indices: &idx,
+            tri_material: &[],
+        };
+        build_vgeo(&input, &BuildOptions::default()).unwrap()
+    };
+    let file = build(&color);
+    let read = VgeoReader::parse(&file).unwrap();
+    for entry in &read.page_dir {
+        const COLORED_STREAMS: u8 = 3;
+        assert_eq!(file[entry.file_offset as usize], COLORED_STREAMS);
+    }
+    assert!(read.page(0).unwrap().header.cluster_count > 1);
+    for page in (0..read.page_dir.len() as u32).map(|p| read.page(p).unwrap()) {
+        for i in 0..page.header.cluster_count {
+            let cluster = page.decode_cluster(i).unwrap();
+            let colors = page.colors(i).unwrap().expect("a painted cluster");
+            assert_eq!(colors.len(), cluster.positions.len());
+            for (p, got) in cluster.positions.iter().zip(&colors) {
+                let want = color(p[0], p[1]);
+                let off = (0..4).map(|k| (want[k] - got[k]).abs()).fold(0.0, f32::max);
+                assert!(off < 0.02, "{got:?} at {p:?}, not {want:?}");
+            }
+        }
+    }
+
+    let (pos, attributes, idx) = plane(|x, y| ([0.0, 0.0, 1.0], [x, y]));
+    let input = MeshInput {
+        positions: &pos,
+        attributes: &attributes,
+        attribute_stride: ATTR_STRIDE as usize,
+        indices: &idx,
+        tri_material: &[],
+    };
+    let bare = build_vgeo(&input, &BuildOptions::default()).unwrap();
+    let (bare, white) = (bare, build(&|_, _| [1.0; 4]));
+    let (bare, white) = (
+        VgeoReader::parse(&bare).unwrap(),
+        VgeoReader::parse(&white).unwrap(),
+    );
+    let colors = |read: &VgeoReader| read.page(0).unwrap().colors(0).unwrap();
+    assert_eq!(colors(&bare), None);
+    assert!(colors(&white).unwrap().iter().all(|c| *c == [1.0; 4]));
 }

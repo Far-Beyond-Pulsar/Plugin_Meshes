@@ -22,3 +22,13 @@ fn vgd_attr(cluster_slot: u32, p: VgdPos, v: u32) -> VgVertexAttr {
     a.uv1 = unpack2x16float(vg_page_pool[w + 3u]);
     return a;
 }
+
+// The words of the vertex colours at the corners `tri` (`helio_vg_format::pack_color`), white
+// where the asset has none.
+fn vgd_colors(cluster_slot: u32, c: VgCluster, p: VgdPos, tri: vec3<u32>) -> vec3<u32> {
+    if (c.flags & VG_CLUSTER_FLAG_COLORED) == 0u {
+        return vec3<u32>(0xffffffffu);
+    }
+    let w = vgd_page_word(cluster_slot) + ((p.attr_byte + vgd_vert_count(c) * VGD_ATTR_STRIDE) >> 2u);
+    return vec3<u32>(vg_page_pool[w + tri.x], vg_page_pool[w + tri.y], vg_page_pool[w + tri.z]);
+}

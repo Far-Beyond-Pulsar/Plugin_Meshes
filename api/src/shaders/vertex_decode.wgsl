@@ -4,8 +4,8 @@
 
 // `helio_mesh_api::PackedVertex` in `u32` words: position (words 0-2), UV0
 // (3-4), UV1 (5, float16x2), the snorm8x4 normal (6) and tangent (7), whose
-// w is the bitangent's sign.
-const MESH_VERTEX_WORDS: u32 = 8u;
+// w is the bitangent's sign, and the colour (8, `mesh_color`).
+const MESH_VERTEX_WORDS: u32 = 9u;
 
 fn mesh_vertex_position(v: u32) -> vec3<f32> {
     let at = v * MESH_VERTEX_WORDS;
@@ -27,4 +27,9 @@ fn mesh_vertex_tangent(v: u32) -> vec3<f32> {
 
 fn mesh_vertex_bitangent_sign(v: u32) -> f32 {
     return unpack4x8snorm(vertices[v * MESH_VERTEX_WORDS + 7u]).w;
+}
+
+// The colour's word, which `mesh_color` decodes.
+fn mesh_vertex_color_word(v: u32) -> u32 {
+    return vertices[v * MESH_VERTEX_WORDS + 8u];
 }

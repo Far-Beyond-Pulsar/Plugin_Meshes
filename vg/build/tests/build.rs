@@ -241,6 +241,7 @@ fn beads(count: usize, segments: usize) -> TestMesh {
                     bitangent_sign: 1.0,
                     uv0: [u, v],
                     uv1: [u, v],
+                    color: helio_vg_format::VertexAttr::WHITE,
                 };
                 attributes.extend(attr.encode());
             }
@@ -837,6 +838,7 @@ fn a_file_takes_twenty_bytes_a_source_triangle_at_most() {
                 bitangent_sign: 1.0,
                 uv0: *uv,
                 uv1: *uv,
+                color: helio_vg_format::VertexAttr::WHITE,
             }
             .encode()
         })

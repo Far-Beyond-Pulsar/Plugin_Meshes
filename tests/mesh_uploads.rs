@@ -65,7 +65,7 @@ fn gpu_mesh_upload_preserves_uv0_uv1_normals_and_stride() {
         .unwrap()
         .underlying()
         .clone();
-    assert_eq!(std::mem::size_of::<helio_mesh_api::PackedVertex>(), 32);
+    assert_eq!(std::mem::size_of::<helio_mesh_api::PackedVertex>(), 36);
     assert_eq!(
         std::mem::offset_of!(helio_mesh_api::PackedVertex, tex_coords0),
         12

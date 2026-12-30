@@ -123,6 +123,9 @@ pub struct ProxyBuild {
     /// ([`ProxyVertexData::Records`]; else empty); decode with
     /// `helio_vg_format::VertexAttr::decode`.
     pub records: Vec<[u8; ATTR_STRIDE as usize]>,
+    /// Per vertex, its colour's word (`helio_vg_format::pack_color`), where `records`
+    /// has one and the asset is painted; else empty.
+    pub colors: Vec<u32>,
     pub indices: Vec<u32>,
     /// The triangles by material section, in order: `indices` holds each
     /// section's triangles together (`GpuCluster::material_slot` of their
@@ -156,6 +159,7 @@ impl ProxyBuild {
         self.positions.len() * 12
             + self.uvs.len() * 8
             + self.records.len() * ATTR_STRIDE as usize
+            + self.colors.len() * 4
             + self.indices.len() * 4
     }
 }
@@ -222,11 +226,13 @@ pub fn build_proxy(
     let mut positions = Vec::new();
     let mut uvs = Vec::new();
     let mut records = Vec::new();
+    let mut colors = Vec::new();
     // Triangles by material section.
     let mut by_material: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     // Lattice coordinate and what the vertex carries (zero without it) to
     // vertex.
-    let mut weld: HashMap<([u32; 3], [u8; ATTR_STRIDE as usize]), u32> = HashMap::new();
+    let mut weld: HashMap<([u32; 3], [u8; ATTR_STRIDE as usize], Option<u32>), u32> =
+        HashMap::new();
     let mut source_triangles = 0u32;
 
     for page_id in 0..header.asset.page_count {
@@ -263,8 +269,9 @@ pub fn build_proxy(
             let mut map = vec![0u32; d.positions.len()];
             for (v, (p, q)) in d.positions.iter().zip(&d.lattice).enumerate() {
                 let record = d.records.get(v).copied().unwrap_or_default();
+                let color = d.colors.get(v).copied();
                 let next = positions.len() as u32;
-                let id = *weld.entry((*q, record)).or_insert(next);
+                let id = *weld.entry((*q, record, color)).or_insert(next);
                 if id == next {
                     positions.push(*p);
                     match opts.vertices {
@@ -273,6 +280,7 @@ pub fn build_proxy(
                         ProxyVertexData::Records => {
                             uvs.push(uv0(&record));
                             records.push(record);
+                            colors.extend(color);
                         }
                     }
                 }
@@ -307,6 +315,7 @@ pub fn build_proxy(
         positions,
         uvs,
         records,
+        colors,
         indices,
         sections,
         source_triangles,
@@ -660,6 +669,8 @@ struct Decoded {
     /// rest zero) for [`ProxyVertexData::Uv0`], whole for
     /// [`ProxyVertexData::Records`].
     records: Vec<[u8; ATTR_STRIDE as usize]>,
+    /// The colours' words, for [`ProxyVertexData::Records`] of a painted asset.
+    colors: Vec<u32>,
     tris: Vec<[u32; 3]>,
 }
 
@@ -693,12 +704,14 @@ fn decode_cells(
     vertices: ProxyVertexData,
     cells: &[[f32; 3]],
     record: impl Fn(usize) -> Result<[u8; ATTR_STRIDE as usize], String>,
+    colors: &[u32],
 ) -> Result<Decoded, String> {
     let (size, uv_density) = (c.cell_size(), c.cell_uv_density());
     let mut out = Decoded {
         positions: Vec::with_capacity(cells.len() * 3),
         lattice: Vec::with_capacity(cells.len() * 3),
         records: Vec::new(),
+        colors: colors.iter().flat_map(|&c| [c; 3]).collect(),
         tris: Vec::with_capacity(cells.len()),
     };
     for (v, &at) in cells.iter().enumerate() {
@@ -794,8 +807,20 @@ fn decode_cluster(
             .map(|b| b.try_into().expect("a record's bytes"))
             .ok_or_else(|| "proxy: attribute stream out of range".to_string())
     };
+    let mut colors = Vec::new();
+    if vertices == ProxyVertexData::Records && c.flags & GpuCluster::FLAG_COLORED != 0 {
+        let at = c.color_block(attributes as u32) as usize;
+        colors = page
+            .get(at..at + nv * 4)
+            .ok_or_else(|| "proxy: colours out of range".to_string())?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect();
+    }
     if c.flags & GpuCluster::FLAG_CELLS != 0 {
-        return decode_cells(c, quant, vertices, &positions, record);
+        return decode_cells(c, quant, vertices, &positions, record, &colors);
     }
     let mut records = Vec::new();
     if vertices != ProxyVertexData::Positions {
@@ -807,6 +832,7 @@ fn decode_cluster(
         positions,
         lattice,
         records,
+        colors,
         tris,
     })
 }

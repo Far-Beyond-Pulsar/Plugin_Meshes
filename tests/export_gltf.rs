@@ -5,11 +5,11 @@
 use meshes_plugin as _;
 use std::path::Path;
 
-use asset_export::{Overwrite, export_to, exporter_by_id, exporters_for};
-use asset_import::{OptionValues, Previous, importer_for};
+use asset_export::{export_to, exporter_by_id, exporters_for, Overwrite};
+use asset_import::{importer_for, OptionValues, Previous};
 use meshes_component::mesh_cache::{
-    MeshAssetSettings, MeshAssetUpload, MeshLocalBounds, MeshMaterialSlot, MeshSection,
-    content_id_for_bytes, decode_asset, encode_asset,
+    content_id_for_bytes, decode_asset, encode_asset, MeshAssetSettings, MeshAssetUpload,
+    MeshLocalBounds, MeshMaterialSlot, MeshSection,
 };
 use meshes_plugin::helio_mesh_api::{MeshUpload, PackedVertex};
 use plugin_editor_api::SourceAlpha;
@@ -26,7 +26,7 @@ fn vertex(position: [f32; 3], normal: [f32; 3], uv: [f32; 2], sign: f32) -> Pack
 /// Two triangles, lopsided on every axis so a mirrored or swapped axis shows:
 /// one facing +Z, one facing +X with a mirrored tangent frame.
 fn sample() -> MeshAssetUpload {
-    let geometry = MeshUpload {
+    let mut geometry = MeshUpload {
         vertices: vec![
             vertex([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.1, 0.9], 1.0),
             vertex([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.8, 0.9], 1.0),
@@ -37,6 +37,11 @@ fn sample() -> MeshAssetUpload {
         ],
         indices: vec![0, 1, 2, 3, 4, 5],
     };
+    // Painted, and drawn so (`plain`): from red to blue and white.
+    geometry.vertices[0].set_linear_color([1.0, 0.0, 0.0, 1.0]);
+    geometry.vertices[1].set_linear_color([0.0, 0.0, 0.5, 1.0]);
+    // Painted for a graph the slot does not have: not in the file.
+    geometry.vertices[3].set_linear_color([0.0, 1.0, 0.0, 1.0]);
     let mut plain = MeshMaterialSlot {
         source_material: Some(0),
         name: "paint".to_string(),
@@ -45,6 +50,7 @@ fn sample() -> MeshAssetUpload {
     plain.surface.base_color = [0.2, 0.4, 0.6, 1.0];
     plain.surface.metallic = 0.25;
     plain.surface.roughness = 0.75;
+    plain.surface.vertex_colors = true;
     let mut leaf = MeshMaterialSlot {
         source_material: Some(1),
         name: "leaf".to_string(),
@@ -125,7 +131,7 @@ fn an_exported_mesh_imports_as_it_was() {
         &mut |_, _| {},
     )
     .unwrap();
-    assert!(lost.iter().any(|line| line.contains("Vertex colours")));
+    assert!(lost.iter().any(|line| line.contains("vertex colours")));
 
     let imported = importer_for("glb")
         .unwrap()
@@ -160,6 +166,12 @@ fn an_exported_mesh_imports_as_it_was() {
             close(&b.unpacked_normal(), &a.unpacked_normal());
             close(&b.unpacked_tangent(), &a.unpacked_tangent());
             assert_eq!(b.bitangent_sign(), a.bitangent_sign());
+            let expected = if section == 0 {
+                a.linear_color()
+            } else {
+                [1.0; 4]
+            };
+            close(&b.linear_color(), &expected);
         }
         // The front face still looks the way its normals do.
         let [p, q, r] = [b[0].position, b[1].position, b[2].position];
@@ -181,6 +193,7 @@ fn an_exported_mesh_imports_as_it_was() {
         close(&[b.surface.roughness], &[a.surface.roughness]);
         assert_eq!(b.surface.double_sided, a.surface.double_sided);
         assert_eq!(b.surface.alpha_cutoff, a.surface.alpha_cutoff);
+        assert_eq!(b.surface.vertex_colors, a.surface.vertex_colors);
     }
     // Emission past 1 travels as the emissive strength.
     let factors = imported.surfaces[1].factors.unwrap();

@@ -29,7 +29,7 @@ pub struct BakeJob {
     pub plan: Plan,
     /// Nodes of 8 words, then triangles of 12.
     pub(crate) bvh: Vec<u32>,
-    /// Views of 12 words, vertices of 12, faces of 4.
+    /// Views of 12 words, vertices of 16, faces of 4.
     pub(crate) mesh: Vec<u32>,
     pub(crate) triangles: u32,
     pub(crate) vertices: u32,
@@ -47,7 +47,11 @@ impl BakeJob {
     pub fn new(mesh: &Mesh, options: &BakeOptions) -> Result<Self, String> {
         let plan = plan(mesh, options)?;
         let count = mesh.positions.len();
-        if mesh.normals.len() != count || mesh.uvs.len() != count || mesh.tangents.len() != count {
+        if mesh.normals.len() != count
+            || mesh.uvs.len() != count
+            || mesh.tangents.len() != count
+            || !(mesh.colors.is_empty() || mesh.colors.len() == count)
+        {
             return Err("the mesh's vertex streams differ in length".into());
         }
         if mesh.materials.len() != mesh.indices.len() / 3 {
@@ -72,7 +76,7 @@ impl BakeJob {
         }
 
         let mut words =
-            Vec::with_capacity(plan.views.len() * 12 + count * 12 + mesh.materials.len() * 4);
+            Vec::with_capacity(plan.views.len() * 12 + count * 16 + mesh.materials.len() * 4);
         for view in &plan.views {
             for axis in view {
                 push3(&mut words, *axis, 0);
@@ -84,6 +88,8 @@ impl BakeJob {
             push3(&mut words, mesh.positions[i], uv.x.to_bits());
             push3(&mut words, mesh.normals[i], uv.y.to_bits());
             push3(&mut words, tangent.truncate(), tangent.w.to_bits());
+            let color = mesh.colors.get(i).copied().unwrap_or(glam::Vec4::ONE);
+            words.extend(color.to_array().map(f32::to_bits));
         }
         let faces = words.len() as u32;
         for (corners, &slot) in mesh.indices.as_chunks::<3>().0.iter().zip(mesh.materials) {
@@ -232,6 +238,7 @@ mod tests {
             normals: &[Vec3::Z; 4],
             uvs: &[Vec2::ZERO; 4],
             tangents: &[Vec4::ZERO; 4],
+            colors: &[],
             indices: &[0, 1, 2, 0, 2, 3],
             materials: &[0, 0],
         };
