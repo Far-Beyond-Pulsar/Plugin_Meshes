@@ -253,7 +253,7 @@ impl VgShadowCasters {
                 ty: match binding {
                     0 => wgpu::BufferBindingType::Uniform,
                     _ => wgpu::BufferBindingType::Storage {
-                        read_only: binding < 4 || binding > 6,
+                        read_only: !(4..=6).contains(&binding),
                     },
                 },
                 has_dynamic_offset: binding == 0,
