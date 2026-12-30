@@ -266,7 +266,7 @@ fn bay_flare(world: &mut World, z: f32, meshes: &Meshes, mats: &Mats) {
             flare_enabled: 1,
             flare_type: 1,
             flare_intensity: 0.3,
-            flare_scale: 1.0,
+            indirect_intensity: 1.0,
             flare_tint_r: 1.0,
             flare_tint_g: 0.7,
             flare_tint_b: 0.35,

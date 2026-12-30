@@ -271,7 +271,7 @@ pub(crate) fn mesh_asset_from_converted_scene(
     mut scene: helio_asset_compat::ConvertedScene,
 ) -> Option<MeshAssetUpload> {
     let mut material_slots: Vec<_> = (0..scene.materials.len())
-        .map(|index| material_slot(&scene.materials, index))
+        .map(|index| material_slot(&scene.materials, &scene.material_sources, index))
         .collect();
 
     let sectioned = scene.sectioned_mesh.take()?;
@@ -281,11 +281,16 @@ pub(crate) fn mesh_asset_from_converted_scene(
 /// The mesh material slot for source material `index`.
 fn material_slot(
     materials: &[helio_asset_compat::ConvertedMaterial],
+    sources: &[helio_asset_compat::MaterialSource],
     index: usize,
 ) -> MeshMaterialSlot {
     MeshMaterialSlot {
         source_material: Some(index as u32),
-        name: format!("Material {}", index + 1),
+        name: sources
+            .get(index)
+            .map(|source| source.name.trim())
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| format!("Material {}", index + 1), str::to_owned),
         material_asset: String::new(),
         surface: materials
             .get(index)
@@ -326,7 +331,7 @@ fn unbound_surface(tinted: bool) -> ImportedSurfaceMaterial {
 /// the source material index of each slot (`None` for a section with no
 /// material).
 pub(crate) fn mesh_asset_from_part(
-    materials: &[helio_asset_compat::ConvertedMaterial],
+    scene: &helio_asset_compat::ConvertedScene,
     part: &helio_asset_compat::ConvertedSectionedMesh,
 ) -> Option<(MeshAssetUpload, Vec<Option<usize>>)> {
     let mut used: Vec<Option<usize>> = Vec::new();
@@ -339,7 +344,7 @@ pub(crate) fn mesh_asset_from_part(
         .iter()
         .enumerate()
         .map(|(position, material)| match material {
-            Some(index) => material_slot(materials, *index),
+            Some(index) => material_slot(&scene.materials, &scene.material_sources, *index),
             None => MeshMaterialSlot {
                 source_material: None,
                 name: format!("Material {}", position + 1),
@@ -492,9 +497,39 @@ fn rewrite_metadata(path: &Path, edit: impl FnOnce(&mut MeshAssetFile)) -> Resul
     Ok(())
 }
 
+/// Which of `slots`, those of an earlier import, is the slot of source material
+/// `source` named `name`: the one with that name, for the modelling program may have
+/// put the materials in another order; by its place in the source only where the
+/// source gave no name, or gave the earlier slot none.
+pub(crate) fn previous_slot<'a, T>(
+    slots: &'a [T],
+    source: Option<u32>,
+    name: &str,
+    key: impl Fn(&T) -> (Option<u32>, &str),
+) -> Option<&'a T> {
+    // The names slots get here when the source has none.
+    let unnamed = |source: Option<u32>, name: &str| {
+        name.is_empty()
+            || source.is_some_and(|index| name == format!("Material {}", index + 1))
+            || name
+                .strip_prefix("Material Slot ")
+                .is_some_and(|number| number.parse::<u32>().is_ok())
+    };
+    let at_its_place = |slot: &&T| source.is_some() && key(slot).0 == source;
+    let named = || slots.iter().filter(|slot| key(slot).1 == name);
+    let by_name = || named().find(at_its_place).or_else(|| named().next());
+    if unnamed(source, name) {
+        slots.iter().find(at_its_place).or_else(by_name)
+    } else {
+        by_name().or_else(|| {
+            let mut slots = slots.iter().filter(at_its_place);
+            slots.find(|slot| unnamed(source, key(slot).1))
+        })
+    }
+}
+
 /// A reimport rewrites the `.mesh`; keep the default materials and asset
-/// settings authored on the previous version. Slots match by source material
-/// index, then by name. A first import starts with
+/// settings authored on the previous version ([`previous_slot`]). A first import starts with
 /// [`MeshAssetSettings::for_import`].
 fn carry_over_authored_metadata(native: &Path, upload: &mut MeshAssetUpload) {
     let Some((_, previous_slots, settings)) = read_metadata(native) else {
@@ -503,9 +538,8 @@ fn carry_over_authored_metadata(native: &Path, upload: &mut MeshAssetUpload) {
     };
     upload.settings = settings;
     for slot in &mut upload.material_slots {
-        let old = previous_slots.iter().find(|old| {
-            (slot.source_material.is_some() && old.source_material == slot.source_material)
-                || (!slot.name.is_empty() && old.name == slot.name)
+        let old = previous_slot(&previous_slots, slot.source_material, &slot.name, |old| {
+            (old.source_material, &old.name)
         });
         if let Some(old) = old {
             slot.material_asset = old.material_asset.clone();
@@ -563,8 +597,13 @@ pub fn load_import_scene(
     // copy that does not (the base material is their fallback).
     let document = crate::import::gltf_extras::GltfDocument::read(source);
     let load = crate::import::gltf_extras::loadable(source, document.as_ref());
-    helio_asset_compat::load_scene_file_with_values(load.path(), &ov)
-        .map_err(|e| format!("import conversion failed: {e}"))
+    let mut scene = helio_asset_compat::load_scene_file_with_values(load.path(), &ov)
+        .map_err(|e| format!("import conversion failed: {e}"))?;
+    let materials = scene.material_sources.iter_mut();
+    for image in materials.flat_map(|material| &mut material.images) {
+        image.path = load.source_of(&image.path);
+    }
+    Ok(scene)
 }
 
 /// Write the static geometry of a converted scene as the native `.mesh` at
@@ -604,8 +643,7 @@ pub fn write_mesh_parts(
     // A scene with instances baked has a part per placement, so thousands.
     let mut taken = std::collections::HashSet::new();
     for (index, part) in scene.parts.iter().enumerate() {
-        let Some((mut upload, source_materials)) = mesh_asset_from_part(&scene.materials, part)
-        else {
+        let Some((mut upload, source_materials)) = mesh_asset_from_part(scene, part) else {
             continue;
         };
         weld_vertices(&mut upload.geometry);
@@ -636,8 +674,8 @@ pub fn write_mesh_part(
     part: &helio_asset_compat::ConvertedSectionedMesh,
     path: &Path,
 ) -> Result<PathBuf, String> {
-    let (upload, _) = mesh_asset_from_part(&scene.materials, part)
-        .ok_or_else(|| "mesh part has no geometry".to_string())?;
+    let (upload, _) =
+        mesh_asset_from_part(scene, part).ok_or_else(|| "mesh part has no geometry".to_string())?;
     write_mesh_asset(upload, path)
 }
 
@@ -701,6 +739,28 @@ mod tests {
     use super::*;
     use bytemuck::Zeroable;
 
+    #[test]
+    fn a_slot_is_found_by_its_name_and_by_its_place_only_without_one() {
+        type Slot = (Option<u32>, &'static str);
+        let found = |slots: &[Slot], source, name: &str| {
+            previous_slot(slots, source, name, |slot| (slot.0, slot.1)).copied()
+        };
+        let named = [(Some(0), "Wood"), (Some(1), "Metal"), (Some(2), "Wood")];
+        assert_eq!(found(&named, Some(0), "Metal"), Some(named[1]));
+        assert_eq!(found(&named, Some(2), "Wood"), Some(named[2]));
+        assert_eq!(found(&named, Some(1), "Wood"), Some(named[0]));
+        // Another material took its place.
+        assert_eq!(found(&named, Some(0), "Glass"), None);
+        assert_eq!(found(&named, Some(1), "Material 2"), Some(named[1]));
+        // An import from before slots had the source's names.
+        let old = [(Some(0), "Material 1"), (Some(1), "Material 2")];
+        assert_eq!(found(&old, Some(1), "Metal"), Some(old[1]));
+        // Sections without a material.
+        let none = [(None, "Material 1"), (None, "Material 2")];
+        assert_eq!(found(&none, None, "Material 2"), Some(none[1]));
+        assert_eq!(found(&none, None, "Material 3"), None);
+    }
+
     /// The slot's imported surface carries the source's sidedness and coverage (what a
     /// graph material on the slot inherits); a mesh written before them reads one-sided
     /// and opaque until it is imported again.
@@ -717,7 +777,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let slot = material_slot(&[leaf], 0);
+        let slot = material_slot(&[leaf], &[], 0);
         assert!(slot.surface.double_sided);
         assert_eq!(slot.surface.alpha_cutoff, Some(0.3));
         let bark = helio_asset_compat::ConvertedMaterial {
@@ -725,7 +785,7 @@ mod tests {
             metallic_factor: 0.0,
             textures: Default::default(),
         };
-        let slot = material_slot(&[bark], 0);
+        let slot = material_slot(&[bark], &[], 0);
         assert!(!slot.surface.double_sided);
         assert_eq!(slot.surface.alpha_cutoff, None);
 
