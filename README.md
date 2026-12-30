@@ -70,7 +70,7 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 (`meshes_component::spline_mesh`) into `assets/spline_meshes/<object id>.mesh` and shows it with the object's
 `StaticMeshComponent`, so drawing, virtual geometry, shadows, ray tracing and collision need nothing new. It bakes on a
 property edit, and at a level save and at Play for a curve that changed. Splines is an optional requirement. The source
-is not subdivided, and roll is authored as a value at each end of the curve. Not yet verified by a build or run.
+is not subdivided, and roll is authored as a value at each end of the curve. It compiles; its tests and the editor flow have not been run.
 
 ## Lights of a source file
 
