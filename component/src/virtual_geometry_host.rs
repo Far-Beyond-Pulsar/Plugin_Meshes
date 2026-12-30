@@ -839,7 +839,7 @@ impl VirtualGeometryHost {
                 scale,
             })
             .collect();
-        let choice = choose(&copies, settings.budget_bytes);
+        let choice = choose(&copies, settings);
         for ((&(id, ..), cuts), level) in settled.iter().zip(&ladders).zip(&choice.levels) {
             let error = cuts.get(*level).map(|cut| cut.error);
             let Some(content) = self.contents.get_mut(&id) else {
