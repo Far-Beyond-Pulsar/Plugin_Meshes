@@ -113,7 +113,7 @@ impl VgDepthRaster {
         let alpha_layout = bgl(
             device,
             "VG Depth G1 (alpha)",
-            &helio_mats::vg_alpha::layout_entries(binding, 0, fragment),
+            &helio_mats::vg_alpha::drawing_layout_entries(binding, 0, fragment),
         );
         let solid = module(device, "VG Depth", shaders::depth_solid_source(tiles));
         let masked = module(
@@ -258,7 +258,7 @@ impl VgDepthRaster {
             &wgpu::BindGroupDescriptor {
                 label: Some("VG Depth G1 (alpha)"),
                 layout: &self.alpha_layout,
-                entries: &helio_mats::vg_alpha::bind_entries(
+                entries: &helio_mats::vg_alpha::drawing_bind_entries(
                     self.binding,
                     0,
                     i.materials,
