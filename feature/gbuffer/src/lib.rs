@@ -12,7 +12,7 @@
 //! | 1    | normal         | Rgba16Float   | world normal.xyz + F0.r           |
 //! | 2    | orm            | Rgba8Unorm    | AO, roughness, metallic, F0.g     |
 //! | 3    | emissive       | Rgba16Float   | emissive.rgb + F0.b               |
-//! | 7    | gbuffer_velocity | Rgba16Float  | motion.xy + depth residual.z / validity.w  |
+//! | 7    | gbuffer_velocity | Rgba16Float  | motion.xy + view-depth change.z / flags.w  |
 //!
 //! # Material Bind Group
 //!
