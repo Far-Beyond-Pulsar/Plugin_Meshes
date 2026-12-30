@@ -21,7 +21,8 @@
 // texture is sampled only for a pixel the triangle could still win.
 //
 // A cluster of volume cells comes here whatever its material: its vertices are placed as any
-// other's, and each thread walks the box of its cell's rectangle instead of a triangle's.
+// other's, and each thread walks the rows of its cell's rectangle (`sw_draw_cell`), apart from the
+// triangles, so that neither carries what the other needs.
 //
 // Requires vg_format.wgsl, vg_bindings.wgsl, vg_decode.wgsl, vg_raster_common.wgsl,
 // vg_cluster_place.wgsl, vg_tile_count.wgsl, vg_cells.wgsl, vg_cell_place.wgsl, the vg_alpha
@@ -35,6 +36,97 @@
 
 var<workgroup> sh_pos: array<vec4<f32>, 128>;
 var<workgroup> sh_uv: array<vec2<f32>, 128>;
+
+// Whether something nearer hides depth `d` at the pixel, or a dither or a clip leaves the pixel to
+// what is behind.
+fn sw_leaves(at: vec2<i32>, d: f32, fade: u32, keep: u32, instance: u32) -> bool {
+    if (d < textureLoad(hw_depth, at, 0)) { return true; }
+    return vg_level_faded_out(fade, instance, at) || vg_dithered_out(keep, at) || vg_dissolved(instance, at) || vg_chain_clipped(instance, vg_pixel_world(at.x, at.y, d), at);
+}
+
+fn sw_write(at: vec2<i32>, d: f32, id: u32) {
+    let key = (u64(bitcast<u32>(d)) << 32u) | u64(id);
+    atomicMax(&sw_keys[u32(at.y) * vg_params.width + u32(at.x)], key);
+}
+
+// Counts a triangle, or a cell, in every tile its box touches.
+fn sw_count_box(s: VgTriSetup, anchor: vec2<i32>) {
+    let tx0 = u32(s.px0) >> 4u;
+    let ty0 = u32(s.py0) >> 4u;
+    let tx1 = min(u32(s.px1) >> 4u, tx0 + 7u);
+    let ty1 = min(u32(s.py1) >> 4u, ty0 + 7u);
+    for (var ty = ty0; ty <= ty1; ty++) {
+        for (var tx = tx0; tx <= tx1; tx++) {
+            vg_tc_add(tx, ty, anchor, 0u, 1u);
+        }
+    }
+}
+
+// Whether `s` has pixels to draw; counts what the software raster does not handle.
+fn sw_draws(s: VgTriSetup) -> bool {
+    if (s.kind == VG_TRI_CLIPPED) {
+        atomicAdd(&stats[VG_STAT_CLIPPED_TRIS], 1u);
+    } else if (s.kind == VG_TRI_OVERSIZE) {
+        atomicAdd(&stats[VG_STAT_OVERSIZE_TRIS], 1u);
+    }
+    return vg_tri_draws(s);
+}
+
+// The pixels of a rectangle, row by row. Seen from the cell, the edges along it and those across it
+// each leave a stretch of a row, and the rectangle is what both do.
+struct VgCellRows {
+    // How far the middle of either stretch moves across for a step up, in pixels.
+    slope: vec2<f32>,
+    // Half of either stretch, in pixels.
+    half: vec2<f32>,
+}
+
+// The rows of a cell whose unit is `unit` pixels. Edges level with the rows bound none of them: the
+// box around the rectangle does (`vg_cell_setup`).
+fn vg_cell_rows(cell: VgCellDrawn, unit: vec2<f32>) -> VgCellRows {
+    let turn = vec2<f32>(cell.along.x, -cell.along.y);
+    let level = abs(turn) < vec2<f32>(1.0e-4);
+    let per = unit.x / select(turn, vec2<f32>(1.0), level);
+    var rows: VgCellRows;
+    rows.slope = select(-cell.along.yx * per / unit.y, vec2<f32>(0.0), level);
+    rows.half = select(cell.reach * abs(per), vec2<f32>(VG_GUARD), level);
+    return rows;
+}
+
+// The first and last pixel (x) of row `y` of the box `s` whose centre is in the rectangle around
+// `at`, by the box's own rule.
+fn vg_cell_span(s: VgTriSetup, rows: VgCellRows, at: vec2<f32>, y: i32) -> vec2<i32> {
+    let middle = rows.slope * (at.y - f32(y) - 0.5);
+    let lo = middle - rows.half;
+    let hi = middle + rows.half;
+    let first = i32(ceil(at.x + max(lo.x, lo.y) - 0.5));
+    let last = i32(ceil(at.x + min(hi.x, hi.y) - 0.5)) - 1;
+    return vec2<i32>(max(first, s.px0), min(last, s.px1));
+}
+
+// Draws the volume cell of vertex `v`, placed at `at` on the screen.
+fn sw_draw_cell(cs: u32, cl: VgCluster, h: VgdPos, m: mat4x4<f32>, v: u32, at: vec4<f32>, size: vec2<f32>, visible: u32, instance: u32, id: u32, count_tiles: bool, anchor: vec2<i32>) {
+    let cell = vg_cell_drawn(cs, cl, h, m, v, vec2<f32>(at.x, size.y - at.y) / size * 2.0 - 1.0);
+    let unit = cell.unit / max(at.w, 1.0e-30) * 0.5 * size;
+    let s = vg_cell_setup(at, vg_cell_extent(cell) * unit, vec2<i32>(size));
+    if (!sw_draws(s)) { return; }
+    if (count_tiles) {
+        sw_count_box(s, anchor);
+    }
+    let rows = vg_cell_rows(cell, unit);
+    let fade = vg_level_fade(visible);
+    for (var y = s.py0; y <= s.py1; y++) {
+        let span = vg_cell_span(s, rows, at.xy, y);
+        for (var x = span.x; x <= span.y; x++) {
+            let pixel = vec2<i32>(x, y);
+            if (sw_leaves(pixel, s.z0, fade, cell.keep, instance)) { continue; }
+            sw_write(pixel, s.z0, id);
+            if (count_tiles) {
+                vg_tc_add(u32(x) >> 4u, u32(y) >> 4u, anchor, 1u, 1u);
+            }
+        }
+    }
+}
 
 @compute @workgroup_size(128)
 fn sw_raster_masked_main(
@@ -90,7 +182,16 @@ fn sw_raster_masked_main(
         anchor = vg_tc_anchor();
     }
 
-    if (lid < n_tris) {
+    if (lid < n_tris && vg_is_cells(cl)) {
+        // Its three corners are the cell.
+        let v = vgd_tri(cs, cl, lid).x;
+        // One whose place is a hole of its surface has nothing.
+        if (v >= n_verts) {
+            atomicAdd(&stats[VG_STAT_CLIPPED_TRIS], 1u);
+        } else if (!(cuts && vga_rejects(alpha_mat, vga_alpha_level(alpha_mat, sh_uv[v], 0.0)))) {
+            sw_draw_cell(cs, cl, h, m, v, sh_pos[v], size_f, first + idx, vis.instance, vg_vis_pack(first + idx, lid), count_tiles, anchor);
+        }
+    } else if (lid < n_tris) {
         // An index past the cluster's vertices names a vertex no thread placed:
         // the triangle is set up from the cluster's first vertex alone (it has no
         // area) and counted as clipped.
@@ -108,19 +209,6 @@ fn sw_raster_masked_main(
         // `vg_tri_setup` swaps b and c itself for a mirrored transform; the uv and
         // clip w of the swapped corners follow.
         var s = vg_tri_setup(va, vb, vc, size_i, cull_back, mirrored);
-        let cells = vg_is_cells(cl);
-        var cell = VgCellDrawn();
-        // The cell's unit in pixels.
-        var unit = vec2<f32>(1.0);
-        if (cells) {
-            // Its three corners are the cell.
-            cell = vg_cell_drawn(cs, cl, h, m, ix.x, vec2<f32>(va.x, size_f.y - va.y) / size_f * 2.0 - 1.0);
-            unit = cell.unit / max(va.w, 1.0e-30) * 0.5 * size_f;
-            s = vg_cell_setup(va, vg_cell_extent(cell) * unit, size_i);
-            if (cuts && vg_tri_draws(s) && vga_rejects(alpha_mat, vga_alpha_level(alpha_mat, uva, 0.0))) {
-                s.kind = VG_TRI_EMPTY;
-            }
-        }
         if (!ix_valid) {
             s.kind = VG_TRI_CLIPPED;
         }
@@ -132,27 +220,15 @@ fn sw_raster_masked_main(
             uvb = uvc;
             uvc = tu;
         }
-        if (s.kind == VG_TRI_CLIPPED) {
-            atomicAdd(&stats[VG_STAT_CLIPPED_TRIS], 1u);
-        } else if (s.kind == VG_TRI_OVERSIZE) {
-            atomicAdd(&stats[VG_STAT_OVERSIZE_TRIS], 1u);
-        } else if (s.kind != VG_TRI_EMPTY) {
-            if (s.kind == VG_TRI_FLOAT && !cells) {
+        if (sw_draws(s)) {
+            if (s.kind == VG_TRI_FLOAT) {
                 atomicAdd(&stats[VG_STAT_FLOAT_TRIS], 1u);
             }
             let vis_index = first + idx;
             let id = vg_vis_pack(vis_index, lid);
 
-            let tx0 = u32(s.px0) >> 4u;
-            let ty0 = u32(s.py0) >> 4u;
-            let tx1 = min(u32(s.px1) >> 4u, tx0 + 7u);
-            let ty1 = min(u32(s.py1) >> 4u, ty0 + 7u);
             if (count_tiles) {
-                for (var ty = ty0; ty <= ty1; ty++) {
-                    for (var tx = tx0; tx <= tx1; tx++) {
-                        vg_tc_add(tx, ty, anchor, 0u, 1u);
-                    }
-                }
+                sw_count_box(s, anchor);
             }
 
             // Perspective-correct uv inputs and the footprint's mip level: set
@@ -163,13 +239,8 @@ fn sw_raster_masked_main(
             var uv_change = 0.0;
             var alpha_ready = false;
 
-            // The share of pixels the triangle's thinned part, or the cell, keeps.
-            var keep = VG_COMPOSED_KEEP_ALL;
-            if (cells) {
-                keep = cell.keep;
-            } else {
-                keep = vg_part_keep(ctx, cs, cl, m, ix.x);
-            }
+            // The share of pixels the triangle's thinned part keeps.
+            let keep = vg_part_keep(ctx, cs, cl, m, ix.x);
             let fade = vg_level_fade(vis_index);
             // An integer triangle's edge values step by constants
             // (`vg_int_walk_begin`); a float one evaluates each pixel.
@@ -188,18 +259,13 @@ fn sw_raster_masked_main(
                     var c: vec4<f32>;
                     if (is_int) {
                         c = vg_int_walk_cover(s, walk, row_e + walk.dx * (x - s.px0));
-                    } else if (cells) {
-                        let q = vec2<f32>(f32(x) + 0.5 - va.x, va.y - f32(y) - 0.5) / unit;
-                        if (!vg_cell_has(cell, q)) { continue; }
-                        c = vec4<f32>(1.0, 0.0, 0.0, s.z0);
                     } else {
                         c = vg_tri_cover_at(s, x, y);
                     }
                     let d = c.w;
                     if (d < 0.0) { continue; }
-                    if (d < textureLoad(hw_depth, vec2<i32>(x, y), 0)) { continue; }
-                    if (vg_level_faded_out(fade, vis.instance, vec2<i32>(x, y)) || vg_dithered_out(keep, vec2<i32>(x, y)) || vg_dissolved(vis.instance, vec2<i32>(x, y)) || vg_chain_clipped(vis.instance, vg_pixel_world(x, y, d), vec2<i32>(x, y))) { continue; }
-                    if (cuts && !cells && !alpha_ready) {
+                    if (sw_leaves(vec2<i32>(x, y), d, fade, keep, vis.instance)) { continue; }
+                    if (cuts && !alpha_ready) {
                         alpha_ready = true;
                         iw = vec3<f32>(1.0 / va.w, 1.0 / vb.w, 1.0 / vc.w);
                         let e1 = uvb - uva;
@@ -224,7 +290,7 @@ fn sw_raster_masked_main(
                         }
                     }
                     // Alpha test before the race.
-                    if (cuts && !cells) {
+                    if (cuts) {
                         let wgt = c.xyz * iw;
                         let uv = (uva * wgt.x + uvb * wgt.y + uvc * wgt.z) / max(wgt.x + wgt.y + wgt.z, 1.0e-30);
                         var cut = alpha_mat;
@@ -233,8 +299,7 @@ fn sw_raster_masked_main(
                         }
                         if (vga_rejects(cut, vga_alpha_level(alpha_mat, uv, lod))) { continue; }
                     }
-                    let key = (u64(bitcast<u32>(d)) << 32u) | u64(id);
-                    atomicMax(&sw_keys[u32(y) * vg_params.width + u32(x)], key);
+                    sw_write(vec2<i32>(x, y), d, id);
                     if (count_tiles) {
                         let tx = u32(x) >> 4u;
                         if (tx != run_tx) {

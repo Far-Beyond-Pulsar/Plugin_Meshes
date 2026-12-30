@@ -61,10 +61,3 @@ fn vg_cell_extent(cell: VgCellDrawn) -> vec2<f32> {
     let along = abs(cell.along);
     return vec2<f32>(dot(along, cell.reach), dot(along.yx, cell.reach));
 }
-
-// Whether `q`, from the cell in its units, is in the rectangle. A place on its edge is: whose of two
-// squares side by side it is, their boxes of pixels say (`vg_cell_setup`).
-fn vg_cell_has(cell: VgCellDrawn, q: vec2<f32>) -> bool {
-    let at = vec2<f32>(dot(q, cell.along), dot(q, vec2<f32>(-cell.along.y, cell.along.x)));
-    return all(abs(at) <= cell.reach * 1.00001);
-}
