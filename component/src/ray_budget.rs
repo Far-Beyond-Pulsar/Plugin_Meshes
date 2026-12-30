@@ -7,12 +7,14 @@
 //!
 //! **What goes.** A structure is worth the largest angle one of its instances spans from the eye of
 //! any scene: not the distance, because a mountain far away covers more of a reflection than a pebble
-//! nearby. Those that cover the most of the view for the memory they take are kept ([`rank`]), so that
-//! one huge mesh does not push out dozens of small ones. One that does not fit is passed over for
-//! smaller ones behind it. A mesh that is left out is in no reflection, ray-traced shadow or bounced
-//! light.
+//! nearby. The most important ones that fit are kept, and one that does not fit is passed over for
+//! smaller ones behind it. Alone that lets one huge mesh push out dozens of small ones, so a second
+//! choice takes the most important for the memory they need ([`Order::ForMemory`]), and the choice
+//! whose meshes span more in all is the plan. Neither is best everywhere: the second leaves out the
+//! large and detailed mesh that the view is about when small ones fill the memory. A mesh that is left
+//! out is in no reflection, ray-traced shadow or bounced light.
 //!
-//! **No flicker.** A kept structure counts for [`KEPT`] times its rank, and a size once known is
+//! **No flicker.** A kept structure counts for [`KEPT`] times its angle, in both choices and between them, and a size once known is
 //! remembered while the structure is wanted. A plan made again from the same wants is therefore the
 //! same plan.
 //!
@@ -38,11 +40,46 @@ pub(crate) struct Want {
     pub(crate) triangles: u64,
 }
 
-/// Which structures are kept first: the share of the view its largest instance covers (the square of
-/// its angle) for each triangle. Of triangles, not bytes: those are known before it is built, so the
-/// order does not change while a level loads.
-fn rank(want: Want) -> f64 {
-    want.importance * want.importance / want.triangles.max(1) as f64
+/// Which structures are taken first ([`RayBudget`]'s module doc).
+#[derive(Clone, Copy)]
+enum Order {
+    /// Those that span the largest angle.
+    Largest,
+    /// Those that span the most for each triangle. Of triangles, not bytes: those are known before it
+    /// is built, so the order does not change while a level loads.
+    ForMemory,
+}
+
+/// A structure a plan decides about.
+struct Candidate<K> {
+    key: K,
+    want: Want,
+    /// The angle it spans, more if it is kept already.
+    worth: f64,
+    bytes: Option<u64>,
+    takes: u64,
+}
+
+/// Which of `of` are kept under `limit` bytes when taken in `order`, and what they are worth in all.
+fn choose<K>(of: &[Candidate<K>], limit: u64, order: Order) -> (Vec<bool>, f64) {
+    let rank = |at: usize| match order {
+        Order::Largest => of[at].worth,
+        Order::ForMemory => of[at].worth / of[at].want.triangles.max(1) as f64,
+    };
+    let mut ranked: Vec<usize> = (0..of.len()).collect();
+    ranked.sort_by(|&a, &b| rank(b).total_cmp(&rank(a)));
+    let (mut kept, mut worth, mut taken) = (vec![false; of.len()], 0.0, 0u64);
+    for at in ranked {
+        let one = &of[at];
+        let must = one.worth == f64::INFINITY;
+        kept[at] = must || taken.saturating_add(one.takes) <= limit;
+        if kept[at] {
+            taken = taken.saturating_add(one.takes);
+            // What must stay is in every choice.
+            worth += if must { 0.0 } else { one.worth };
+        }
+    }
+    (kept, worth)
 }
 
 struct Planned {
@@ -150,7 +187,7 @@ impl<K: Clone + Eq + Hash> RayBudget<K> {
             let all = wants.entry(key).or_insert(*want);
             all.importance = all.importance.max(want.importance);
         }
-        let mut ranked = Vec::with_capacity(wants.len());
+        let mut of = Vec::with_capacity(wants.len());
         let (mut known_bytes, mut known_triangles) = (0u64, 0u64);
         for (key, want) in wants {
             let before = self.planned.get(key);
@@ -160,13 +197,29 @@ impl<K: Clone + Eq + Hash> RayBudget<K> {
                 known_triangles += want.triangles;
             }
             let kept = before.is_some_and(|planned| planned.kept);
-            let rank = rank(want) * if kept { KEPT } else { 1.0 };
-            ranked.push((rank, want, bytes, key.clone()));
+            of.push(Candidate {
+                key: key.clone(),
+                want,
+                worth: want.importance * if kept { KEPT } else { 1.0 },
+                bytes,
+                takes: 0,
+            });
         }
         if known_triangles > 0 {
             self.bytes_per_triangle = known_bytes as f64 / known_triangles as f64;
         }
-        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for one in &mut of {
+            one.takes = one.bytes.unwrap_or_else(|| self.guess(one.want.triangles));
+        }
+        let (largest, for_memory) = (
+            choose(&of, limit, Order::Largest),
+            choose(&of, limit, Order::ForMemory),
+        );
+        let kept = if for_memory.1 > largest.1 {
+            for_memory.0
+        } else {
+            largest.0
+        };
         let gone = |planned: &HashMap<K, Planned>| -> HashSet<K> {
             let left_out = planned.iter().filter(|(_, planned)| !planned.kept);
             left_out.map(|(key, _)| key.clone()).collect()
@@ -174,19 +227,14 @@ impl<K: Clone + Eq + Hash> RayBudget<K> {
         let before = gone(&self.planned);
         self.planned.clear();
         self.left_out = LeftOut::default();
-        let mut taken = 0u64;
-        for (_, want, bytes, key) in ranked {
-            let takes = bytes.unwrap_or_else(|| self.guess(want.triangles));
-            let kept = want.importance == f64::INFINITY || taken.saturating_add(takes) <= limit;
-            if kept {
-                taken = taken.saturating_add(takes);
-            } else {
+        for (one, kept) in of.into_iter().zip(kept) {
+            if !kept {
                 self.left_out.structures += 1;
-                self.left_out.bytes += takes;
+                self.left_out.bytes += one.takes;
             }
-            let triangles = want.triangles;
+            let (bytes, triangles) = (one.bytes, one.want.triangles);
             self.planned.insert(
-                key,
+                one.key,
                 Planned {
                     bytes,
                     triangles,
@@ -274,23 +322,27 @@ mod tests {
         assert!(!budget.leaves_out(&9), "unknown: not decided yet");
     }
 
+    /// The two levels the choice was measured in. `small`: twenty that take 10 each beside a huge one.
     #[test]
-    fn one_huge_structure_does_not_push_out_many_small_ones() {
-        let mut budget = RayBudget::default();
-        let want = |importance, triangles| Want {
-            importance,
-            triangles,
+    fn a_huge_structure_goes_for_many_others_but_not_for_a_few_pebbles() {
+        let plan = |huge: (f64, u64), small: f64, limit| {
+            let want = |importance, triangles| Want {
+                importance,
+                triangles,
+            };
+            let mut of: HashMap<u32, Want> = (1..=20).map(|key| (key, want(small, 10))).collect();
+            of.insert(0, want(huge.0, huge.1));
+            let mut budget = RayBudget::default();
+            let bytes = |key: &u32| Some(if *key == 0 { huge.1 } else { 10 });
+            budget.publish(1, limit, of, 0, bytes);
+            left_out(&budget, 21)
         };
-        // The first looks largest and takes as much as twenty of the others.
-        let mut of: HashMap<u32, Want> = (1..=20).map(|key| (key, want(0.5, 10))).collect();
-        of.insert(0, want(1.5, 200));
-        let bytes = |key: &u32| Some(if *key == 0 { 200 } else { 10 });
-        budget.publish(1, 300, of.clone(), 0, bytes);
-        assert_eq!(left_out(&budget, 21), [0]);
-        // A light one that looks large goes before heavy ones that look small.
-        of.insert(0, want(1.5, 50));
-        budget.publish(1, 50, of, 0, |key| Some(if *key == 0 { 50 } else { 10 }));
-        assert!(!budget.leaves_out(&0));
+        // As much as all the others, which are walls and columns: it goes.
+        assert_eq!(plan((2.0, 200), 0.5, 300), [0]);
+        // The building the view is about, among things that hardly show: it stays.
+        let gone = plan((1.0, 150), 0.02, 200);
+        assert_eq!(gone.len(), 15);
+        assert!(!gone.contains(&0));
     }
 
     #[test]

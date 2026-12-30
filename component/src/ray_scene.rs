@@ -96,8 +96,8 @@
 //!
 //! - **A limit on their memory** (`structure_memory_mb`, off by default). The
 //!   structures are streamed as above, and where those of the meshes within the
-//!   criterion take more than the limit, the meshes that cover the least of the view
-//!   for the memory they take are left out as if culled ([`crate::ray_budget`] decides, for all scenes of the
+//!   criterion take more than the limit, the meshes that look smallest, or take the
+//!   most memory for how large they look, are left out as if culled ([`crate::ray_budget`] decides, for all scenes of the
 //!   device). The re-test measures how large each structure's meshes look, so the
 //!   choice is made again when the eye has moved, when meshes came, and when the
 //!   size of a structure became known. Builds wait while the memory they need is
