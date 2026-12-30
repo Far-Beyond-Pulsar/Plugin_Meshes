@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
 use helio_component::skinning::PoseCurves;
+use pulsar_scenedb::{Entity, Mut, World};
 use skeletal_assets::morph::{MORPH_STILL, weights_of};
 use skeletal_assets::skmesh::MeshLod;
 
@@ -118,6 +119,57 @@ impl SkeletalMeshComponent {
     }
 }
 
+/// The meshes' script methods.
+#[pulsar_scenedb::component_methods]
+impl SkeletalMeshComponent {
+    /// Hold a morph target of the mesh (a shape of its face, for one) at
+    /// `weight`, whatever the animation says: 0 is the mesh as it is, 1 the
+    /// whole shape.
+    #[world_method(category = "Morph Targets")]
+    pub fn hold_morph_target(
+        world: &mut World,
+        entity: Entity,
+        name: String,
+        weight: f32,
+    ) -> Result<(), String> {
+        let mut mesh = shown(world, entity)?;
+        mesh.set_morph_target(&name, Some(weight));
+        Ok(())
+    }
+
+    /// Leave a morph target to the animation again; with no name, all of them.
+    #[world_method(category = "Morph Targets")]
+    pub fn release_morph_target(
+        world: &mut World,
+        entity: Entity,
+        name: String,
+    ) -> Result<(), String> {
+        let mut mesh = shown(world, entity)?;
+        if name.is_empty() {
+            mesh.clear_morph_targets();
+        } else {
+            mesh.set_morph_target(&name, None);
+        }
+        Ok(())
+    }
+
+    /// The weight a morph target is shown with now; 0 where the mesh has none
+    /// of the name.
+    #[world_method(category = "Morph Targets")]
+    pub fn morph_target_weight(world: &World, entity: Entity, name: String) -> Result<f64, String> {
+        let mesh = world.get::<SkeletalMeshComponent>(entity);
+        let mesh = mesh.ok_or(NO_MESH)?;
+        Ok(f64::from(mesh.morph_target(&name)))
+    }
+}
+
+const NO_MESH: &str = "the object has no skeletal mesh";
+
+fn shown(world: &mut World, entity: Entity) -> Result<Mut<'_, SkeletalMeshComponent>, String> {
+    let mesh = world.get_mut::<SkeletalMeshComponent>(entity);
+    mesh.ok_or_else(|| NO_MESH.to_string())
+}
+
 /// The morph targets of `lod` for the skin pass (`morphed` in
 /// `skin_cache.wgsl`): where the entries of each vertex begin, and where the
 /// last end, then the entries. One is the target, what it adds to the position
@@ -194,6 +246,36 @@ mod tests {
         // y is all of 511, z is -256 of 1024.
         assert_eq!(words[8], 511 << 10 | 768 << 20);
         assert!(super::words(&MeshLod::default()).is_empty());
+    }
+
+    /// By the script methods.
+    #[test]
+    fn a_script_holds_a_target_and_lets_it_go() {
+        type Mesh = SkeletalMeshComponent;
+        let mut world = World::new();
+        let entity = world.spawn();
+        assert!(Mesh::hold_morph_target(&mut world, entity, "smile".into(), 1.0).is_err());
+        let mut asset = SkeletalMeshAsset::new(None);
+        asset.morph_targets = vec!["smile".into(), "blink".into()];
+        world.insert(
+            entity,
+            Mesh {
+                loaded_mesh: Some(Arc::new(asset)),
+                ..Default::default()
+            },
+        );
+        let weight = |world: &World, name: &str| {
+            Mesh::morph_target_weight(world, entity, name.into()).unwrap()
+        };
+        for name in ["smile", "blink"] {
+            Mesh::hold_morph_target(&mut world, entity, name.into(), 0.5).unwrap();
+            assert_eq!(weight(&world, name), 0.5);
+        }
+        Mesh::release_morph_target(&mut world, entity, "smile".into()).unwrap();
+        let both = |world: &World| (weight(world, "smile"), weight(world, "blink"));
+        assert_eq!(both(&world), (0.0, 0.5));
+        Mesh::release_morph_target(&mut world, entity, String::new()).unwrap();
+        assert_eq!(both(&world), (0.0, 0.0));
     }
 
     #[test]
