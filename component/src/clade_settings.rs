@@ -11,10 +11,10 @@
 use helio_clade_format::thinning::Tuning;
 use helio_mesh_api::quality;
 use helio_settings::{
-    advanced, choice, display_pixels, following, live, number, pick, replaces, toggle, Fixed,
-    Follows, Group, Resolved, WasUnit,
+    Fixed, Follows, Group, Resolved, WasUnit, advanced, choice, display_pixels, following, live,
+    number, pick, replaces, toggle,
 };
-use helio_vg_format::{crown::Crown, VgCullScope};
+use helio_vg_format::{VgCullScope, crown::Crown};
 
 const DETAIL: &str = "Detail";
 const THINNING: &str = "Thinning";
@@ -321,7 +321,7 @@ impl CladeSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helio_settings::{upscale::TsrQuality, Applies, Value};
+    use helio_settings::{Applies, Value, upscale::TsrQuality};
 
     /// At the render scale the tuning was measured at, a project without keys draws what it did when
     /// these sizes were in render pixels, to a few percent. (Sizes on the display stay as they are when
