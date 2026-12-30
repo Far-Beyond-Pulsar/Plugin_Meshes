@@ -96,8 +96,8 @@
 //!
 //! - **A limit on their memory** (`structure_memory_mb`, off by default). The
 //!   structures are streamed as above, and where those of the meshes within the
-//!   criterion take more than the limit, the meshes that look smallest are left
-//!   out as if culled ([`crate::ray_budget`] decides, for all scenes of the
+//!   criterion take more than the limit, the meshes that cover the least of the view
+//!   for the memory they take are left out as if culled ([`crate::ray_budget`] decides, for all scenes of the
 //!   device). The re-test measures how large each structure's meshes look, so the
 //!   choice is made again when the eye has moved, when meshes came, and when the
 //!   size of a structure became known. Builds wait while the memory they need is
@@ -4094,11 +4094,11 @@ impl ShortFinding {
                 "ray-structures-memory",
                 Category::Performance,
                 Severity::Info,
-                "Small meshes are missing from reflections and ray-traced shadows",
+                "Meshes are missing from reflections and ray-traced shadows",
             )
             .detail(format!(
                 "Their ray structures do not fit in {} MiB; about {} MiB more would hold all that are in \
-                 reach. The meshes that look smallest are left out. Raise Ray Structures Memory (Project \
+                 reach. The meshes that show least for their memory are left out. Raise Ray Structures Memory (Project \
                  Settings, Ray Tracing), or set it to 0 for no limit.",
                 limit >> 20,
                 missing >> 20,

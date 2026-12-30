@@ -7,11 +7,12 @@
 //!
 //! **What goes.** A structure is worth the largest angle one of its instances spans from the eye of
 //! any scene: not the distance, because a mountain far away covers more of a reflection than a pebble
-//! nearby. The most important ones that fit are kept. One that does not fit is passed over for smaller
-//! ones behind it, so a single huge mesh does not leave the rest of the memory unused. A mesh that is
-//! left out is in no reflection, ray-traced shadow or bounced light.
+//! nearby. Those that cover the most of the view for the memory they take are kept ([`rank`]), so that
+//! one huge mesh does not push out dozens of small ones. One that does not fit is passed over for
+//! smaller ones behind it. A mesh that is left out is in no reflection, ray-traced shadow or bounced
+//! light.
 //!
-//! **No flicker.** A kept structure counts for [`KEPT`] times its angle, and a size once known is
+//! **No flicker.** A kept structure counts for [`KEPT`] times its rank, and a size once known is
 //! remembered while the structure is wanted. A plan made again from the same wants is therefore the
 //! same plan.
 //!
@@ -35,6 +36,13 @@ pub(crate) struct Want {
     /// The largest angle an instance spans, radians. Infinite: it is always kept.
     pub(crate) importance: f64,
     pub(crate) triangles: u64,
+}
+
+/// Which structures are kept first: the share of the view its largest instance covers (the square of
+/// its angle) for each triangle. Of triangles, not bytes: those are known before it is built, so the
+/// order does not change while a level loads.
+fn rank(want: Want) -> f64 {
+    want.importance * want.importance / want.triangles.max(1) as f64
 }
 
 struct Planned {
@@ -152,7 +160,7 @@ impl<K: Clone + Eq + Hash> RayBudget<K> {
                 known_triangles += want.triangles;
             }
             let kept = before.is_some_and(|planned| planned.kept);
-            let rank = want.importance * if kept { KEPT } else { 1.0 };
+            let rank = rank(want) * if kept { KEPT } else { 1.0 };
             ranked.push((rank, want, bytes, key.clone()));
         }
         if known_triangles > 0 {
@@ -264,6 +272,25 @@ mod tests {
         };
         assert_eq!(budget.left_out(), expected);
         assert!(!budget.leaves_out(&9), "unknown: not decided yet");
+    }
+
+    #[test]
+    fn one_huge_structure_does_not_push_out_many_small_ones() {
+        let mut budget = RayBudget::default();
+        let want = |importance, triangles| Want {
+            importance,
+            triangles,
+        };
+        // The first looks largest and takes as much as twenty of the others.
+        let mut of: HashMap<u32, Want> = (1..=20).map(|key| (key, want(0.5, 10))).collect();
+        of.insert(0, want(1.5, 200));
+        let bytes = |key: &u32| Some(if *key == 0 { 200 } else { 10 });
+        budget.publish(1, 300, of.clone(), 0, bytes);
+        assert_eq!(left_out(&budget, 21), [0]);
+        // A light one that looks large goes before heavy ones that look small.
+        of.insert(0, want(1.5, 50));
+        budget.publish(1, 50, of, 0, |key| Some(if *key == 0 { 50 } else { 10 }));
+        assert!(!budget.leaves_out(&0));
     }
 
     #[test]
