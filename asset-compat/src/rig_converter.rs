@@ -13,11 +13,14 @@
 //! nodes with keys. With [`crate::LoadConfig::rig_node_animations`] such a
 //! source gives one rig too ([`extract_node_rig`]): the moving mesh nodes and
 //! their ancestors are the bones, and every vertex follows its own node only.
+//! A node whose mesh an animation changes the shape of counts as moving.
 
 use std::collections::{HashMap, HashSet};
 
 use solid_rs::scene::{AnimationTarget, Interpolation, NodeId};
 use solid_rs::Scene;
+
+use crate::rig_morphs::{ImportedCurve, RigMorphDelta, RigMorphs};
 
 /// A rigged model: one skeleton, the mesh skinned to it, and its animations.
 #[derive(Clone, Debug)]
@@ -37,6 +40,8 @@ pub struct ImportedRig {
     pub lods: Vec<ImportedLod>,
     /// Names of the scene's materials; a section's `material_index` indexes this.
     pub material_names: Vec<String>,
+    /// The names of the morph targets of the rig's meshes, each one once.
+    pub morph_targets: Vec<String>,
     pub animations: Vec<ImportedClip>,
 }
 
@@ -45,6 +50,8 @@ pub struct ImportedLod {
     pub vertices: Vec<RigVertex>,
     /// One section per source material, in order of first use.
     pub sections: Vec<RigSection>,
+    /// For each of [`ImportedRig::morph_targets`], the vertices it moves.
+    pub morphs: Vec<Vec<RigMorphDelta>>,
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +97,8 @@ pub struct ImportedClip {
     pub duration: f32,
     /// Only bones the clip animates.
     pub tracks: Vec<ImportedTrack>,
+    /// The weights of the morph targets the clip uses.
+    pub curves: Vec<ImportedCurve>,
 }
 
 #[derive(Clone, Debug)]
@@ -226,7 +235,7 @@ fn placed_nodes<'a>(
 /// moves nothing.
 fn moved_nodes(scene: &Scene, animation: &solid_rs::scene::Animation) -> HashSet<NodeId> {
     const STILL: f32 = 1e-5;
-    let mut moved = HashSet::new();
+    let mut moved = crate::rig_morphs::changed_nodes(scene, animation);
     for channel in &animation.channels {
         let (id, stride) = match &channel.target {
             AnimationTarget::Translation(id) | AnimationTarget::Scale(id) => (*id, 3),
@@ -242,12 +251,7 @@ fn moved_nodes(scene: &Scene, animation: &solid_rs::scene::Animation) -> HashSet
             AnimationTarget::Scale(_) => t.scale.to_array().to_vec(),
             _ => t.translation.to_array().to_vec(),
         };
-        let curve = Curve {
-            interpolation: channel.interpolation,
-            times: &channel.times,
-            values: &channel.values,
-            stride,
-        };
+        let curve = Curve::of(channel, stride);
         let near = |key: &[f32], sign: f32| {
             key.iter()
                 .zip(&rest)
@@ -395,11 +399,13 @@ fn extract_node_rig(
             }),
     );
 
+    let morphs = RigMorphs::of(scene, meshes.iter().map(|m| m.mesh));
     Ok(Some(ImportedRig {
         source_skin: None,
         name: scene.name.clone(),
-        animations: extract_animations(scene, &bones, &bone_of, scale)?,
-        lods: extract_geometry(scene, config, meshes, joints.len())?,
+        animations: extract_animations(scene, &bones, &bone_of, &morphs, scale)?,
+        lods: extract_geometry(scene, config, meshes, joints.len(), &morphs)?,
+        morph_targets: morphs.names,
         bones,
         joints,
         material_names: scene.materials.iter().map(|m| m.name.clone()).collect(),
@@ -527,15 +533,17 @@ fn extract_skin_rig(
         })
         .collect();
 
+    let morphs = RigMorphs::of(scene, mesh_indices.iter().copied());
     let meshes = mesh_indices
         .into_iter()
         .map(|mesh| RigMesh { mesh, rigid: None })
         .collect();
-    let lods = extract_geometry(scene, config, meshes, skin.joints.len())?;
+    let lods = extract_geometry(scene, config, meshes, skin.joints.len(), &morphs)?;
     Ok(ImportedRig {
         source_skin: Some(skin_index),
         name: skin.name.clone(),
-        animations: extract_animations(scene, &bones, &bone_of, scale)?,
+        animations: extract_animations(scene, &bones, &bone_of, &morphs, scale)?,
+        morph_targets: morphs.names,
         bones,
         joints,
         lods,
@@ -548,6 +556,7 @@ fn extract_geometry(
     config: &crate::LoadConfig,
     meshes: Vec<RigMesh>,
     joint_count: usize,
+    morphs: &RigMorphs,
 ) -> crate::Result<Vec<ImportedLod>> {
     let scale = config.import_scale.x;
     let mut mesh_lods: std::collections::BTreeMap<usize, Vec<RigMesh>> =
@@ -564,8 +573,9 @@ fn extract_geometry(
     for (_, rig_meshes) in mesh_lods {
         let mut vertices: Vec<RigVertex> = Vec::new();
         let mut sections: Vec<RigSection> = Vec::new();
-        for RigMesh { mesh, rigid } in rig_meshes {
-            let mesh = &scene.meshes[mesh];
+        let mut moved = vec![Vec::new(); morphs.names.len()];
+        for RigMesh { mesh: index, rigid } in rig_meshes {
+            let mesh = &scene.meshes[index];
             // A mirrored node turns its triangles inside out; their order is
             // reversed with it.
             let mirrored = rigid.is_some_and(|(_, at)| at.determinant() < 0.0);
@@ -617,6 +627,8 @@ fn extract_geometry(
                     weights,
                 });
             }
+            let at = rigid.map(|(_, at)| at);
+            morphs.add(scene, index, base, at, scale, &mut moved);
             for primitive in &mesh.primitives {
                 if primitive.topology != solid_rs::geometry::Topology::TriangleList {
                     log::warn!(
@@ -649,7 +661,11 @@ fn extract_geometry(
                 }
             }
         }
-        lods.push(ImportedLod { vertices, sections });
+        lods.push(ImportedLod {
+            vertices,
+            sections,
+            morphs: moved,
+        });
     }
     if unweighted > 0 {
         log::warn!("{unweighted} skinned vertices had no usable weights and were bound to joint 0");
@@ -718,16 +734,25 @@ fn clean_weights(
 // ── Animation ──────────────────────────────────────────────────────────────
 
 /// One animated property of a node, ready to sample.
-struct Curve<'a> {
-    interpolation: Interpolation,
-    times: &'a [f32],
+pub(crate) struct Curve<'a> {
+    pub interpolation: Interpolation,
+    pub times: &'a [f32],
     values: &'a [f32],
-    /// Components per key (3 or 4).
+    /// Components per key (1, 3 or 4).
     stride: usize,
 }
 
-impl Curve<'_> {
-    fn is_valid(&self) -> bool {
+impl<'a> Curve<'a> {
+    pub fn of(channel: &'a solid_rs::scene::AnimationChannel, stride: usize) -> Self {
+        Self {
+            interpolation: channel.interpolation,
+            times: &channel.times,
+            values: &channel.values,
+            stride,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
         let width = self.stride
             * if self.interpolation == Interpolation::CubicSpline {
                 3
@@ -747,7 +772,7 @@ impl Curve<'_> {
 
     /// Value stored for key `k`: for a cubic spline, the middle element of its
     /// `[in tangent, value, out tangent]` triple.
-    fn key(&self, k: usize) -> &[f32] {
+    pub fn key(&self, k: usize) -> &[f32] {
         let width = if self.interpolation == Interpolation::CubicSpline {
             self.stride * 3
         } else {
@@ -862,7 +887,7 @@ impl Curve<'_> {
         }
     }
 
-    fn sample(&self, time: f32) -> Option<Vec<f32>> {
+    pub fn sample(&self, time: f32) -> Option<Vec<f32>> {
         self.sample_with_derivative(time).map(|(value, _)| value)
     }
 
@@ -930,6 +955,7 @@ fn extract_animations(
     scene: &Scene,
     bones: &[ImportedBone],
     bone_of: &HashMap<NodeId, usize>,
+    morphs: &RigMorphs,
     scale: f32,
 ) -> crate::Result<Vec<ImportedClip>> {
     let mut clips = Vec::new();
@@ -945,12 +971,7 @@ fn extract_animations(
             let Some(&bone) = bone_of.get(node) else {
                 continue;
             };
-            let curve = Curve {
-                interpolation: channel.interpolation,
-                times: &channel.times,
-                values: &channel.values,
-                stride,
-            };
+            let curve = Curve::of(channel, stride);
             if !curve.is_valid() {
                 return Err(crate::AssetError::InvalidData(format!(
                     "animation '{}' has malformed key times or output values",
@@ -964,7 +985,8 @@ fn extract_animations(
                 _ => entry.scale = Some(curve),
             }
         }
-        if curves.is_empty() {
+        let weights = morphs.curves(scene, animation)?;
+        if curves.is_empty() && weights.is_empty() {
             continue;
         }
 
@@ -1095,6 +1117,7 @@ fn extract_animations(
             name: clip_name(animation, n),
             duration: animation.duration(),
             tracks,
+            curves: weights,
         });
     }
     Ok(clips)

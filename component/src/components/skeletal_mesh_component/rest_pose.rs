@@ -150,6 +150,7 @@ mod tests {
             vertices: vec![vertex([0.0, 0.0, 0.0]), vertex([200.0, 0.0, 0.0])],
             indices: Vec::new(),
             sections: Vec::new(),
+            morphs: Vec::new(),
         }];
         mesh
     }

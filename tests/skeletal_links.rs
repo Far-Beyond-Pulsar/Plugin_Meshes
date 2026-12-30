@@ -46,6 +46,7 @@ fn triangle(skeleton: Option<skeletal_assets::ids::SkeletonId>) -> SkeletalMeshA
             index_count: 3,
             material_slot: 0,
         }],
+        morphs: Vec::new(),
     }];
     mesh
 }

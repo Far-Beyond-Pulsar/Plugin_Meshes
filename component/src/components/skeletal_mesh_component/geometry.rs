@@ -29,6 +29,7 @@ pub(super) struct Level {
     vertices: Arc<[PackedVertex]>,
     indices: Arc<[u32]>,
     skin: Arc<[SkinVertex]>,
+    morphs: Arc<[u32]>,
     sections: Vec<MeshSection>,
     /// SceneDB's keyed mesh pools use this identity to make the geometry
     /// resident exactly once per source mesh while poses change separately.
@@ -74,6 +75,7 @@ impl Level {
             vertices: vertices.collect(),
             indices: lod.indices.as_slice().into(),
             skin: skin.collect(),
+            morphs: super::morphs::words(lod).into(),
             sections: sections.collect(),
             key,
         }
@@ -97,6 +99,7 @@ impl SkeletalMeshComponent {
         self.vertices = shown.vertices.clone();
         self.indices = shown.indices.clone();
         self.skin_vertices = shown.skin.clone();
+        self.morph_words = shown.morphs.clone();
         self.mesh_sections.clone_from(&shown.sections);
         self.geometry_key = shown.key;
     }
@@ -199,6 +202,7 @@ pub(crate) mod tests {
                 vertices: vec![Default::default(); 9 - i],
                 indices: vec![0, 1, 2],
                 sections: Vec::new(),
+                morphs: Vec::new(),
             })
             .collect();
         let mut mesh = SkeletalMeshComponent::default();
