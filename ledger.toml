@@ -873,7 +873,7 @@ status = "verified"
 [[buffer]]
 key = "skin_poses"
 producers = []
-consumers = ["helio-pass-shadow", "helio-pass-vg"]
+consumers = ["helio-pass-shadow", "helio-pass-vg", "meshes_component"]
 owner = "helio_mesh_api (contract SKIN_POSES); written by meshes_component::skin_cache"
 disposition = "keep: the pose table virtual geometry poses its clusters by"
 target_contract = "SceneDB#84; 03-gpu-reflection-and-rendering.md"
@@ -905,7 +905,7 @@ status = "verified"
 [[site]]
 pattern = "change-cursor"
 file = "plugins/vendor/meshes/component/src/ray_scene.rs"
-count = 10
+count = 9
 owner = "meshes_component::ray_scene (WorldRayScene)"
 disposition = "keep: independent cursors over the meshes, their materials, owners, visibility, hierarchy, transforms and spaces; a change re-evaluates or re-places only the meshes it touches, an overflow looks at everything"
 target_contract = "Phase 5; 04-state-notifications.md"
@@ -936,7 +936,7 @@ status = "unverified"
 [[site]]
 pattern = "asset-pump"
 file = "plugins/vendor/meshes/component/src/virtual_geometry_host.rs"
-count = 1
+count = 2
 owner = "plugins/vendor/meshes/component/src/virtual_geometry_host.rs"
 disposition = "keep: asset preparation pumps the prepared rows into the host (docs/public/docs/engine-dev/rendering/asset-preparation.md)"
 target_contract = "docs/public/docs/engine-dev/rendering/asset-preparation.md"
@@ -1032,3 +1032,13 @@ disposition = "keep: how many rows of mesh_plant_list are live, written by the V
 target_contract = "Phase 3; docs/public/docs/engine-dev/foundations/plugin-system.md"
 test = "plugins/installed/tests/mesh_object_clade.rs (a_mesh_object_with_a_clade_draws_it_and_off_restores_the_mesh)"
 status = "verified"
+
+[[site]]
+pattern = "change-cursor"
+file = "plugins/vendor/meshes/component/src/mesh_places.rs"
+count = 3
+owner = "meshes_component::mesh_places (where a renderer's meshes are)"
+disposition = "keep: the owner, parent and transform journals say which meshes moved, so a place is made again only for those"
+target_contract = "docs/public/docs/engine-dev/rendering/render-graph.md"
+test = "none: no named test covers this site"
+status = "unverified"
