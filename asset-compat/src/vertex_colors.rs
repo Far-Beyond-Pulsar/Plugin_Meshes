@@ -72,8 +72,12 @@ pub(crate) fn to_linear(scene: &mut Scene, format: &str, colors: VertexColors) {
     };
     for vertex in scene.meshes.iter_mut().flat_map(|mesh| &mut mesh.vertices) {
         for color in vertex.colors.iter_mut().flatten() {
-            *color =
-                solid_rs::glam::Vec4::new(linear(color.x), linear(color.y), linear(color.z), color.w);
+            *color = solid_rs::glam::Vec4::new(
+                linear(color.x),
+                linear(color.y),
+                linear(color.z),
+                color.w,
+            );
         }
     }
 }
@@ -85,7 +89,11 @@ pub(crate) fn mark_tinted(scene: &mut ConvertedScene, colors: VertexColors) {
     let textured: Vec<bool> = scene
         .material_sources
         .iter()
-        .map(|m| m.images.iter().any(|i| i.semantic == TextureSemantic::BaseColor))
+        .map(|m| {
+            m.images
+                .iter()
+                .any(|i| i.semantic == TextureSemantic::BaseColor)
+        })
         .collect();
     let tinted = |vertices: &[PackedVertex], indices: &[u32], material: Option<usize>| {
         let wanted = match colors {
