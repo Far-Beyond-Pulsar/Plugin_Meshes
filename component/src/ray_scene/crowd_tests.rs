@@ -94,10 +94,24 @@ impl Stage {
     /// A character `far` metres from the eye.
     fn character_at(&mut self, far: f64) -> Entity {
         let entity = self.character();
-        let owner = self.world.get::<ComponentOwner>(entity).unwrap().entity();
-        let mut place = self.world.get_mut::<Transform>(owner).unwrap();
-        place.get_mut().position = [far, 0.0, 0.0];
+        self.walk_to(entity, [far, 0.0, 0.0]);
         entity
+    }
+
+    fn walk_to(&mut self, character: Entity, position: [f64; 3]) {
+        let owner = self.world.get::<ComponentOwner>(character).unwrap();
+        let owner = owner.entity();
+        let mut place = self.world.get_mut::<Transform>(owner).unwrap();
+        place.get_mut().position = position;
+    }
+
+    /// Where the instance of `character` stands in the TLAS, if it is traced.
+    fn traced_at(&self, character: Entity) -> Option<[f32; 3]> {
+        let entry = self.rays.entries.get(&character)?;
+        let slot = entry.state.as_ref().ok()?.slot?;
+        assert_eq!(self.rays.slots[slot], character);
+        let rows = self.rays.instances[slot].transform;
+        Some([rows[3], rows[7], rows[11]])
     }
 
     /// Whether `entity` shows a shared pose and is traced in that one.
@@ -273,6 +287,47 @@ fn a_shared_pose_is_traced_in_the_frame_that_shows_it() {
     }
 }
 
+/// Everyone moves in one frame and some of them out of reach: whoever leaves
+/// the TLAS, and so whichever slots change hands, each that stays is traced
+/// where it went.
+#[test]
+fn those_who_stay_are_traced_where_they_went_as_others_leave() {
+    let Some(mut stage) = Stage::new() else {
+        eprintln!("skipping: no GPU adapter with ray queries available");
+        return;
+    };
+    let crowd: Vec<Entity> = (0..12).map(|_| stage.character()).collect();
+    stage.frame();
+    stage.frames(2, 12);
+    let leaves: [fn(usize) -> bool; 4] = [
+        |at| at < 6,
+        |at| at >= 6,
+        |at| at % 2 == 0,
+        |at| at % 3 != 0,
+    ];
+    for (round, leaves) in leaves.into_iter().enumerate() {
+        // So far off that a character is too small to be traced.
+        let to = |at: usize| {
+            let far = if leaves(at) { 10_000.0 } else { 0.0 };
+            [far, round as f64, at as f64]
+        };
+        for (at, entity) in crowd.iter().enumerate() {
+            stage.walk_to(*entity, to(at));
+        }
+        let stay = (0..crowd.len()).filter(|at| !leaves(*at)).count();
+        // Those who came back may join a frame later.
+        stage.frame();
+        for (at, entity) in crowd.iter().enumerate() {
+            if let Some(place) = stage.traced_at(*entity) {
+                assert!(!leaves(at), "round {round}: {at} is out of reach");
+                assert_eq!(place.map(f64::from), to(at), "round {round}: {at}");
+            }
+        }
+        stage.frame();
+        stage.frames(1, stay);
+    }
+}
+
 /// With a budget of one BLAS a frame the nearest goes first, whether its pose
 /// is its own or shared, and a pose nobody is traced in takes none of it.
 #[test]
@@ -418,9 +473,8 @@ fn what_a_crowd_costs_to_prepare() {
             .collect();
         show_shared_poses(&mut stage.world, &shown);
         for (at, entity) in crowd.iter().enumerate() {
-            let owner = stage.world.get::<ComponentOwner>(*entity).unwrap().entity();
-            let mut place = stage.world.get_mut::<Transform>(owner).unwrap();
-            place.get_mut().position = [(at % 100) as f64, 0.0, (at / 100 + frame % 9) as f64];
+            let place = [(at % 100) as f64, 0.0, (at / 100 + frame % 9) as f64];
+            stage.walk_to(*entity, place);
         }
         stage.world.flush_gpu_mirror(&stage.queue);
         let mut encoder = stage.device.create_command_encoder(&Default::default());

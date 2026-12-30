@@ -2572,6 +2572,7 @@ impl WorldRayScene {
         };
         let moved = places.moved().iter().map(|entity| (*entity, ()));
         let placed = self.entries.par_each(moved, TOGETHER, place);
+        let mut changed_sides = Vec::new();
         for placed in placed.into_iter().flatten().flatten() {
             if let Some(slot) = placed.slot {
                 self.instances[slot].transform = placed.transform;
@@ -2592,8 +2593,13 @@ impl WorldRayScene {
                 }
             }
             if placed.changes_sides {
-                self.cull(placed.entity);
+                changed_sides.push(placed.entity);
             }
+        }
+        // After every slot found above was used: one that leaves gives its slot
+        // to the last ([`Self::leave_slot`]).
+        for entity in changed_sides {
+            self.cull(entity);
         }
     }
 
