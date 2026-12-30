@@ -10,6 +10,7 @@ enable wgpu_binding_array;
 //!use texture_feedback
 //!use frame_surface
 //!use mesh_draw_rows
+//!use mesh_facets
 //!use mesh_hashed_alpha
 //!use mesh_impostor_mean
 //!use mesh_representation
@@ -68,6 +69,9 @@ struct Globals {
 const MESH_MARK_MOVING: u32 = 1u;
 // It takes no decals (`INSTANCE_FLAG_NO_DECALS`).
 const MESH_MARK_NO_DECALS: u32 = 2u;
+// Where the triangle's facet (`mesh_facet`) starts: the byte of its first vertex, which
+// all three share where there is one.
+const MESH_MARK_FACET_SHIFT: u32 = 8u;
 
 // Whether the graph requested baked lighting's lightmap UV as the G-buffer's
 // surface payload (`helio_frame_api::gbuffer::payload`): the drawer then
@@ -320,7 +324,8 @@ fn mesh_vertex(
         || any(space_prev[0] != space[0]) || any(space_prev[1] != space[1])
         || any(space_prev[2] != space[2]) || any(space_prev[3] != space[3]);
     out.marks = select(0u, MESH_MARK_MOVING, moved || (inst.flags & INSTANCE_FLAG_SKINNED) != 0u)
-        | select(0u, MESH_MARK_NO_DECALS, (inst.flags & INSTANCE_FLAG_NO_DECALS) != 0u);
+        | select(0u, MESH_MARK_NO_DECALS, (inst.flags & INSTANCE_FLAG_NO_DECALS) != 0u)
+        | (mesh_facet(v.normal) << MESH_MARK_FACET_SHIFT);
     
     // The object's lightmap atlas UV, as the surface payload, when the graph
     // requested it (baked lighting's `LIGHTMAP_UV`); otherwise the plain tag.
@@ -475,6 +480,8 @@ fn mesh_face(vertex: VertexOutput, front: bool, material: GpuMaterial) -> Vertex
 fn mesh_surface(input: VertexOutput, material: GpuMaterial, material_tex: MaterialTextureData, content_to_drawn: mat3x3<f32>, eye: vec3<f32>) -> SurfaceData {
     let drawn_to_content = transpose(content_to_drawn);
     material_vertex_color = input.vertex_color;
+    specular_aa_facet_turn = mesh_facet_turn(
+        (input.marks >> MESH_MARK_FACET_SHIFT) & 0xffu, mesh_pixel_size(dpdx(input.mesh_position), dpdy(input.mesh_position)));
     var surface = radiant_eval_surface(material, material_tex, MaterialInput(
         input.clip_position, input.content_position, drawn_to_content * input.world_normal,
         drawn_to_content * input.world_tangent, input.bitangent_sign, input.tex_coords, input.tex_coords1,

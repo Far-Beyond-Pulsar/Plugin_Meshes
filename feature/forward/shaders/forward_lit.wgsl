@@ -19,6 +19,7 @@
 //!use texture_feedback
 //!use frame_surface
 //!use mesh_draw_rows
+//!use mesh_facets
 //!use mesh_skinning
 //!use mesh_vertex_color
 //!use frame_ray_stream
@@ -108,6 +109,9 @@ struct VertexOutput {
     @location(7) cut_coord:      vec3<f32>,
     // The mesh's vertex colour, linear (`material_vertex_color`).
     @location(8) vertex_color:   vec4<f32>,
+    // The triangle's facet (`mesh_facet`) and the point in the mesh's own space.
+    @location(9) @interpolate(flat) facet: u32,
+    @location(10) mesh_position: vec3<f32>,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -153,6 +157,8 @@ fn vs_main(v: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u32) -
     out.tex_coords1    = v.tex_coords1;
     out.material_id    = inst.material_id;
     out.vertex_color   = mesh_color(v.color);
+    out.facet          = mesh_facet(v.normal);
+    out.mesh_position  = local_position;
     out.cut_coord      = vec3<f32>(2.0);
     if MESH_CUT_AWAY {
         let cut = mesh_cut_away[inst.mesh_id];
@@ -178,6 +184,7 @@ fn forward_surface(input: VertexOutput) -> SurfaceData {
     let material_tex = material_texture_data(material,input.material_id);
 
     material_vertex_color = input.vertex_color;
+    specular_aa_facet_turn = mesh_facet_turn(input.facet, mesh_pixel_size(dpdx(input.mesh_position), dpdy(input.mesh_position)));
     let surface = radiant_eval_surface(material, material_tex, MaterialInput(
         input.clip_position, input.world_position, input.world_normal,
         input.world_tangent, input.bitangent_sign, input.tex_coords, input.tex_coords1,

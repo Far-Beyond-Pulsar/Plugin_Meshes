@@ -26,6 +26,7 @@
 //!use texture_feedback
 //!use frame_surface
 //!use mesh_draw_rows
+//!use mesh_facets
 //!use mesh_skinning
 //!use mesh_vertex_color
 //!use frame_ray_stream
@@ -151,6 +152,9 @@ struct VertexOutput {
     @location(7) tex_coords1:    vec2<f32>,
     // The mesh's vertex colour, linear (`material_vertex_color`).
     @location(8) vertex_color:   vec4<f32>,
+    // The triangle's facet (`mesh_facet`) and the point in the mesh's own space.
+    @location(9) @interpolate(flat) facet: u32,
+    @location(10) mesh_position: vec3<f32>,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -188,6 +192,8 @@ fn vs_main(vertex: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u
     out.bitangent_sign = unpack4x8snorm(vertex.tangent).w;
     out.material_id    = inst.material_id;
     out.vertex_color   = mesh_color(vertex.color);
+    out.facet          = mesh_facet(vertex.normal);
+    out.mesh_position  = local_position;
     out.world_scale    = (length(inst.transform[0].xyz) + length(inst.transform[1].xyz)
         + length(inst.transform[2].xyz)) / 3.0 * length(space[0].xyz);
     return out;
@@ -480,6 +486,7 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
     );
     // The material's own surface, its graph run (colour, opacity, normal,
     // roughness, emission per pixel).
+    specular_aa_facet_turn = mesh_facet_turn(input.facet, mesh_pixel_size(dpdx(input.mesh_position), dpdy(input.mesh_position)));
     let s = radiant_eval_surface(material, material_tex, material_input);
 
     var alpha = clamp(s.alpha, 0.0, 1.0);
@@ -652,6 +659,7 @@ fn fs_feedback(input: VertexOutput) {
         cameras[0].position_near.xyz, globals.frame,
     );
     // The surface's own reads (its graph's), the same the shading entry makes.
+    specular_aa_facet_turn = mesh_facet_turn(input.facet, mesh_pixel_size(dpdx(input.mesh_position), dpdy(input.mesh_position)));
     let surface = radiant_eval_surface(material, material_tex, material_input);
     if surface.alpha <= 0.001 { discard; }
 }

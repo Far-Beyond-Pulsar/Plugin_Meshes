@@ -25,7 +25,7 @@ pub struct PackedVertex {
     /// UV1: the second uv set (lightmaps, tiled layers), two half floats
     /// ([`Self::lightmap_uv`]).
     pub tex_coords1: [u16; 2],
-    /// snorm8x4: xyz; w unused.
+    /// snorm8x4: xyz, and in the top byte the vertex's facet ([`Self::facet`]).
     pub normal: u32,
     /// snorm8x4: xyz, and in w the bitangent's sign, +1 or -1
     /// ([`Self::bitangent_sign`]).
@@ -88,6 +88,17 @@ impl PackedVertex {
     /// The stored normal, as close to unit length as a byte a channel keeps it.
     pub fn unpacked_normal(&self) -> [f32; 3] {
         unpack_snorm3(self.normal)
+    }
+
+    /// How narrow the flat facet the vertex belongs to is and how far the
+    /// surface turns at its sides, as [`crate::mark_facets`] stores it
+    /// ([`crate::unpack_facet`]); 0: nothing to know.
+    pub fn facet(&self) -> u8 {
+        (self.normal >> 24) as u8
+    }
+
+    pub fn set_facet(&mut self, facet: u8) {
+        self.normal = (self.normal & 0x00ff_ffff) | u32::from(facet) << 24;
     }
 
     /// The stored tangent's direction ([`Self::bitangent_sign`] is its w).

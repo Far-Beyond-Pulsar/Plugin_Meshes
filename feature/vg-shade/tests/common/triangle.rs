@@ -39,12 +39,16 @@ pub struct Shaded {
     /// In pixels.
     pub worst_motion: f32,
     pub worst_normal: f32,
+    /// The least and the most roughness of its pixels.
+    pub roughness: [f32; 2],
 }
 
 impl Shaded {
     pub fn check(&self) {
         assert!(self.worst_motion < 0.01, "a motion vector is off: {self:?}");
         assert!(self.worst_normal < 0.01, "a normal is off: {self:?}");
+        // The material's (`common::material`), which nothing makes smoother.
+        assert!(self.roughness[0] > 0.495, "the roughness is off: {self:?}");
     }
 }
 
@@ -273,7 +277,9 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
 
     let velocity_px = read_texture(gpu, &velocity, 8, wgpu::TextureAspect::All);
     let normal_px = read_texture(&gpu, &normal_tex, 4, wgpu::TextureAspect::All);
+    let orm_px = read_texture(gpu, &orm, 4, wgpu::TextureAspect::All);
     let (mut worst_motion, mut worst_normal) = (0.0f32, 0.0f32);
+    let mut roughness = [1.0f32, 0.0];
     for (i, want) in want.iter().enumerate() {
         let got = f16s(&velocity_px, i);
         let Some((moved, normal)) = want else {
@@ -287,10 +293,13 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
             normal_px[i * 4..i * 4 + 4].try_into().unwrap(),
         ));
         worst_normal = worst_normal.max((Vec3::new(n[0], n[1], n[2]) - *normal).length());
+        let rough = f32::from(orm_px[i * 4 + 1]) / 255.0;
+        roughness = [roughness[0].min(rough), roughness[1].max(rough)];
     }
     Shaded {
         pixels: covered,
         worst_motion,
         worst_normal,
+        roughness,
     }
 }

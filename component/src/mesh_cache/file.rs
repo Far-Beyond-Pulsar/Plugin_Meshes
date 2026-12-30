@@ -199,8 +199,12 @@ pub(super) fn read_asset(
         Some(bounds) => bounds,
         None => MeshLocalBounds::from_vertices(&vertices)?,
     };
+    let mut geometry = MeshUpload { vertices, indices };
+    if layout.version < VERSION_MAPPABLE {
+        helio_mesh_api::mark_facets(&mut geometry);
+    }
     let asset = MeshAssetUpload {
-        geometry: MeshUpload { vertices, indices },
+        geometry,
         sections,
         material_slots,
         bounds,
@@ -274,7 +278,7 @@ fn converted(path: &Path) -> pulsar_scenedb::DerivedRequest<'_> {
         kind: "mesh_geometry",
         source: path,
         settings: "",
-        // 2: a vertex has a colour.
+        // 2: a vertex has a colour and its facet.
         version: 2,
     }
 }

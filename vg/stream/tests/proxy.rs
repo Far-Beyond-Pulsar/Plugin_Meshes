@@ -441,6 +441,7 @@ fn a_fallback_cut_carries_its_vertices_attribute_records() {
             uv1: [0.0, 0.0],
             // Painted by direction.
             color: [n[0] * 0.5 + 0.5, n[1] * 0.5 + 0.5, 0.0, 1.0],
+            facet: 0,
         }
         .encode_colored();
         attributes.extend_from_slice(&record);

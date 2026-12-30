@@ -18,7 +18,9 @@
 //! the source-geometry content id or discards the classic mesh. v6 stores the
 //! geometry as the engine reads it (aligned), so a loaded mesh can be the file
 //! mapped rather than a copy in memory ([`file`]). v7 is the same with a colour
-//! in each vertex ([`PackedVertex`]).
+//! in each vertex ([`PackedVertex`]) and its facet
+//! ([`helio_mesh_api::mark_facets`]); an older file is given them as it is read,
+//! and its content id does not change.
 //!
 //! # v2: content-id provenance (Pulsar-Native#632/#658)
 //!
@@ -75,8 +77,8 @@ const VERSION_WITH_BOUNDS: u32 = 5;
 /// the geometry starting at [`HEADER_V6`]. The content id is still the one the
 /// mesh was imported with. Its vertices have no colour ([`UncoloredVertex`]).
 const VERSION_WITHOUT_COLORS: u32 = 6;
-/// Version 7 is version 6 with the vertices stored as [`PackedVertex`]: what a
-/// mapping of the file reads.
+/// Version 7 is version 6 with the vertices stored as [`PackedVertex`], their
+/// facets found ([`helio_mesh_api::mark_facets`]): what a mapping of the file reads.
 const VERSION_MAPPABLE: u32 = 7;
 const HEADER: usize = 4 + 4 + 8 + 8; // magic + version + vertex_count + index_count
 /// v2 only: `HEADER` bytes plus a trailing 16-byte `content_id: u128`,
@@ -434,7 +436,7 @@ impl From<&PackedVertex> for DiskVertex {
             bitangent_sign: v.bitangent_sign(),
             tex_coords0: v.tex_coords0,
             tex_coords1: v.lightmap_uv(),
-            normal: v.normal,
+            normal: v.normal & 0x00ff_ffff,
             tangent: v.tangent & 0x00ff_ffff,
         }
     }

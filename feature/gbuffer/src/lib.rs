@@ -164,9 +164,10 @@ pub struct GBufferPass {
 pub const GBUFFER_PROGRAM: &str = include_str!("../shaders/gbuffer.wgsl");
 /// The snippets [`GBUFFER_PROGRAM`] composes with: the meshes' draw rows and
 /// skin cache, and the frame's G-buffer output.
-pub const GBUFFER_PROGRAM_SNIPPETS: [helio_core::shader::ShaderSnippet; 12] = [
+pub const GBUFFER_PROGRAM_SNIPPETS: [helio_core::shader::ShaderSnippet; 13] = [
     helio_frame_api::gbuffer::MOTION_SNIPPET,
     helio_mesh_api::DRAW_ROWS_SNIPPET,
+    helio_mesh_api::FACETS_SNIPPET,
     helio_mesh_api::HASHED_ALPHA_SNIPPET,
     helio_mesh_api::IMPOSTOR_MEAN_SNIPPET,
     helio_mesh_api::REPRESENTATION_SNIPPET,
