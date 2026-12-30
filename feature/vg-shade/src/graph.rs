@@ -214,8 +214,8 @@ pub struct VgShadePorts {
     orm: Port<Texture>,
     emissive: Port<Texture>,
     surface: Port<Texture>,
-    sss: Port<Texture>,
-    extra: Port<Texture>,
+    lobes: Port<Texture>,
+    specular: Port<Texture>,
     velocity: Port<Texture>,
     depth: Port<Texture>,
 }
@@ -226,13 +226,13 @@ impl VgShadePorts {
         let mut storage = |c: helio_core::graph::ports::Contract<Texture>| {
             io.modify(c.name, c, Access::StorageWrite)
         };
-        let [albedo, normal, orm, emissive, sss, extra, velocity] = [
+        let [albedo, normal, orm, emissive, lobes, specular, velocity] = [
             gbuffer::ALBEDO,
             gbuffer::NORMAL,
             gbuffer::ORM,
             gbuffer::EMISSIVE,
-            gbuffer::SSS,
-            gbuffer::EXTRA,
+            gbuffer::LOBES,
+            gbuffer::SPECULAR,
             gbuffer::VELOCITY,
         ]
         .map(&mut storage);
@@ -266,8 +266,8 @@ impl VgShadePorts {
                 gbuffer::SURFACE,
                 Access::ColorAttachment,
             ),
-            sss,
-            extra,
+            lobes,
+            specular,
             velocity,
             depth: io.host_target("depth_target", gbuffer::DEPTH),
         }
@@ -506,14 +506,14 @@ impl RenderPass for VgShadePass {
         let spaces = ctx.try_buffer(self.ports.spaces);
         let spaces_prev = ctx.try_buffer(self.ports.spaces_prev);
         let view_remaps = self.ports.view_remaps.and_then(|port| ctx.try_buffer(port));
-        let [albedo, normal, orm, emissive, surface_tag, sss, extra, velocity, depth] = [
+        let [albedo, normal, orm, emissive, surface_tag, lobes, specular, velocity, depth] = [
             self.ports.albedo,
             self.ports.normal,
             self.ports.orm,
             self.ports.emissive,
             self.ports.surface,
-            self.ports.sss,
-            self.ports.extra,
+            self.ports.lobes,
+            self.ports.specular,
             self.ports.velocity,
             self.ports.depth,
         ]
@@ -560,8 +560,8 @@ impl RenderPass for VgShadePass {
             orm: &orm,
             emissive: &emissive,
             surface_tag: &surface_tag,
-            sss: &sss,
-            extra: &extra,
+            lobes: &lobes,
+            specular: &specular,
             velocity: &velocity,
             depth: &depth,
         };
