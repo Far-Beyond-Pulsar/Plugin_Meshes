@@ -1,6 +1,7 @@
 //! What the meshes plugin registers for a game (and the editor): every
 //! runtime contribution, grouped by the engine seam it plugs into.
 
+use engine_backend::scene::asset_geometry::AssetGeometryRegistration;
 use engine_backend::scene::game_hooks::{
     AssetChangedRegistration, AssetLinksChangedRegistration, ContentReportRegistration,
 };
@@ -48,6 +49,15 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     });
 
     // ── Scene ───────────────────────────────────────────────────────────────
+
+    // The geometry of a mesh file named by a component that shows none of it:
+    // a collider's, and the navmesh that walks on it.
+    p.add(AssetGeometryRegistration {
+        origin: p.origin(),
+        extension: "mesh",
+        version: meshes_component::asset_geometry::mesh_asset_version,
+        read: meshes_component::asset_geometry::mesh_asset_geometry,
+    });
 
     // What an object's mesh instances author fixes the object.
     p.add(MovabilityRegistration {
