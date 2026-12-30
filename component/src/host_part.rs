@@ -561,13 +561,11 @@ impl RenderHostPart for MeshesHostPart {
         self.impostors
             .runtime()
             .set_host_pending(self.impostors.pending());
-        self.virtual_geometry
-            .runtime()
-            .set_host_pending(
-                self.virtual_geometry.pending()
-                    || self.owned_geometry.pending()
-                    || self.instanced.pending(),
-            );
+        self.virtual_geometry.runtime().set_host_pending(
+            self.virtual_geometry.pending()
+                || self.owned_geometry.pending()
+                || self.instanced.pending(),
+        );
         #[cfg(feature = "prepare")]
         self.loading.follow(
             self.virtual_geometry.loading_meshes(),
