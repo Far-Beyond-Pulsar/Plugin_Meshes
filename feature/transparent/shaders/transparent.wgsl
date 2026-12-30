@@ -178,10 +178,10 @@ fn vs_main(vertex: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u
     out.clip_position  = cameras[0].proj * (cameras[0].view * world_pos);
     out.world_position = world_pos.xyz;
     out.world_normal   = normalize(normal_mat * local_normal);
-    out.world_tangent  = normal_mat * local_tangent;
+    out.world_tangent  = space_rot * (inst.transform * vec4<f32>(local_tangent, 0.0)).xyz;
     out.tex_coords     = vertex.tex_coords;
     out.tex_coords1    = vertex.tex_coords1;
-    out.bitangent_sign = unpack4x8snorm(vertex.tangent).w;
+    out.bitangent_sign = instance_bitangent_sign(inst, vertex.tangent);
     out.material_id    = inst.material_id;
     out.world_scale    = (length(inst.transform[0].xyz) + length(inst.transform[1].xyz)
         + length(inst.transform[2].xyz)) / 3.0 * length(space[0].xyz);
