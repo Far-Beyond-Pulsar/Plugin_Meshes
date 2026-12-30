@@ -147,7 +147,7 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             "keep_thin_shapes",
             "Keep Thin Shapes",
             PAGE,
-            false,
+            true,
             "Simplified vines, roots and grass are widened so that they do not get thinner and fade out with distance; close to it their outline is a little less exact. Turning it on or off prepares every mesh with virtual geometry again. Meshes too intricate for the ordinary way always do this",
         ))),
         advanced(live(number(
@@ -457,7 +457,7 @@ mod tests {
         assert_eq!((s.page_budget_mb, s.page_uploads), (0, 16), "automatic");
         assert_eq!((s.coarser_when_full, s.coarser_limit), (false, 16.0));
         assert_eq!(s.max_visible_clusters, 4_194_304);
-        assert!(s.two_phase_occlusion && s.fit_cut_outs && !s.keep_thin_shapes);
+        assert!(s.two_phase_occlusion && s.fit_cut_outs && s.keep_thin_shapes);
         assert_eq!((s.compute_edge, s.compute_edge_leaves), (4.0, 4.0));
         assert_eq!(s.plant_detail, helio_vg_format::DEFAULT_CROWDED_ERROR);
         assert_eq!((s.ask_in_view, s.ask_margin), (false, 10.0));
