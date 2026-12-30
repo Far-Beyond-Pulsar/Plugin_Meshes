@@ -173,7 +173,7 @@ mod tests {
                 let id = crate::mesh_cache::content_id_for_bytes(&want.geometry);
                 let baked = crate::mesh_cache::encode_asset(&want, id);
                 let to = root.join("primitives").join(name).with_extension("mesh");
-                engine_fs::virtual_fs::write_file(&to, &baked).expect("written");
+                engine_fs::virtual_fs::save_file(&to, &baked).expect("written");
                 continue;
             }
             let (got, _) = crate::mesh_cache::decode_asset(bytes).expect("a native mesh");

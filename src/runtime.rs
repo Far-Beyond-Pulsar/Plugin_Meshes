@@ -2,6 +2,7 @@
 //! runtime contribution, grouped by the engine seam it plugs into.
 
 use engine_backend::scene::asset_geometry::AssetGeometryRegistration;
+use engine_backend::scene::content::ContentRegistration;
 use engine_backend::scene::game_hooks::{
     AssetChangedRegistration, AssetLinksChangedRegistration, AssetReadAheadRegistration,
     ContentReportRegistration,
@@ -25,10 +26,16 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.components()
         .class::<StaticMeshComponent>(ClassSpec {
             streams: Some(meshes_component::streaming::static_mesh_reach),
+            scenery: true,
+            reach_assets: Some(meshes_component::streaming::static_mesh_assets),
             as_loaded: Some(meshes_component::streaming::static_mesh_as_loaded),
             ..ClassSpec::default()
         })
-        .class::<SkeletalMeshComponent>(ClassSpec::default())
+        .class::<SkeletalMeshComponent>(ClassSpec {
+            streams: Some(meshes_component::streaming::skeletal_mesh_reach),
+            reach_assets: Some(meshes_component::streaming::skeletal_mesh_assets),
+            ..ClassSpec::default()
+        })
         .class::<InstancedMeshComponent>(ClassSpec::default())
         // Editor data: what it bakes is shown by the static mesh placed with it.
         .class::<SplineMeshComponent>(ClassSpec {
@@ -39,10 +46,12 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         // These two tune the object's mesh and reach no further than it.
         .class::<LODComponent>(ClassSpec {
             streams: Some(|_| Some(0.0)),
+            scenery: true,
             ..ClassSpec::default()
         })
         .class::<VirtualGeometryComponent>(ClassSpec {
             streams: Some(|_| Some(0.0)),
+            scenery: true,
             ..ClassSpec::default()
         });
 
@@ -54,6 +63,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         hit: Some(meshes_component::mesh_hit),
         triangles: Some(meshes_component::mesh_triangles),
         sub_objects: None,
+    });
+    p.add(ContentRegistration {
+        origin: p.origin(),
+        name: "meshes",
+        of: meshes_component::mesh_content,
     });
 
     // ── Scene ───────────────────────────────────────────────────────────────

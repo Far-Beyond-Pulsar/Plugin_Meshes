@@ -524,11 +524,8 @@ pub(crate) fn png(still: &Still) -> Option<Vec<u8>> {
 
 fn write(path: &std::path::Path, still: &Still) {
     let Some(png) = png(still) else { return };
-    // Beside it first, so that another editor never reads half a file.
-    let partial = path.with_extension(format!("{}.tmp", std::process::id()));
-    if let Err(error) = engine_fs::virtual_fs::write_file(&partial, &png)
-        .and_then(|()| engine_fs::virtual_fs::rename(&partial, path))
-    {
+    // Whole, so that another editor never reads half a file.
+    if let Err(error) = engine_fs::virtual_fs::save_file(path, &png) {
         tracing::warn!("{}: {error}", path.display());
     }
 }
