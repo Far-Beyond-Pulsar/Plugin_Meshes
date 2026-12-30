@@ -128,6 +128,8 @@ mod pose_table;
 #[cfg(feature = "gpu")]
 mod proxy_pool;
 #[cfg(feature = "gpu")]
+mod ray_budget;
+#[cfg(feature = "gpu")]
 pub mod ray_scene;
 #[cfg(feature = "gpu")]
 mod ray_standins;

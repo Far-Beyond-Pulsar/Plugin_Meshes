@@ -76,10 +76,16 @@ pub const RAY_INSTANCES: &str = "meshes.ray_instances";
 pub const RAY_INSTANCES_CULLED: &str = "meshes.ray_instances_culled";
 /// Meshes whose ray structure the scene holds or is about to build, those it
 /// dropped because every instance is culled (the project's Stream Ray
-/// Structures), and instances that will be traced once theirs is built.
+/// Structures and Ray Structures Memory), and instances that will be traced once theirs is built.
 pub const RAY_STRUCTURES: &str = "meshes.ray_structures";
 pub const RAY_STRUCTURES_DROPPED: &str = "meshes.ray_structures_dropped";
 pub const RAY_INSTANCES_WAITING: &str = "meshes.ray_instances_waiting";
+/// Meshes left out of the traced scene for the project's Ray Structures Memory,
+/// what their structures would take, and the limit in force (0: none). They are
+/// the device's, the same for each of its views.
+pub const RAY_STRUCTURES_LEFT_OUT: &str = "meshes.ray_structures_left_out";
+pub const RAY_STRUCTURES_LEFT_OUT_BYTES: &str = "meshes.ray_structures_left_out_bytes";
+pub const RAY_STRUCTURES_LIMIT_BYTES: &str = "meshes.ray_structures_limit_bytes";
 /// Characters rays see in an earlier pose than the one drawn (their refits are
 /// over the project's Skinned Refit Budget), and how far the nearest of them
 /// is from the eye in centimetres, 0 for none: near ones shadow themselves.
