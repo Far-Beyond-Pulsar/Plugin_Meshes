@@ -283,6 +283,15 @@ pub struct LoadedMesh {
     pub warmth: Warmth,
 }
 
+/// A mesh's geometry with a lightmap layout of its own
+/// ([`StaticMeshComponent::lay_out`]).
+#[derive(Debug, Clone)]
+pub struct LaidOutGeometry {
+    pub key: MeshGeometryKey,
+    pub vertices: SharedSlice<PackedVertex>,
+    pub indices: SharedSlice<u32>,
+}
+
 /// Whether a mapped geometry's pages have been read ([`LoadedMesh::ready_to_upload`]).
 #[derive(Default)]
 pub struct Warmth(AtomicU8);
@@ -717,6 +726,7 @@ fn bind_loaded_mesh(
     // The asset's geometry replaces whatever the instance showed (its
     // fallback included); the virtual-geometry host cuts a new one.
     component.full_geometry = None;
+    component.laid_out_from = None;
     // Shared with every other instance of the asset: no vertex is copied.
     component.vertices = mesh.vertices.clone();
     component.indices = mesh.indices.clone();
@@ -766,6 +776,7 @@ fn clear_mesh_geometry(component: &mut StaticMeshComponent) {
     component.material_slot_metadata.clear();
     component.geometry_key = MeshGeometryKey::NONE;
     component.full_geometry = None;
+    component.laid_out_from = None;
 }
 
 /// Points `component` at the mesh asset its `mesh_asset` names. The world
@@ -1596,6 +1607,11 @@ pub struct StaticMeshComponent {
     #[serde(skip)]
     pub full_geometry: Option<FullGeometry>,
 
+    /// The mesh's own geometry while `vertices`/`indices` hold it with another
+    /// lightmap layout ([`Self::lay_out`]).
+    #[serde(skip)]
+    pub laid_out_from: Option<LaidOutGeometry>,
+
     /// The shown fallback's [`MeshGeometry::surface_error`]; read it with
     /// [`Self::surface_error`].
     #[serde(skip)]
@@ -1628,6 +1644,7 @@ impl Default for StaticMeshComponent {
             mesh_sections: Vec::new(),
             bounds_local: [0.0; 4],
             full_geometry: None,
+            laid_out_from: None,
             fallback_error: 0.0,
         }
     }
@@ -1645,12 +1662,16 @@ impl StaticMeshComponent {
     }
 
     /// The content key of the mesh's full geometry: [`Self::geometry_key`],
-    /// or while the instance shows its fallback, the full geometry's. The
-    /// identity of the mesh's virtual-geometry asset.
+    /// or while the instance shows its fallback, the full geometry's, and
+    /// with another lightmap layout, the mesh's own. The identity of the
+    /// mesh's virtual-geometry asset.
     pub fn source_key(&self) -> MeshGeometryKey {
-        self.full_geometry
+        if let Some(full) = &self.full_geometry {
+            return full.key();
+        }
+        self.laid_out_from
             .as_ref()
-            .map_or(self.geometry_key, FullGeometry::key)
+            .map_or(self.geometry_key, |own| own.key)
     }
 
     /// The mesh's full vertices (not the fallback's).
@@ -1688,6 +1709,25 @@ impl StaticMeshComponent {
             .map_or_else(|| self.indices.clone(), FullGeometry::shared_indices)
     }
 
+    /// Draw `laid_out`: the mesh's own geometry with another lightmap layout
+    /// (UV1), the same triangles in the same order, so its sections and bounds
+    /// stay. A binding of the mesh asset takes its own back.
+    pub fn lay_out(&mut self, laid_out: &LaidOutGeometry) {
+        #[cfg(feature = "gpu")]
+        crate::mesh_tiling::share(self.source_key().0, laid_out.key.0);
+        let own = self.show(laid_out.clone());
+        self.laid_out_from.get_or_insert(own);
+    }
+
+    /// Show `geometry`, and give what showed.
+    fn show(&mut self, geometry: LaidOutGeometry) -> LaidOutGeometry {
+        LaidOutGeometry {
+            key: std::mem::replace(&mut self.geometry_key, geometry.key),
+            vertices: std::mem::replace(&mut self.vertices, geometry.vertices),
+            indices: std::mem::replace(&mut self.indices, geometry.indices),
+        }
+    }
+
     /// Show `fallback` in place of the full geometry, keeping the full one in
     /// [`Self::full_geometry`] (`full` gives it the first time).
     pub fn show_fallback(
@@ -1696,6 +1736,9 @@ impl StaticMeshComponent {
         full: impl FnOnce(&mut Self) -> FullGeometry,
     ) {
         if self.full_geometry.is_none() {
+            if let Some(own) = self.laid_out_from.take() {
+                self.show(own);
+            }
             let kept = full(self);
             self.full_geometry = Some(kept);
         }
