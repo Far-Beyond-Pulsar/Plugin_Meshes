@@ -130,7 +130,7 @@ pub fn tile_raster_source(clip: bool) -> String {
 pub fn hw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) -> String {
     let db = decode_bindings();
     let sb = scene_bindings();
-    let alpha = helio_mats::vg_alpha::bindings_wgsl(binding, 1, 0);
+    let alpha = helio_mats::vg_alpha::drawing_bindings_wgsl(binding, 1, 0);
     format!(
         "{}{}",
         helio_mats::vg_alpha::module_header(binding),

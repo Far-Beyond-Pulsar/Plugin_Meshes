@@ -111,6 +111,7 @@ fn sw_raster_masked_main(
         let cells = vg_is_cells(cl);
         if (cells) {
             // Its three corners are the cell.
+            texture_demand_take_turn(idx * 128u + lid, vg_params.frame);
             let reach = vg_cell_reach(cl, m) / max(va.w, 1.0e-30) * 0.5 * size_f;
             s = vg_cell_setup(va, reach, size_i);
             if (cuts && vg_tri_draws(s) && vga_rejects(alpha_mat, vga_alpha_level(alpha_mat, uva, 0.0))) {
@@ -225,6 +226,7 @@ fn sw_raster_masked_main(
                         if (hashed) {
                             cut.cutoff = mesh_hashed_threshold(uv, uv_change);
                         }
+                        texture_demand_take_turn(u32(y) * vg_params.width + u32(x), vg_params.frame);
                         if (vga_rejects(cut, vga_alpha_level(alpha_mat, uv, lod))) { continue; }
                     }
                     let key = (u64(bitcast<u32>(d)) << 32u) | u64(id);
