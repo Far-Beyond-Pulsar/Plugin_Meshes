@@ -446,6 +446,10 @@ pub fn mesh_asset_id(mesh_asset: &MeshAssetPath) -> AssetId {
     AssetId::declare(MESH_ASSET_KIND, &mesh_source(&project_root, path))
 }
 
+/// The [`engine_fs::read_ahead`] question whether the project's own file is
+/// there, for a mesh found elsewhere.
+const MESH_OUTRANKED: &str = "mesh.outranked";
+
 /// The source string (absolute path) the mesh asset at the project-relative
 /// `path` is declared under. A file event's path maps to the same string.
 ///
@@ -460,9 +464,12 @@ pub fn mesh_source(project_root: &str, path: &str) -> String {
         found.get(project_root, path).cloned()
     };
     if let Some(known) = known {
-        let outranked = known
-            .outranked_by
-            .is_some_and(|file| engine_fs::virtual_fs::exists(&file).unwrap_or(false));
+        let outranked = known.outranked_by.is_some_and(|file| {
+            engine_fs::read_ahead::remembered(MESH_OUTRANKED, &file, || {
+                engine_fs::virtual_fs::exists(&file).ok()
+            })
+            .unwrap_or(false)
+        });
         if !outranked {
             return known.source.to_string();
         }
@@ -473,6 +480,10 @@ pub fn mesh_source(project_root: &str, path: &str) -> String {
     };
     let source = canonical.to_string_lossy().into_owned();
     let of_project = root.join(path.replace('\\', "/"));
+    // It was not there a moment ago: finding `file` asked.
+    if file != of_project {
+        engine_fs::read_ahead::remember(MESH_OUTRANKED, &of_project, false);
+    }
     let found = FoundSource {
         source: source.as_str().into(),
         outranked_by: (file != of_project).then_some(of_project),
