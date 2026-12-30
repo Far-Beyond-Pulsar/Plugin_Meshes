@@ -310,6 +310,7 @@ struct Side {
     renderer: Renderer,
     runtime: Option<VgRuntime>,
     carried: bool,
+    lamp: bool,
     target: wgpu::TextureView,
 }
 
@@ -631,6 +632,7 @@ impl Side {
             renderer,
             runtime,
             carried,
+            lamp,
             target: common::target(device),
         }
     }
@@ -812,8 +814,9 @@ fn compare(got: &mut Side, want: &mut Side, ground: &mut Side, moving: bool, whe
             "{when}: the runs placed faces differently"
         );
     }
-    // The sun's cascades and a lamp's faces.
-    assert!(faces.len() >= 8, "{when}: {faces:?}");
+    // The sun's four cascades, and a lamp's faces when the run has one.
+    let least = if want.lamp { 8 } else { 4 };
+    assert!(faces.len() >= least, "{when}: {faces:?}");
     let (mut apart, mut depths) = (Apart::default(), Vec::new());
     for (face, tile) in faces {
         let empty = ground.depths(tile, moving);
