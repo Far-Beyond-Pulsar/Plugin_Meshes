@@ -6,13 +6,15 @@
 //! of those points. A sphere around the vertices each joint influences, found
 //! once when the mesh loads and carried by that joint's palette matrix, then
 //! holds them in every pose: the sphere around those spheres bounds the posed
-//! mesh. It costs the joints of the mesh, and only when the palette changes.
+//! mesh. Morph targets at work widen each by the most they move one of its
+//! vertices. It costs the joints of the mesh, and only when the pose changes.
 //! Every cull reads the result (`SkeletalMeshComponent::bounds_local`: the
 //! object rows of the camera, shadow and ray culls, the skin cache, picking
 //! and focus).
 
 use glam::{Mat3, Mat4, Vec3};
 use skeletal_assets::math::Mat4 as AssetMat4;
+use skeletal_assets::morph::morphed;
 use skeletal_assets::skinning::skin_vertex;
 use skeletal_assets::skmesh::{SkeletalMeshAsset, SkinnedVertex};
 
@@ -60,6 +62,9 @@ pub(super) struct SkinBounds {
     joints: Vec<(usize, Sphere)>,
     /// The vertices no joint moves.
     unskinned: Option<Sphere>,
+    /// Of each morph target, `(joint, how far it moves one of its vertices)`;
+    /// the unskinned vertices are the joint after the last.
+    morphs: Vec<Vec<(usize, f32)>>,
 }
 
 impl SkinBounds {
@@ -111,7 +116,24 @@ impl SkinBounds {
                 radius: radii[slot],
             })
         };
+        let morphs = lod.morphs.iter().map(|deltas| {
+            let mut reach = vec![0.0f32; joint_count + 1];
+            for delta in deltas {
+                let Some(vertex) = lod.vertices.get(delta.vertex as usize) else {
+                    continue;
+                };
+                let far = Vec3::from_array(delta.position).length();
+                let mut grow = |slot: usize| reach[slot] = reach[slot].max(far);
+                match influences(vertex) {
+                    Some(joints) => joints.into_iter().flatten().for_each(&mut grow),
+                    None => grow(joint_count),
+                }
+            }
+            let reached = reach.into_iter().enumerate();
+            reached.filter(|(_, far)| *far > 0.0).collect()
+        });
         Self {
+            morphs: morphs.collect(),
             joint_count,
             joints: (0..joint_count)
                 .filter_map(|joint| sphere(joint).map(|s| (joint, s)))
@@ -121,14 +143,16 @@ impl SkinBounds {
     }
 
     /// The sphere (`[center.xyz, radius]`) holding every vertex posed by
-    /// `palette`; `None` when there is nothing to bound, the palette is not
-    /// this mesh's, or the pose is not finite.
-    pub(super) fn posed(&self, palette: &[[[f32; 4]; 4]]) -> Option<[f32; 4]> {
+    /// `palette` with its morph targets at `weights`; `None` when there is
+    /// nothing to bound, the palette is not this mesh's, or the pose is not
+    /// finite.
+    pub(super) fn posed(&self, palette: &[[[f32; 4]; 4]], weights: &[f32]) -> Option<[f32; 4]> {
         if palette.len() != self.joint_count {
             return None;
         }
+        let wider = self.wider(weights);
         let mut around = Box3::EMPTY;
-        for s in self.spheres(palette) {
+        for s in self.spheres(palette, &wider) {
             around.add(
                 s.center - Vec3::splat(s.radius),
                 s.center + Vec3::splat(s.radius),
@@ -136,7 +160,7 @@ impl SkinBounds {
         }
         let center = around.center()?;
         let radius = self
-            .spheres(palette)
+            .spheres(palette, &wider)
             .map(|s| center.distance(s.center) + s.radius)
             .fold(0.0, f32::max);
         // The GPU blends in `f32`: its rounding grows with the coordinates.
@@ -144,18 +168,44 @@ impl SkinBounds {
         (center.is_finite() && radius.is_finite()).then(|| [center.x, center.y, center.z, radius])
     }
 
-    /// Every sphere as `palette` (one matrix a joint) places it.
-    fn spheres<'a>(&'a self, palette: &'a [[[f32; 4]; 4]]) -> impl Iterator<Item = Sphere> + 'a {
+    /// How much the morph targets at `weights` widen each joint's sphere, and
+    /// the unskinned vertices'. Empty for none.
+    fn wider(&self, weights: &[f32]) -> Vec<f32> {
+        if weights.is_empty() || self.morphs.is_empty() {
+            return Vec::new();
+        }
+        let mut wider = vec![0.0f32; self.joint_count + 1];
+        for (reach, weight) in self.morphs.iter().zip(weights) {
+            for (slot, far) in reach {
+                wider[*slot] += far * weight.abs();
+            }
+        }
+        wider
+    }
+
+    /// Every sphere as `palette` (one matrix a joint) places it, widened by
+    /// [`Self::wider`].
+    fn spheres<'a>(
+        &'a self,
+        palette: &'a [[[f32; 4]; 4]],
+        wider: &'a [f32],
+    ) -> impl Iterator<Item = Sphere> + 'a {
+        let radius =
+            |slot: usize, sphere: Sphere| sphere.radius + wider.get(slot).copied().unwrap_or(0.0);
+        let unskinned = self.unskinned.map(|sphere| Sphere {
+            radius: radius(self.joint_count, sphere),
+            ..sphere
+        });
         self.joints
             .iter()
             .map(move |&(joint, sphere)| {
                 let matrix = Mat4::from_cols_array_2d(&palette[joint]);
                 Sphere {
                     center: matrix.transform_point3(sphere.center),
-                    radius: sphere.radius * stretch(Mat3::from_mat4(matrix)),
+                    radius: radius(joint, sphere) * stretch(Mat3::from_mat4(matrix)),
                 }
             })
-            .chain(self.unskinned)
+            .chain(unskinned)
     }
 }
 
@@ -195,8 +245,8 @@ impl SkeletalMeshComponent {
             .iter()
             .map(|m| AssetMat4(Mat4::from_cols_array_2d(m).to_cols_array()))
             .collect();
-        let posed: Vec<Vec3> = lod
-            .vertices
+        let weights = shared.map_or(self.morph_weights(), |shared| &shared.weights);
+        let posed: Vec<Vec3> = morphed(lod, weights)
             .iter()
             .map(|vertex| {
                 let p = skin_vertex(vertex, &palette).position;
@@ -225,6 +275,7 @@ mod tests {
     use super::*;
     use pulsar_scenedb::World;
     use skeletal_assets::math::{Transform, Vec3 as AssetVec3};
+    use skeletal_assets::morph::MorphDelta;
     use skeletal_assets::skeleton::{Bone, Skeleton};
     use skeletal_assets::skmesh::{Joint, MeshLod, MeshSection};
     use std::sync::Arc;
@@ -306,6 +357,7 @@ mod tests {
             }],
             indices,
             vertices,
+            morphs: Vec::new(),
         }];
         mesh
     }
@@ -334,8 +386,10 @@ mod tests {
             .collect();
         let [x, y, z, radius] = component.bounds_local;
         let center = Vec3::new(x, y, z);
-        let posed: Vec<Vec3> = skeletal_assets::skinning::skin_lod(&asset.lods[0], &palette)
+        let vertices = morphed(&asset.lods[0], component.morph_weights());
+        let posed: Vec<Vec3> = vertices
             .iter()
+            .map(|v| skin_vertex(v, &palette))
             .map(|v| Vec3::new(v.position.x, v.position.y, v.position.z))
             .collect();
         let mut around = Box3::EMPTY;
@@ -398,6 +452,43 @@ mod tests {
         // Uneven scale under rotation shears the lower bones.
         component.show_pose(names(), pose(Vec3::ZERO, 0.9, Vec3::new(3.0, 0.5, 1.5)));
         assert_bounded(&component, 4.0, "uneven scale");
+    }
+
+    /// Morph targets take the bounds and the picking with them, set or gone.
+    #[test]
+    fn bounds_and_picking_follow_the_morph_targets() {
+        let mut component = component(1.0, true);
+        let mut asset = SkeletalMeshAsset::clone(component.loaded_mesh.as_ref().unwrap());
+        // The last ring, and the vertex no joint moves.
+        let vertices = asset.lods[0].vertices.len() as u32;
+        let raised = (vertices - 7..vertices).map(|vertex| MorphDelta {
+            vertex,
+            position: [0.0, 4.0, 0.0],
+            normal: [0.0; 3],
+        });
+        asset.morph_targets = vec!["tall".into()];
+        asset.lods[0].morphs = vec![raised.collect()];
+        component.skin_bounds = Arc::new(SkinBounds::new(&asset));
+        component.loaded_mesh = Some(Arc::new(asset));
+        let radius = component.bounds_local[3];
+        let hit = |mesh: &SkeletalMeshComponent| {
+            mesh.raycast_posed(None, Vec3::new(2.9625, 3.0, 10.0), -Vec3::Z)
+        };
+        assert!(hit(&component).is_none());
+
+        component.set_morph_target("tall", Some(1.0));
+        assert_bounded(&component, 2.0, "set");
+        assert!(hit(&component).is_some());
+        let curves = Arc::new([("tall".to_string(), -2.0)].into());
+        component.clear_morph_targets();
+        component.show_pose_with(names(), pose(Vec3::ZERO, 0.7, Vec3::ONE), curves);
+        assert_bounded(&component, 2.0, "by a curve");
+        component.show_pose_with(
+            names(),
+            pose(Vec3::ZERO, 0.0, Vec3::ONE),
+            Default::default(),
+        );
+        assert!((component.bounds_local[3] - radius).abs() < 1e-4);
     }
 
     /// A rig throws the bones far from the object, at scale 1 and under a
