@@ -202,7 +202,11 @@ impl Stage {
 
 fn pose(up: f32) -> Arc<SharedPose> {
     let bone = Mat4::from_translation(Vec3::Y * up).to_cols_array_2d();
-    Arc::new(SharedPose::new(["a".to_string()].into(), vec![bone]))
+    Arc::new(SharedPose::new(
+        ["a".to_string()].into(),
+        vec![bone],
+        Default::default(),
+    ))
 }
 
 #[test]
@@ -240,7 +244,13 @@ fn a_crowd_traces_one_blas_for_each_pose() {
 
     // One comes closer and has its own again.
     let own = vec![Mat4::from_translation(Vec3::X).to_cols_array_2d()];
-    show_own_pose(&mut stage.world, crowd[0], high.bones.clone(), own);
+    show_own_pose(
+        &mut stage.world,
+        crowd[0],
+        high.bones.clone(),
+        own,
+        Default::default(),
+    );
     stage.frames(3, 6);
     assert_eq!((stage.blases(), traced(&stage)), ((2, 1), 3));
 
@@ -407,6 +417,7 @@ fn a_ray_knows_that_a_character_is_drawn_as_clusters() {
             index_count: 9,
             material_slot: 0,
         }],
+        morphs: Vec::new(),
     };
     let mut asset = (*stage.asset).clone();
     asset.lods = vec![lod(0.25, 1.0), lod(0.0, 0.5)];

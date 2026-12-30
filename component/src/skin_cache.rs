@@ -22,6 +22,11 @@
 //!   stopped pose stops moving in the velocity buffer). A frame with no
 //!   change records nothing; no buffer or bind group is made unless the
 //!   cache or a pool grows.
+//! - **Morph targets.** A job with morph targets at work adds them to its rest
+//!   vertices before it blends the palette, now and in the pose before, so a
+//!   face moves in the velocity buffer, casts its shadow and is traced like the
+//!   body. One whose targets are all at 0 costs nothing more. What they cost
+//!   follows the targets that can move a vertex, not only those at work.
 //! - **Shared poses.** Characters too small to tell apart show one pose
 //!   together ([`ShownShared`]). Its vertices on a mesh are one range, skinned
 //!   the first time an instance the frame wants shows it, from a palette
@@ -121,7 +126,16 @@ struct SkinJob {
     count: u32,
     mode: u32,
     first_group: u32,
+    /// First word of the mesh's morph targets in their pool, or [`UNMORPHED`].
+    morphs: u32,
+    /// First of the targets' weights among the frame's, and their count.
+    weights: u32,
+    targets: u32,
+    _pad: u32,
 }
+
+/// `SKIN_UNMORPHED` in `skin_cache.wgsl`.
+const UNMORPHED: u32 = u32::MAX;
 
 /// The skin pass's frame (`SkinFrame` in `skin_cache.wgsl`).
 #[repr(C)]
@@ -158,6 +172,8 @@ struct Entry {
     mesh_vertex: u32,
     skin_vertex: u32,
     palette_hash: u64,
+    /// Of its morph targets, as it was last posed.
+    weights: Vec<f32>,
     revision: u64,
     /// The frame it was last posed in.
     posed: u64,
@@ -177,7 +193,7 @@ struct Shared {
     used: u64,
 }
 
-/// A mesh's geometry and a shared pose.
+/// A mesh's geometry with what is set on its morph targets, and a shared pose.
 type SharedKey = (u128, u64);
 
 /// Which range of [`SharedPoses`], while it is held.
@@ -365,7 +381,7 @@ impl Sight {
 struct Known {
     /// Its component changed and what is here is not from it yet.
     changed: bool,
-    /// Its mesh's geometry, sphere and sections, and whether it asks to be
+    /// Its mesh's geometry ([`SharedKey`]), sphere and sections, and whether it asks to be
     /// drawn as virtual geometry.
     geometry: u128,
     bounds_local: [f32; 4],
@@ -590,6 +606,7 @@ pub struct SkinCache {
     /// own.
     jobs: Vec<SkinJob>,
     joints: Vec<[[f32; 4]; 4]>,
+    weights: Vec<f32>,
     pass: SkinPass,
     /// The poses of those drawn as virtual geometry, while any may be.
     poses: PoseTable,
@@ -639,6 +656,8 @@ impl SkinCache {
                 entry(3, read),
                 entry(4, read),
                 entry(5, wgpu::BufferBindingType::Storage { read_only: false }),
+                entry(6, read),
+                entry(7, read),
             ],
         });
         let module = helio_core::shader::module_with(
@@ -723,6 +742,7 @@ impl SkinCache {
             places: MeshPlaces::default(),
             jobs: Vec::new(),
             joints: Vec::new(),
+            weights: Vec::new(),
             pass,
             poses,
             clusters: false,
@@ -992,6 +1012,7 @@ impl SkinCache {
         self.vertices = 0;
         self.jobs.clear();
         self.joints.clear();
+        self.weights.clear();
         let (Some(looked), Some(mirror)) = (self.looked.take(), world.gpu_mirror()) else {
             return SkinCacheFrame::default();
         };
@@ -1230,6 +1251,9 @@ impl SkinCache {
         if vertices.count != count || skin.count != count {
             return Pose::Waiting;
         }
+        let Some(morphs) = morphs_of(store, row, mesh) else {
+            return Pose::Waiting;
+        };
         let hash = {
             let mut h = twox_hash::XxHash3_64::default();
             h.write(bytemuck::cast_slice(&mesh.bone_palette));
@@ -1240,14 +1264,16 @@ impl SkinCache {
                 if e.count == count
                     && e.mesh_vertex == vertices.offset
                     && e.skin_vertex == skin.offset
-                    && e.palette_hash == hash =>
+                    && e.palette_hash == hash
+                    && e.weights == mesh.morph_weights() =>
             {
                 return Pose::Unchanged;
             }
             Some(e) if e.count == count => (
                 e.mesh_vertex != vertices.offset,
-                // A pose it did not move to from another has no motion.
-                if fresh || mesh.previous_palette.is_empty() {
+                // A pose it did not move to from another has no motion. One
+                // with the same bones moved in its morph targets alone.
+                if fresh || (e.palette_hash != hash && mesh.previous_palette.is_empty()) {
                     FRESH
                 } else {
                     POSE
@@ -1271,6 +1297,7 @@ impl SkinCache {
                     mesh_vertex: vertices.offset,
                     skin_vertex: skin.offset,
                     palette_hash: hash,
+                    weights: Vec::new(),
                     revision: 0,
                     posed: 0,
                     settled: false,
@@ -1281,12 +1308,24 @@ impl SkinCache {
         let e = self.entries.get_mut(&entity).expect("held");
         e.mesh_vertex = vertices.offset;
         e.skin_vertex = skin.offset;
+        let before = if e.palette_hash == hash {
+            &mesh.bone_palette
+        } else {
+            &mesh.previous_palette
+        };
         e.palette_hash = hash;
+        let weights = mesh.morph_weights();
+        let weights_before = std::mem::replace(&mut e.weights, weights.to_vec());
         e.revision += 1;
         e.posed = frame;
         e.settled = false;
         let (cache, count, mesh_vertex) = (e.cache, e.count, e.mesh_vertex);
         let pose = e.revision as u32;
+        let morphed = morphs.add(
+            &mut self.weights,
+            weights,
+            (mode == POSE).then_some(&weights_before[..]),
+        );
         self.jobs.push(SkinJob {
             mesh_vertex,
             skin_vertex: skin.offset,
@@ -1295,11 +1334,11 @@ impl SkinCache {
             cache,
             count,
             mode,
-            first_group: 0,
+            ..morphed
         });
         self.joints.extend_from_slice(&mesh.bone_palette);
         if mode == POSE {
-            self.joints.extend_from_slice(&mesh.previous_palette);
+            self.joints.extend_from_slice(before);
         }
         self.updated += 1;
         self.vertices += u64::from(count);
@@ -1513,9 +1552,11 @@ impl SkinCache {
         if count == 0 || vertices.count != count || skin.count != count {
             return None;
         }
+        let morphs = morphs_of(store, row, mesh)?;
         let palette = shared_palette(world, mesh, pose)?;
         let cache = self.claim(count, claim, encoder)?;
         let at = self.shared.insert(key, cache, count, vertices.offset);
+        let morphed = morphs.add(&mut self.weights, &palette.weights, None);
         self.jobs.push(SkinJob {
             mesh_vertex: vertices.offset,
             skin_vertex: skin.offset,
@@ -1524,7 +1565,7 @@ impl SkinCache {
             cache,
             count,
             mode: FRESH,
-            first_group: 0,
+            ..morphed
         });
         self.joints.extend_from_slice(&palette.joints);
         self.updated += 1;
@@ -1676,10 +1717,21 @@ impl SkinCache {
         ) else {
             return;
         };
-        let pools = [&vertices, &skin, &self.cache];
-        let (jobs, joints) = (&mut self.jobs, &self.joints);
+        // Without a mesh that has morph targets there is no pool of them.
+        let morphs = pool(helio_mesh_api::SKIN_MORPHS.key());
+        let pools = [
+            Some(&vertices),
+            Some(&skin),
+            Some(&self.cache),
+            morphs.as_ref(),
+        ];
+        let poses = Poses {
+            joints: &self.joints,
+            weights: &self.weights,
+        };
+        let jobs = &mut self.jobs;
         let (groups, group) =
-            (self.pass).prepare(&self.device, queue, &self.layout, jobs, joints, pools);
+            (self.pass).prepare(&self.device, queue, &self.layout, jobs, poses, pools);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("SkinCache"),
             timestamp_writes: None,
@@ -1799,6 +1851,7 @@ struct SkinPass {
     frame: wgpu::Buffer,
     jobs: wgpu::Buffer,
     joints: wgpu::Buffer,
+    weights: wgpu::Buffer,
     group: helio_core::gpu_cache::BindGroupSlot,
 }
 
@@ -1828,12 +1881,13 @@ impl SkinPass {
                 64 * JOINT_BYTES,
                 wgpu::BufferUsages::STORAGE,
             ),
+            weights: buffer("Skin cache morph weights", 256, wgpu::BufferUsages::STORAGE),
             group: Default::default(),
         }
     }
 
-    /// Upload `jobs` and their palettes' `joints` over `pools` (the rest
-    /// vertices, the influences and the cache). The workgroups they take and
+    /// Upload `jobs` and their `poses` over `pools` (the rest vertices, the
+    /// influences, the cache and the morph targets). The workgroups they take and
     /// what they bind.
     fn prepare(
         &mut self,
@@ -1841,8 +1895,8 @@ impl SkinPass {
         queue: &wgpu::Queue,
         layout: &wgpu::BindGroupLayout,
         jobs: &mut [SkinJob],
-        joints: &[[[f32; 4]; 4]],
-        pools: [&wgpu::Buffer; 3],
+        poses: Poses<'_>,
+        pools: [Option<&wgpu::Buffer>; 4],
     ) -> (u32, wgpu::BindGroup) {
         let mut groups = 0u32;
         for job in jobs.iter_mut() {
@@ -1868,8 +1922,15 @@ impl SkinPass {
         upload(
             &mut self.joints,
             "Skin cache palettes",
-            bytemuck::cast_slice(joints),
+            bytemuck::cast_slice(poses.joints),
         );
+        if !poses.weights.is_empty() {
+            upload(
+                &mut self.weights,
+                "Skin cache morph weights",
+                bytemuck::cast_slice(poses.weights),
+            );
+        }
         let frame = SkinFrame {
             jobs: jobs.len() as u32,
             groups,
@@ -1877,14 +1938,71 @@ impl SkinPass {
             _pad: 0,
         };
         queue.write_buffer(&self.frame, 0, bytemuck::bytes_of(&frame));
-        let [vertices, skin, cache] = pools;
+        // A pool there is none of is never read: any buffer stands in.
+        let [vertices, skin, cache, morphs] = pools.map(|pool| pool.unwrap_or(&self.weights));
         let group = self.group.buffers(
             device,
             layout,
             "Skin cache",
-            &[&self.frame, &self.jobs, vertices, skin, &self.joints, cache],
+            &[
+                &self.frame,
+                &self.jobs,
+                vertices,
+                skin,
+                &self.joints,
+                cache,
+                morphs,
+                &self.weights,
+            ],
         );
         (groups, group)
+    }
+}
+
+/// What the jobs of a frame pose their meshes by.
+#[derive(Clone, Copy)]
+struct Poses<'a> {
+    joints: &'a [[[f32; 4]; 4]],
+    weights: &'a [f32],
+}
+
+/// Where a mesh's morph targets are in their pool; [`UNMORPHED`] for none.
+#[derive(Clone, Copy)]
+struct MorphsAt(u32);
+
+/// The morph targets of `mesh`, of entity row `row`; `None` until they are
+/// mirrored.
+fn morphs_of(store: &SceneGpuStore, row: u32, mesh: &SkeletalMeshComponent) -> Option<MorphsAt> {
+    if mesh.morph_words.is_empty() {
+        return Some(MorphsAt(UNMORPHED));
+    }
+    let held = SkeletalMeshComponent::morph_words_gpu_handle(store, row)?;
+    (held.count as usize == mesh.morph_words.len()).then_some(MorphsAt(held.offset))
+}
+
+impl MorphsAt {
+    /// The morph targets' part of a job: their weights `now`, and `before` for
+    /// one with a previous pose, go to the end of `all`.
+    fn add(self, all: &mut Vec<f32>, now: &[f32], before: Option<&[f32]>) -> SkinJob {
+        let targets = now.len().max(before.map_or(0, <[f32]>::len));
+        if self.0 == UNMORPHED || targets == 0 {
+            return SkinJob {
+                morphs: UNMORPHED,
+                ..Default::default()
+            };
+        }
+        let job = SkinJob {
+            morphs: self.0,
+            weights: all.len() as u32,
+            targets: targets as u32,
+            ..Default::default()
+        };
+        for weights in std::iter::once(now).chain(before) {
+            let end = all.len() + targets;
+            all.extend_from_slice(weights);
+            all.resize(end, 0.0);
+        }
+        job
     }
 }
 
@@ -1920,7 +2038,10 @@ impl Known {
         if changed {
             let mesh = world.get::<SkeletalMeshComponent>(entity);
             self.mesh = mesh.is_some();
-            self.geometry = mesh.map_or(0, |mesh| mesh.geometry_key.0);
+            // Morph targets set on it are another shape in the same pose.
+            self.geometry = mesh.map_or(0, |mesh| {
+                mesh.geometry_key.0 ^ (u128::from(mesh.morph_key()) << 64)
+            });
             self.bounds_local = mesh.map_or([0.0; 4], |mesh| mesh.bounds_local);
             self.sections = mesh.map_or(0, |mesh| mesh.mesh_sections.len() as u32);
             self.clusters = mesh.is_some_and(|mesh| mesh.clusters().is_some());

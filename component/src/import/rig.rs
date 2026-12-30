@@ -26,8 +26,10 @@ use skeletal_assets::assets::{
     ANIMSEQ_EXTENSION, AnimSeqAsset, SKELETON_EXTENSION, SkeletonAsset, load_animseq_asset,
     load_skeleton_asset, save_animseq_asset, save_skeleton_asset,
 };
+use skeletal_assets::curves::{AnimationCurve, CurveData, CurveInterpolation, CurveKey};
 use skeletal_assets::ids::{AnimSequenceId, SkeletalMeshId, SkeletonId};
 use skeletal_assets::math::{Transform, Vec3};
+use skeletal_assets::morph::MorphDelta;
 use skeletal_assets::skeleton::{Bone, Skeleton};
 use skeletal_assets::skmesh::{
     Joint, MaterialSlot, MeshLod, MeshSection, SKMESH_EXTENSION, SkeletalMeshAsset, SkinnedVertex,
@@ -452,6 +454,8 @@ fn import_rig(
         );
         let mut sequence =
             AnimSeqAsset::new(Some(skeleton.id.clone()), build_clip(clip, &bone_ids));
+        sequence.features.curves =
+            build_curves(clip).map_err(|e| format!("animation '{}': {e}", clip.name))?;
         let old_sequence = at
             .exists
             .then(|| load_animseq_asset(&at.path).ok())
@@ -591,6 +595,7 @@ fn build_mesh(rig: &ImportedRig, bone_ids: &[String], skeleton: SkeletonId) -> S
                     .collect(),
                 indices,
                 sections,
+                morphs: source_lod.morphs.iter().map(|m| morph(m)).collect(),
             }
         })
         .collect();
@@ -619,12 +624,42 @@ fn build_mesh(rig: &ImportedRig, bone_ids: &[String], skeleton: SkeletonId) -> S
         })
         .collect();
     mesh.lods = lods;
+    mesh.morph_targets = rig.morph_targets.clone();
     // A source with levels of its own keeps those.
     if let [finest] = &mesh.lods[..] {
         let simpler = super::simpler::levels(finest, &mesh.joints);
         mesh.lods.extend(simpler);
     }
     mesh
+}
+
+fn morph(deltas: &[helio_asset_compat::RigMorphDelta]) -> Vec<MorphDelta> {
+    let deltas = deltas.iter().map(|delta| MorphDelta {
+        vertex: delta.vertex,
+        position: delta.position,
+        normal: delta.normal,
+    });
+    deltas.collect()
+}
+
+/// The weights of the morph targets a clip uses, as curves with their names.
+fn build_curves(clip: &ImportedClip) -> Result<Vec<AnimationCurve>, String> {
+    let curve = |curve: &helio_asset_compat::ImportedCurve| {
+        let interpolation = if curve.step {
+            CurveInterpolation::Step
+        } else {
+            CurveInterpolation::Linear
+        };
+        let keys = curve.keys.iter().map(|&(time, value)| CurveKey {
+            interpolation,
+            ..CurveKey::new(time, value)
+        });
+        // A new one for its id.
+        let new = AnimationCurve::new(curve.name.clone(), false)?;
+        let keys = CurveData::Float(keys.collect());
+        AnimationCurve::from_data(new.id().to_string(), curve.name.clone(), keys)
+    };
+    clip.curves.iter().map(curve).collect()
 }
 
 fn build_clip(clip: &ImportedClip, bone_ids: &[String]) -> AnimationClip {
