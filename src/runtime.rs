@@ -36,7 +36,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
             reach_assets: Some(meshes_component::streaming::skeletal_mesh_assets),
             ..ClassSpec::default()
         })
-        .class::<InstancedMeshComponent>(ClassSpec::default())
+        .class::<InstancedMeshComponent>(ClassSpec {
+            // Sets far from every source let go of their mesh in a level that streams.
+            systems: &[meshes_component::instanced_mesh_host::distance::LEVEL],
+            ..ClassSpec::default()
+        })
         // Editor data: what it bakes is shown by the static mesh placed with it.
         .class::<SplineMeshComponent>(ClassSpec {
             requires: &["StaticMeshComponent"],

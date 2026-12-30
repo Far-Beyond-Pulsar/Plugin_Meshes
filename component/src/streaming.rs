@@ -19,8 +19,13 @@ pub fn static_mesh_reach(component: &dyn Any) -> Option<f32> {
     if component.foliage_ground {
         return None;
     }
+    file_radius(component.mesh_asset.as_str().trim())
+}
+
+/// How far the mesh asset at `mesh` reaches from its origin. Reads the file once per version.
+pub(crate) fn file_radius(mesh: &str) -> Option<f32> {
     let project = engine_state::get_project_path()?;
-    let file = crate::components::mesh_source(&project, component.mesh_asset.as_str().trim());
+    let file = crate::components::mesh_source(&project, mesh);
     let file = Path::new(&file);
     reach_of(vec![Version::of(file)], || static_radius(file))
 }
