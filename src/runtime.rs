@@ -25,6 +25,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.components()
         .class::<StaticMeshComponent>(ClassSpec {
             streams: Some(meshes_component::streaming::static_mesh_reach),
+            scenery: true,
             as_loaded: Some(meshes_component::streaming::static_mesh_as_loaded),
             ..ClassSpec::default()
         })
@@ -39,10 +40,12 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         // These two tune the object's mesh and reach no further than it.
         .class::<LODComponent>(ClassSpec {
             streams: Some(|_| Some(0.0)),
+            scenery: true,
             ..ClassSpec::default()
         })
         .class::<VirtualGeometryComponent>(ClassSpec {
             streams: Some(|_| Some(0.0)),
+            scenery: true,
             ..ClassSpec::default()
         });
 
