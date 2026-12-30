@@ -1004,7 +1004,13 @@ fn published_composed_plants_cast_the_shadow_of_their_mesh() {
     ground.settle(48);
     whole.settle(48);
     composed.settle(48);
-    let apart = compare(&mut composed, &mut whole, &mut ground, false, "published plants");
+    let apart = compare(
+        &mut composed,
+        &mut whole,
+        &mut ground,
+        false,
+        "published plants",
+    );
     assert!(apart.held > 1000, "{apart:?}");
     assert_eq!(apart.outside, 0, "{apart:?}");
     assert!(

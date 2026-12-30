@@ -933,13 +933,34 @@ mod tests {
     /// pixels per unit wherever it stands, and the cluster bound is that too.
     #[test]
     fn an_orthographic_view_takes_sizes_without_depth() {
-        let part = ComposedPart { centre: [0.0; 3], radius: 0.5, piece: 0, ..bytemuck::Zeroable::zeroed() };
+        let part = ComposedPart {
+            centre: [0.0; 3],
+            radius: 0.5,
+            piece: 0,
+            ..bytemuck::Zeroable::zeroed()
+        };
         // 4 world units across the view's height, depth 0..100 along -z.
-        let vp = [[0.5, 0.0, 0.0, 0.0], [0.0, 0.5, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let vp = [
+            [0.5, 0.0, 0.0, 0.0],
+            [0.0, 0.5, 0.0, 0.0],
+            [0.0, 0.0, -0.01, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
         for z in [-5.0, -90.0] {
-            let m = [[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, z, 1.0]];
-            assert_eq!(px_per_unit(&m, &part, &vp, 1024.0), 2.0 * 0.5 * 0.5 * 1024.0);
-            assert_eq!(cluster_px_per_unit(&m, &part, &vp, 1024.0), 2.0 * 0.5 * 0.5 * 1024.0);
+            let m = [
+                [2.0, 0.0, 0.0, 0.0],
+                [0.0, 2.0, 0.0, 0.0],
+                [0.0, 0.0, 2.0, 0.0],
+                [0.0, 0.0, z, 1.0],
+            ];
+            assert_eq!(
+                px_per_unit(&m, &part, &vp, 1024.0),
+                2.0 * 0.5 * 0.5 * 1024.0
+            );
+            assert_eq!(
+                cluster_px_per_unit(&m, &part, &vp, 1024.0),
+                2.0 * 0.5 * 0.5 * 1024.0
+            );
         }
     }
 

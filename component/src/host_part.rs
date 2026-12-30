@@ -22,8 +22,8 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use engine_backend::scene::SharedScene;
 use engine_backend::scene::lock::SceneLockExt as _;
+use engine_backend::scene::SharedScene;
 use engine_backend::subsystems::render::helio_renderer::RenderHostPart;
 use helio_core::SceneDerivation;
 use helio_pass_mesh_rays::RayTracingSettings;
