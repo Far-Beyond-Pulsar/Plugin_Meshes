@@ -104,8 +104,11 @@ fn image_path_candidates(path: &str, base_dir: &Path) -> Vec<PathBuf> {
     let candidate = PathBuf::from(path);
     let mut base_candidates = Vec::new();
 
-    // 1. Try the path exactly as embedded in the file.
-    if candidate.is_absolute() {
+    // 1. Try the path exactly as embedded in the file, but do not reach for
+    //    another computer because a model names one.
+    if path.starts_with("\\\\") || path.starts_with("//") {
+        // Its file name is still looked for below.
+    } else if candidate.is_absolute() {
         push_unique_path(&mut base_candidates, candidate.clone());
     } else {
         push_unique_path(&mut base_candidates, base_dir.join(&candidate));
