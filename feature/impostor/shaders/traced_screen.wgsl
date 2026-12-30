@@ -39,7 +39,7 @@ struct ScreenParams {
 @group(1) @binding(0) var<uniform> params: ScreenParams;
 @group(1) @binding(1) var<storage, read> cameras: array<Camera, 2>;
 @group(1) @binding(2) var scene_depth: texture_depth_2d;
-@group(1) @binding(3) var scene_normal: texture_2d<f32>;
+@group(1) @binding(3) var scene_normal: texture_2d<u32>;
 @group(1) @binding(4) var history_where: texture_2d<f32>;
 @group(1) @binding(5) var history_previous: texture_2d<u32>;
 @group(1) @binding(6) var history_out: texture_storage_2d<r32uint, write>;
@@ -128,7 +128,7 @@ fn trace_pixel(pixel: vec2<u32>) -> vec2<u32> {
                 out = kept;
             } else {
                 let toward = traced_frame.toward.xyz;
-                let normal = textureLoad(scene_normal, at, 0).xyz;
+                let normal = helio_gbuffer_normal(textureLoad(scene_normal, at, 0));
                 // Off the surface, then towards the sun: a crown shades its
                 // own inside, not the leaf the ray starts on.
                 let side = select(-1.0, 1.0, dot(normal, toward) >= 0.0);

@@ -71,8 +71,8 @@ const CANOPY_DIFFUSE_EXTINCTION: f32 = 0.78;
 @group(0) @binding(0) var<uniform> params: CanopySkyParams;
 @group(0) @binding(1) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(2) var gbuf_depth: texture_depth_2d;
-@group(0) @binding(3) var gbuf_normal: texture_2d<f32>;
-@group(0) @binding(4) var gbuf_extra: texture_2d<f32>;
+@group(0) @binding(3) var gbuf_normal: texture_2d<u32>;
+@group(0) @binding(4) var gbuf_orm: texture_2d<f32>;
 @group(0) @binding(5) var gbuf_surface: texture_2d<f32>;
 // vec4 0 = (origin x, origin z, cell, side in cells; 0: none); then side x side cells of
 // (canopy bottom, canopy top, cover, crowns), frame-relative metres. One zero vec4 without a grid.
@@ -317,7 +317,7 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     if helio_is_sky(depth) {
         return indirect_occlusion_far_texel(1.0, vec3<f32>(0.0));
     }
-    let flags = u32(round(max(textureLoad(gbuf_extra, px, 0).a, 0.0)));
+    let flags = gbuffer_flags(textureLoad(gbuf_orm, px, 0));
     // A thin two-sided surface (a leaf, a blade, a crown) is part of the foliage the gap model counts as
     // opaque crowns: it is lit through and between its neighbours, which the model does not hold.
     let foliage = (flags & (SURFACE_FLAG_TWO_SIDED | SURFACE_FLAG_BROAD_TRANSMISSION)) != 0u;
@@ -363,6 +363,6 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         light = canopy_light(above.crowns, sky, suns, sun_cosines, params.crown_transmittance.rgb);
     }
     // The crowns are overhead: the shading normal takes the light from above.
-    let normal = helio_gbuffer_normal(textureLoad(gbuf_normal, px, 0).xyz);
+    let normal = helio_gbuffer_normal(textureLoad(gbuf_normal, px, 0));
     return indirect_occlusion_far_texel(light.visibility, light.returned * canopy_return_facing(normal));
 }
