@@ -474,7 +474,7 @@ pub fn loadable(source: &Path, document: Option<&GltfDocument>) -> LoadablePath 
         write_glb(&target, &document.patched_json(), document.bin.as_deref())
     } else {
         buffers.iter().all(copy)
-            && engine_fs::virtual_fs::write_file(&target, &document.patched_json()).is_ok()
+            && engine_fs::virtual_fs::save_file(&target, &document.patched_json()).is_ok()
     };
     if !written {
         let _ = engine_fs::virtual_fs::delete_path(&scratch);
@@ -514,7 +514,7 @@ fn write_glb(path: &Path, json: &[u8], bin: Option<&[u8]>) -> bool {
         out.extend_from_slice(b"BIN\0");
         out.extend_from_slice(&bin);
     }
-    engine_fs::virtual_fs::write_file(path, &out).is_ok()
+    engine_fs::virtual_fs::save_file(path, &out).is_ok()
 }
 
 /// The file of an image of the document from the document's folder. `None` for
@@ -562,7 +562,7 @@ pub fn write_embedded_image(
     engine_fs::virtual_fs::create_dir_all(dir).ok()?;
     let path = dir.join(format!("{stem}_image{image}.{ext}"));
     if engine_fs::virtual_fs::read_file(&path).ok().as_deref() != Some(bytes.as_slice()) {
-        engine_fs::virtual_fs::write_file(&path, &bytes).ok()?;
+        engine_fs::virtual_fs::save_file(&path, &bytes).ok()?;
     }
     Some(path)
 }

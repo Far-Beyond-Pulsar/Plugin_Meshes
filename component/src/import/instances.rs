@@ -47,7 +47,7 @@ pub fn write(path: &Path, written: &[WrittenPart], placed: &[MeshInstance]) -> R
     }
     let mut bytes = Vec::new();
     write_mesh_instances(&mut bytes, &mut sets).map_err(|e| e.to_string())?;
-    engine_fs::virtual_fs::write_file(path, &bytes)
+    engine_fs::virtual_fs::save_file(path, &bytes)
         .map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 

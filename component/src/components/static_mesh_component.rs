@@ -1237,7 +1237,7 @@ impl StaticMeshMaterialSlotsEditor {
         let Ok(bytes) = serde_json::to_vec_pretty(&material) else {
             return;
         };
-        if let Err(error) = engine_fs::virtual_fs::write_file(&path, &bytes) {
+        if let Err(error) = engine_fs::virtual_fs::save_file(&path, &bytes) {
             tracing::warn!(%error, path = %path.display(), "could not write surface material asset");
             return;
         }
