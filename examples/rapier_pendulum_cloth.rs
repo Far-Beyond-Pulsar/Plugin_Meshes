@@ -418,8 +418,8 @@ impl AppState {
                 );
 
                 let mut joint = SphericalJoint::new();
-                joint.set_local_anchor1(Point::new(seg_length * 0.5, 0.0, 0.0));
-                joint.set_local_anchor2(Point::new(-seg_length * 0.5, 0.0, 0.0));
+                joint.set_local_anchor1(Vector::new(seg_length * 0.5, 0.0, 0.0));
+                joint.set_local_anchor2(Vector::new(-seg_length * 0.5, 0.0, 0.0));
                 self.physics_impulse_joints
                     .insert(parent_handle, body_handle, joint, true);
 
@@ -438,8 +438,8 @@ impl AppState {
                 let a = self.segments[(chain_idx * chain_length + row) as usize].body_handle;
                 let b = self.segments[((chain_idx + 1) * chain_length + row) as usize].body_handle;
                 let mut side_joint = SphericalJoint::new();
-                side_joint.set_local_anchor1(Point::new(0.0, 0.0, chain_spacing * 0.5));
-                side_joint.set_local_anchor2(Point::new(0.0, 0.0, -chain_spacing * 0.5));
+                side_joint.set_local_anchor1(Vector::new(0.0, 0.0, chain_spacing * 0.5));
+                side_joint.set_local_anchor2(Vector::new(0.0, 0.0, -chain_spacing * 0.5));
                 self.physics_impulse_joints.insert(a, b, side_joint, true);
             }
         }
@@ -460,7 +460,7 @@ impl AppState {
         self.physics_integration.dt = dt;
         let gravity = Vector::new(0.0, -9.81, 0.0);
         PhysicsPipeline::new().step(
-            &gravity,
+            gravity,
             &self.physics_integration,
             &mut self.physics_forces,
             &mut self.physics_broad_phase,
@@ -470,7 +470,6 @@ impl AppState {
             &mut self.physics_impulse_joints,
             &mut self.physics_multibody_joint_set,
             &mut self.physics_ccd_solver,
-            None,
             &(),
             &(),
         );
@@ -483,9 +482,9 @@ impl AppState {
                 let translation =
                     glam::Vec3::new(pos.translation.x, pos.translation.y, pos.translation.z);
                 let rotation = glam::Quat::from_xyzw(
-                    pos.rotation.i,
-                    pos.rotation.j,
-                    pos.rotation.k,
+                    pos.rotation.x,
+                    pos.rotation.y,
+                    pos.rotation.z,
                     pos.rotation.w,
                 );
                 let transform = glam::Mat4::from_translation(translation)
