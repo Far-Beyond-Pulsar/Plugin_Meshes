@@ -18,14 +18,14 @@ pub struct Demo {
     cam_pos: Vec3,
     cam_yaw: f32,
     cam_pitch: f32,
-    hdr_mode: u32,
+    tone_mapped: bool,
 }
 
 impl HelioWasmApp for Demo {
     meshes_app!();
 
     fn title() -> &'static str {
-        "Helio — HDR Display Output"
+        "Helio — Bright Highlights"
     }
 
     fn render_scale() -> f32 {
@@ -133,7 +133,7 @@ impl HelioWasmApp for Demo {
             cam_pos: Vec3::new(0.0, 3.0, 6.0),
             cam_yaw: 0.0,
             cam_pitch: -0.3,
-            hdr_mode: 0,
+            tone_mapped: true,
         }
     }
 
@@ -171,14 +171,8 @@ impl HelioWasmApp for Demo {
         }
 
         if input.keys.contains(&KeyCode::KeyH) {
-            self.hdr_mode = (self.hdr_mode + 1) % 4;
-            let name = match self.hdr_mode {
-                0 => "LDR (sRGB)",
-                1 => "HDR10 (PQ)",
-                2 => "scRGB",
-                _ => "Passthrough",
-            };
-            log::info!("[HDR Demo] Switched to {}", name);
+            self.tone_mapped = !self.tone_mapped;
+            log::info!("[HDR Demo] Tone mapping: {}", self.tone_mapped);
         }
 
         let mut settings = helio_pass_postprocess::PostProcessSettings::default();
@@ -191,24 +185,11 @@ impl HelioWasmApp for Demo {
             0.1,
             200.0,
         );
-        match self.hdr_mode {
-            0 => {
-                settings.hdr_output_mode = helio::HdrOutputMode::Ldr;
-                settings.tonemap_operator = helio::TonemapOperator::Aces;
-            }
-            1 => {
-                settings.hdr_output_mode = helio::HdrOutputMode::Hdr10;
-                settings.tonemap_operator = helio::TonemapOperator::None;
-            }
-            2 => {
-                settings.hdr_output_mode = helio::HdrOutputMode::ScRgb;
-                settings.tonemap_operator = helio::TonemapOperator::None;
-            }
-            _ => {
-                settings.hdr_output_mode = helio::HdrOutputMode::Passthrough;
-                settings.tonemap_operator = helio::TonemapOperator::None;
-            }
-        }
+        settings.tonemap_operator = if self.tone_mapped {
+            helio::TonemapOperator::Aces
+        } else {
+            helio::TonemapOperator::None
+        };
         // The host's post settings: the tone map's baseline.
         renderer.set_scene_payload(&helio_pass_postprocess::POST_BASELINE, Arc::new(settings));
         self.scene_db.world.flush_gpu_mirror(renderer.queue());

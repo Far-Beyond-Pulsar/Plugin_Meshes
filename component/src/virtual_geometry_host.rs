@@ -2062,8 +2062,8 @@ impl Build {
             // atomically.
             Store::Embedded(path) => crate::mesh_cache::write_embedded_vgeo(path, content, &bytes)
                 .map(|()| path.as_path()),
-            // `write_file` creates the parent folders.
-            Store::File(path) => engine_fs::virtual_fs::write_file(path, &bytes)
+            // `save_file` creates the parent folders.
+            Store::File(path) => engine_fs::virtual_fs::save_file(path, &bytes)
                 .map(|()| path.as_path())
                 .map_err(|e| e.to_string()),
             Store::None => Err("no project is open".into()),

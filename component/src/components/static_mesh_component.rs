@@ -809,8 +809,8 @@ impl From<&str> for MeshAssetPath {
 }
 
 /// One component-level material choice corresponding to a mesh asset slot.
-/// `source_material` is a stable matching key for reimport reconciliation;
-/// it is not a GPU material index.
+/// `source_material` is the material's place in the source, which finds a slot
+/// without a name of its own again; it is not a GPU material index.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StaticMeshMaterialSlot {
     pub source_material: Option<u32>,
@@ -1248,7 +1248,7 @@ impl StaticMeshMaterialSlotsEditor {
         let Ok(bytes) = serde_json::to_vec_pretty(&material) else {
             return;
         };
-        if let Err(error) = engine_fs::virtual_fs::write_file(&path, &bytes) {
+        if let Err(error) = engine_fs::virtual_fs::save_file(&path, &bytes) {
             tracing::warn!(%error, path = %path.display(), "could not write surface material asset");
             return;
         }
@@ -1810,8 +1810,8 @@ impl ScenePropsProjector for StaticMeshComponent {
 }
 
 /// The slots of the mesh as loaded, each with what `existing` assigned to it: a
-/// slot is the same one by its source material, or else by its name. Doing it
-/// again changes nothing, for a mesh is bound to a component more than once.
+/// slot is the same one as on a reimport (`previous_slot`). Doing it again
+/// changes nothing, for a mesh is bound to a component more than once.
 fn reconcile_material_slots(
     existing: &StaticMeshMaterialSlots,
     asset_slots: &[MeshMaterialSlot],
@@ -1825,14 +1825,12 @@ fn reconcile_material_slots(
             } else {
                 source.name.clone()
             };
-            let previous = existing
-                .slots
-                .iter()
-                .find(|slot| {
-                    source.source_material.is_some()
-                        && slot.source_material == source.source_material
-                })
-                .or_else(|| existing.slots.iter().find(|slot| slot.name == name));
+            let previous = crate::mesh_cache::previous_slot(
+                &existing.slots,
+                source.source_material,
+                &name,
+                |slot| (slot.source_material, &slot.name),
+            );
             StaticMeshMaterialSlot {
                 source_material: source.source_material,
                 name,
