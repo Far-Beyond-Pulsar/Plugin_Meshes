@@ -681,7 +681,7 @@ const VG_CULL_BOUNDS_WGSL: &str = include_str!("../shaders/vg_cull_bounds.wgsl")
 fn shader_file(rel: &str, embedded: &'static str) -> std::borrow::Cow<'static, str> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
+        helio_core::shader::hot::source_text(helio_core::source_dir!(), rel, embedded)
     }
     #[cfg(target_arch = "wasm32")]
     {
