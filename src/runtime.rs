@@ -3,7 +3,8 @@
 
 use engine_backend::scene::asset_geometry::AssetGeometryRegistration;
 use engine_backend::scene::game_hooks::{
-    AssetChangedRegistration, AssetLinksChangedRegistration, ContentReportRegistration,
+    AssetChangedRegistration, AssetLinksChangedRegistration, AssetReadAheadRegistration,
+    ContentReportRegistration,
 };
 use engine_backend::scene::pick::PickRegistration;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
@@ -124,6 +125,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "meshes.skeletal_asset_links",
         relink: components::relink_skeletal_meshes,
+    });
+
+    // A level's loader thread finds the meshes' files before they are attached.
+    p.add(AssetReadAheadRegistration {
+        origin: p.origin(),
+        name: "meshes.asset_read_ahead",
+        read: components::read_assets_ahead,
     });
 
     // A skinned mesh reads its skeleton's rest pose with its asset.

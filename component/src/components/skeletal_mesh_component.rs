@@ -544,40 +544,31 @@ fn mesh_skeleton_ref(
     mesh: Option<&AssetRef<SkeletalMeshAssetKind>>,
 ) -> Option<AssetRef<SkeletonAssetKind>> {
     let path = path_for_ref(mesh?)?;
-    match skeletal_assets::skmesh::SkeletalMeshAsset::peek_header_at(&path) {
-        Ok((_, skeleton)) => skeleton.map(|s| s.to_ref()),
-        Err(error) => {
-            tracing::warn!(%error, path = %path.display(), "could not read the skeletal mesh header");
-            None
+    engine_fs::read_ahead::remembered("skmesh.skeleton", &path, || {
+        match skeletal_assets::skmesh::SkeletalMeshAsset::peek_header_at(&path) {
+            Ok((_, skeleton)) => Some(skeleton.map(|s| s.to_ref())),
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "could not read the skeletal mesh header");
+                None
+            }
         }
-    }
+    })
+    .flatten()
 }
 
 /// The project file a typed reference resolves to, through the file index.
 fn path_for_ref<K: AssetKind>(reference: &AssetRef<K>) -> Option<PathBuf> {
     let root = PathBuf::from(engine_state::get_project_path()?);
-    let path = engine_fs::open_project_file_index(&root)
-        .ok()
-        .flatten()
-        .and_then(|index| {
-            index
-                .path_for_asset_id_kind(K::KIND, reference.as_str())
-                .ok()
-                .flatten()
-        });
-    let first_miss = engine_fs::first_unresolved(K::KIND, reference.as_str(), path.is_some());
-    let Some(path) = path else {
-        if first_miss {
-            tracing::warn!(
-                kind = K::KIND,
-                id = reference.as_str(),
-                "skeletal asset id is not indexed in this project"
-            );
-        }
-        return None;
-    };
-    let full_path = root.join(&path);
-    Some(engine_fs::virtual_fs::canonicalize(&full_path).unwrap_or(full_path))
+    engine_fs::asset_file_for_id(&root, K::KIND, reference.as_str())
+}
+
+/// Ask what attaching the skinned mesh saved as `data` asks about its files
+/// (`AssetReadAheadRegistration`).
+pub(crate) fn read_skeletal_mesh_ahead(data: &Value) {
+    let mesh = data.get("mesh").and_then(Value::as_str);
+    let mesh = mesh.and_then(AssetRef::<SkeletalMeshAssetKind>::parse);
+    let skeleton = mesh_skeleton_ref(mesh.as_ref());
+    skeleton.as_ref().and_then(path_for_ref);
 }
 
 fn asset_id_for_ref<K: AssetKind>(reference: Option<&AssetRef<K>>) -> AssetId {
