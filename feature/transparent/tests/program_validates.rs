@@ -112,6 +112,7 @@ fn the_light_grid_program_validates() {
 
 #[test]
 fn the_composite_and_blur_programs_validate() {
-    validate("composite", include_str!("../shaders/oit_composite.wgsl"));
+    let composite = helio_core::shader::resolve(include_str!("../shaders/oit_composite.wgsl"));
+    validate("composite", &composite);
     validate("blur", include_str!("../shaders/background_blur.wgsl"));
 }
