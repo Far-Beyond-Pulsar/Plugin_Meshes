@@ -2,6 +2,7 @@
 //! runtime contribution, grouped by the engine seam it plugs into.
 
 use engine_backend::scene::asset_geometry::AssetGeometryRegistration;
+use engine_backend::scene::content::ContentRegistration;
 use engine_backend::scene::game_hooks::{
     AssetChangedRegistration, AssetLinksChangedRegistration, AssetReadAheadRegistration,
     ContentReportRegistration,
@@ -62,6 +63,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         hit: Some(meshes_component::mesh_hit),
         triangles: Some(meshes_component::mesh_triangles),
         sub_objects: None,
+    });
+    p.add(ContentRegistration {
+        origin: p.origin(),
+        name: "meshes",
+        of: meshes_component::mesh_content,
     });
 
     // ── Scene ───────────────────────────────────────────────────────────────
