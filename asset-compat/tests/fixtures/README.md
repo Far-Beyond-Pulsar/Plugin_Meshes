@@ -11,3 +11,8 @@ The two primitives share the attribute accessors and use separate materials.
 
 Khronos glTF Validator reports zero errors. Its warning about the unskinned node
 using a weighted mesh is intentional: that instance must import as static content.
+
+`lamps.gltf` and `lamps.fbx` are generated and describe one scene, a metre a unit and Y up: a triangle
+(`Wall`), a point light that `Lamp A` and `Lamp B` share, a spot in a `Room` that is moved, turned 90 degrees
+round Y and twice as large, and a sun. A glTF lamp shines down its node's -Z and an FBX one down its -Y, so
+the spot's and the sun's nodes are turned differently in the two files. The plugins' import tests read them too.
