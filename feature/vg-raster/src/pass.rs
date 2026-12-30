@@ -940,7 +940,7 @@ impl VgRaster {
     }
 
     /// Starts the masked compile if it was not, and blocks until it landed.
-    fn wait_for_pipelines(&self) {
+    pub fn wait_for_pipelines(&self) {
         self.start_masked_compile();
         // A failure is in the log; nothing masked draws then.
         let _ = self.masked.get().map(Compiling::wait);

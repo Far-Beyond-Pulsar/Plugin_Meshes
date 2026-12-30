@@ -201,6 +201,11 @@ fn vs_depth_tiles(
 }
 /// Tier 2 masked module (64-bit atomics); the alpha bindings are group 2 starting at binding 0.
 pub fn sw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) -> String {
+    let own = |name: &str, embedded: &str| match std::env::var("VG_SW_SOURCE") {
+        Ok(dir) => std::fs::read_to_string(format!("{dir}/{name}")).unwrap(),
+        Err(_) => embedded.to_string(),
+    };
+    let (cells, place, common) = (own("vg_cells.wgsl", CELLS), own("vg_cell_place.wgsl", CELL_PLACE), own("vg_raster_common.wgsl", RASTER_COMMON));
     let db = decode_bindings();
     let sb = scene_bindings();
     let alpha = helio_mats::vg_alpha::bindings_wgsl(binding, 2, 0);
@@ -213,10 +218,10 @@ pub fn sw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
             &db,
             DECODE,
             SKIN,
-            CELLS,
-            CELL_PLACE,
+            &cells,
+            &place,
             chain_clip(clip),
-            RASTER_COMMON,
+            &common,
             CLUSTER_PLACE,
             TILE_COUNT,
             TRI_COVER,
@@ -224,7 +229,7 @@ pub fn sw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
             helio_mats::vg_alpha::WGSL,
             helio_mats::vg_alpha::UV_WGSL,
             helio_mesh_api::HASHED_ALPHA_WGSL,
-            &file("vg_sw_raster_masked.wgsl", SW_RASTER_MASKED)
+            &own("vg_sw_raster_masked.wgsl", SW_RASTER_MASKED)
         ])
     )
 }
