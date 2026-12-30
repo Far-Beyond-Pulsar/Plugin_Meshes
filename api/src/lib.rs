@@ -118,7 +118,7 @@ pub use draw_slots::{
 #[cfg(feature = "gpu")]
 pub use emitters::{
     EmitterShapeKey, EmitterTable, RayEmitter, RayEmitterShape, RayEmitters, RAY_EMITTERS,
-    RAY_EMITTER_LIVE, RAY_EMITTER_SPACE_SHIFT, RAY_EMITTER_TWO_SIDED,
+    RAY_EMITTER_LIVE, RAY_EMITTER_MOVABLE, RAY_EMITTER_SPACE_SHIFT, RAY_EMITTER_TWO_SIDED,
 };
 #[cfg(feature = "gpu")]
 pub use impostor_mean::{

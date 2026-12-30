@@ -388,7 +388,7 @@ pub fn spawn_reflection_capture_box(
         world_to_local: transform.inverse().to_cols_array_2d(),
         cubemap_index: -1,
         shape: helio_pass_deferred_light::ReflectionCaptureShape::Box as u32,
-        mobility: helio_pass_deferred_light::ReflectionCaptureMobility::Static as u32,
+        _pad: 0,
         brightness: 1.0,
     };
     let entity = world.spawn();

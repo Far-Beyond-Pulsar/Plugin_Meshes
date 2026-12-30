@@ -118,6 +118,7 @@ fn the_ray_surface_rows_match_the_rust() {
     );
     assert_eq!(constant(&m, "RAY_EMITTER_LIVE"), RAY_EMITTER_LIVE);
     assert_eq!(constant(&m, "RAY_EMITTER_TWO_SIDED"), RAY_EMITTER_TWO_SIDED);
+    assert_eq!(constant(&m, "RAY_EMITTER_MOVABLE"), RAY_EMITTER_MOVABLE);
     assert_eq!(
         constant(&m, "RAY_EMITTER_SPACE_SHIFT"),
         RAY_EMITTER_SPACE_SHIFT

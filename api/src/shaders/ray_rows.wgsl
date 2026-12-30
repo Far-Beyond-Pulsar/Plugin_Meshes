@@ -115,6 +115,7 @@ struct RayEmitter {
 
 const RAY_EMITTER_LIVE: u32 = 1u;
 const RAY_EMITTER_TWO_SIDED: u32 = 2u;
+const RAY_EMITTER_MOVABLE: u32 = 4u;
 const RAY_EMITTER_SPACE_SHIFT: u32 = 8u;
 
 // `helio_mesh_api::RayEmitterShape`: what a shape emits from (its triangles
