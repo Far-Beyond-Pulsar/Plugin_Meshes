@@ -40,6 +40,13 @@ macro_rules! model_thumbnails {
     )*};
 }
 
+/// The material assets of the slots of the `.mesh` at `path`.
+fn slot_materials(path: &std::path::Path) -> Option<Vec<String>> {
+    let (_, slots, _) = meshes_component::mesh_cache::read_metadata(path)?;
+    let materials = slots.into_iter().map(|slot| slot.material_asset);
+    Some(materials.filter(|material| !material.is_empty()).collect())
+}
+
 /// Everything the plugin registers for the editor.
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     // ── Level editor ────────────────────────────────────────────────────────
@@ -53,6 +60,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     });
 
     primitive_entries!(p; 0, 1, 2, 3);
+
+    // The materials a `.mesh` gives its slots, so deleting one says who uses it.
+    p.add(pulsar_content::AssetReferenceReader {
+        origin: p.origin(),
+        extension: "mesh",
+        read: slot_materials,
+    });
 
     // A spline mesh bakes when edited, and follows its curve at a save and at Play.
     for property in ["source", "forward_axis", "scale", "roll_start", "roll_end"] {
