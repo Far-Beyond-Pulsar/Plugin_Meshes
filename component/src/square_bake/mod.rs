@@ -12,9 +12,13 @@
 //! space (a chart is a rectangle of that space), so no mesh is unwrapped, and
 //! meshes and instances that show the same thing share a chart.
 //!
-//! How others do it: UE's HLOD remeshes a cluster of meshes and bakes their
-//! materials onto new UVs. This keeps the source surfaces, which is exact for
-//! boxes and cannot merge many small ones into one.
+//! Where reduction alone cannot meet the triangle limit without losing whole
+//! pieces, one surface is made round all of them instead ([`remesh`]), and its
+//! atlas is read from theirs.
+//!
+//! How others do it: UE's HLOD remeshes every cluster of meshes and bakes their
+//! materials onto new UVs. That is done here only where it is needed, since
+//! keeping the source surfaces is exact for what fits.
 
 mod atlas;
 mod geometry;
@@ -22,22 +26,29 @@ mod islands;
 mod pack;
 mod parts;
 mod reduce;
+mod remesh;
 mod sample;
+mod shell;
 mod sources;
 #[cfg(test)]
 mod tests;
+mod transfer;
+mod unwrap;
+mod voxels;
 
 use std::sync::Arc;
 
 use glam::DMat4;
 use helio_mats::TextureTransform;
 
+use geometry::Merged;
+
 use crate::mesh_cache::{
     ImportedSurfaceMaterial, MeshAssetUpload, MeshLocalBounds, MeshMaterialSlot, MeshSection,
 };
 
 /// Raised when the output changes for the same input.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// How fine a stand-in is. The defaults are guesses.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -171,7 +182,7 @@ pub struct StandIn {
     pub atlas: Option<Atlas>,
     /// How far the result is from what it was made of, in metres, as measured
     /// at points of both. More than asked only where the triangle limit
-    /// needed it.
+    /// needed it: then also gaps that the merged surface closes count.
     pub error: f32,
     /// The index of each source that is not in it.
     pub left_out: Vec<(usize, Why)>,
@@ -213,19 +224,26 @@ pub fn bake(sources: &[Source], settings: &BakeSettings) -> Result<StandIn, Bake
     profiling::profile_scope!("Meshes::SquareBake");
     let (kept, left_out) = sources::sort_out(sources, settings);
     let (atlas, surface) = atlas::build(&kept, settings)?;
-    let (mesh, error) = geometry::merge(&kept, &atlas, settings);
-    Ok(finish(mesh, atlas, surface, error, left_out))
+    let textures = atlas.textures.as_ref();
+    let (mesh, textures, error) = match (geometry::merge(&kept, &atlas, settings), textures) {
+        (Merged::Over(placed, before), Some(sources)) => {
+            let (mesh, textures, error) = remesh::merged(&placed, sources, settings)?;
+            (mesh, Some(textures), before + error)
+        }
+        (Merged::Fits(mesh, error) | Merged::Over(mesh, error), _) => (mesh, atlas.textures, error),
+    };
+    Ok(finish(mesh, textures, surface, error, left_out))
 }
 
 fn finish(
     mesh: helio_mesh_api::MeshUpload,
-    atlas: atlas::Charts,
+    textures: Option<Atlas>,
     surface: ImportedSurfaceMaterial,
     error: f32,
     left_out: Vec<(usize, Why)>,
 ) -> StandIn {
     let mut upload = MeshAssetUpload::default();
-    let textures = atlas.textures.filter(|_| !mesh.indices.is_empty());
+    let textures = textures.filter(|_| !mesh.indices.is_empty());
     if textures.is_some() {
         upload.sections = vec![MeshSection {
             first_index: 0,

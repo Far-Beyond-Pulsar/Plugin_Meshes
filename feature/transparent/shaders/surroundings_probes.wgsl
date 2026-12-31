@@ -12,7 +12,7 @@
 // `gi_irradiance_filled` from the grid, its rgb multiplied by its a.
 fn light_grid_irradiance(from_camera: vec3<f32>, n: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {
     let ends = light_grid_ends();
-    let depth = dot(from_camera, normalize(cameras[0].forward_far.xyz));
+    let depth = dot(from_camera, normalize(cameras[helio_view].forward_far.xyz));
     let cells = vec3<f32>(LIGHT_GRID);
     let slice = log(max(depth, ends.x) / ends.x) / log(ends.y / ends.x) * cells.z;
     // Half a cell in from each slab's ends: no sample mixes two harmonics.
@@ -38,7 +38,14 @@ fn transparent_surroundings(
         return transparent_open_sky(open);
     }
     var probes: vec4<f32>;
-    if glass || globals.bounced_light == 1u {
+    if helio_view != 0u {
+        // Through a portal: the probes stand round the frame's own eye, in its
+        // own world, and the light grid in its own view.
+        if !helio_camera_sees_space(cameras[helio_view], 0u) { return transparent_open_sky(open); }
+        let from_frame = from_camera + (cameras[helio_view].position_near.xyz - cameras[0].position_near.xyz);
+        probes = gi_irradiance_filled(from_frame, n);
+        probes = vec4<f32>(probes.rgb * probes.a, probes.a);
+    } else if glass || globals.bounced_light == 1u {
         probes = gi_irradiance_filled(from_camera, n);
         probes = vec4<f32>(probes.rgb * probes.a, probes.a);
     } else {

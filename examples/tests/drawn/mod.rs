@@ -205,6 +205,11 @@ impl Drawn {
 
     /// Adds a square image of linear `rgba` texels: the slot a material names.
     pub fn texture(&self, side: u32, rgba: &[u8]) -> u32 {
+        self.texture_of(side, &[rgba])
+    }
+
+    /// [`Self::texture`] of a mip level each, the first `side` texels a side.
+    pub fn texture_of(&self, side: u32, levels: &[&[u8]]) -> u32 {
         self.textures
             .write()
             .unwrap()
@@ -218,7 +223,7 @@ impl Drawn {
                         height: side,
                         depth_or_array_layers: 1,
                     },
-                    mip_level_count: 1,
+                    mip_level_count: levels.len() as u32,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba8Unorm,
@@ -226,13 +231,18 @@ impl Drawn {
                     view_formats: &[],
                     texture_binding_view_dimension: None,
                 },
-                &[rgba],
+                levels,
             )
             .expect("a texture slot")
     }
 
     /// A mesh at the origin wearing `row`: its material.
-    pub fn object(&mut self, mesh: helio_mesh_api::MeshUpload, radius: f32, row: MaterialRow) -> Entity {
+    pub fn object(
+        &mut self,
+        mesh: helio_mesh_api::MeshUpload,
+        radius: f32,
+        row: MaterialRow,
+    ) -> Entity {
         let world = &mut self.scene.world;
         let material = spawn_material(world, row.into());
         let mesh = spawn_mesh(world, mesh);
@@ -375,7 +385,8 @@ impl Drawn {
         self.read(&staging)
     }
 
-    fn read(&self, buffer: &wgpu::Buffer) -> Vec<u8> {
+    /// The bytes of `buffer`.
+    pub fn read(&self, buffer: &wgpu::Buffer) -> Vec<u8> {
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: buffer.size(),
