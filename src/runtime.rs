@@ -2,6 +2,7 @@
 //! runtime contribution, grouped by the engine seam it plugs into.
 
 use engine_backend::scene::asset_geometry::AssetGeometryRegistration;
+#[cfg(feature = "gpu")]
 use engine_backend::scene::asset_users::AssetHolderRegistration;
 use engine_backend::scene::content::ContentRegistration;
 use engine_backend::scene::game_hooks::{
@@ -157,6 +158,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     });
 
     // A material that cannot be loaded is listed with the meshes it is on.
+    #[cfg(feature = "gpu")]
     p.add(AssetHolderRegistration {
         origin: p.origin(),
         name: "meshes.material_users",
