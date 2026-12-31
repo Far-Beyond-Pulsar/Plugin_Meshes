@@ -893,6 +893,8 @@ mod tests {
             let usd = ext.starts_with("usd");
             let expected: Vec<&str> = scale
                 .into_iter()
+                // Only FBX and USD files state a unit.
+                .chain((usd || ext == "fbx").then_some("file_units"))
                 .chain(shared.into_iter().filter(|key| match *key {
                     "keep_instances" | "plant" => usd,
                     "import_animations" => ext != "obj",

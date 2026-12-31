@@ -6,9 +6,9 @@ use helio_mats::TextureUpload;
 use helio_mesh_api::PackedVertex;
 use solid_rs::Scene;
 
-use crate::material_converter::{convert_material, ConvertedMaterial, ConvertedTextureRef};
-use crate::texture_loader::{load_texture_upload, TextureSemantic};
-use crate::{camera_converter, light_converter, mesh_converter, CameraData, Result};
+use crate::material_converter::{ConvertedMaterial, ConvertedTextureRef, convert_material};
+use crate::texture_loader::{TextureSemantic, load_texture_upload};
+use crate::{CameraData, Result, camera_converter, light_converter, mesh_converter};
 
 /// Build a high-res checkerboard fallback matching the common game-engine style:
 ///   • 1024×1024, 8×8 grid of 128px tiles, 3px deep grout groove
