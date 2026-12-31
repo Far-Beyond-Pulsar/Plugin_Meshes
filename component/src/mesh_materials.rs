@@ -15,7 +15,7 @@
 //! geometry and draw rows. The mesh never resolves, binds or uploads a
 //! material.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use helio_mats::asset::MATERIAL_ASSET_KIND;
 use helio_mats::instance::{MaterialSource, acquire, release, row_of};
@@ -45,6 +45,16 @@ pub struct MeshMaterialRows {
 /// the CPU (whether a mesh's surface animates).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeshMaterials(pub Vec<Entity>);
+
+/// The meshes that draw with each of `instances`, as (instance, mesh): what an
+/// editor names when a material cannot be loaded.
+pub fn meshes_drawn_with(world: &World, instances: &HashSet<Entity>) -> Vec<(Entity, Entity)> {
+    let meshes = world.query::<&MeshMaterials>();
+    let pairs = meshes.flat_map(|(mesh, held)| held.0.iter().map(move |held| (*held, mesh)));
+    pairs
+        .filter(|(instance, _)| instances.contains(instance))
+        .collect()
+}
 
 /// What `slot` draws: its surface override, else the material asset it
 /// names (declared so the world loads it), with the imported surface as the
