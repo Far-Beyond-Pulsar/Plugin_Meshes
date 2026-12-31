@@ -115,6 +115,8 @@ pub(crate) struct RayBudget<K> {
     bytes_per_triangle: f64,
     /// Since when a build waits for memory.
     full_since: Option<Instant>,
+    /// The scenes that held a build back in their last frame.
+    waiting: HashSet<u64>,
 }
 
 impl<K> Default for RayBudget<K> {
@@ -127,6 +129,7 @@ impl<K> Default for RayBudget<K> {
             work: None,
             bytes_per_triangle: BYTES_PER_TRIANGLE,
             full_since: None,
+            waiting: HashSet::new(),
         }
     }
 }
@@ -173,6 +176,7 @@ impl<K: Clone + Eq + Hash> RayBudget<K> {
 
     /// `scene` wants nothing any more. The next plan of another one gives what that frees.
     pub(crate) fn withdraw(&mut self, scene: u64) {
+        self.waiting.remove(&scene);
         if self.scenes.remove(&scene).is_none() {
             return;
         }
@@ -284,9 +288,19 @@ impl<K: Clone + Eq + Hash> RayBudget<K> {
         settling || now.saturating_duration_since(since) < PATIENCE
     }
 
+    /// Whether `scene` held a build back for memory, as of its last frame's builds. Not read
+    /// off [`Self::is_full`]: a queue that empties while waiting never asks it again.
+    pub(crate) fn waits(&mut self, scene: u64, waits: bool) {
+        if waits {
+            self.waiting.insert(scene);
+        } else {
+            self.waiting.remove(&scene);
+        }
+    }
+
     /// Whether a build waits for memory: structures kept in case they are wanted again go now.
     pub(crate) fn is_waiting(&self) -> bool {
-        self.full_since.is_some()
+        !self.waiting.is_empty()
     }
 }
 
@@ -439,9 +453,7 @@ mod tests {
         assert!(!budget.is_full(&0, 10, u64::MAX, true, start), "no limit");
         budget.publish(1, 100, wants(&[(0, 1.0)]), 0, |_| Some(60));
         assert!(!budget.is_full(&0, 10, 40, true, start));
-        assert!(!budget.is_waiting());
         assert!(budget.is_full(&0, 10, 41, true, at(0)));
-        assert!(budget.is_waiting());
         assert!(budget.is_full(&0, 10, 41, true, at(5000)), "still settling");
         assert!(
             !budget.is_full(&0, 10, 41, false, at(5001)),
@@ -449,5 +461,21 @@ mod tests {
         );
         assert!(!budget.is_full(&0, 10, 40, false, at(5002)));
         assert!(budget.is_full(&0, 10, 41, false, at(5003)), "it waits anew");
+    }
+
+    #[test]
+    fn a_scene_stops_waiting_once_it_holds_nothing_back() {
+        let mut budget = RayBudget::<u32>::default();
+        assert!(!budget.is_waiting());
+        budget.waits(1, true);
+        budget.waits(2, true);
+        // Its queue emptied, with no other `is_full` call to say so.
+        budget.waits(1, false);
+        assert!(budget.is_waiting(), "the other still does");
+        budget.waits(2, false);
+        assert!(!budget.is_waiting());
+        budget.waits(2, true);
+        budget.withdraw(2);
+        assert!(!budget.is_waiting(), "it is gone, planned or not");
     }
 }
