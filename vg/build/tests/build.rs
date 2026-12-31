@@ -202,7 +202,9 @@ fn distant_sphere_has_bounded_density_and_sampled_surface_error() {
                 }
             }
             let pixels = deviation;
-            eprintln!("Sphere axis={axis} {distance}m: {triangles} triangles, sampled error {pixels:.3}px");
+            eprintln!(
+                "Sphere axis={axis} {distance}m: {triangles} triangles, sampled error {pixels:.3}px"
+            );
             assert!(
                 pixels <= 1.0,
                 "{distance}m: actual surface deviation exceeds 1px: {pixels}"
@@ -293,6 +295,13 @@ fn boundary_edges(vs: &VertexStore, tris: &[[u32; 3]]) -> HashSet<(u32, u32)> {
 }
 
 fn check_dag(mesh: &TestMesh) {
+    // Material-band borders stay locked: a few roots per band remain.
+    check_dag_of(mesh, 12);
+}
+
+/// The invariants of the hierarchy, and that it ends in no more than
+/// `most_roots` clusters.
+fn check_dag_of(mesh: &TestMesh, most_roots: usize) {
     let dag = build_dag(&mesh.input()).unwrap();
     let vs = &dag.vs;
 
@@ -411,7 +420,7 @@ fn check_dag(mesh: &TestMesh) {
         roots
     );
     assert!(
-        roots <= 12, // material-band borders stay locked: a few roots per band remain
+        roots <= most_roots,
         "DAG should converge to a tiny root set, got {roots}"
     );
 }
@@ -440,9 +449,9 @@ fn dag_invariants_torus_seams_and_materials() {
 
 /// Three rings that touch nothing, each with its three bands of material, and
 /// triangles without area strewn between theirs: a corner named twice, two
-/// corners at one place, a whole triangle at one place, and three corners in a
-/// line.
-fn torn_rings() -> TestMesh {
+/// corners at one place, a whole triangle at one place, and, with `in_line`,
+/// three corners in a line.
+fn torn_rings(in_line: bool) -> TestMesh {
     let ring = torus(48, 24);
     let mut mesh = TestMesh {
         positions: Vec::new(),
@@ -473,12 +482,13 @@ fn torn_rings() -> TestMesh {
                 let own = ring.attributes[..ring.stride].to_vec();
                 mesh.attributes.extend(own);
             }
-            for flat in [
+            let flat = [
                 [t[0], t[0], t[1]],
                 [t[0], next, t[1]],
                 [t[0], next, next + 1],
                 [next, next + 3, next + 2],
-            ] {
+            ];
+            for flat in &flat[..if in_line { 4 } else { 3 }] {
                 mesh.indices.extend(flat);
                 mesh.mats.push(mat);
             }
@@ -490,9 +500,18 @@ fn torn_rings() -> TestMesh {
 /// Triangles without area neither break the build nor stop the levels above
 /// them, and each separate ring keeps every one of its materials to the
 /// coarsest level.
+///
+/// One whose corners are in a line has an edge of its own that nothing else
+/// has, like the edge of a hole. Such edges stay as they are, so a mesh strewn
+/// with them ends in more clusters.
 #[test]
 fn dag_invariants_degenerate_triangles_in_separate_parts() {
-    let mesh = torn_rings();
+    for (in_line, most_roots) in [(false, 12), (true, 100)] {
+        torn_rings_end_whole(&torn_rings(in_line), most_roots);
+    }
+}
+
+fn torn_rings_end_whole(mesh: &TestMesh, most_roots: usize) {
     let dag = build_dag(&mesh.input()).expect("the mesh builds");
     let materials = |level: fn(&Group) -> bool| -> HashSet<u32> {
         dag.groups
@@ -503,7 +522,7 @@ fn dag_invariants_degenerate_triangles_in_separate_parts() {
             .collect()
     };
     assert_eq!(materials(|group| group.is_root), (0..9).collect());
-    check_dag(&mesh);
+    check_dag_of(mesh, most_roots);
 
     // And as a file: every cut has triangles of all three rings.
     let bytes = build_vgeo(&mesh.input(), &opts()).expect("the mesh is written");
@@ -642,11 +661,12 @@ fn round_trip() {
             let d = page.decode_cluster(i as u32).unwrap();
             assert_eq!(d.tris.len(), c.tri_count() as usize);
             assert_eq!(d.lattice.len(), c.vert_count() as usize);
-            assert!(d
-                .tris
-                .iter()
-                .flatten()
-                .all(|&v| (v as usize) < d.lattice.len()));
+            assert!(
+                d.tris
+                    .iter()
+                    .flatten()
+                    .all(|&v| (v as usize) < d.lattice.len())
+            );
             // Quantization error is at most half a lattice step per axis.
             if c.flags & GpuCluster::FLAG_LEAF != 0 {
                 for t in &d.tris {
