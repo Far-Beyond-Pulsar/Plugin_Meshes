@@ -70,6 +70,7 @@ fn tree(device: &wgpu::Device, queue: &wgpu::Queue) -> AtlasTexels {
         normals: &normals,
         uvs: &vec![Vec2::ZERO; positions.len()],
         tangents: &vec![Vec4::ZERO; positions.len()],
+        colors: &[],
         indices: &indices,
         materials: &vec![0; indices.len() / 3],
     };

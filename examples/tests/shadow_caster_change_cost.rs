@@ -239,6 +239,7 @@ fn ball_clusters() -> Vec<u8> {
                 bitangent_sign: 1.0,
                 uv0: [0.0; 2],
                 uv1: [0.0; 2],
+                color: VertexAttr::WHITE,
             }
             .encode()
         })
