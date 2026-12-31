@@ -469,8 +469,8 @@ impl RenderPass for ForwardLitPass {
                 multiview_mask: None,
             });
         };
-        // The background cleared the colour; the motion is cleared here, where
-        // the frame's first drawer runs.
+        // The background cleared the colour. The motion and the depth are
+        // cleared here, unless something drew through the G-buffer before.
         let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
             .retain_boxed_slice(Box::new(targets.ports().map(|target| {
                 Some(wgpu::RenderPassColorAttachment {
@@ -489,7 +489,7 @@ impl RenderPass for ForwardLitPass {
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: ctx.ports.view(self.io.depth),
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(helio_core::depth::CLEAR),
+                    load: ctx.load_op(self.io.depth, helio_core::depth::CLEAR),
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,

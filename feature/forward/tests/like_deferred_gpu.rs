@@ -7,15 +7,18 @@
 //!
 //! `FORWARD_PICTURES=<dir>` keeps both pictures there, as PPM.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use glam::{Mat4, Quat, Vec3};
 use helio::{required_wgpu_limits, Camera, RendererBuilder, RendererConfig};
-use helio_core::graph::ports::{Buffer, Io, Port, PortDecl, Ports};
-use helio_core::{PassContext, PassIo, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Buffer, Io, Port, PortDecl, Ports, Texture};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar, FeatureSet};
 use helio_frame_api::lighting::{inputs_order, InputsOrder};
-use helio_frame_api::{FrameNode, Slot};
+use helio_frame_api::{gbuffer, FrameNode, Phase, Slot};
 use helio_light_host::LightComponent;
 use helio_mats::host_rows::MaterialComponent;
 use helio_mats::{BINDLESS_MATERIAL_FEATURES, FLAG_DOUBLE_SIDED};
@@ -24,8 +27,8 @@ use helio_pass_sky::host_rows::AtmosphereComponent;
 use helio_presets::{AoQuality, AoSettings, Preset};
 
 const SIZE: [u32; 2] = [320, 180];
-/// Frames before the picture is read: the shadow maps have their final size and
-/// the sky's tables are filled.
+/// Frames before the picture is read, once no pipeline compiles any more: the
+/// shadow maps have their final size and the sky's tables are filled.
 const FRAMES: u32 = 40;
 
 /// A box of half extent 1, and a sheet of it in the plane `y = 0`.
@@ -271,9 +274,16 @@ async fn picture(
         0.1,
         200.0,
     );
-    for _ in 0..FRAMES {
+    let mut settled = 0;
+    while settled < FRAMES {
         renderer.render(&camera, &view).expect("frame");
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        // The material variants compile off the frame.
+        settled = if helio_core::compile::in_flight() == 0 {
+            settled + 1
+        } else {
+            0
+        };
     }
     if let Some(error) = errors.pop().await {
         panic!("{preset:?}: {error}");
@@ -500,7 +510,235 @@ impl Feature for ProbesFeature {
     }
 }
 
-/// The adapter and the least features both tests draw with.
+/// The G-buffer's targets and its depth, drawn over.
+struct GBufferPorts {
+    targets: gbuffer::GBufferTargets,
+    depth: Option<Port<Texture>>,
+}
+
+impl GBufferPorts {
+    fn new(io: &mut Io, with_depth: bool) -> Self {
+        Self {
+            targets: gbuffer::GBufferTargets::declare(io),
+            depth: with_depth.then(|| io.draw("depth", gbuffer::DEPTH)),
+        }
+    }
+}
+
+struct SlabPorts;
+struct TouchPorts;
+
+impl Ports for SlabPorts {
+    fn declare(io: &mut Io) -> Self {
+        GBufferPorts::new(io, true);
+        Self
+    }
+}
+
+impl Ports for TouchPorts {
+    fn declare(io: &mut Io) -> Self {
+        GBufferPorts::new(io, false);
+        Self
+    }
+}
+
+/// A kind that only knows the G-buffer: a slab standing among the meshes, or,
+/// without a pipeline, a pass that could change what others drew there and
+/// leaves it as it is.
+struct GBufferKind {
+    decls: Vec<PortDecl>,
+    io: GBufferPorts,
+    slab: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    /// Whether it has something to draw.
+    drawing: Arc<AtomicBool>,
+}
+
+const SLAB: &str = "//!use helio_prelude
+//!use frame_surface
+//!use gbuffer_output
+@group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let u = select(-1.0, 1.0, i == 1u || i == 2u || i == 4u);
+    let v = select(0.0, 2.2, i == 2u || i == 4u || i == 5u);
+    return cameras[0].view_proj * vec4<f32>(u - 0.6, v, 1.4, 1.0);
+}
+
+@fragment
+fn fs_main() -> GBufferOutput {
+    let surface = surface_data(vec3<f32>(0.7, 0.3, 0.2), vec3<f32>(0.0, 0.0, 1.0), 0.35, 0.0, vec3<f32>(0.0));
+    return gbuffer_output(surface, GBUFFER_TAG_PLAIN, vec4<f32>(0.0));
+}
+";
+
+impl GBufferKind {
+    fn new(device: &wgpu::Device, slab: bool, drawing: Arc<AtomicBool>) -> Self {
+        let mut io = Io::default();
+        let ports = GBufferPorts::new(&mut io, slab);
+        let pipeline = || {
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+            let snippets = [gbuffer::SURFACE_SNIPPET, gbuffer::OUTPUT_SNIPPET];
+            let module = helio_core::shader::module_with(device, "slab", SLAB, &snippets);
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: Some(
+                    &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: None,
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    }),
+                ),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: None,
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: None,
+                    compilation_options: Default::default(),
+                    targets: &gbuffer::color_targets(),
+                }),
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(helio_core::depth::NEARER_EQUAL),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            (pipeline, layout)
+        };
+        Self {
+            slab: slab.then(pipeline),
+            decls: io.into_ports(),
+            io: ports,
+            drawing,
+        }
+    }
+}
+
+impl RenderPass for GBufferKind {
+    fn name(&self) -> &'static str {
+        if self.slab.is_some() {
+            "Slab"
+        } else {
+            "Touch"
+        }
+    }
+
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
+    fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
+        self.drawing.load(Ordering::Relaxed)
+    }
+
+    fn render_pass_descriptor<'a>(
+        &'a self,
+        ctx: &helio_core::graph::DescriptorContext<'a>,
+        storage: &'a mut helio_core::RenderFrameStorage,
+    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        let color = self.io.targets.ports().into_iter();
+        let color = color.zip(gbuffer::TARGET_CLEARS).map(|(port, clear)| {
+            Some(wgpu::RenderPassColorAttachment {
+                view: ctx.ports.view(port),
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: ctx.load_op(port, clear),
+                    store: wgpu::StoreOp::Store,
+                },
+            })
+        });
+        Some(wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: storage
+                .retain_boxed_slice(color.collect::<Vec<_>>().into_boxed_slice()),
+            depth_stencil_attachment: self.io.depth.map(|depth| {
+                wgpu::RenderPassDepthStencilAttachment {
+                    view: ctx.ports.view(depth),
+                    depth_ops: Some(wgpu::Operations {
+                        load: ctx.load_op(depth, helio_core::depth::CLEAR),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        })
+    }
+
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        let Some((pipeline, layout)) = &self.slab else {
+            return Ok(());
+        };
+        let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ctx.camera.as_entire_binding(),
+            }],
+        });
+        let mut pass = ctx.render_cmds().expect("a render pass");
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..6, 0..1);
+        Ok(())
+    }
+}
+
+/// [`GBufferKind`] in the G-buffer phase, as a plugin that was never told of the
+/// forward pipeline places one.
+struct GBufferKindFeature {
+    slab: bool,
+    drawing: Arc<AtomicBool>,
+}
+
+impl Feature for GBufferKindFeature {
+    fn id(&self) -> &'static str {
+        "test.gbuffer_kind"
+    }
+
+    fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
+        let (slab, drawing) = (self.slab, Arc::clone(&self.drawing));
+        let node = pass_node("test_kind", "Test: Kind", "Test", "", move |build| {
+            let pass = GBufferKind::new(build.env.device, slab, Arc::clone(&drawing));
+            build.graph.add_pass(Box::new(pass));
+            Ok(())
+        });
+        let node = if slab {
+            node.with_ports::<SlabPorts>()
+        } else {
+            node.with_ports::<TouchPorts>()
+        };
+        registrar.node(node.drawer(Phase::GBuffer, 50));
+    }
+}
+
+/// The adapter and the least features the tests draw with.
 async fn adapter(test: &str) -> Option<(wgpu::Adapter, wgpu::Features)> {
     let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let Ok(adapter) = instance.request_adapter(&Default::default()).await else {
@@ -531,6 +769,56 @@ fn forward_takes_the_light_of_the_probes_as_deferred_does() {
         let (dark, _) = picture(&adapter, needed, Preset::Forward, FeatureSet::new()).await;
         let changed = mean_difference(&forward, &dark);
         assert!(changed > 2.0, "the probes change {changed:.3} of 255");
+    });
+}
+
+/// The passes of a forward frame that go through the G-buffer.
+fn gbuffer_part(passes: &[&'static str]) -> Vec<&'static str> {
+    let part = ["GBufferClear", "GBuffer", "Slab", "Touch", "ForwardResolve"];
+    let mut held = passes.to_vec();
+    held.retain(|pass| part.contains(pass) || *pass == "ForwardLit");
+    held
+}
+
+#[test]
+fn a_kind_without_a_forward_version_is_in_forwards_picture() {
+    pollster::block_on(async {
+        let Some((adapter, needed)) = adapter("a kind without a forward version").await else {
+            return;
+        };
+        let kind = |slab, drawing| {
+            FeatureSet::new().with(GBufferKindFeature {
+                slab,
+                drawing: Arc::new(AtomicBool::new(drawing)),
+            })
+        };
+        // Its own surfaces go through the G-buffer, the meshes do not, and each
+        // hides and shadows as in Deferred.
+        let (deferred, _) = picture(&adapter, needed, Preset::DeferredFxaa, kind(true, true)).await;
+        let (forward, passes) = picture(&adapter, needed, Preset::Forward, kind(true, true)).await;
+        keep("deferred_slab.ppm", &deferred);
+        keep("forward_slab.ppm", &forward);
+        assert_eq!(
+            gbuffer_part(&passes),
+            ["GBufferClear", "Slab", "ForwardResolve", "ForwardLit"]
+        );
+        assert_alike(&deferred, &forward);
+
+        // With nothing to draw, the frame is as if the plugin were not there.
+        let (without, passes) = picture(&adapter, needed, Preset::Forward, kind(true, false)).await;
+        assert_eq!(gbuffer_part(&passes), ["ForwardLit"]);
+        let changed = mean_difference(&forward, &without);
+        assert!(changed > 1.0, "the slab changes {changed:.3} of 255");
+
+        // What may change others' surfaces takes them all to the G-buffer, and
+        // the picture is the same.
+        let (touched, passes) = picture(&adapter, needed, Preset::Forward, kind(false, true)).await;
+        keep("forward_touched.ppm", &touched);
+        assert_eq!(
+            gbuffer_part(&passes),
+            ["GBufferClear", "GBuffer", "Touch", "ForwardResolve"]
+        );
+        assert_alike(&without, &touched);
     });
 }
 

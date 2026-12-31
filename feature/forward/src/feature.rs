@@ -1,10 +1,12 @@
 //! The meshes' forward drawer: lit opaque meshes straight into the scene
-//! colour. It opens the forward phase of graphs without a G-buffer phase,
-//! where it draws every opaque mesh; it builds nothing in graphs that have
-//! one.
+//! colour, in graphs whose lighting model shades in the forward phase; it
+//! builds nothing in others. There it draws every opaque mesh, in place of the
+//! G-buffer drawer, except in a frame where something changes surfaces in the
+//! G-buffer (`helio_frame_api::surface_route`).
 
-use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
-use helio_frame_api::{phase_settings, FrameNode, Phase, Slot};
+use helio_feature_api::{pass_kind, pass_node, Feature, FeatureRegistrar};
+use helio_frame_api::lighting::{lighting_model, model};
+use helio_frame_api::{FrameNode, Phase, Slot};
 use helio_light_api::ForwardLighting;
 
 use crate::{ForwardLitPass, ForwardLitPorts};
@@ -22,6 +24,12 @@ fn with_templates(pass: ForwardLitPass, env: &helio_feature_api::BuildEnv<'_>) -
         Some(templates) => pass.with_template_registry(templates.opaque.clone()),
         None => pass,
     }
+}
+
+/// Whether the graph being built lights surfaces in the forward phase: a graph
+/// that says nothing of its lighting has no other light for them.
+fn lights_as_it_draws(env: &helio_feature_api::BuildEnv<'_>) -> bool {
+    lighting_model(env).is_none_or(|id| id == model::FORWARD)
 }
 
 /// Meshes lit in one forward pass ([`crate`]).
@@ -46,9 +54,9 @@ impl Feature for ForwardDrawers {
                 "forward_lit",
                 "Geometry: Forward Lit",
                 "Passes: Geometry",
-                "Lit opaque meshes in one forward pass, for pipelines without a GBuffer.",
+                "Lit opaque meshes in one forward pass.",
                 |build| {
-                    if phase_settings(build.env).runs(Phase::GBuffer) {
+                    if !lights_as_it_draws(build.env) {
                         return Ok(());
                     }
                     let light = ForwardLighting::of(
@@ -66,6 +74,7 @@ impl Feature for ForwardDrawers {
             )
             .with_ports::<ForwardLitPorts<false>>()
             .with_marker_after()
+            .stands_in_for(&pass_kind("gbuffer"))
             .opens(Phase::Forward, 0),
         );
         // The texture feedback of the pass above (`helio_mats::feedback`): the
@@ -79,9 +88,9 @@ impl Feature for ForwardDrawers {
                 "forward_lit_feedback",
                 "Feedback: Forward Lit Textures",
                 "Passes: Feedback",
-                "The forward-lit meshes again at a fraction of the resolution, noting which mip of each material texture the visible surfaces read (texture streaming's demand). Draws no pixels. For pipelines without a GBuffer.",
+                "The forward-lit meshes again at a fraction of the resolution, noting which mip of each material texture the visible surfaces read (texture streaming's demand). Draws no pixels.",
                 |build| {
-                    if phase_settings(build.env).runs(Phase::GBuffer) {
+                    if !lights_as_it_draws(build.env) {
                         return Ok(());
                     }
                     let layout = build
@@ -102,6 +111,7 @@ impl Feature for ForwardDrawers {
                 },
             )
             .with_ports::<ForwardLitPorts<true>>()
+            .stands_in_for(&pass_kind("gbuffer_feedback"))
             .in_slot(Slot::Feedback, 15),
         );
     }
