@@ -501,8 +501,13 @@ mod tests {
         assert!(!owned.drop_owner(e[1]), "letting go twice is nothing");
     }
 
+    /// The retained meshes are one list for the process: a test that lets idle
+    /// ones go at a later time would take those another test just kept.
+    static RETAINED: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_loaded_mesh_outlives_its_host_for_a_rebuilt_one_and_is_then_let_go() {
+        let _list = RETAINED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         use std::time::{Duration, Instant};
         let (_world, e) = owners(1);
         let (mut owned, started) = manual();
@@ -537,6 +542,7 @@ mod tests {
 
     #[test]
     fn a_mesh_let_go_by_its_last_owner_is_kept_for_the_next() {
+        let _list = RETAINED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (_world, e) = owners(1);
         let (mut owned, started) = manual();
         let path = "released_test/tree.mesh";

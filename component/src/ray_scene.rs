@@ -684,6 +684,8 @@ pub struct WorldRayScene {
     masks: Vec<u8>,
     /// The instances' surface rows and sheet tints (`crate::ray_table`).
     table: RayTable,
+    /// The ground meshes in the TLAS and where it changed (`ground_changes`).
+    ground: ground_changes::Grounds,
     /// Each TLAS instance's sheet tint for the sun's rays
     /// (`helio_frame_api::rays::RAY_TRANSMISSION`: a header, then one row an
     /// instance; zero: opaque), while some instance is glass.
@@ -824,6 +826,7 @@ impl WorldRayScene {
             instances: Vec::new(),
             masks: Vec::new(),
             table: RayTable::default(),
+            ground: Default::default(),
             sun_rows: false,
             transmission_buffer: None,
             opaque_glass_shadows: false,
@@ -2096,6 +2099,7 @@ impl WorldRayScene {
     /// `rows` rows of the table from `first_row`, in space `space`.
     fn leave_slot(&mut self, slot: usize, first_row: u32, rows: usize, space: u32) {
         self.detach_tails();
+        self.ground.left(self.slots[slot]);
         self.table.remove(slot, first_row, rows, space);
         self.slots.swap_remove(slot);
         self.instances.swap_remove(slot);
@@ -2573,6 +2577,9 @@ impl WorldRayScene {
             if let Some(slot) = placed.slot {
                 self.instances[slot].transform = placed.transform;
                 self.moved_slots.push(slot);
+                if let Some(Ok(traced)) = self.entries.get(&placed.entity).map(|e| &e.state) {
+                    self.ground.moved(placed.entity, traced);
+                }
             }
             if placed.emits {
                 let entry = self.entries.get(&placed.entity);
@@ -2727,6 +2734,10 @@ impl WorldRayScene {
                     blas.state = BlasState::Built;
                     if blas.cut_outs.is_some() {
                         self.micromaps_due.push(key.clone());
+                    }
+                    // A deforming ground mesh has its new shape in the TLAS.
+                    if refit {
+                        self.ground.reshaped(&self.entries, &key);
                     }
                 }
                 Err(error) => {
@@ -2989,6 +3000,7 @@ impl WorldRayScene {
             let slot = self.slots.len();
             traced.slot = Some(slot);
             traced.first_row = self.table.add(&traced.rows, traced.space);
+            self.ground.joined(entity, traced);
             self.slots.push(entity);
             self.instances.push(TlasInstanceInput {
                 geometry_id: id,
@@ -3962,6 +3974,9 @@ fn tlas_transform(matrix: DMat4, origin: DVec3) -> [f32; 12] {
 
 #[cfg(test)]
 mod crowd_tests;
+mod ground_changes;
+#[cfg(test)]
+mod ground_tests;
 
 #[cfg(test)]
 mod tests {

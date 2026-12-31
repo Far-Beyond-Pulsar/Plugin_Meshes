@@ -9,6 +9,8 @@ use engine_backend::scene::game_hooks::{
     AssetChangedRegistration, AssetLinksChangedRegistration, AssetReadAheadRegistration,
     ContentReportRegistration,
 };
+#[cfg(feature = "gpu")]
+use engine_backend::scene::level_streaming::squares::bake::SquareCutterRegistration;
 use engine_backend::scene::pick::PickRegistration;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use helio_component::asset_component::{AssetComponentRegistration, AssetReloadRegistration};
@@ -38,7 +40,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
             reach_assets: Some(meshes_component::streaming::skeletal_mesh_assets),
             ..ClassSpec::default()
         })
-        .class::<InstancedMeshComponent>(ClassSpec::default())
+        .class::<InstancedMeshComponent>(ClassSpec {
+            // Sets far from every source let go of their mesh in a level that streams.
+            systems: &[meshes_component::instanced_mesh_host::distance::LEVEL],
+            ..ClassSpec::default()
+        })
         // Editor data: what it bakes is shown by the static mesh placed with it.
         .class::<SplineMeshComponent>(ClassSpec {
             requires: &["StaticMeshComponent"],
@@ -180,6 +186,17 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         asset_kind: AssetKind::Mesh,
         class_name: "StaticMeshComponent",
         value_for: |path| Box::new(StaticMeshComponent::for_mesh_asset(path)),
+    });
+
+    // What stands for a far place, without what play destroyed there.
+    #[cfg(feature = "gpu")]
+    p.add(SquareCutterRegistration {
+        origin: p.origin(),
+        name: "meshes",
+        without: |mesh, owners, gone| {
+            let left = meshes_component::square_bake::shown_without(mesh, owners, gone)?;
+            Ok(left.map(|it| Box::new(it) as _))
+        },
     });
 
     // A changed mesh file reloads its mesh asset.

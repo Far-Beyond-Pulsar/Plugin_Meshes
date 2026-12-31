@@ -34,6 +34,8 @@
 //! ```text
 //! move_benchmark --scene grid --sizes 1000,4000,16000 --lights 64 \
 //!                --modes ss,rt --frames 40 --warmup 8 --out bench_out
+//! move_benchmark --sizes 1000,16000 --lights 16,256 --entities 0,100000
+//!                                            # vary each count on its own
 //! move_benchmark --scene cathedral_large --modes ss,rt
 //! move_benchmark --mesh-movability static     # tag every mesh entity (none|static|stationary|movable|dynamic)
 //! move_benchmark --lights 10000 --despawn-lights 9000   # sparse light rows (#838)
@@ -47,6 +49,10 @@
 //! finish its encoders inline instead of on its finish pool so each finish
 //! can be timed. `render` is then slower than without it; compare `finish`
 //! only against other `--finish-breakdown` runs.
+//!
+//! `--sizes` (drawable objects), `--lights` and `--entities` (entities with no
+//! drawable and no light) each take a list, and every combination is run. To see
+//! what one of them costs, give it several values and the others one each.
 //!
 //! No window or surface is created. On a machine without a GPU, Mesa's
 //! lavapipe works: `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`.
@@ -134,7 +140,9 @@ impl Workload {
 struct Args {
     scene: String,
     sizes: Vec<usize>,
-    lights: usize,
+    lights: Vec<usize>,
+    /// Entities with nothing to draw and no light.
+    entities: Vec<usize>,
     /// Lights despawned after the first flush, spread evenly (#838: a
     /// mostly-despawned light buffer must shade like its live lights).
     despawn_lights: usize,
@@ -153,11 +161,24 @@ struct Args {
     mesh_movability: Option<helio::Movability>,
 }
 
+/// A comma-separated list of counts.
+fn counts(flag: &str, value: &str) -> Vec<usize> {
+    value
+        .split(',')
+        .map(|s| {
+            s.trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("{flag} takes integers"))
+        })
+        .collect()
+}
+
 fn parse_args() -> Args {
     let mut args = Args {
         scene: "grid".into(),
         sizes: vec![1_000, 4_000, 16_000],
-        lights: 64,
+        lights: vec![64],
+        entities: vec![0],
         despawn_lights: 0,
         unique_meshes: 64,
         sphere_segments: 12,
@@ -178,13 +199,9 @@ fn parse_args() -> Args {
         let value = raw.get(i + 1).cloned().unwrap_or_default();
         match raw[i].as_str() {
             "--scene" => args.scene = value,
-            "--sizes" => {
-                args.sizes = value
-                    .split(',')
-                    .map(|s| s.trim().parse().expect("--sizes takes integers"))
-                    .collect()
-            }
-            "--lights" => args.lights = value.parse().expect("--lights takes an integer"),
+            "--sizes" => args.sizes = counts("--sizes", &value),
+            "--lights" => args.lights = counts("--lights", &value),
+            "--entities" => args.entities = counts("--entities", &value),
             "--despawn-lights" => {
                 args.despawn_lights = value.parse().expect("--despawn-lights takes an integer")
             }
@@ -743,6 +760,7 @@ fn median_of(frames: &[FrameTiming], f: impl Fn(&FrameTiming) -> f64) -> f64 {
 struct Row {
     scene: String,
     objects: usize,
+    entities: usize,
     triangles: usize,
     lights: usize,
     mode: Mode,
@@ -791,6 +809,8 @@ fn build_bench(
     queue: &Arc<wgpu::Queue>,
     args: &Args,
     size: usize,
+    lights: usize,
+    entities: usize,
     mode: Mode,
 ) -> Bench {
     let mut scene_db = new_scene_db_with_gpu_mirror(device, queue);
@@ -800,11 +820,16 @@ fn build_bench(
             size,
             args.unique_meshes,
             args.sphere_segments,
-            args.lights,
+            lights,
         ),
         "cathedral_large" => populate_cathedral_large(&mut scene_db.world),
         other => panic!("unknown scene {other}; use grid or cathedral_large"),
     };
+    // Rows the renderer has nothing to do with: no mesh, no light.
+    for _ in 0..entities {
+        let entity = scene_db.world.spawn();
+        scene_db.world.insert(entity, helio::Movability::Static);
+    }
     if args.despawn_lights > 0 {
         // Upload every light row first, so the despawns leave holes in an
         // allocated buffer rather than never growing it.
@@ -921,18 +946,32 @@ fn main() {
     } else {
         vec![0]
     };
-    let mut rows = Vec::new();
+    let (light_counts, entity_counts) = if args.scene == "grid" {
+        (args.lights.clone(), args.entities.clone())
+    } else {
+        // The other scenes bring their own lights.
+        (vec![0], args.entities.clone())
+    };
+    let mut configurations = Vec::new();
     for &size in &sizes {
+        for &lights in &light_counts {
+            for &entities in &entity_counts {
+                configurations.push((size, lights, entities));
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    for &(size, lights, entities) in &configurations {
         for &mode in &args.modes {
             if mode == Mode::RayTraced && !rt_supported {
                 eprintln!("skipping rt: adapter has no ray-query support");
                 continue;
             }
             let t = Instant::now();
-            let mut bench = build_bench(&device, &queue, &args, size, mode);
+            let mut bench = build_bench(&device, &queue, &args, size, lights, entities, mode);
             let objects = bench.scene.objects.len();
             eprintln!(
-                "[{} objects={} tris={} mode={}] built in {:.1}s",
+                "[{} objects={} lights={lights} entities={entities} tris={} mode={}] built in {:.1}s",
                 args.scene,
                 objects,
                 bench.scene.triangles,
@@ -974,7 +1013,7 @@ fn main() {
                 if let Some(dir) = &args.dump_frame {
                     std::fs::create_dir_all(dir).expect("create --dump-frame directory");
                     bench.dump_frame(&format!(
-                        "{dir}/{}_{size}_{}.rgba",
+                        "{dir}/{}_{size}_{lights}_{entities}_{}.rgba",
                         args.scene,
                         workload.label()
                     ));
@@ -995,6 +1034,7 @@ fn main() {
                 rows.push(Row {
                     scene: args.scene.clone(),
                     objects,
+                    entities,
                     triangles: bench.scene.triangles,
                     lights: bench
                         .scene_db
@@ -1019,16 +1059,19 @@ fn report(args: &Args, info: &wgpu::AdapterInfo, rows: &[Row]) {
         info.name, info.backend, if args.editor { " (editor mode)" } else { "" },
         args.mesh_movability.map_or("unset".to_string(), |m| format!("{m:?}")), WIDTH, HEIGHT, args.frames
     ));
-    table.push_str("| scene | objects | tris | lights | mode | workload | update | flush | rt | rt_gpu | render | finish | gpu | total | total p95 |\n");
-    table.push_str("|---|---:|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
-    let mut csv = String::from("scene,objects,triangles,lights,mode,workload,frame,update_ms,flush_ms,rt_ms,rt_gpu_ms,render_ms,finish_ms,gpu_ms,total_ms\n");
+    table.push_str("| scene | objects | entities | tris | lights | mode | workload | update | flush | rt | rt_gpu | render | finish | gpu | total | total p95 |\n");
+    table.push_str(
+        "|---|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+    );
+    let mut csv = String::from("scene,objects,entities,triangles,lights,mode,workload,frame,update_ms,flush_ms,rt_ms,rt_gpu_ms,render_ms,finish_ms,gpu_ms,total_ms\n");
     for row in rows {
         let mut totals: Vec<f64> = row.frames.iter().map(FrameTiming::total).collect();
         totals.sort_by(|a, b| a.partial_cmp(b).unwrap());
         table.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} |\n",
             row.scene,
             row.objects,
+            row.entities,
             row.triangles,
             row.lights,
             row.mode.label(),
@@ -1045,9 +1088,10 @@ fn report(args: &Args, info: &wgpu::AdapterInfo, rows: &[Row]) {
         ));
         for (i, f) in row.frames.iter().enumerate() {
             csv.push_str(&format!(
-                "{},{},{},{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n",
+                "{},{},{},{},{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n",
                 row.scene,
                 row.objects,
+                row.entities,
                 row.triangles,
                 row.lights,
                 row.mode.label(),
@@ -1075,13 +1119,16 @@ fn report(args: &Args, info: &wgpu::AdapterInfo, rows: &[Row]) {
     );
     std::fs::write(format!("{stem}_summary.md"), &table).expect("write summary");
     std::fs::write(format!("{stem}_frames.csv"), csv).expect("write csv");
-    let mut pass_csv = String::from("scene,objects,mode,workload,pass,cpu_ms,gpu_ms\n");
+    let mut pass_csv =
+        String::from("scene,objects,entities,lights,mode,workload,pass,cpu_ms,gpu_ms\n");
     for row in rows {
         for (name, cpu, gpu) in &row.passes {
             pass_csv.push_str(&format!(
-                "{},{},{},{},{},{:.4},{:.4}\n",
+                "{},{},{},{},{},{},{},{:.4},{:.4}\n",
                 row.scene,
                 row.objects,
+                row.entities,
+                row.lights,
                 row.mode.label(),
                 row.workload.label(),
                 name,

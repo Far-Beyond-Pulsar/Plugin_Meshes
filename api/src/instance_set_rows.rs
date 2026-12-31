@@ -63,14 +63,45 @@ impl MeshSetCell {
     }
 }
 
-/// A set: where it stands, what it draws. 160 bytes.
+/// Where a set's object is in the world: its matrix, with a position that keeps its
+/// `f64` precision far from the origin. 64 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct MeshSetPlace {
+    /// The matrix by rows; the position is the nearest `f32`.
+    pub rows: [[f32; 4]; 3],
+    /// What that drops of the position; w unused.
+    pub low: [f32; 4],
+}
+
+impl MeshSetPlace {
+    pub fn new(object: glam::DMat4) -> Self {
+        let rows = object.transpose().as_mat4().to_cols_array_2d();
+        let at = object.w_axis.truncate();
+        let low = (at - at.as_vec3().as_dvec3()).as_vec3();
+        Self {
+            rows: [rows[0], rows[1], rows[2]],
+            low: low.extend(0.0).to_array(),
+        }
+    }
+
+    pub fn matrix(&self) -> glam::DMat4 {
+        let [x, y, z] = self.rows;
+        let mut object = glam::Mat4::from_cols_array_2d(&[x, y, z, [0.0, 0.0, 0.0, 1.0]])
+            .transpose()
+            .as_dmat4();
+        object.w_axis += glam::Vec4::from(self.low).as_dvec4();
+        object
+    }
+}
+
+/// A set: where it stands, what it draws. 192 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct MeshSetRow {
-    /// The object's matrix to the world, by rows.
-    pub object: [[f32; 4]; 3],
+    pub object: MeshSetPlace,
     /// Last frame's.
-    pub prev_object: [[f32; 4]; 3],
+    pub prev_object: MeshSetPlace,
     /// The mesh's box, in its own space.
     pub mesh_min: [f32; 3],
     pub flags: u32,
@@ -126,7 +157,7 @@ pub const MESH_SET_PROXY_INDICES: [u32; 36] = [
 const _: () = {
     assert!(std::mem::size_of::<MeshSetProxy>() == 128);
     assert!(std::mem::size_of::<MeshSetCell>() == 48);
-    assert!(std::mem::size_of::<MeshSetRow>() == 160);
+    assert!(std::mem::size_of::<MeshSetRow>() == 192);
     assert!(std::mem::size_of::<MeshSetDraw>() == 16);
 };
 
