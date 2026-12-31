@@ -191,6 +191,44 @@ pub struct Virtualised {
     pub suppressed: wgpu::Buffer,
 }
 
+/// Which objects the editor has selected: each row is its own object's.
+pub struct Selection {
+    pub owners: wgpu::Buffer,
+    pub selected: wgpu::Buffer,
+}
+
+impl helio_core::SceneDerivation for Selection {
+    fn name(&self) -> &'static str {
+        "TestSelection"
+    }
+
+    fn derive(
+        &mut self,
+        _ctx: &helio_core::SceneDerivationContext<'_>,
+        _encoder: &mut wgpu::CommandEncoder,
+    ) -> helio_core::SceneDerivationOutput {
+        let handle = |buffer: &wgpu::Buffer| helio_core::BufferHandle {
+            buffer: buffer.clone(),
+            epoch: 1,
+            row_bytes: 4,
+            content_generation: 1,
+        };
+        helio_core::SceneDerivationOutput {
+            buffers: vec![
+                (
+                    helio_mesh_api::STATIC_OBJECT_OWNERS.key(),
+                    handle(&self.owners),
+                ),
+                (
+                    helio_frame_api::selection::OBJECT_SELECTED.key(),
+                    handle(&self.selected),
+                ),
+            ],
+            ..Default::default()
+        }
+    }
+}
+
 impl helio_core::SceneDerivation for Virtualised {
     fn name(&self) -> &'static str {
         "TestVirtualised"
