@@ -54,7 +54,7 @@ fn layout(
     parts: ForwardLightParts,
 ) -> Vec<(u32, wgpu::BindGroupLayoutEntry)> {
     let light = match role {
-        ProgramRole::Shading => ForwardLighting::layout_entries(parts),
+        ProgramRole::Shading => ForwardLighting::layout_entries(parts, &Default::default()),
         ProgramRole::Feedback => Vec::new(),
     };
     scene_layout_entries()
@@ -113,7 +113,7 @@ fn programs(
                 template,
                 forward_program(),
                 "",
-                &forward_program_snippets(parts),
+                &forward_program_snippets(ForwardLighting::snippets(parts, &Default::default())),
                 config,
                 role,
             );
@@ -317,7 +317,7 @@ fn a_transmitting_graph_composes_into_the_default_template() {
                 template,
                 forward_program(),
                 &graph,
-                &forward_program_snippets(FULL),
+                &forward_program_snippets(ForwardLighting::snippets(FULL, &Default::default())),
                 config,
                 role,
             );

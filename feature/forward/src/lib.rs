@@ -30,10 +30,10 @@ pub fn forward_program() -> &'static str {
 }
 
 /// The snippets [`forward_program`] composes with: the meshes' draw rows and
-/// skin cache, the frame's outputs and all of the lights' (reading the shadow
-/// maps and the bounced light of `light`).
+/// skin cache, the frame's outputs and all of the lights' (`light`,
+/// [`ForwardLighting::program_snippets`]).
 pub fn forward_program_snippets(
-    light: ForwardLightParts,
+    light: Vec<helio_core::shader::ShaderSnippet>,
 ) -> Vec<helio_core::shader::ShaderSnippet> {
     let mut snippets = vec![
         helio_mesh_api::DRAW_ROWS_SNIPPET,
@@ -42,7 +42,7 @@ pub fn forward_program_snippets(
         helio_frame_api::gbuffer::MOTION_SNIPPET,
         helio_frame_api::forward::OUTPUT_SNIPPET,
     ];
-    snippets.extend(ForwardLighting::snippets(light));
+    snippets.extend(light);
     snippets
 }
 
@@ -305,7 +305,11 @@ impl ForwardLitPass {
         };
         let hashed_alpha = key.feature_flags & helio_mesh_api::RASTER_FLAG_HASHED_ALPHA != 0;
         let role = self.role;
-        let light = self.light.as_ref().map(ForwardLighting::parts);
+        // The feedback pass evaluates materials only, in the same program.
+        let light = self.light.as_ref().map_or_else(
+            || ForwardLighting::snippets(ForwardLightParts::default(), &Default::default()),
+            ForwardLighting::program_snippets,
+        );
         let feedback = role == helio_mats::ProgramRole::Feedback;
         let label = format!(
             "ForwardLit{} template {} graph {:x} flags {:x}",
@@ -340,7 +344,7 @@ impl ForwardLitPass {
                     &template,
                     forward_program(),
                     &graph_wgsl,
-                    &forward_program_snippets(light.unwrap_or_default()),
+                    &forward_program_snippets(light),
                     material_binding,
                     role,
                 );

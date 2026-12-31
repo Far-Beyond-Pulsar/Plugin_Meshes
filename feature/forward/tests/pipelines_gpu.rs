@@ -42,8 +42,12 @@ fn both_roles_create_their_pipelines_at_baseline_limits() {
         };
         let scene = group(scene_layout_entries());
         let material = group(material_layout_entries(config, role));
-        let light = (!feedback)
-            .then(|| group(ForwardLighting::layout_entries(ForwardLightParts::default())));
+        let light = (!feedback).then(|| {
+            group(ForwardLighting::layout_entries(
+                ForwardLightParts::default(),
+                &Default::default(),
+            ))
+        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(&scene), Some(&material), None, light.as_ref()],
@@ -53,7 +57,10 @@ fn both_roles_create_their_pipelines_at_baseline_limits() {
             template,
             forward_program(),
             "",
-            &forward_program_snippets(ForwardLightParts::default()),
+            &forward_program_snippets(ForwardLighting::snippets(
+                ForwardLightParts::default(),
+                &Default::default(),
+            )),
             config,
             role,
         );

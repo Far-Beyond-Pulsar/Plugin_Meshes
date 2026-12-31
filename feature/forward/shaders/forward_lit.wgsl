@@ -81,6 +81,8 @@ struct VertexOutput {
     // Last frame's clip position, and 1 where the instance moves by itself.
     @location(8) prev_clip_position: vec4<f32>,
     @location(9) @interpolate(flat) moving: u32,
+    // What the instance adds to its surface's flags (`SURFACE_FLAG_NO_OVERLAYS`).
+    @location(10) @interpolate(flat) surface_flags: u32,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -132,6 +134,7 @@ fn vs_main(v: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u32) -
         || any(space_prev[0] != space[0]) || any(space_prev[1] != space[1])
         || any(space_prev[2] != space[2]) || any(space_prev[3] != space[3]);
     out.moving = select(0u, 1u, moved || (inst.flags & INSTANCE_FLAG_SKINNED) != 0u);
+    out.surface_flags = select(0u, SURFACE_FLAG_NO_OVERLAYS, (inst.flags & INSTANCE_FLAG_NO_DECALS) != 0u);
     out.clip_position  = cameras[0].proj * (cameras[0].view * world_pos);
     out.world_position = world_pos.xyz;
     out.world_normal   = normalize(normal_mat  * local_normal);
@@ -179,11 +182,12 @@ fn forward_surface(vertex: VertexOutput, front: bool) -> ForwardMeshSurface {
 
     // A two-sided material turns the normal of its back faces.
     let side = select(1.0, -1.0, !front && (material.flags & MATERIAL_FLAG_DOUBLE_SIDED) != 0u);
-    let surface = radiant_eval_surface(material, material_tex, MaterialInput(
+    var surface = radiant_eval_surface(material, material_tex, MaterialInput(
         vertex.clip_position, vertex.world_position, vertex.world_normal * side,
         vertex.world_tangent, vertex.bitangent_sign * side, vertex.tex_coords, vertex.tex_coords1,
         cameras[0].position_near.xyz, globals.frame,
     ));
+    surface.flags |= vertex.surface_flags;
     return ForwardMeshSurface(surface, threshold);
 }
 
