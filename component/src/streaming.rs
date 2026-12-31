@@ -10,10 +10,11 @@ use std::time::{Duration, UNIX_EPOCH};
 use crate::StaticMeshComponent;
 use crate::components::SkeletalMeshComponent;
 use crate::mesh_cache::{MeshLocalBounds, read_local_bounds};
+use crate::mesh_files::primitive_bounds;
 
 /// The radius around the object's origin that holds the mesh. `None` for a mesh
-/// that has to stay in the world: one that is not a native `.mesh`, or one the
-/// level's foliage stands on.
+/// that has to stay in the world: one that is neither a native `.mesh` nor an
+/// engine primitive, or one the level's foliage stands on.
 pub fn static_mesh_reach(component: &dyn Any) -> Option<f32> {
     let component = component.downcast_ref::<StaticMeshComponent>()?;
     if component.foliage_ground {
@@ -63,7 +64,8 @@ pub fn skeletal_mesh_assets(component: &dyn Any) -> Vec<String> {
 }
 
 fn static_radius(path: &Path) -> Option<f32> {
-    radius(&read_local_bounds(path)?)
+    let bounds = read_local_bounds(path).or_else(|| primitive_bounds(path));
+    radius(&bounds?)
 }
 
 /// The material slots a level's mesh has once its file is loaded: a level need
@@ -86,6 +88,8 @@ fn radius(bounds: &MeshLocalBounds) -> Option<f32> {
 /// as it did: one written this short a time ago is read again.
 const SETTLED: Duration = Duration::from_secs(2);
 
+const VERSION: &str = "mesh.version";
+
 /// Which version of a file there is.
 #[derive(PartialEq)]
 struct Version {
@@ -98,8 +102,14 @@ struct Version {
 }
 
 impl Version {
+    /// Asked once per file while a level is planned
+    /// ([`engine_fs::read_ahead`]): it names the same few meshes thousands of
+    /// times, and each question to the disk takes a while on Windows.
     fn of(file: &Path) -> Self {
-        Self::new(file, engine_fs::virtual_fs::metadata(file).ok().as_ref())
+        let found = engine_fs::read_ahead::remembered(VERSION, file, || {
+            engine_fs::virtual_fs::metadata(file).ok()
+        });
+        Self::new(file, found.as_ref())
     }
 
     fn new(file: &Path, found: Option<&engine_fs::FsMetadata>) -> Self {
@@ -121,8 +131,8 @@ impl Version {
 
 /// What `read` says of the first of `files`, once per version of them all: a
 /// level names the same few meshes thousands of times. The others are what it
-/// reads besides. The versions are asked for every time, because a level's files
-/// state which version a reach is from. One entry per mesh file.
+/// reads besides. The versions are asked for every time, once per level load,
+/// because a level's files state which version a reach is from. One entry per mesh file.
 fn reach_of(files: Vec<Version>, read: impl FnOnce() -> Option<f32>) -> Option<f32> {
     #[derive(Default)]
     struct Known {
@@ -192,6 +202,24 @@ mod tests {
         assert_eq!(radius(&MeshLocalBounds::EMPTY), None);
     }
 
+    #[test]
+    fn a_primitive_has_a_radius_with_and_without_its_model() {
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../assets");
+        // To the corner of a box of 200 units.
+        let want = 100.0 * 3.0_f32.sqrt();
+        for name in ["SM_Cube", "SM_Sphere", "SM_Cylinder"] {
+            let file = Path::new("meshes/primitives")
+                .join(name)
+                .with_extension("fbx");
+            for path in [models.join(&file), Path::new("nowhere").join(&file)] {
+                let radius = static_radius(&path).expect("known");
+                assert!((radius - want).abs() < 0.01 * want, "{name}: {radius}");
+            }
+        }
+        assert_eq!(static_radius(Path::new("nowhere/house.fbx")), None);
+        assert_eq!(static_radius(Path::new("nowhere/SM_Cube.mesh")), None);
+    }
+
     /// How often `reach_of` reads in `times` asks.
     fn reads(times: usize, files: impl Fn() -> Vec<Version>) -> usize {
         let count = std::cell::Cell::new(0);
@@ -226,6 +254,24 @@ mod tests {
         let gone = dir.path().join("gone.skeleton");
         let asked = || vec![Version::of(&path), Version::of(&gone)];
         assert_eq!(reads(5, asked), 1);
+    }
+
+    #[test]
+    fn the_disk_is_asked_once_while_a_level_is_planned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("often.mesh");
+        let ahead = engine_fs::read_ahead::ReadAhead::default();
+        let size = || ahead.during(|| Version::of(&path).size);
+        assert_eq!(size(), None);
+        engine_fs::virtual_fs::write_file(&path, b"mesh").unwrap();
+        assert_eq!(
+            size(),
+            Some(4),
+            "one that was not there is looked for again"
+        );
+        engine_fs::virtual_fs::write_file(&path, b"longer").unwrap();
+        assert_eq!(size(), Some(4), "the same level");
+        assert_eq!(Version::of(&path).size, Some(6), "and what comes after it");
     }
 
     /// A packaged game's files have none.

@@ -19,18 +19,21 @@ struct TransparentMediumParameters {
 // scatters in front of it in `share`, the part of the scene behind the layer
 // hides. The scene colour behind already holds that in-scattered light, and the
 // composite keeps the rest of it (`transmittance`), so it is counted once.
+// Through a portal the frame's medium ends at the opening, as it does for the
+// scene there.
 fn apply_medium(radiance: vec3<f32>, share: vec3<f32>, p: vec3<f32>, pixel: vec2<i32>) -> vec3<f32> {
     let far = medium_parameters.distances.y;
     if far <= MEDIA_NEAR { return radiance; }
-    let clip = cameras[0].view_proj * vec4<f32>(p, 1.0);
+    let clip = cameras[helio_view].view_proj * vec4<f32>(p, 1.0);
     // view_proj is jittered; the froxel grid is not.
-    let uv = (clip.xy / clip.w - cameras[0].jitter_frame.xy) * vec2<f32>(0.5, -0.5) + 0.5;
-    let from_eye = p - cameras[0].position_near.xyz;
-    let depth = dot(from_eye, normalize(cameras[0].forward_far.xyz));
+    let uv = (clip.xy / clip.w - cameras[helio_view].jitter_frame.xy) * vec2<f32>(0.5, -0.5) + 0.5;
+    let from_eye = p - cameras[helio_view].position_near.xyz;
+    let layer_depth = dot(from_eye, normalize(cameras[helio_view].forward_far.xyz));
+    let depth = portal_media_depth(helio_view, pixel, layer_depth);
     if depth <= MEDIA_NEAR { return radiance; }
     // Along the ray, as the media's own distances are (a parallel view's rays
     // do not start at the eye).
-    let distance = select(length(from_eye), depth, cameras[0].proj[3][3] == 1.0);
+    let distance = select(length(from_eye) * depth / layer_depth, depth, cameras[helio_view].proj[3][3] == 1.0);
     let fog = medium_before(pixel, uv, depth, distance, far);
     return media_seen(radiance, vec4<f32>(0.0, 0.0, 0.0, fog.a)) + max(fog.rgb, vec3<f32>(0.0)) * share;
 }

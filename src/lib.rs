@@ -92,6 +92,9 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
         // Not the `.clade`: that is the asset.
         derived: &meshes_component::clade_prepare::DERIVED,
     });
+    // What stands for the far places of a level that streams.
+    #[cfg(feature = "prepare")]
+    p.add(far_squares::registration(p.origin()));
 }
 
 #[cfg(feature = "editor")]
@@ -104,6 +107,8 @@ pub use meshes_editor;
 mod examples;
 #[cfg(feature = "gpu")]
 pub mod export;
+#[cfg(feature = "prepare")]
+mod far_squares;
 #[cfg(feature = "gpu")]
 mod rendering;
 pub mod runtime;

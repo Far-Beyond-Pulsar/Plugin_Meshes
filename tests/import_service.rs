@@ -172,3 +172,136 @@ fn unlink_keeps_both_files_and_unignore_offers_the_source_again() {
         asset_import::FileImportState::Unlinked
     );
 }
+
+/// Every file of a project by its path in it, but for what can be made again.
+fn contents(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.ends_with(".pulsar/cache") {
+                continue;
+            }
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let name = path.strip_prefix(root).unwrap().to_path_buf();
+                found.insert(name, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    found
+}
+
+fn link(root: &Path, name: &str) {
+    let options = Arc::new(Mutex::new(OptionValues::new()));
+    let ids = submit_import(
+        root.to_path_buf(),
+        vec![root.join(name)],
+        ImportMode::Link,
+        options,
+    );
+    assert_eq!(wait(ids[0]), (TaskStatus::Succeeded, None), "{name}");
+}
+
+fn assert_same(name: &str, first: &std::collections::BTreeMap<PathBuf, Vec<u8>>, root: &Path) {
+    let second = contents(root);
+    assert_eq!(
+        first.keys().collect::<Vec<_>>(),
+        second.keys().collect::<Vec<_>>(),
+        "{name}"
+    );
+    for (file, bytes) in first {
+        assert!(second[file] == *bytes, "{name}: {} differs", file.display());
+    }
+}
+
+#[test]
+fn two_projects_that_import_one_model_hold_the_same_bytes() {
+    let import = || {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(cube(), dir.path().join("cube.fbx")).unwrap();
+        link(dir.path(), "cube.fbx");
+        dir
+    };
+    let (first, second) = (import(), import());
+    assert_same("cube.fbx", &contents(first.path()), second.path());
+}
+
+/// A rig's ids are new the first time and kept after that, so importing it
+/// again changes nothing.
+#[test]
+fn importing_a_rig_again_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let name = "cubic_spline.gltf";
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    std::fs::copy(fixture, root.join(name)).unwrap();
+    link(root, name);
+    let first = contents(root);
+    let id = submit_reimport(root.to_path_buf(), name).expect("linked");
+    assert_eq!(wait(id), (TaskStatus::Succeeded, None));
+    assert_same(name, &first, root);
+}
+
+/// A project copied elsewhere, with the first one gone, still knows its
+/// imports, and no file it holds names where it was.
+#[test]
+fn a_moved_project_keeps_its_imports() {
+    let first = tempfile::tempdir().unwrap();
+    let old = first.path().to_path_buf();
+    std::fs::create_dir_all(old.join("models")).unwrap();
+    std::fs::copy(cube(), old.join("models/cube.fbx")).unwrap();
+    link(&old, "models/cube.fbx");
+
+    let second = tempfile::tempdir().unwrap();
+    let new = second.path().join("moved");
+    for (file, bytes) in contents(&old) {
+        std::fs::create_dir_all(new.join(&file).parent().unwrap()).unwrap();
+        std::fs::write(new.join(file), bytes).unwrap();
+    }
+    let old_root = old.to_string_lossy().into_owned();
+    drop(first);
+
+    let db = ImportDb::load(&new);
+    let record = db.find_source("models/cube.fbx").expect("still linked");
+    assert_eq!(db.status(&new, record), asset_import::LinkStatus::Current);
+    assert!(new.join(&record.asset).exists());
+    for (file, bytes) in contents(&new) {
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains(&old_root), "{} names it", file.display());
+    }
+    let id = submit_reimport(new.clone(), "models/cube.fbx").expect("linked");
+    assert_eq!(wait(id), (TaskStatus::Succeeded, None));
+}
+
+#[test]
+fn a_preview_says_what_the_settings_make_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("cube.fbx");
+    std::fs::copy(cube(), &source).unwrap();
+    let importer = asset_import::importer_for("fbx").expect("registered");
+    assert!(importer.previews());
+    let preview = |scale: f64| {
+        let asset = importer.asset_path(dir.path(), &source);
+        let saved = serde_json::json!({ "unit_scale": scale });
+        let options = importer.stored_options(&asset, "fbx", Some(&saved));
+        importer.preview(&source, &options).expect("a preview")
+    };
+    let value = |lines: &[(String, String)], label: &str| {
+        let line = lines.iter().find(|line| line.0.starts_with(label));
+        line.unwrap_or_else(|| panic!("no {label} in {lines:?}"))
+            .1
+            .clone()
+    };
+    let small = preview(1.0);
+    assert_eq!(value(&small, "Mesh assets"), "1");
+    assert_eq!(value(&small, "Triangles"), "12");
+    let large = preview(10.0);
+    assert_ne!(value(&small, "Size"), value(&large, "Size"));
+    let written = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(written, 1, "only the source is there");
+}

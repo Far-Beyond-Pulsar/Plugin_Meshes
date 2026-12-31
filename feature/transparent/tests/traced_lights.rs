@@ -288,7 +288,7 @@ fn light(
         "traced lights",
         &*program(binding),
         &[
-            program_snippets(SurfaceShadows::Rays, ForwardLampModel::Point),
+            program_snippets(SurfaceShadows::Rays, ForwardLampModel::Point, false),
             vec![helio_frame_api::gbuffer::SURFACE_SNIPPET],
         ]
         .concat(),

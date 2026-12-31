@@ -517,4 +517,70 @@ mod tests {
         assert_eq!(convert_vertex(&v, false).bitangent_sign(), -1.0);
         assert_eq!(convert_vertex(&v, true).bitangent_sign(), 1.0);
     }
+
+    /// A unit tangent across the normal and a sign: what a shader can build a
+    /// frame from.
+    fn assert_a_frame(v: &PackedVertex, normal: glam::Vec3, what: &str) {
+        let t = tangent_of(v);
+        assert!((t.length() - 1.0).abs() < 0.02, "{what}: tangent {t}");
+        assert!(t.dot(normal).abs() < 0.02, "{what}: {t} leans on {normal}");
+        assert_eq!(v.bitangent_sign().abs(), 1.0, "{what}");
+    }
+
+    #[test]
+    fn uvs_without_an_area_still_give_a_frame() {
+        // Every corner on one texel, or all on one line of the image: no
+        // direction of U to follow. On the six axes and a slant, since a
+        // fixed tangent would lie along one of the normals.
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        for normal in [
+            glam::Vec3::X,
+            glam::Vec3::NEG_X,
+            glam::Vec3::Y,
+            glam::Vec3::NEG_Y,
+            glam::Vec3::Z,
+            glam::Vec3::NEG_Z,
+            glam::Vec3::new(s, 0.0, s),
+        ] {
+            let (u, v) = normal.any_orthonormal_pair();
+            for (what, uvs) in [
+                ("one texel", [[0.5, 0.5]; 4]),
+                (
+                    "a line",
+                    [[0.0, 0.0], [0.25, 0.25], [0.5, 0.5], [0.75, 0.75]],
+                ),
+            ] {
+                let places = [glam::Vec3::ZERO, u, u + v, v];
+                let vertices = std::iter::zip(places, uvs)
+                    .map(|(p, uv)| {
+                        let mut vertex = corner(p.to_array(), uv);
+                        vertex.normal = Some(solid_rs::glam::Vec3::from(normal.to_array()));
+                        vertex
+                    })
+                    .collect();
+                let (out, indices) = primitive_of(vertices, vec![0, 1, 2, 0, 2, 3], false);
+                for &i in &indices {
+                    assert_a_frame(&out[i as usize], normal, &format!("{what}, {normal}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_degenerate_triangle_does_not_spoil_its_neighbours() {
+        // The quad, and beside it a triangle with one texel for a UV and one
+        // without an area, which share its corners.
+        let mut vertices = quad(1.0);
+        vertices.push(corner([2.0, 0.0, 0.0], [1.0, 0.0]));
+        let indices = vec![0, 1, 2, 0, 2, 3, 3, 3, 2, 3, 2, 4];
+        let (out, indices) = primitive_of(vertices, indices, false);
+        for &i in &indices[..6] {
+            let v = &out[i as usize];
+            assert!(near(tangent_of(v), glam::Vec3::X), "{}", tangent_of(v));
+            assert!(near(bitangent_of(v), -glam::Vec3::Z));
+        }
+        for &i in &indices {
+            assert_a_frame(&out[i as usize], glam::Vec3::Y, "beside it");
+        }
+    }
 }
