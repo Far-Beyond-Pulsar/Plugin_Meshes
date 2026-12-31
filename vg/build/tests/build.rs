@@ -661,12 +661,11 @@ fn round_trip() {
             let d = page.decode_cluster(i as u32).unwrap();
             assert_eq!(d.tris.len(), c.tri_count() as usize);
             assert_eq!(d.lattice.len(), c.vert_count() as usize);
-            assert!(
-                d.tris
-                    .iter()
-                    .flatten()
-                    .all(|&v| (v as usize) < d.lattice.len())
-            );
+            assert!(d
+                .tris
+                .iter()
+                .flatten()
+                .all(|&v| (v as usize) < d.lattice.len()));
             // Quantization error is at most half a lattice step per axis.
             if c.flags & GpuCluster::FLAG_LEAF != 0 {
                 for t in &d.tris {
