@@ -40,12 +40,8 @@ const SET_SCHEMA: &str = r#"{
   "required": ["path"]
 }"#;
 
-/// The `.mesh` a call names, inside `project`: a tool must not write outside it.
-fn mesh_in(project: &Path, arguments: &Value) -> Result<PathBuf, String> {
-    let given = arguments
-        .get("path")
-        .and_then(Value::as_str)
-        .ok_or("`path` is required: a .mesh file relative to the project")?;
+/// `given` under `project`: a tool must not write, or point an asset, outside it.
+fn inside(project: &Path, given: &str) -> Result<PathBuf, String> {
     let relative = Path::new(given);
     if relative
         .components()
@@ -53,7 +49,16 @@ fn mesh_in(project: &Path, arguments: &Value) -> Result<PathBuf, String> {
     {
         return Err(format!("{given} is not a path inside the project"));
     }
-    let path = project.join(relative);
+    Ok(project.join(relative))
+}
+
+/// The `.mesh` a call names.
+fn mesh_in(project: &Path, arguments: &Value) -> Result<PathBuf, String> {
+    let given = arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("`path` is required: a .mesh file relative to the project")?;
+    let path = inside(project, given)?;
     if !engine_fs::virtual_fs::is_file(&path) {
         return Err(format!("{given} does not exist"));
     }
@@ -120,7 +125,7 @@ fn set(project: &Path, arguments: &Value) -> Result<Value, String> {
                 .and_then(Value::as_str)
                 .ok_or("each material needs a `material` (empty clears it)")?;
             if !material.is_empty()
-                && !engine_fs::virtual_fs::exists(&project.join(material)).unwrap_or(false)
+                && !engine_fs::virtual_fs::exists(&inside(project, material)?).unwrap_or(false)
             {
                 return Err(format!("the material {material} does not exist"));
             }
@@ -269,10 +274,13 @@ mod tests {
     fn a_bad_call_changes_nothing() {
         let (dir, _) = project();
         let before = read(dir.path(), &json!({ "path": "rock.mesh" })).unwrap();
+        let project = dir.path().file_name().unwrap().to_str().unwrap();
         for bad in [
             json!({ "path": "../rock.mesh", "impostor": true }),
             json!({ "path": "rock.mesh", "impostor": true, "materials": [{ "slot": 7, "material": "" }] }),
             json!({ "path": "rock.mesh", "impostor": true, "materials": [{ "slot": 0, "material": "gone.mat" }] }),
+            json!({ "path": "rock.mesh", "impostor": true, "materials": [{ "slot": 0, "material": format!("../{project}/stone.mat") }] }),
+            json!({ "path": "rock.mesh", "impostor": true, "materials": [{ "slot": 0, "material": dir.path().join("stone.mat") }] }),
             json!({ "path": "rock.mesh", "impostor": true, "fallback_error": -1 }),
         ] {
             assert!(set(dir.path(), &bad).is_err(), "{bad}");
