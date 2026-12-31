@@ -659,8 +659,8 @@ pub(crate) fn baked_with(identity: Identity, options: &BakeOptions) -> Identity 
 /// (colour and material BC7, depth with coverage and the normal BC5) and the
 /// material map starts a level down: 3.25 bytes a texel against 16.
 pub fn gpu_texels(impostor: &Impostor, compress: bool) -> AtlasTexels {
-    use helio_component::cooked_texture::{CookFormat, compress_level};
     use helio_impostor_format::{MAP_COLOUR, MAP_DEPTH, MAP_NORMAL, MAP_SURFACE, MAPS};
+    use helio_textures::cooked_texture::{CookFormat, compress_level};
     use rayon::prelude::*;
     let desc = impostor.desc;
     let levels = (impostor.levels.len() as u32).min(desc.mips);

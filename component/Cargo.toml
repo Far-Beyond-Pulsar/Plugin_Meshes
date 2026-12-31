@@ -46,6 +46,7 @@ gpu = [
     "helio-mats/instances",
     "helio-mesh-api/gpu",
     "helio_component/gpu",
+    "helio_textures/gpu",
     "pulsar_scenedb/gpu",
     "engine_backend/render",
 ]
@@ -67,6 +68,7 @@ required-features = ["gpu"]
 engine_backend = { path = "../../../../crates/core/engine_backend", default-features = false }
 # The engine's shared pieces: the asset seams, images, movability.
 helio_component = { workspace = true }
+helio_textures = { workspace = true }
 # A crowd's poses and the strips of an impostor atlas, shared among workers.
 rayon = "1"
 # Tables of entities that a crowd reads by the ten thousand a frame.
