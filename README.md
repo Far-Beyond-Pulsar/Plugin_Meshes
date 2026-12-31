@@ -126,7 +126,10 @@ play or scrub it with the animation component beside a `SkeletalMeshComponent`.
   hosts' (`helio_mesh_host::ray_tracing`, `StaticObjectComponent` rows). Both
   cull instances by distance and angle and report the acceleration
   structures' stats; the settings are `helio_pass_mesh_rays::RAY_TRACING`
-  (`ray_tracing` in a project). Helio's `rendering.md`, "As built: Skinned
+  (`ray_tracing` in a project). The engine world's static structures can have a
+  memory limit for the whole device (`ray_tracing.structure_memory_mb`): the
+  meshes that look smallest are then left out (`meshes_component`'s
+  `ray_budget`). Helio's `rendering.md`, "As built: Skinned
   meshes, foliage and culling in the TLAS", has the design. The engine
   world's top-level structure is recorded beside the frame
   (`Renderer::record_with_frame`): with a crowd it is most of what publishing
