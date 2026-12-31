@@ -617,6 +617,14 @@ pub(crate) fn fingerprint(inputs: &[MaterialInputs]) -> Result<u128, String> {
     Ok(twox_hash::XxHash3_128::oneshot(&bytes))
 }
 
+/// The options `mesh` is baked with under the project's `settings`.
+pub(crate) fn options_for(
+    mesh: &StaticMeshComponent,
+    settings: &ImpostorBakeSettings,
+) -> BakeOptions {
+    settings.options_for(mesh.bounds_local[3])
+}
+
 /// `identity` for an atlas baked with `options`: the same as before for the
 /// built-in options, so the atlases stored with them stay current; other
 /// options are part of the shape (and so of everything stored).
@@ -969,7 +977,9 @@ impl ImpostorHost {
         if bake == self.bake {
             return;
         }
-        let rebake = bake.options != self.bake.options || bake.compress != self.bake.compress;
+        let rebake = bake.options != self.bake.options
+            || bake.min_resolution != self.bake.min_resolution
+            || bake.compress != self.bake.compress;
         let budget_changed = bake.budget_bytes != self.bake.budget_bytes;
         self.bake = bake;
         if rebake {
@@ -1240,13 +1250,7 @@ impl ImpostorHost {
                     let mesh = entity
                         .and_then(|&e| world.get::<StaticMeshComponent>(e))
                         .or_else(|| self.owned.mesh(key));
-                    match prepare(
-                        wanted,
-                        mesh,
-                        self.bake.options,
-                        *materials,
-                        &mut self.prepared,
-                    ) {
+                    match prepare(wanted, mesh, self.bake, *materials, &mut self.prepared) {
                         Step::Waiting => {}
                         Step::Load => again.push(key),
                         Step::Failed(reason) => {
@@ -1315,7 +1319,7 @@ impl ImpostorHost {
                 key,
                 mesh,
                 Materials::Of(materials),
-                self.bake.options,
+                options_for(mesh, &self.bake),
                 self.block_compress && self.bake.compress,
             );
             let _ = atlas.materials.set(signature(world, entity));
@@ -1343,7 +1347,7 @@ impl ImpostorHost {
                 key,
                 mesh,
                 materials,
-                self.bake.options,
+                options_for(mesh, &self.bake),
                 self.block_compress && self.bake.compress,
             );
             loading += 1;
@@ -1576,7 +1580,7 @@ enum Step {
 fn prepare(
     wanted: &mut Wanted,
     mesh: Option<&StaticMeshComponent>,
-    options: BakeOptions,
+    settings: ImpostorBakeSettings,
     materials: u128,
     prepared: &mut HashSet<u128>,
 ) -> Step {
@@ -1597,7 +1601,7 @@ fn prepare(
     let Some(mesh) = mesh else {
         return Step::Waiting;
     };
-    let job = crate::impostor_prepare::job(mesh.clone(), options, materials);
+    let job = crate::impostor_prepare::job(mesh.clone(), settings, materials);
     let _ = wanted.atlas.job.set(job.key.clone());
     wanted.preparing = Some(asset_preparation::request(job));
     Step::Waiting
@@ -1608,7 +1612,7 @@ fn prepare(
 fn prepare(
     _: &mut Wanted,
     _: Option<&StaticMeshComponent>,
-    _: BakeOptions,
+    _: ImpostorBakeSettings,
     _: u128,
     _: &mut HashSet<u128>,
 ) -> Step {

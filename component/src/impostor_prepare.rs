@@ -31,14 +31,14 @@ use helio_impostor_bake::{BakeOptions, Texel};
 use helio_impostor_format::Identity;
 use helio_mats::MaterialTextureTable;
 use helio_pass_impostor::{
-    BakeAnswer, BakeBatch, BakeJob, BakeReply, BakeSlot, Baker, ImpostorRuntime, MAX_LAYERS,
-    cutout_layers,
+    BakeAnswer, BakeBatch, BakeJob, BakeReply, BakeSlot, Baker, ImpostorBakeSettings,
+    ImpostorRuntime, MAX_LAYERS, cutout_layers,
 };
 use pulsar_scenedb::Entity;
 use pulsar_scenedb::gpu::GpuMirrorHandle;
 
 use crate::components::{StaticMeshComponent, placed_static_mesh};
-use crate::impostor_host::{Source, baked_with, fingerprint, identity};
+use crate::impostor_host::{Source, baked_with, fingerprint, identity, options_for};
 use crate::impostor_materials::{inputs, refusal, slots};
 use crate::impostor_progress::Checkpoint;
 use crate::impostor_store::Store;
@@ -55,7 +55,12 @@ const LOADING: Duration = Duration::from_millis(5);
 
 /// The job that makes the atlas `mesh` wants under `materials` (the
 /// fingerprint of what its materials are made of).
-pub(crate) fn job(mesh: StaticMeshComponent, options: BakeOptions, materials: u128) -> Job {
+pub(crate) fn job(
+    mesh: StaticMeshComponent,
+    settings: ImpostorBakeSettings,
+    materials: u128,
+) -> Job {
+    let options = options_for(&mesh, &settings);
     let content = identity(&mesh).map_or(0, |identity| baked_with(identity, &options).content);
     let file = PathBuf::from(mesh.mesh_asset.as_str());
     Job::new(
@@ -64,8 +69,8 @@ pub(crate) fn job(mesh: StaticMeshComponent, options: BakeOptions, materials: u1
         move |task| {
             let _turn = gpu_turn(task)?;
             let mut stage = Stage::new(mesh)?;
-            let ready = stage.load(task, &options)?;
-            bake(task, &mut stage, &ready, &options)
+            let ready = stage.load(task, &settings)?;
+            bake(task, &mut stage, &ready)
         },
     )
     .exclusive(GPU_GROUP)
@@ -126,11 +131,10 @@ pub fn placed_jobs(
 
 /// The bake `mesh`, with its materials, is missing.
 fn mesh_jobs(task: &TaskContext, mesh: StaticMeshComponent) -> Result<Vec<Job>, String> {
-    let options = settings().options;
     let file = PathBuf::from(mesh.mesh_asset.as_str());
     let turn = gpu_turn(task)?;
     let mut stage = Stage::new(mesh)?;
-    let ready = stage.load(task, &options)?;
+    let ready = stage.load(task, &settings())?;
     drop(turn);
     let Some(identity) = ready.identity else {
         // Not eligible (blended, deforming, no geometry): it draws itself.
@@ -148,7 +152,7 @@ fn mesh_jobs(task: &TaskContext, mesh: StaticMeshComponent) -> Result<Vec<Job>, 
             format!("Prepare impostor: {}", stage.name),
             move |task| {
                 let _turn = gpu_turn(task)?;
-                bake(task, &mut stage, &ready, &options)
+                bake(task, &mut stage, &ready)
             },
         )
         .exclusive(GPU_GROUP)
@@ -156,7 +160,7 @@ fn mesh_jobs(task: &TaskContext, mesh: StaticMeshComponent) -> Result<Vec<Job>, 
     ])
 }
 
-fn settings() -> helio_pass_impostor::ImpostorBakeSettings {
+fn settings() -> ImpostorBakeSettings {
     use engine_backend::subsystems::render::helio_renderer::project_settings;
     helio_pass_impostor::ImpostorSettings::from_settings(&project_settings::resolved(
         &helio_pass_impostor::IMPOSTORS,
@@ -188,6 +192,8 @@ struct Ready {
     identity: Option<Identity>,
     store: Store,
     source: Source,
+    /// What the project's settings are for this mesh.
+    options: BakeOptions,
 }
 
 impl Stage {
@@ -249,7 +255,11 @@ impl Stage {
     }
 
     /// Loads the mesh and its materials.
-    fn load(&mut self, task: &TaskContext, options: &BakeOptions) -> Result<Ready, String> {
+    fn load(
+        &mut self,
+        task: &TaskContext,
+        settings: &ImpostorBakeSettings,
+    ) -> Result<Ready, String> {
         task.set_phase(format!("{}: loading the mesh and its materials", self.name));
         let started = Instant::now();
         let materials = loop {
@@ -294,6 +304,7 @@ impl Stage {
             .world
             .get::<StaticMeshComponent>(self.entity)
             .ok_or("the mesh left its stage")?;
+        let options = options_for(mesh, settings);
         let identity = match identity(mesh) {
             Some(identity) => match refusal(&materials) {
                 // The host says so where the mesh asks for its atlas.
@@ -303,7 +314,7 @@ impl Stage {
                 }
                 None => Some(Identity {
                     materials: fingerprint(&materials)?,
-                    ..baked_with(identity, options)
+                    ..baked_with(identity, &options)
                 }),
             },
             None => None,
@@ -319,6 +330,7 @@ impl Stage {
                 }),
             ),
             source: Source::of(mesh),
+            options,
         })
     }
 }
@@ -331,12 +343,7 @@ thread_local! {
 
 /// Bakes the atlas of the loaded `stage` and saves it, unless the stored one
 /// is current.
-fn bake(
-    task: &TaskContext,
-    stage: &mut Stage,
-    ready: &Ready,
-    options: &BakeOptions,
-) -> Result<(), String> {
+fn bake(task: &TaskContext, stage: &mut Stage, ready: &Ready) -> Result<(), String> {
     let identity = ready.identity.ok_or("this mesh gets no impostor")?;
     if ready.store.is_current(identity) {
         task.info("the stored atlas is current");
@@ -345,7 +352,7 @@ fn bake(
     let started = Instant::now();
     task.set_phase(format!("{}: laying the atlas out", stage.name));
     let source = &ready.source;
-    let job = Arc::new(BakeJob::new(&source.mesh(), options)?);
+    let job = Arc::new(BakeJob::new(&source.mesh(), &ready.options)?);
     let texels = job.plan.texels();
     task.info(format!(
         "{} triangles into {} texels, batches of {}",
