@@ -240,6 +240,7 @@ fn ball_clusters() -> Vec<u8> {
                 uv0: [0.0; 2],
                 uv1: [0.0; 2],
                 color: VertexAttr::WHITE,
+                facet: 0,
             }
             .encode()
         })
