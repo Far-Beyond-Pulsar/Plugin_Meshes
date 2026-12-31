@@ -23,6 +23,11 @@ bytemuck = { workspace = true, features = ["derive"] }
 glam = { workspace = true }
 
 [dev-dependencies]
+# A frame of each pipeline, compared (`like_deferred_gpu`).
+helio-light-host = { workspace = true }
+helio-mesh-host = { workspace = true }
+helio-presets = { workspace = true }
+helio-mats = { workspace = true, features = ["host-rows"] }
 half = "2"
 pollster = "0.4"
 naga = { version = "31", features = ["wgsl-in"] }

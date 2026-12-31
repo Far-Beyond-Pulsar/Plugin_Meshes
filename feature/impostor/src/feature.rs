@@ -2,8 +2,13 @@
 //! drawer of the G-buffer phase, and the material evaluation of atlas bakes. A graph has them when the host set up an
 //! [`ImpostorRuntime`] and impostors are on.
 
-use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
+use helio_feature_api::{pass_kind, pass_node, Feature, FeatureRegistrar};
+use helio_frame_api::lighting::{lighting_model, model};
+use helio_frame_api::surface_change::SurfaceChanges;
 use helio_frame_api::{FrameNode, Phase, Slot};
+use helio_light_api::ForwardLighting;
+
+use crate::forward::{ImpostorForwardPass, ImpostorForwardPorts};
 
 use crate::pass::{
     ImpostorCullPass, ImpostorCullPorts, ImpostorGBufferPass, ImpostorGBufferPorts, SharedDraws,
@@ -213,6 +218,48 @@ impl Feature for ImpostorFeature {
             )
             .with_ports::<ImpostorGBufferPorts>()
             .drawer(Phase::GBuffer, helio_mesh_api::IMPOSTOR_LATE_DRAWER_ORDER),
+        );
+        // The second batch has no forward version: its lists are culled against
+        // the depth of the G-buffer phase, which a forward frame does not have.
+        registrar.node(
+            pass_node(
+                "impostor_forward",
+                "Geometry: Lit Mesh Impostors",
+                "Passes: Geometry",
+                "Marches the impostor atlases and lights what they show, in one forward pass.",
+                |build| {
+                    let Some(runtime) = build.env.setting::<ImpostorRuntime>().cloned() else {
+                        return Ok(());
+                    };
+                    // A graph that says nothing of its lighting has no other light for them.
+                    if lighting_model(build.env).is_some_and(|id| id != model::FORWARD) {
+                        return Ok(());
+                    }
+                    let changed = !SurfaceChanges::of(build.env).is_empty();
+                    let room = ImpostorForwardPass::fragment_room(build.env.device, changed);
+                    let light = ForwardLighting::of(build.env, room);
+                    let sources = build
+                        .env
+                        .shared(helio_mesh_api::ImpostorSources::default)
+                        .clone();
+                    let pass = ImpostorForwardPass::new(
+                        build.env.device,
+                        runtime,
+                        helio_frame_api::view::view_of(build.env),
+                        switch_of(build.env),
+                        march_of(build.env),
+                        light,
+                        changed,
+                        build.env.scene_format(),
+                    )
+                    .with_sources(sources);
+                    build.graph.add_pass(Box::new(pass));
+                    Ok(())
+                },
+            )
+            .with_ports::<ImpostorForwardPorts>()
+            .stands_in_for(&pass_kind("impostor_gbuffer"))
+            .drawer(Phase::Forward, helio_mesh_api::IMPOSTOR_DRAWER_ORDER),
         );
         registrar.node(
             pass_node(

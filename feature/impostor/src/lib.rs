@@ -3,7 +3,8 @@
 //! ([`MARCH_WGSL`]).
 //!
 //! In a frame, [`ImpostorFeature`] culls the instances that switch to their
-//! impostor and marches them into the G-buffer, from the atlases a host put
+//! impostor and marches them into the G-buffer, or lit into the scene colour in a
+//! forward frame ([`forward`]), from the atlases a host put
 //! in an [`ImpostorRuntime`] ([`with_impostors`]). The same runtime takes the
 //! batches of an atlas bake, traced and evaluated in compute ([`bake`]).
 
@@ -11,7 +12,9 @@ pub mod bake;
 mod batch;
 pub mod compute;
 mod demand;
+mod draw;
 mod feature;
+pub mod forward;
 mod hull;
 mod lazy;
 pub mod pass;

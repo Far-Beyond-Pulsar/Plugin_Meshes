@@ -1001,6 +1001,11 @@ fn add_run(
     }
     match gate {
         None => {
+            // From the request on: an asset is resident some frames later, and drawn the frame it is.
+            let idle_runtime = runtime.clone();
+            let idle: helio_vg_format::VgIdle = Arc::new(move || {
+                idle_runtime.settings().mode == VgMode::Off || !idle_runtime.any_asset()
+            });
             graph.add(Box::new(VgBvhPass::new(device)));
             graph.add(Box::new(inputs));
             graph.add(Box::new(cull_early));
@@ -1011,7 +1016,7 @@ fn add_run(
             if streams {
                 graph.add(Box::new(VgStreamEndPass::new(runtime)));
             }
-            graph.add(Box::new(shade));
+            graph.add(Box::new(shade.with_idle(idle)));
         }
         Some(gate) => {
             // Its instances are what the producer's spatial query found: no
