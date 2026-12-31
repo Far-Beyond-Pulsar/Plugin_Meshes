@@ -1012,4 +1012,35 @@ mod tests {
         );
         assert_eq!(s.stats().waiting_class, Some(2));
     }
+
+    /// A camera that keeps moving along a row of pages, with a pool that holds a fraction of them: what is
+    /// beside it is in the pool every frame, however much farther off is still waiting.
+    #[test]
+    fn a_moving_camera_never_waits_for_what_is_beside_it() {
+        const PAGES: u32 = 2000;
+        const POOL: u32 = 256;
+        const NEAR: u32 = 20;
+        const SEEN: u32 = 200;
+        let mut s = sched(POOL);
+        for frame in 1..900u64 {
+            let at = 2 * frame as u32;
+            let seen = at.saturating_sub(SEEN)..(at + SEEN).min(PAGES);
+            for page in seen {
+                let class = if page.abs_diff(at) <= NEAR { 10 } else { 2 };
+                s.want(page, class, frame);
+            }
+            s.plan(frame, 16, 16, ready);
+            // The first view fills the pool from nothing.
+            if frame < 30 {
+                continue;
+            }
+            for page in at.saturating_sub(NEAR)..(at + NEAR).min(PAGES) {
+                assert!(
+                    s.is_resident(page),
+                    "frame {frame}: page {page}, camera at {at}, is missing"
+                );
+            }
+        }
+        assert!(s.stats().resident_pages <= POOL);
+    }
 }
