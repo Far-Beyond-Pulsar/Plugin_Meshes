@@ -2,7 +2,7 @@
 //! with the media composite, every built-in surface template and the demo's
 //! custom ones, with and without a material graph, both binding tiers, the
 //! shading and feedback roles, unshadowed, with shadow maps and traced, lit in full and as points,
-//! their indirect light the sky's or the probes'), and
+//! their indirect light the sky's or the probes', with and without portals), and
 //! the composite and blur programs, validate with naga.
 
 use helio_light_api::ForwardLampModel;
@@ -42,16 +42,58 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
     }
     use MediumDetail::{Front, Grid};
     use SurroundingLight::{Probes, Sky};
-    for (shadows, lamps, surroundings, medium) in [
-        (SurfaceShadows::None, ForwardLampModel::Point, Sky, Grid),
-        (SurfaceShadows::None, ForwardLampModel::Full, Sky, Grid),
-        (SurfaceShadows::Maps, ForwardLampModel::Point, Probes, Front),
-        (SurfaceShadows::Maps, ForwardLampModel::Full, Sky, Grid),
-        (SurfaceShadows::Maps, ForwardLampModel::Full, Probes, Front),
-        (SurfaceShadows::Rays, ForwardLampModel::Full, Sky, Front),
-        (SurfaceShadows::Rays, ForwardLampModel::Full, Probes, Front),
+    for (shadows, lamps, surroundings, medium, portals) in [
+        (
+            SurfaceShadows::None,
+            ForwardLampModel::Point,
+            Sky,
+            Grid,
+            false,
+        ),
+        (
+            SurfaceShadows::None,
+            ForwardLampModel::Full,
+            Sky,
+            Grid,
+            true,
+        ),
+        (
+            SurfaceShadows::Maps,
+            ForwardLampModel::Point,
+            Probes,
+            Front,
+            true,
+        ),
+        (
+            SurfaceShadows::Maps,
+            ForwardLampModel::Full,
+            Sky,
+            Grid,
+            false,
+        ),
+        (
+            SurfaceShadows::Maps,
+            ForwardLampModel::Full,
+            Probes,
+            Front,
+            true,
+        ),
+        (
+            SurfaceShadows::Rays,
+            ForwardLampModel::Full,
+            Sky,
+            Front,
+            true,
+        ),
+        (
+            SurfaceShadows::Rays,
+            ForwardLampModel::Full,
+            Probes,
+            Front,
+            true,
+        ),
     ] {
-        let snippets = program_snippets(shadows, lamps);
+        let snippets = program_snippets(shadows, lamps, portals);
         for role in [ProgramRole::Shading, ProgramRole::Feedback] {
             for class in registry.keys() {
                 let template = registry.get(class).unwrap();
@@ -73,7 +115,14 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
                         };
                         let source = helio_mats::compose_program(
                             template,
-                            &shadowed_program(shadows, lamps, surroundings, medium, binding),
+                            &shadowed_program(
+                                shadows,
+                                lamps,
+                                surroundings,
+                                medium,
+                                portals,
+                                binding,
+                            ),
                             graph,
                             &snippets,
                             binding,
@@ -86,7 +135,7 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
                         );
                         validate(
                             &format!(
-                                "transparent {role:?} / {} shadows {shadows:?} lamps {lamps:?} light {surroundings:?} medium {medium:?} {mode:?} graph {graph}",
+                                "transparent {role:?} / {} shadows {shadows:?} lamps {lamps:?} light {surroundings:?} medium {medium:?} portals {portals} {mode:?} graph {graph}",
                                 template.name,
                             ),
                             &source,
