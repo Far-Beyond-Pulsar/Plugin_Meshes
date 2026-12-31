@@ -1114,6 +1114,12 @@ impl InstancedMeshHost {
             table.classic |= slot.is_none();
             table.virtual_geometry |= slot.is_some();
             table.casts |= set.authored.cast_shadows;
+            if set.authored.cast_shadows && draw_distance > 0.0 {
+                table.cast_distance = match table.cast_distance {
+                    0.0 => draw_distance,
+                    least => least.min(draw_distance),
+                };
+            }
             table.fades |= fade_start < draw_distance;
         }
         self.arrivals.follow(&shown, Instant::now());

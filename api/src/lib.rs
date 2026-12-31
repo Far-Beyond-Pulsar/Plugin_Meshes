@@ -83,6 +83,8 @@ mod snippets;
 #[cfg(feature = "gpu")]
 pub mod stats;
 #[cfg(feature = "gpu")]
+mod sun_page_views;
+#[cfg(feature = "gpu")]
 mod vg_columns;
 pub mod vg_cost;
 #[cfg(feature = "gpu")]
@@ -211,6 +213,9 @@ pub use shadow_proxies::{
     TRACED_DISPATCH_WORDS, TRACED_GRID_SPAN, TRACED_MAX_RADIUS, TRACED_PLACED,
     TRACED_SHADOWS_SNIPPET, TRACED_SLOTS, TRACED_TREE_BYTES,
 };
+
+#[cfg(feature = "gpu")]
+pub use sun_page_views::{SunPageViews, MESH_SUN_PAGE_VIEWS};
 
 #[cfg(feature = "gpu")]
 pub use rows::{SkinReachEntry, SkinReachHeader, SKIN_SHADOW_REACH};

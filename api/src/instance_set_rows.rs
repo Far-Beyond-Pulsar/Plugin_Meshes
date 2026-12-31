@@ -201,6 +201,9 @@ pub struct MeshSetTable {
     pub virtual_geometry: bool,
     /// Some set casts shadows.
     pub casts: bool,
+    /// The least draw distance of a set that casts, in metres (0: none has one). What casts then
+    /// depends on where the eye is, and a kept shadow has to follow it.
+    pub cast_distance: f32,
     /// Some set dissolves over a distance.
     pub fades: bool,
     /// Records are still being read: more is to come without a change of the scene.
@@ -272,6 +275,7 @@ struct Link {
     table: std::sync::Mutex<std::sync::Arc<MeshSetTable>>,
     report: std::sync::Mutex<MeshSetReport>,
     built_fading: std::sync::atomic::AtomicBool,
+    casters: std::sync::atomic::AtomicU64,
     limits: std::sync::Mutex<MeshSetLimits>,
 }
 
@@ -319,6 +323,20 @@ impl MeshSetLink {
                 .0
                 .built_fading
                 .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// What kept shadows hold of the sets' casters is to be drawn anew: the sets' shadow drawer
+    /// says so, for whatever reason it draws its own again.
+    pub fn redraw_casters(&self) {
+        self.0
+            .casters
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Moves with every [`Self::redraw_casters`]: whoever keeps the sets' casters in maps of its
+    /// own ([`crate::MESH_SUN_PAGE_VIEWS`]) draws them again when it does.
+    pub fn casters_revision(&self) -> u64 {
+        self.0.casters.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn edit_report(&self, edit: impl FnOnce(&mut MeshSetReport)) {

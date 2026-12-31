@@ -12,7 +12,7 @@ struct FaceJob {
     face: u32,
     gate: u32,
     triangles: u32,
-    _pad: u32,
+    cut: u32,
 }
 
 struct Faces {
