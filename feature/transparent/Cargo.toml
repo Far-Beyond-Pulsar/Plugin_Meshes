@@ -21,6 +21,9 @@ log       = { workspace = true }
 pulsar_scenedb = { workspace = true }
 
 [dev-dependencies]
-pollster = { version = "0.4" }
+pollster = { workspace = true }
 glam = { workspace = true }
-naga = { version = "31", features = ["wgsl-in", "hlsl-out"] }
+naga = { workspace = true, features = ["wgsl-in", "hlsl-out"] }
+
+[lints]
+workspace = true

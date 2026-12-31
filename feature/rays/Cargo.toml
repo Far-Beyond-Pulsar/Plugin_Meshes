@@ -27,4 +27,7 @@ helio-presets = { workspace = true }
 helio-mesh-host = { workspace = true }
 helio-mats = { workspace = true, features = ["host-rows"] }
 pulsar_scenedb = { workspace = true }
-pollster = { version = "0.4" }
+pollster = { workspace = true }
+
+[lints]
+workspace = true

@@ -32,10 +32,13 @@ helio-presets = { workspace = true }
 wgpu                = { workspace = true }
 glam                = { workspace = true }
 log                 = { workspace = true }
-env_logger = { version = "0.11" }
+env_logger = { workspace = true }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 winit = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { workspace = true, features = ["android-native-activity"] }
+
+[lints]
+workspace = true

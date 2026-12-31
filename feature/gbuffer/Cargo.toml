@@ -30,5 +30,8 @@ serde_json = { workspace = true }
 image = { workspace = true }
 
 [dev-dependencies]
-pollster = { version = "0.4" }
-naga = { version = "31", features = ["wgsl-in"] }
+pollster = { workspace = true }
+naga = { workspace = true, features = ["wgsl-in"] }
+
+[lints]
+workspace = true

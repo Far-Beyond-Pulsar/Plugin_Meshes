@@ -23,5 +23,8 @@ helio = { workspace = true }
 helio-pass-light-cull = { workspace = true }
 helio-mesh-host = { workspace = true }
 helio-components = { workspace = true }
-pollster = "0.4"
-naga = { version = "31", features = ["wgsl-in", "hlsl-out"] }
+pollster = { workspace = true }
+naga = { workspace = true, features = ["wgsl-in", "hlsl-out"] }
+
+[lints]
+workspace = true

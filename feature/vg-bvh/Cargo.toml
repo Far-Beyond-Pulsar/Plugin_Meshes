@@ -15,5 +15,8 @@ bytemuck = { workspace = true, features = ["derive"] }
 log = { workspace = true }
 
 [dev-dependencies]
-naga = { version = "31", features = ["wgsl-in", "hlsl-out"] }
-pollster = "0.4"
+naga = { workspace = true, features = ["wgsl-in", "hlsl-out"] }
+pollster = { workspace = true }
+
+[lints]
+workspace = true

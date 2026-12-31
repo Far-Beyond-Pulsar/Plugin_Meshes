@@ -41,3 +41,6 @@ pulsar_scenedb_derive = { workspace = true }
 serde_json = { workspace = true }
 twox-hash = { workspace = true, features = ["xxhash3_64"] }
 wgpu = { workspace = true }
+
+[lints]
+workspace = true
