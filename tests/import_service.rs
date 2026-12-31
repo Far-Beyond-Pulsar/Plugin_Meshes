@@ -246,3 +246,34 @@ fn importing_a_rig_again_changes_nothing() {
     assert_eq!(wait(id), (TaskStatus::Succeeded, None));
     assert_same(name, &first, root);
 }
+
+/// A project copied elsewhere, with the first one gone, still knows its
+/// imports, and no file it holds names where it was.
+#[test]
+fn a_moved_project_keeps_its_imports() {
+    let first = tempfile::tempdir().unwrap();
+    let old = first.path().to_path_buf();
+    std::fs::create_dir_all(old.join("models")).unwrap();
+    std::fs::copy(cube(), old.join("models/cube.fbx")).unwrap();
+    link(&old, "models/cube.fbx");
+
+    let second = tempfile::tempdir().unwrap();
+    let new = second.path().join("moved");
+    for (file, bytes) in contents(&old) {
+        std::fs::create_dir_all(new.join(&file).parent().unwrap()).unwrap();
+        std::fs::write(new.join(file), bytes).unwrap();
+    }
+    let old_root = old.to_string_lossy().into_owned();
+    drop(first);
+
+    let db = ImportDb::load(&new);
+    let record = db.find_source("models/cube.fbx").expect("still linked");
+    assert_eq!(db.status(&new, record), asset_import::LinkStatus::Current);
+    assert!(new.join(&record.asset).exists());
+    for (file, bytes) in contents(&new) {
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains(&old_root), "{} names it", file.display());
+    }
+    let id = submit_reimport(new.clone(), "models/cube.fbx").expect("linked");
+    assert_eq!(wait(id), (TaskStatus::Succeeded, None));
+}
