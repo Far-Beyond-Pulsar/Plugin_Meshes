@@ -85,7 +85,11 @@ pub fn option_values_from_json(
 /// Serialize importer settings for storage in an import database record.
 pub fn option_values_to_json(map: &HashMap<String, Box<dyn Any + Send>>) -> serde_json::Value {
     let mut json = serde_json::Map::new();
-    for (key, value) in map {
+    // By name: the same options are written the same way every time, also
+    // where the map keeps the order it was filled in.
+    let mut entries: Vec<_> = map.iter().collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    for (key, value) in entries {
         if let Ok(value) = RUNTIME_TYPE_REGISTRY.serialize_json_for_any(value.as_ref()) {
             json.insert(key.clone(), value);
         }
