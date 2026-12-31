@@ -116,9 +116,8 @@ pub struct PortalOccurrencePass {
 fn storage_buffer(device: &wgpu::Device, label: &str, size: u64, indirect: bool) -> wgpu::Buffer {
     // A drawer may read an occurrence's instance and chain as vertex data
     // (`helio_mesh_api::DRAW_CHAIN_LAYOUT`).
-    let mut usage = wgpu::BufferUsages::STORAGE
-        | wgpu::BufferUsages::COPY_DST
-        | wgpu::BufferUsages::VERTEX;
+    let mut usage =
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::VERTEX;
     if indirect {
         usage |= wgpu::BufferUsages::INDIRECT;
     }
@@ -457,10 +456,7 @@ impl RenderPass for PortalOccurrencePass {
             pass.set_pipeline(&self.compaction.pipeline);
             for bucket in 0..DRAWN_BUCKETS {
                 pass.set_bind_group(0, &compaction_group, &[bucket * 256]);
-                pass.dispatch_workgroups_indirect(
-                    &batch.range_counts_gpu,
-                    16 + bucket as u64 * 12,
-                );
+                pass.dispatch_workgroups_indirect(&batch.range_counts_gpu, 16 + bucket as u64 * 12);
             }
         }
         Ok(())

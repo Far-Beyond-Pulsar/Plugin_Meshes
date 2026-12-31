@@ -2258,12 +2258,14 @@ impl TransparentPass {
         let occurrences = portals
             .filter(|_| views.is_some())
             .and_then(|portals| ctx.try_value(portals.occurrences));
-        let portals = portals.zip(self.no_portal_mask.as_ref()).map(|(portals, none)| {
-            (
-                [ctx.buffer(portals.chains), ctx.buffer(portals.stages)],
-                ctx.try_view(portals.mask).unwrap_or_else(|| none.clone()),
-            )
-        });
+        let portals = portals
+            .zip(self.no_portal_mask.as_ref())
+            .map(|(portals, none)| {
+                (
+                    [ctx.buffer(portals.chains), ctx.buffer(portals.stages)],
+                    ctx.try_view(portals.mask).unwrap_or_else(|| none.clone()),
+                )
+            });
         let bg0_key = [
             views.unwrap_or_else(|| ctx.camera.clone()),
             batch.instances.clone(),
@@ -2326,98 +2328,99 @@ impl TransparentPass {
             portals,
         );
         if self.bind_group_key.as_ref() != Some(&bg0_key) {
-            let group = |glass_back: &wgpu::TextureView, normals: &wgpu::TextureView| {
-                let mut entries = vec![
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: bg0_key.0[0].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.globals_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: batch.instances.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: bg0_key.0[2].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: bg0_key.0[3].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: bg0_key.0[4].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: bg0_key.0[5].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(&bg0_key.1[0]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: wgpu::BindingResource::Sampler(&self.sky_radiance_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 9,
-                        resource: wgpu::BindingResource::TextureView(&bg0_key.1[1]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 10,
-                        resource: wgpu::BindingResource::TextureView(glass_back),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 11,
-                        resource: wgpu::BindingResource::TextureView(normals),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 12,
-                        resource: bg0_key.0[6].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: SPACES_BINDING,
-                        resource: bg0_key.0[7].as_entire_binding(),
-                    },
-                ];
-                if let Some(lamps) = &bg0_key.2 {
-                    entries.extend(lamps.entries(LAMPS_FIRST_BINDING));
-                }
-                if let Some((probes, grid)) = &bg0_key.3 {
-                    entries.extend((PROBES_FIRST_BINDING..).zip(probes).map(
-                        |(binding, buffer)| wgpu::BindGroupEntry {
-                            binding,
-                            resource: buffer.as_entire_binding(),
+            let group =
+                |glass_back: &wgpu::TextureView, normals: &wgpu::TextureView| {
+                    let mut entries = vec![
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: bg0_key.0[0].as_entire_binding(),
                         },
-                    ));
-                    entries.push(wgpu::BindGroupEntry {
-                        binding: PROBES_FIRST_BINDING + 2,
-                        resource: wgpu::BindingResource::TextureView(grid),
-                    });
-                }
-                if let Some((rows, mask)) = &bg0_key.4 {
-                    entries.extend((PORTALS_FIRST_BINDING..).zip(rows).map(
-                        |(binding, buffer)| wgpu::BindGroupEntry {
-                            binding,
-                            resource: buffer.as_entire_binding(),
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.globals_buf.as_entire_binding(),
                         },
-                    ));
-                    entries.push(wgpu::BindGroupEntry {
-                        binding: PORTALS_FIRST_BINDING + 2,
-                        resource: wgpu::BindingResource::TextureView(mask),
-                    });
-                }
-                ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Transparent BG 0"),
-                    layout: &self.bind_group_layout_0,
-                    entries: &entries,
-                })
-            };
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: batch.instances.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: bg0_key.0[2].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: bg0_key.0[3].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: bg0_key.0[4].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: bg0_key.0[5].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::TextureView(&bg0_key.1[0]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: wgpu::BindingResource::Sampler(&self.sky_radiance_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::TextureView(&bg0_key.1[1]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: wgpu::BindingResource::TextureView(glass_back),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 11,
+                            resource: wgpu::BindingResource::TextureView(normals),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 12,
+                            resource: bg0_key.0[6].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: SPACES_BINDING,
+                            resource: bg0_key.0[7].as_entire_binding(),
+                        },
+                    ];
+                    if let Some(lamps) = &bg0_key.2 {
+                        entries.extend(lamps.entries(LAMPS_FIRST_BINDING));
+                    }
+                    if let Some((probes, grid)) = &bg0_key.3 {
+                        entries.extend((PROBES_FIRST_BINDING..).zip(probes).map(
+                            |(binding, buffer)| wgpu::BindGroupEntry {
+                                binding,
+                                resource: buffer.as_entire_binding(),
+                            },
+                        ));
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: PROBES_FIRST_BINDING + 2,
+                            resource: wgpu::BindingResource::TextureView(grid),
+                        });
+                    }
+                    if let Some((rows, mask)) = &bg0_key.4 {
+                        entries.extend((PORTALS_FIRST_BINDING..).zip(rows).map(
+                            |(binding, buffer)| wgpu::BindGroupEntry {
+                                binding,
+                                resource: buffer.as_entire_binding(),
+                            },
+                        ));
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: PORTALS_FIRST_BINDING + 2,
+                            resource: wgpu::BindingResource::TextureView(mask),
+                        });
+                    }
+                    ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("Transparent BG 0"),
+                        layout: &self.bind_group_layout_0,
+                        entries: &entries,
+                    })
+                };
             self.bind_group = Some(group(&bg0_key.1[2], &bg0_key.1[3]));
             // The back faces' passes write the glass back faces: their groups
             // bind the stand-in where they write.

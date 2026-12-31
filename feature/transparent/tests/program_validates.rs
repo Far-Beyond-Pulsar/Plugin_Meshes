@@ -43,13 +43,55 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
     use MediumDetail::{Front, Grid};
     use SurroundingLight::{Probes, Sky};
     for (shadows, lamps, surroundings, medium, portals) in [
-        (SurfaceShadows::None, ForwardLampModel::Point, Sky, Grid, false),
-        (SurfaceShadows::None, ForwardLampModel::Full, Sky, Grid, true),
-        (SurfaceShadows::Maps, ForwardLampModel::Point, Probes, Front, true),
-        (SurfaceShadows::Maps, ForwardLampModel::Full, Sky, Grid, false),
-        (SurfaceShadows::Maps, ForwardLampModel::Full, Probes, Front, true),
-        (SurfaceShadows::Rays, ForwardLampModel::Full, Sky, Front, true),
-        (SurfaceShadows::Rays, ForwardLampModel::Full, Probes, Front, true),
+        (
+            SurfaceShadows::None,
+            ForwardLampModel::Point,
+            Sky,
+            Grid,
+            false,
+        ),
+        (
+            SurfaceShadows::None,
+            ForwardLampModel::Full,
+            Sky,
+            Grid,
+            true,
+        ),
+        (
+            SurfaceShadows::Maps,
+            ForwardLampModel::Point,
+            Probes,
+            Front,
+            true,
+        ),
+        (
+            SurfaceShadows::Maps,
+            ForwardLampModel::Full,
+            Sky,
+            Grid,
+            false,
+        ),
+        (
+            SurfaceShadows::Maps,
+            ForwardLampModel::Full,
+            Probes,
+            Front,
+            true,
+        ),
+        (
+            SurfaceShadows::Rays,
+            ForwardLampModel::Full,
+            Sky,
+            Front,
+            true,
+        ),
+        (
+            SurfaceShadows::Rays,
+            ForwardLampModel::Full,
+            Probes,
+            Front,
+            true,
+        ),
     ] {
         let snippets = program_snippets(shadows, lamps, portals);
         for role in [ProgramRole::Shading, ProgramRole::Feedback] {
@@ -73,7 +115,14 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
                         };
                         let source = helio_mats::compose_program(
                             template,
-                            &shadowed_program(shadows, lamps, surroundings, medium, portals, binding),
+                            &shadowed_program(
+                                shadows,
+                                lamps,
+                                surroundings,
+                                medium,
+                                portals,
+                                binding,
+                            ),
                             graph,
                             &snippets,
                             binding,
