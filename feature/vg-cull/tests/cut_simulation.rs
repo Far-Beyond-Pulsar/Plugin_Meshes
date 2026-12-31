@@ -287,3 +287,35 @@ fn a_still_camera_accepts_the_same_clusters_every_frame() {
         }
     }
 }
+
+/// The cut follows the size of its error in pixels: a picture twice as high is the picture of half
+/// the threshold, and more resolution never draws a coarser cut.
+#[test]
+fn the_cut_of_a_resolution_is_the_cut_of_its_pixels() {
+    let dag = build(64, true);
+    let all = vec![true; dag.page_count()];
+    let (slots, lookup, bounds) = (dag.slots(&all), dag.lookup(), dag.bounds());
+    let asset = dag.asset(&slots, &lookup, &bounds);
+    let inst = instance(1.0, 1.0, 0);
+    let mut distinct = std::collections::BTreeSet::new();
+    for dist in [17.0, 64.0, 150.0, 400.0, 800.0, 2500.0, 6000.0] {
+        let mut finest = 0;
+        for scale in [0.25, 0.5, 0.67, 1.0, 1.5, 2.0, 4.0] {
+            let sized = RefView {
+                screen_height: 1080.0 * scale,
+                ..view(dist)
+            };
+            let drawn = select_clusters(&asset, &sized, 1.0, &inst).drawn;
+            check_paths(&dag, &drawn, &format!("dist={dist} scale={scale}"));
+            let of_threshold = select_clusters(&asset, &view(dist), 1.0 / scale, &inst).drawn;
+            assert_eq!(drawn, of_threshold, "dist={dist} scale={scale}");
+            assert!(
+                drawn.len() >= finest,
+                "dist={dist} scale={scale}: a coarser cut at more resolution"
+            );
+            finest = drawn.len();
+            distinct.insert(drawn);
+        }
+    }
+    assert!(distinct.len() > 3, "the resolutions all draw one cut");
+}

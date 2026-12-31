@@ -46,7 +46,7 @@ pub const CHAIN_CLIP_NONE: &str = "fn vg_chain_clipped(instance: u32, world: vec
 /// (`helio_core::shader::hot::source_text`).
 fn file(name: &str, embedded: &'static str) -> std::borrow::Cow<'static, str> {
     helio_core::shader::hot::source_text(
-        env!("CARGO_MANIFEST_DIR"),
+        helio_core::source_dir!(),
         &format!("shaders/{name}"),
         embedded,
     )

@@ -92,6 +92,8 @@ pub struct MeshesHostPart {
     render_scale: f32,
     /// Where the camera was at the last published frame (world space).
     eye: glam::DVec3,
+    /// Pixels across that a sphere of 1 m radius is 1 m from that camera.
+    pixels: Option<f32>,
     /// What the Problems panel says about the settings.
     findings: crate::settings_findings::SettingsFindings,
     /// Virtual geometry's loaded detail beside its limit.
@@ -151,6 +153,7 @@ impl MeshesHostPart {
             settings_override: None,
             render_scale: 1.0,
             eye: glam::DVec3::ZERO,
+            pixels: None,
             findings: Default::default(),
             detail: Default::default(),
             lod_findings: Default::default(),
@@ -404,7 +407,10 @@ impl RenderHostPart for MeshesHostPart {
                         foliage_cull: clade.cull,
                         ..virtual_geometry_runtime_settings(settings, clade.enabled)
                     },
-                    settings.copies(),
+                    crate::copy_budget::CopySettings {
+                        automatic_extra: self.detail.copy_extra(),
+                        ..settings.copies()
+                    },
                 );
                 self.sync_micros[1] = started.elapsed().as_micros() as u64;
             }
@@ -431,8 +437,12 @@ impl RenderHostPart for MeshesHostPart {
         }
         {
             profiling::profile_scope!("instanced_meshes.sync");
-            self.instanced
-                .sync(scene, &self.owned_geometry, self.virtual_geometry.runtime());
+            self.instanced.sync(
+                scene,
+                &self.owned_geometry,
+                self.virtual_geometry.runtime(),
+                self.pixels,
+            );
         }
         if let Some(mut rays) = self.ray_scene.get() {
             profiling::profile_scope!("ray_scene.stream");
@@ -482,6 +492,12 @@ impl RenderHostPart for MeshesHostPart {
         self.render_scale = renderer.render_scale();
         if let Some(camera) = camera {
             self.eye = camera.eye;
+            // An orthographic view shows a piece as wide at any distance.
+            self.pixels = Some(if camera.proj.w_axis.w != 0.0 {
+                f32::INFINITY
+            } else {
+                camera.proj.y_axis.y.abs() * renderer.output_height() as f32
+            });
         }
         if self.instanced.takes_rebuild() | self.plants.takes_rebuild() {
             renderer.request_graph_rebuild();
@@ -606,6 +622,8 @@ impl RenderHostPart for MeshesHostPart {
                     &helio_mesh_api::RAY_GROUND_ROWS,
                     Arc::new(rays.ground_rows()),
                 );
+                renderer
+                    .set_scene_payload(&helio_mesh_api::RAY_GROUND_CHANGES, rays.ground_changes());
                 // In display pixels: never fewer than the rendered ones a ray's footprint counts in.
                 renderer.set_scene_payload(
                     &helio_mesh_api::RAY_DRAWN_ERROR,

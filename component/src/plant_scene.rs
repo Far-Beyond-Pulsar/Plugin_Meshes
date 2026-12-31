@@ -94,6 +94,8 @@ struct Owner {
     cards: Vec<Option<Arc<PlantCard>>>,
     /// The atlas of each kind.
     keys: Vec<Option<u128>>,
+    /// The source's revision when its groups were last looked for.
+    seen: u64,
 }
 
 impl Owner {
@@ -205,9 +207,11 @@ impl PlantScene {
             self.gathered = None;
             return;
         }
-        if self
-            .gathered
-            .is_none_or(|(was, reach)| reach != radius || was.distance(eye) > radius * REGATHER)
+        let told = self.owners.iter().any(|o| o.source.revision() != o.seen);
+        if told
+            || self
+                .gathered
+                .is_none_or(|(was, reach)| reach != radius || was.distance(eye) > radius * REGATHER)
         {
             self.gather(eye, radius, &mut with);
         }
@@ -268,6 +272,7 @@ impl PlantScene {
                 source: plants.0.clone(),
                 cards,
                 keys,
+                seen: 0,
             });
             self.gathered = None;
         }
@@ -314,6 +319,9 @@ impl PlantScene {
     /// Lists the groups in range: those out of it are dropped, those not baked are queued.
     fn gather(&mut self, eye: DVec3, radius: f64, with: &mut Baking<'_>) {
         self.gathered = Some((eye, radius));
+        for owner in &mut self.owners {
+            owner.seen = owner.source.revision();
+        }
         let at = eye.to_array();
         let mut found = Vec::new();
         let mut wanted: Vec<(GroupKey, RayPlantGroup)> = Vec::new();
@@ -519,6 +527,8 @@ impl PlantScene {
 mod tests {
     use super::*;
     use glam::Vec2;
+    use helio_mesh_api::ImpostorWant;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     fn card(reach: f32) -> Option<Arc<PlantCard>> {
         let triangle = |z: f32| {
@@ -578,6 +588,108 @@ mod tests {
         );
         assert_eq!(vertices[CARD_VERTICES][0], 0.0, "then kind 1's first");
         assert!(vertices[2 * CARD_VERTICES][0] >= 20.0, "and its second");
+    }
+
+    /// A device that traces rays, if this machine has one.
+    fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        let rays = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+        if !adapter.features().contains(rays) {
+            return None;
+        }
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: rays,
+            required_limits: helio::required_wgpu_limits(adapter.limits()),
+            // Acceleration structures are behind wgpu's experimental switch.
+            experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+            ..Default::default()
+        }))
+        .ok()
+    }
+
+    /// Groups of one plant of one kind, 10 m apart: as many as it was last told.
+    struct Coming {
+        kinds: [ImpostorWant; 1],
+        groups: AtomicU32,
+    }
+
+    impl RayPlantSource for Coming {
+        fn kinds(&self) -> &[ImpostorWant] {
+            &self.kinds
+        }
+
+        fn revision(&self) -> u64 {
+            u64::from(self.groups.load(Ordering::Relaxed))
+        }
+
+        fn groups_near(&self, _: [f64; 3], _: f32, out: &mut Vec<RayPlantGroup>) {
+            out.extend(
+                (0..self.groups.load(Ordering::Relaxed)).map(|id| RayPlantGroup {
+                    id,
+                    origin: [10.0 * f64::from(id), 0.0, 0.0],
+                    center: [10.0 * f64::from(id), 0.0, 0.0],
+                    half_extents: [1.0; 3],
+                    count: 1,
+                }),
+            );
+        }
+
+        fn plants_of(&self, _: u32, out: &mut Vec<RayPlant>) {
+            out.push(plant(0.0, 1.0, 0));
+        }
+    }
+
+    #[test]
+    fn a_source_that_has_new_groups_is_gathered_again_and_keeps_what_is_baked() {
+        let Some((device, queue)) = device() else {
+            eprintln!("skipped: no adapter traces rays");
+            return;
+        };
+        let device = Arc::new(device);
+        let want = ImpostorWant::new("tree.mesh", "");
+        want.publish(Some(7));
+        let cards = PlantCards::default();
+        cards.set(7, card(1.0));
+        let source = Arc::new(Coming {
+            kinds: [want],
+            groups: AtomicU32::new(2),
+        });
+        let mut world = World::new();
+        let entity = world.spawn();
+        world.insert(entity, RayPlants(source.clone()));
+        let mut scene = PlantScene::new(cards);
+        let (mut blas, mut pool, mut next) =
+            (BlasManager::new(device.clone()), ProxyPool::default(), 1);
+        let mut frame = |scene: &mut PlantScene| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            scene.sync(
+                &world,
+                DVec3::ZERO,
+                100.0,
+                Baking {
+                    device: &device,
+                    queue: &queue,
+                    encoder: &mut encoder,
+                    blas: &mut blas,
+                    next_id: &mut next,
+                    pool: &mut pool,
+                    triangles: u64::MAX,
+                },
+            );
+            let mut baked: Vec<(u32, u64)> =
+                scene.baked.iter().map(|(k, b)| (k.1, b.blas)).collect();
+            baked.sort_unstable();
+            baked
+        };
+        let first = frame(&mut scene);
+        assert_eq!(first.len(), 2);
+        assert_eq!(frame(&mut scene), first, "nothing new");
+        source.groups.store(3, Ordering::Relaxed);
+        let more = frame(&mut scene);
+        assert_eq!((more.len(), &more[..2]), (3, &first[..]));
+        source.groups.store(1, Ordering::Relaxed);
+        assert_eq!(frame(&mut scene), first[..1], "what left is dropped");
     }
 
     /// The TLAS's slot lists.

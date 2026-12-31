@@ -355,6 +355,18 @@ impl VgRuntime {
         rows
     }
 
+    /// The reports of the assets that are not in the pool because not even
+    /// their coarsest pages fit its limit. They draw nothing here, so their
+    /// host's own geometry stands in; a larger limit tries them again.
+    pub fn assets_over_budget(&self) -> Vec<VgAssetReport> {
+        lock(&self.0.state)
+            .assets
+            .values()
+            .filter(|entry| entry.over_budget)
+            .map(|entry| entry.report.clone())
+            .collect()
+    }
+
     /// Whether `content_id` was requested (registered or pending).
     pub fn has_asset(&self, content_id: u128) -> bool {
         let content = content_words(content_id);

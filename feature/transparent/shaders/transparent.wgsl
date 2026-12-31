@@ -27,6 +27,8 @@
 //!use frame_surface
 //!use mesh_draw_rows
 //!use mesh_skinning
+//!use portal_chain
+//!use portal_shows
 //!use frame_ray_stream
 //!use frame_indirect_occlusion
 enable wgpu_binding_array;
@@ -74,7 +76,9 @@ struct Globals {
     bounced_light:     u32,
 }
 
-@group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
+// The frame's camera; in a frame with portals, what each live chain shows is
+// drawn from the cameras after it (`helio_portal_api::PORTAL_VIEWS`).
+@group(0) @binding(0) var<storage, read> cameras: array<Camera>;
 @group(0) @binding(1) var<uniform>       globals:       Globals;
 @group(0) @binding(2) var<storage, read> instance_data: array<GpuInstanceData>;
 // The skin cache (`helio_mesh_api::SKIN_CACHE`, `mesh_skinning`).
@@ -107,7 +111,8 @@ struct Globals {
 @group(0) @binding(12) var<uniform> sun_occlusion_frame: SunOcclusionFrame;
 // The coordinate spaces the instances are placed in
 // (`instance_coordinate_space`), 0 the world's. 13 to 20 are the lamps' and the
-// probes' (`lamps.wgsl`, `surroundings_probes.wgsl`).
+// probes' (`lamps.wgsl`, `surroundings_probes.wgsl`), 22 to 24 the portals'
+// (`portals.wgsl`).
 @group(0) @binding(21) var<storage, read> coordinate_spaces: array<mat4x4<f32>>;
 
 @group(1) @binding(0) var<storage, read> lights:              array<GpuLight>;
@@ -147,6 +152,9 @@ struct VertexOutput {
     // The instance's mean scale: a material's thickness is in the mesh's units.
     @location(6) @interpolate(flat) world_scale: f32,
     @location(7) tex_coords1:    vec2<f32>,
+    // The view it is drawn in (`helio_view`): 0 the frame's own, else the
+    // portal chain's.
+    @location(8) @interpolate(flat) view: u32,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -154,9 +162,13 @@ fn decode_snorm8x4(packed: u32) -> vec3<f32> {
 }
 
 // `slot` is per-instance vertex data, which every backend offsets by the
-// indirect draw's `first_instance` (`helio_pass_gbuffer::draw_slots`).
+// indirect draw's `first_instance` (`helio_mesh_api::draw_slots`), and so is
+// `chain`, the portal chain the instance is drawn through (all bits set: none).
 @vertex
-fn vs_main(vertex: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u32) -> VertexOutput {
+fn vs_main(
+    vertex: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u32, @location(13) chain: u32,
+) -> VertexOutput {
+    helio_view = chain + 1u;
     let inst      = instance_data[slot];
     // A skinned instance's vertex from the skin cache; a rigid one's as it is.
     let skinned = mesh_skinned_vertex(
@@ -175,16 +187,17 @@ fn vs_main(vertex: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u
         inst.normal_mat_2.xyz,
     );
     var out: VertexOutput;
-    out.clip_position  = cameras[0].proj * (cameras[0].view * world_pos);
+    out.clip_position  = cameras[helio_view].proj * (cameras[helio_view].view * world_pos);
     out.world_position = world_pos.xyz;
     out.world_normal   = normalize(normal_mat * local_normal);
-    out.world_tangent  = normal_mat * local_tangent;
+    out.world_tangent  = space_rot * (inst.transform * vec4<f32>(local_tangent, 0.0)).xyz;
     out.tex_coords     = vertex.tex_coords;
     out.tex_coords1    = vertex.tex_coords1;
-    out.bitangent_sign = unpack4x8snorm(vertex.tangent).w;
+    out.bitangent_sign = instance_bitangent_sign(inst, vertex.tangent);
     out.material_id    = inst.material_id;
     out.world_scale    = (length(inst.transform[0].xyz) + length(inst.transform[1].xyz)
         + length(inst.transform[2].xyz)) / 3.0 * length(space[0].xyz);
+    out.view           = helio_view;
     return out;
 }
 
@@ -247,7 +260,7 @@ fn transparent_depth_at(uv: vec2<f32>) -> f32 {
 // The screen position of world point `p` (`w` 0: a direction at infinity),
 // and whether it is in front of the eye.
 fn transparent_project(p: vec4<f32>) -> vec3<f32> {
-    let clip = cameras[0].view_proj * p;
+    let clip = cameras[helio_view].view_proj * p;
     if clip.w <= 1.0e-6 { return vec3<f32>(0.0, 0.0, 0.0); }
     return vec3<f32>(helio_ndc_to_uv(clip.xy / clip.w), 1.0);
 }
@@ -255,7 +268,7 @@ fn transparent_project(p: vec4<f32>) -> vec3<f32> {
 // World point `p` on the screen: its position (xy), depth (z) and whether it
 // is in front of the eye and on the screen (w).
 fn transparent_project_depth(p: vec3<f32>) -> vec4<f32> {
-    let clip = cameras[0].view_proj * vec4<f32>(p, 1.0);
+    let clip = cameras[helio_view].view_proj * vec4<f32>(p, 1.0);
     if clip.w <= 1.0e-6 { return vec4<f32>(0.0); }
     let uv = helio_ndc_to_uv(clip.xy / clip.w);
     let on = all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
@@ -296,7 +309,7 @@ fn transparent_behind(uv: vec2<f32>, surface_depth: f32, exit: vec3<f32>, dir: v
     var out: Behind;
     out.dir = dir;
     out.sky = 0.0;
-    let eye = cameras[0].position_near.xyz;
+    let eye = cameras[helio_view].position_near.xyz;
     let behind_depth = transparent_depth_at(uv);
     var goal: vec4<f32>;
     if helio_is_sky(behind_depth) {
@@ -305,8 +318,8 @@ fn transparent_behind(uv: vec2<f32>, surface_depth: f32, exit: vec3<f32>, dir: v
         goal = vec4<f32>(dir, 0.0);
         out.reach = 1.0e6;
     } else {
-        let behind = helio_world_from_depth(cameras[0].view_proj_inv, uv, behind_depth);
-        let surface = helio_world_from_depth(cameras[0].view_proj_inv, uv, surface_depth);
+        let behind = helio_world_from_depth(cameras[helio_view].view_proj_inv, uv, behind_depth);
+        let surface = helio_world_from_depth(cameras[helio_view].view_proj_inv, uv, surface_depth);
         out.reach = max(length(behind - surface), 0.0);
         let far = clamp(out.reach * 2.0, 0.05, 1000.0);
         var near_t = 0.0;
@@ -360,7 +373,7 @@ fn transparent_behind(uv: vec2<f32>, surface_depth: f32, exit: vec3<f32>, dir: v
     }
     out.uv = hit;
     let seen = transparent_depth_at(hit);
-    out.depth = select(helio_view_depth(cameras[0].proj, seen), 1.0e6, helio_is_sky(seen));
+    out.depth = select(helio_view_depth(cameras[helio_view].proj, seen), 1.0e6, helio_is_sky(seen));
     return out;
 }
 
@@ -370,9 +383,9 @@ fn transparent_behind(uv: vec2<f32>, surface_depth: f32, exit: vec3<f32>, dir: v
 fn transparent_straight_behind(uv: vec2<f32>, surface_depth: f32, dir: vec3<f32>) -> Behind {
     let seen = transparent_depth_at(uv);
     if helio_is_sky(seen) { return Behind(uv, 1.0e6, 1.0e6, 0.0, dir); }
-    let behind = helio_world_from_depth(cameras[0].view_proj_inv, uv, seen);
-    let surface = helio_world_from_depth(cameras[0].view_proj_inv, uv, surface_depth);
-    return Behind(uv, length(behind - surface), helio_view_depth(cameras[0].proj, seen), 0.0, dir);
+    let behind = helio_world_from_depth(cameras[helio_view].view_proj_inv, uv, seen);
+    let surface = helio_world_from_depth(cameras[helio_view].view_proj_inv, uv, surface_depth);
+    return Behind(uv, length(behind - surface), helio_view_depth(cameras[helio_view].proj, seen), 0.0, dir);
 }
 
 // How far light crosses a glass body entering at this front face (x: the
@@ -400,11 +413,11 @@ fn transparent_glass_path(uv: vec2<f32>, front_depth: f32) -> vec2<f32> {
         if helio_is_sky(second) || !helio_depth_is_nearer(front_depth, second) {
             return vec2<f32>(-2.0, 0.0);
         }
-        let front = helio_world_from_depth(cameras[0].view_proj_inv, uv, front_depth);
-        return vec2<f32>(length(helio_world_from_depth(cameras[0].view_proj_inv, uv, second) - front), 1.0);
+        let front = helio_world_from_depth(cameras[helio_view].view_proj_inv, uv, front_depth);
+        return vec2<f32>(length(helio_world_from_depth(cameras[helio_view].view_proj_inv, uv, second) - front), 1.0);
     }
-    let front = helio_world_from_depth(cameras[0].view_proj_inv, uv, front_depth);
-    let back = helio_world_from_depth(cameras[0].view_proj_inv, uv, back_depth);
+    let front = helio_world_from_depth(cameras[helio_view].view_proj_inv, uv, front_depth);
+    let back = helio_world_from_depth(cameras[helio_view].view_proj_inv, uv, back_depth);
     return vec2<f32>(length(back - front), 0.0);
 }
 
@@ -436,16 +449,25 @@ fn transparent_back_texel(input: VertexOutput) -> u32 {
     return pack2x16unorm(e);
 }
 
+// Whether the view the fragment is drawn in shows it (`portal_shows`), which
+// is the view its stage reads from here on.
+fn transparent_shows(input: VertexOutput) -> bool {
+    helio_view = input.view;
+    return portal_view_shows(input.view, input.world_position, vec2<i32>(input.clip_position.xy), input.clip_position.z);
+}
+
 // The back-face pass's vertex stage draws with `vs_main`. The second
 // back-face pass keeps only back faces behind the first (`glass_back`), so its
 // nearest is the second.
 @fragment
 fn fs_glass_back(input: VertexOutput) -> @location(0) u32 {
+    if !transparent_shows(input) { discard; }
     return transparent_back_texel(input);
 }
 
 @fragment
 fn fs_glass_back_second(input: VertexOutput) -> @location(0) u32 {
+    if !transparent_shows(input) { discard; }
     let dims = vec2<f32>(textureDimensions(glass_back));
     let texel = clamp(vec2<i32>(input.clip_position.xy), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
     if !helio_depth_is_nearer(transparent_back_depth(0, texel), input.clip_position.z) { discard; }
@@ -454,10 +476,11 @@ fn fs_glass_back_second(input: VertexOutput) -> @location(0) u32 {
 
 @fragment
 fn fs_main(input: VertexOutput) -> TransparentOutput {
-    scene_texture_footprint = exp2(bitcast<f32>(cameras[0].view_info.x));
+    if !transparent_shows(input) { discard; }
+    scene_texture_footprint = exp2(bitcast<f32>(cameras[helio_view].view_info.x));
     let material = material_at(input.material_id);
     let material_tex = material_texture_data(material, input.material_id);
-    let eye = cameras[0].position_near.xyz;
+    let eye = cameras[helio_view].position_near.xyz;
     let V = normalize(eye - input.world_position);
     // The side seen (before the material is evaluated, so a dropped face
     // costs nothing): a surface seen from behind is lit and refracts as its
@@ -590,7 +613,7 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
             // that is seen.
             let a = roughness * roughness;
             let spread = a * 2.0 * (1.0 - 1.0 / glass.ior);
-            let pixel_angle = 2.0 / (cameras[0].proj[1][1] * globals.screen_height);
+            let pixel_angle = 2.0 / (cameras[helio_view].proj[1][1] * globals.screen_height);
             let pixels = spread * behind.reach / max(behind.depth * pixel_angle, 1.0e-6);
             let level = clamp(log2(max(pixels, 1.0)), 0.0, globals.blur_levels);
             if behind.sky > 0.5 && sky_frame.planet.w > 0.5 {
@@ -635,14 +658,20 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
 // It lights and writes nothing. The guard goes first, in uniform control flow.
 @fragment
 fn fs_feedback(input: VertexOutput) {
-    scene_texture_footprint = exp2(bitcast<f32>(cameras[0].view_info.x));
     texture_feedback_begin(input.clip_position);
+    // What its view hides is evaluated and notes nothing (no discard before a
+    // derivative). The mask is the frame's, at the texel the pixel stands for.
+    helio_view = input.view;
+    scene_texture_footprint = exp2(bitcast<f32>(cameras[helio_view].view_info.x));
+    if !portal_view_shows(input.view, input.world_position, texture_feedback_texel(input.clip_position), input.clip_position.z) {
+        texture_demand_live = false;
+    }
     let material = material_at(input.material_id);
     let material_tex = material_texture_data(material, input.material_id);
     let material_input = MaterialInput(
         input.clip_position, input.world_position, input.world_normal,
         input.world_tangent, input.bitangent_sign, input.tex_coords, input.tex_coords1,
-        cameras[0].position_near.xyz, globals.frame,
+        cameras[helio_view].position_near.xyz, globals.frame,
     );
     // The surface's own reads (its graph's), the same the shading entry makes.
     let surface = radiant_eval_surface(material, material_tex, material_input);

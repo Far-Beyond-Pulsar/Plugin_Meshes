@@ -435,7 +435,7 @@ impl OwnedGeometryHost {
     }
 
     /// The meshes owners want now, by key: the wants of each.
-    fn wanted(world: &World) -> HashMap<u128, (String, String, Vec<OwnedGeometryWant>)> {
+    pub(crate) fn wanted(world: &World) -> HashMap<u128, (String, String, Vec<OwnedGeometryWant>)> {
         let mut wanted: HashMap<u128, (String, String, Vec<OwnedGeometryWant>)> = HashMap::new();
         for (_, owner) in world.query::<&OwnedGeometryWants>() {
             for want in &owner.0 {

@@ -32,20 +32,20 @@ fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
 }
 
 /// A world, its skin cache and its ray scene, frame by frame.
-struct Stage {
+pub(super) struct Stage {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
-    world: World,
+    pub(super) world: World,
     skins: SkinCache,
-    rays: WorldRayScene,
-    material: Entity,
+    pub(super) rays: WorldRayScene,
+    pub(super) material: Entity,
     asset: Arc<skeletal_assets::skmesh::SkeletalMeshAsset>,
     stats: helio_core::FrameStats,
     settings: RayTracingSettings,
 }
 
 impl Stage {
-    fn new() -> Option<Self> {
+    pub(super) fn new() -> Option<Self> {
         let (device, queue) = device()?;
         let mut store = SceneGpuStore::new(
             &EngineGpuContext::new(device.clone(), queue.clone()),
@@ -59,6 +59,7 @@ impl Stage {
             },
         );
         SkeletalMeshComponent::register_gpu_columns_growable(&mut store, 16, &device);
+        StaticMeshComponent::register_gpu_columns_growable(&mut store, 16, &device);
         let mut world = World::new();
         world.attach_gpu_mirror(GpuMirrorHandle::new(Arc::new(store), queue.clone()));
         let mut asset = skeletal_assets::skmesh::SkeletalMeshAsset::new(None);
@@ -98,7 +99,7 @@ impl Stage {
         entity
     }
 
-    fn walk_to(&mut self, character: Entity, position: [f64; 3]) {
+    pub(super) fn walk_to(&mut self, character: Entity, position: [f64; 3]) {
         let owner = self.world.get::<ComponentOwner>(character).unwrap();
         let owner = owner.entity();
         let mut place = self.world.get_mut::<Transform>(owner).unwrap();
@@ -161,7 +162,7 @@ impl Stage {
         entity
     }
 
-    fn frame(&mut self) {
+    pub(super) fn frame(&mut self) {
         self.world.flush_gpu_mirror(&self.queue);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let skinned = self
