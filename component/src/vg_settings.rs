@@ -7,9 +7,10 @@
 //! The allowed error is in display pixels; each graph converts it (`helio_vg_stream::VgSettings`).
 
 use helio_settings::{
-    Group, Resolved, WasUnit, advanced, after_restart, choice, display_pixels, integer, live,
-    number, only_when, pick, replaces, toggle,
+    advanced, after_restart, choice, display_pixels, integer, live, number, only_when, pick,
+    replaces, toggle, Group, Resolved, WasUnit,
 };
+use helio_settings::{following, quality_preset};
 use pulsar_config::ConfigManager;
 
 /// Largest visible-cluster ceiling the visibility id layout can address
@@ -72,7 +73,7 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             "auto",
             "Off draws every mesh in full, whatever its own Virtual Geometry switch says. Near trees of foliage layers are not affected: Clade is their switch. Plain Drawing is for finding a fault",
         ))),
-        advanced(display_pixels(replaces(
+        following(quality_preset!(Number: 2.5, 1.75, 1.33, 1.0), advanced(display_pixels(replaces(
             "tau_pixels",
             WasUnit::RenderPixels,
             live(number(
@@ -83,7 +84,7 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
                 1.33,
                 "How far a simplified mesh may be from its real shape on the display. Higher draws fewer triangles and looks coarser; half the value draws up to four times as many",
             )),
-        ))),
+        )))),
         advanced(live(number(
             "plant_detail",
             "Plant Detail",

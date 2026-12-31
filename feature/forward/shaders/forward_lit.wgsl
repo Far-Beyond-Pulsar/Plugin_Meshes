@@ -144,7 +144,7 @@ fn vs_main(v: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u32) -
     out.world_position = world_pos.xyz;
     out.world_normal   = normalize(normal_mat  * local_normal);
     out.world_tangent  = model_mat3 * local_tangent;
-    out.bitangent_sign = unpack4x8snorm(v.tangent).w;
+    out.bitangent_sign = instance_bitangent_sign(inst, v.tangent);
     out.tex_coords     = v.tex_coords;
     out.tex_coords1    = v.tex_coords1;
     out.material_id    = inst.material_id;
