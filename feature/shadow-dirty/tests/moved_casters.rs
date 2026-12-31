@@ -1,6 +1,7 @@
 //! A moved caster dirties the pages it left and the pages it entered, in the
-//! faces that see it and in no other, however many casters moved at once; and
-//! the skinned casters a face draws are marked for the skin cache.
+//! faces that see it and in no other, however many casters moved at once, and so
+//! does one that comes or goes; and the skinned casters a face draws are marked
+//! for the skin cache.
 //!
 //! The faces are orthographic boxes side by side along x, so where a caster
 //! stands says which face sees it and which of its 8x8 pages it covers: a
@@ -151,6 +152,7 @@ struct Rig {
     scene: Scene,
     graph: RenderGraph,
     instances: wgpu::Buffer,
+    counts: wgpu::Buffer,
     dirty: ShadowDirtyBuffers,
     reach: wgpu::Buffer,
     target: wgpu::TextureView,
@@ -224,6 +226,7 @@ impl Rig {
             batch_port,
             views_port,
             batch: ObjectBatchFrameData {
+                structure_changed: false,
                 instances: instances.clone(),
                 aabbs: draws.clone(),
                 draw_calls: draws.clone(),
@@ -242,7 +245,7 @@ impl Rig {
                 transparent_ranges_gpu: draws.clone(),
                 forward_ranges_gpu: draws.clone(),
                 range_counts_gpu: draws.clone(),
-                draw_counts_gpu: counts,
+                draw_counts_gpu: counts.clone(),
                 range_slot_capacity: 0,
                 shadow_static_indirect: draws.clone(),
                 readback_shadow_static_draw_count: 0,
@@ -328,6 +331,7 @@ impl Rig {
             },
             graph,
             instances,
+            counts,
             dirty,
             reach,
             target,
@@ -335,11 +339,15 @@ impl Rig {
         })
     }
 
-    /// Runs a frame on `casters`, from no face dirty. Each face's dirty bits
-    /// and pages.
+    /// Runs a frame on `casters`, at most as many as the rig was made with, in
+    /// the order they are drawn, from no face dirty. Each face's dirty bits and
+    /// pages.
     fn frame(&mut self, casters: &[GpuInstanceData]) -> Vec<(u32, u64)> {
         let queue = &self.scene.queue;
         queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(casters));
+        // Word 2 is the movable casters' count.
+        let count = casters.len() as u32;
+        queue.write_buffer(&self.counts, 8, bytemuck::bytes_of(&count));
         queue.write_buffer(&self.dirty.face_dirty, 0, &vec![0; MAX_SHADOW_FACES * 4]);
         queue.write_buffer(&self.dirty.face_pages, 0, &vec![0; MAX_SHADOW_FACES * 8]);
         self.graph
@@ -438,4 +446,58 @@ fn moved_casters_dirty_the_pages_they_leave_and_enter() {
         let drawn = place(caster).0 != WITHOUT_TILE;
         assert_eq!(entry.hit != 0, drawn, "caster {caster}");
     }
+}
+
+/// One object more or less puts the others at other places of the draw list.
+/// They have not changed for that, and no face is redrawn for them.
+#[test]
+fn a_caster_that_comes_or_goes_dirties_the_pages_that_see_it_alone() {
+    let all: Vec<_> = (0..CASTERS)
+        .map(|i| instance(place(i), i as u32, false))
+        .collect();
+    let Some(mut rig) = Rig::new(&all) else {
+        eprintln!("skipped: no GPU adapter");
+        return;
+    };
+    let only = |casters: &[usize]| {
+        let mut wanted = vec![(0, 0); FACES];
+        for &caster in casters {
+            let (face, page) = place(caster);
+            wanted[face].0 = 1;
+            wanted[face].1 |= page_bit(page);
+        }
+        wanted
+    };
+    let still = only(&[]);
+    // The first and the middle of the list, in two faces.
+    let (guest, other) = (0, CASTERS / 2);
+    assert_ne!(place(guest).0, place(other).0);
+    let without = |gone: usize| -> Vec<_> {
+        let kept = all.iter().enumerate().filter(|&(i, _)| i != gone);
+        kept.map(|(_, &caster)| caster).collect()
+    };
+
+    rig.frame(&without(guest));
+    assert_eq!(rig.frame(&without(guest)), still);
+    assert_eq!(rig.frame(&all), only(&[guest]), "it comes");
+    assert_eq!(rig.frame(&all), still);
+    assert_eq!(rig.frame(&without(guest)), only(&[guest]), "it goes");
+    assert_eq!(rig.frame(&without(guest)), still);
+    // As many casters as before.
+    let swapped = rig.frame(&without(other));
+    assert_eq!(swapped, only(&[guest, other]), "one goes, another comes");
+
+    // Another order of the same casters, as the batch may give them.
+    let mut turned = without(other);
+    turned.reverse();
+    assert_eq!(rig.frame(&turned), still, "another order");
+
+    // Another object in a row that was freed.
+    let mut reused = without(other);
+    let (from, to) = (place(guest), (place(guest).0 + 1, [7, 7]));
+    reused[0] = instance(to, guest as u32, false);
+    let mut wanted = only(&[guest]);
+    wanted[to.0] = (1, page_bit(to.1));
+    assert_eq!(from.0, 0);
+    assert_eq!(rig.frame(&reused), wanted, "its row is another object's");
 }

@@ -48,6 +48,9 @@ struct Frames {
     /// anything in the scene moves.
     placements: u64,
     world_origin: glam::DVec3,
+    /// The scene join's structure marker: moves when an object comes, goes or
+    /// changes what it draws. `None`: no join feeds the batch.
+    members: Option<u64>,
 }
 
 impl Frames {
@@ -95,6 +98,7 @@ impl Frames {
             structure,
             placements: 0,
             world_origin: glam::DVec3::ZERO,
+            members: Some(1),
         }
     }
 
@@ -161,11 +165,11 @@ impl Frames {
         };
         let objects = handle(&self.objects, self.placements);
         let materials = handle(&self.materials, 1);
-        let structure = handle(&self.structure, 1);
+        let structure = self.members.map(|members| handle(&self.structure, members));
         let inputs = BatchInputs {
             static_objects: Some(&objects),
             materials: Some(&materials),
-            structure: Some(&structure),
+            structure: structure.as_ref(),
             ..BatchInputs::default()
         };
         let ports = StandalonePorts::new(pass.ports());
@@ -222,6 +226,35 @@ fn a_new_batch_whose_objects_keep_moving_still_reads_its_keys_back() {
         "the first run's material keys were never read back"
     );
     assert_eq!(pass.instance_count(), KEYS);
+}
+
+/// Objects that only move are no news to what follows the object set (the shadow
+/// atlas visits every face for it).
+#[test]
+fn only_a_changed_object_set_is_a_structure_change() {
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let mut frames = Frames::new(device, queue);
+    let mut pass = ObjectBatchPass::new(&frames.device);
+    frames.frame(&mut pass);
+    assert!(pass.structure_changed(), "the first objects came");
+    for members in 2..4 {
+        for _ in 0..4 {
+            assert_eq!(frames.frame(&mut pass), BatchRun::Placements);
+            assert!(!pass.structure_changed(), "objects only moved");
+        }
+        frames.members = Some(members);
+        assert_eq!(frames.frame(&mut pass), BatchRun::Full);
+        assert!(pass.structure_changed(), "the object set changed");
+    }
+    // Without a join nothing tells a move from a change of the set.
+    frames.members = None;
+    for _ in 0..2 {
+        frames.frame(&mut pass);
+        assert!(pass.structure_changed());
+    }
 }
 
 #[test]
