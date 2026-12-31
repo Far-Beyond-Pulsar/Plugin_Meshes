@@ -9,6 +9,7 @@
 //!use mesh_hashed_alpha
 //!use frame_motion
 //!use forward_output
+//!use mesh_vertex_color
 
 // The meshes' forward program: lit in its drawer by the lights' `forward_light`
 // (`helio_light_api::ForwardLighting`, bind group 3, whose markers come before
@@ -64,6 +65,7 @@ struct Vertex {
     @location(3) normal:         u32,
     @location(4) tangent:        u32,
     @location(5) tex_coords1:    vec2<f32>,
+    @location(6) color:          u32,  // `mesh_color`
 }
 
 struct VertexOutput {
@@ -83,6 +85,8 @@ struct VertexOutput {
     @location(9) @interpolate(flat) moving: u32,
     // What the instance adds to its surface's flags (`SURFACE_FLAG_NO_OVERLAYS`).
     @location(10) @interpolate(flat) surface_flags: u32,
+    // The mesh's vertex colour, linear (`material_vertex_color`).
+    @location(11) vertex_color:  vec4<f32>,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -143,6 +147,7 @@ fn vs_main(v: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u32) -
     out.tex_coords     = v.tex_coords;
     out.tex_coords1    = v.tex_coords1;
     out.material_id    = inst.material_id;
+    out.vertex_color   = mesh_color(v.color);
     out.cut_coord      = vec3<f32>(2.0);
     if MESH_CUT_AWAY {
         let cut = mesh_cut_away[inst.mesh_id];
@@ -182,6 +187,7 @@ fn forward_surface(vertex: VertexOutput, front: bool) -> ForwardMeshSurface {
 
     // A two-sided material turns the normal of its back faces.
     let side = select(1.0, -1.0, !front && (material.flags & MATERIAL_FLAG_DOUBLE_SIDED) != 0u);
+    material_vertex_color = vertex.vertex_color;
     var surface = radiant_eval_surface(material, material_tex, MaterialInput(
         vertex.clip_position, vertex.world_position, vertex.world_normal * side,
         vertex.world_tangent, vertex.bitangent_sign * side, vertex.tex_coords, vertex.tex_coords1,

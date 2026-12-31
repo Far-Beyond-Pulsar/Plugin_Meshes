@@ -21,6 +21,7 @@ struct BakePoint {
     duv_dy: vec2<f32>,
     t: f32,
     triangle: u32,
+    color: vec4<f32>,
 }
 
 @group(0) @binding(0) var<storage, read> bake_header: BakeHeader;

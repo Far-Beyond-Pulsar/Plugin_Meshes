@@ -384,6 +384,7 @@ impl Stage {
             normals: &n,
             uvs: &uv,
             tangents: &t,
+            colors: &[],
             indices: &i,
             materials: &m,
         };

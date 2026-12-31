@@ -38,6 +38,7 @@ pub fn forward_program_snippets(
     let mut snippets = vec![
         helio_mesh_api::DRAW_ROWS_SNIPPET,
         helio_mesh_api::SKINNING_SNIPPET,
+        helio_mesh_api::MESH_VERTEX_COLOR_SNIPPET,
         helio_mesh_api::HASHED_ALPHA_SNIPPET,
         helio_frame_api::gbuffer::MOTION_SNIPPET,
         helio_frame_api::forward::OUTPUT_SNIPPET,

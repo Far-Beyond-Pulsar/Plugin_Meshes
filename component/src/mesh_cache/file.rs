@@ -9,16 +9,18 @@ use pulsar_scenedb::{MappedFile, SharedSlice};
 
 use super::*;
 
-/// A v6 file stores [`PackedVertex`] itself. A change to it must give the file
-/// a new version and convert this one, as versions up to 5 are.
+/// A v7 file stores [`PackedVertex`] itself. A change to it must give the file
+/// a new version and convert this one, as versions up to 6 are.
 const _: () = {
     use std::mem::offset_of;
-    assert!(std::mem::size_of::<PackedVertex>() == 32);
+    assert!(std::mem::size_of::<PackedVertex>() == 36);
     assert!(offset_of!(PackedVertex, position) == 0);
     assert!(offset_of!(PackedVertex, tex_coords0) == 12);
     assert!(offset_of!(PackedVertex, tex_coords1) == 20);
     assert!(offset_of!(PackedVertex, normal) == 24);
     assert!(offset_of!(PackedVertex, tangent) == 28);
+    assert!(offset_of!(PackedVertex, color) == 32);
+    assert!(std::mem::size_of::<UncoloredVertex>() == 32);
     assert!(HEADER_V6 % 64 == 0);
 };
 
@@ -55,7 +57,7 @@ impl Layout {
             VERSION_WITH_SECTIONS => HEADER_V3,
             VERSION_WITH_VGEO => HEADER_V4,
             VERSION_WITH_BOUNDS => HEADER_V5,
-            VERSION_MAPPABLE => HEADER_V6,
+            VERSION_WITHOUT_COLORS | VERSION_MAPPABLE => HEADER_V6,
             _ => return None,
         };
         if prefix.len() < header {
@@ -87,10 +89,10 @@ impl Layout {
         } else {
             None
         };
-        let vertex_bytes = if version == VERSION_MAPPABLE {
-            std::mem::size_of::<PackedVertex>()
-        } else {
-            DISK_VERTEX_BYTES
+        let vertex_bytes = match version {
+            VERSION_MAPPABLE => std::mem::size_of::<PackedVertex>(),
+            VERSION_WITHOUT_COLORS => std::mem::size_of::<UncoloredVertex>(),
+            _ => DISK_VERTEX_BYTES,
         };
         let vertex_start = header as u64;
         let index_start = vertex_start.checked_add(vertices.checked_mul(vertex_bytes as u64)?)?;
@@ -166,25 +168,21 @@ pub(super) fn read_asset(
         None => Some(twox_hash::XxHash3_128::new()),
     };
     file.seek(SeekFrom::Start(layout.vertex_start)).ok()?;
-    let vertices = if layout.version == VERSION_MAPPABLE {
-        let mut vertices = vec![PackedVertex::default(); layout.vertices];
-        file.read_exact(bytemuck::cast_slice_mut(&mut vertices))
-            .ok()?;
-        vertices
-    } else {
-        let mut vertices = Vec::with_capacity(layout.vertices);
-        let zero = <DiskVertex as bytemuck::Zeroable>::zeroed();
-        let mut disk = vec![zero; layout.vertices.min(VERTEX_CHUNK)];
-        while vertices.len() < layout.vertices {
-            let count = (layout.vertices - vertices.len()).min(VERTEX_CHUNK);
-            let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut disk[..count]);
-            file.read_exact(bytes).ok()?;
+    let vertices = match layout.version {
+        VERSION_MAPPABLE => {
+            let mut vertices = vec![PackedVertex::default(); layout.vertices];
+            file.read_exact(bytemuck::cast_slice_mut(&mut vertices))
+                .ok()?;
+            vertices
+        }
+        VERSION_WITHOUT_COLORS => {
+            read_old_vertices::<UncoloredVertex>(file, layout.vertices, |_| {})?
+        }
+        _ => read_old_vertices::<DiskVertex>(file, layout.vertices, |bytes| {
             if let Some(hash) = &mut hash {
                 hash.write(bytes);
             }
-            vertices.extend(disk[..count].iter().copied().map(PackedVertex::from));
-        }
-        vertices
+        })?,
     };
     let mut indices = vec![0u32; layout.indices];
     file.read_exact(bytemuck::cast_slice_mut(&mut indices))
@@ -209,6 +207,25 @@ pub(super) fn read_asset(
         settings,
     };
     Some((asset, content_id, layout.version))
+}
+
+/// The next `count` vertices of `file`, stored as `Old`, a piece at a time.
+/// `read` sees each piece's bytes.
+fn read_old_vertices<Old: bytemuck::Pod + Into<PackedVertex>>(
+    file: &mut (impl Read + ?Sized),
+    count: usize,
+    mut read: impl FnMut(&[u8]),
+) -> Option<Vec<PackedVertex>> {
+    let mut vertices = Vec::with_capacity(count);
+    let mut disk = vec![Old::zeroed(); count.min(VERTEX_CHUNK)];
+    while vertices.len() < count {
+        let piece = (count - vertices.len()).min(VERTEX_CHUNK);
+        let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut disk[..piece]);
+        file.read_exact(bytes).ok()?;
+        read(bytes);
+        vertices.extend(disk[..piece].iter().copied().map(Into::into));
+    }
+    Some(vertices)
 }
 
 /// The `.mesh` at `path` read into memory, its content id and its version.
@@ -257,7 +274,8 @@ fn converted(path: &Path) -> pulsar_scenedb::DerivedRequest<'_> {
         kind: "mesh_geometry",
         source: path,
         settings: "",
-        version: 1,
+        // 2: a vertex has a colour.
+        version: 2,
     }
 }
 
@@ -412,7 +430,7 @@ impl<'a> From<&'a MeshAssetFile> for Parts<'a> {
     }
 }
 
-/// Writes everything of a v6 `.mesh` but the virtual-geometry chunk, whose
+/// Writes everything of a v7 `.mesh` but the virtual-geometry chunk, whose
 /// `vgeo_len` bytes the caller writes next.
 pub(super) fn write(
     out: &mut impl Write,
@@ -442,7 +460,7 @@ pub(super) fn write(
     out.write_all(&metadata)
 }
 
-/// A whole v6 `.mesh` in memory.
+/// A whole v7 `.mesh` in memory.
 pub(super) fn encode(asset: &Parts, content_id: u128, vgeo: &[u8]) -> Vec<u8> {
     let geometry = std::mem::size_of_val(asset.vertices) + std::mem::size_of_val(asset.indices);
     let mut out = Vec::with_capacity(HEADER_V6 + geometry + vgeo.len() + 4096);

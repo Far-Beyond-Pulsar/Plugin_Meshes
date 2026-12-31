@@ -16,8 +16,9 @@
 //! v4 adds an optional length-delimited VG chunk after the metadata. v5 adds
 //! validated local-space bounds in the header before geometry; neither changes
 //! the source-geometry content id or discards the classic mesh. v6 stores the
-//! geometry as the engine reads it ([`PackedVertex`], aligned), so a loaded
-//! mesh can be the file mapped rather than a copy in memory ([`file`]).
+//! geometry as the engine reads it (aligned), so a loaded mesh can be the file
+//! mapped rather than a copy in memory ([`file`]). v7 is the same with a colour
+//! in each vertex ([`PackedVertex`]).
 //!
 //! # v2: content-id provenance (Pulsar-Native#632/#658)
 //!
@@ -32,7 +33,7 @@
 //!
 //! v1 files (no id in the header) decode fine — [`decode`] computes the
 //! same hash on the fly and [`crate::mesh_files::load_mesh_upload`]
-//! opportunistically rewrites the file as the current format (v6) so the NEXT
+//! opportunistically rewrites the file as the current format (v7) so the NEXT
 //! load reads the content id and local bounds directly. A failed rewrite (read-only project
 //! dir, etc.) never fails the load itself; the in-memory id from that one
 //! call is still correct, just not persisted.
@@ -102,10 +103,13 @@ const VERSION_WITH_SECTIONS: u32 = 3;
 const VERSION_WITH_VGEO: u32 = 4;
 /// Version 5 adds the authoritative local-space AABB after the v4 lengths.
 const VERSION_WITH_BOUNDS: u32 = 5;
-/// Version 6 is version 5 with the vertices stored as [`PackedVertex`] and the
-/// geometry starting at [`HEADER_V6`]: what a mapping of the file reads. The
-/// content id is still the one the mesh was imported with.
-const VERSION_MAPPABLE: u32 = 6;
+/// Version 6 is version 5 with the vertices stored as the GPU reads them and
+/// the geometry starting at [`HEADER_V6`]. The content id is still the one the
+/// mesh was imported with. Its vertices have no colour ([`UncoloredVertex`]).
+const VERSION_WITHOUT_COLORS: u32 = 6;
+/// Version 7 is version 6 with the vertices stored as [`PackedVertex`]: what a
+/// mapping of the file reads.
+const VERSION_MAPPABLE: u32 = 7;
 const HEADER: usize = 4 + 4 + 8 + 8; // magic + version + vertex_count + index_count
 /// v2 only: `HEADER` bytes plus a trailing 16-byte `content_id: u128`,
 /// BEFORE the vertex/index payload (so a v1 reader that somehow ignored the
@@ -424,6 +428,14 @@ pub fn content_id_for_bytes(mesh: &MeshUpload) -> u128 {
         hash.write(bytemuck::cast_slice(&disk));
     }
     hash.write(bytemuck::cast_slice(&mesh.indices));
+    // Only where some vertex is painted: the id of every other mesh is the one
+    // it had before vertices kept colours.
+    if mesh.vertices.iter().any(|v| v.color != PackedVertex::WHITE) {
+        for vertices in mesh.vertices.chunks(VERTEX_CHUNK) {
+            let colors: Vec<u32> = vertices.iter().map(|v| v.color).collect();
+            hash.write(bytemuck::cast_slice(&colors));
+        }
+    }
     hash.finish_128()
 }
 
@@ -468,10 +480,36 @@ impl From<DiskVertex> for PackedVertex {
             tex_coords1: [0, 0],
             normal: v.normal,
             tangent: v.tangent,
+            color: Self::WHITE,
         };
         packed.set_lightmap_uv(v.tex_coords1);
         packed.set_bitangent_sign(v.bitangent_sign);
         packed
+    }
+}
+
+/// A vertex as `.mesh` version 6 stores it: [`PackedVertex`] before it had a
+/// colour.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct UncoloredVertex {
+    position: [f32; 3],
+    tex_coords0: [f32; 2],
+    tex_coords1: [u16; 2],
+    normal: u32,
+    tangent: u32,
+}
+
+impl From<UncoloredVertex> for PackedVertex {
+    fn from(v: UncoloredVertex) -> Self {
+        Self {
+            position: v.position,
+            tex_coords0: v.tex_coords0,
+            tex_coords1: v.tex_coords1,
+            normal: v.normal,
+            tangent: v.tangent,
+            color: Self::WHITE,
+        }
     }
 }
 

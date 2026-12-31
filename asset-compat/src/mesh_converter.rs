@@ -1,7 +1,7 @@
 //! Vertex format conversion from SolidRS to Helio
 //!
 //! Converts SolidRS's rich vertex format (up to 8 UVs, 4 colors, optional tangents)
-//! to Helio's compact PackedVertex format (32 bytes).
+//! to Helio's compact PackedVertex format (36 bytes).
 
 use crate::Result;
 use helio_mesh_api::PackedVertex;
@@ -12,7 +12,7 @@ use std::sync::Once;
 
 static WARNED_MISSING_NORMAL: Once = Once::new();
 static WARNED_EXTRA_UVS: Once = Once::new();
-static WARNED_VERTEX_COLORS: Once = Once::new();
+static WARNED_EXTRA_COLORS: Once = Once::new();
 
 /// Convert a SolidRS vertex to Helio's PackedVertex format
 pub fn convert_vertex(v: &Vertex, flip_uv_y: bool) -> PackedVertex {
@@ -63,15 +63,18 @@ pub fn convert_vertex(v: &Vertex, flip_uv_y: bool) -> PackedVertex {
     if v.uvs.iter().skip(2).any(|uv| uv.is_some()) {
         WARNED_EXTRA_UVS.call_once(|| log::warn!("Vertex has more than two UV channels - only UV0/UV1 are supported, higher channels will be discarded"));
     }
-    if v.colors.iter().any(|c| c.is_some()) {
-        WARNED_VERTEX_COLORS.call_once(|| {
-            log::warn!("Mesh has vertex colors - not yet supported, will be discarded")
+    if v.colors.iter().skip(1).any(|c| c.is_some()) {
+        WARNED_EXTRA_COLORS.call_once(|| {
+            log::warn!("Mesh has more than one set of vertex colors: only the first is kept")
         });
     }
 
     let mut packed =
         PackedVertex::from_components(position, normal, tex_coords, tangent, bitangent_sign);
     packed.set_lightmap_uv(tex_coords1);
+    if let Some(color) = v.colors[0] {
+        packed.set_linear_color(color.to_array());
+    }
     packed
 }
 

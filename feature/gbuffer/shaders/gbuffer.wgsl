@@ -15,6 +15,7 @@ enable wgpu_binding_array;
 //!use mesh_representation
 //!use mesh_representation_debug
 //!use mesh_skinning
+//!use mesh_vertex_color
 //!use frame_ray_stream
 //!use lightmap_regions
 //!use portal_chain
@@ -150,6 +151,7 @@ struct Vertex {
     @location(3) normal:         u32,
     @location(4) tangent:        u32,
     @location(5) lightmap_uv:    vec2<f32>,  // UV1 — dedicated lightmap channel, non-overlapping [0,1]
+    @location(6) color:          u32,        // `mesh_color`
 }
 
 struct VertexOutput {
@@ -171,12 +173,14 @@ struct VertexOutput {
     @location(10) content_position: vec3<f32>,
     // UV1 as the mesh stores it (a material texture may use the second set).
     @location(11) tex_coords1:       vec2<f32>,
-    // The plant's tint seed (`INSTANCE_FLAG_TINT_SEED`: `impostor_tree_tint`), 0: none.
-    @location(12) @interpolate(flat) tint: u32,
-    // The point in the mesh's own space, and the instance's mesh row
-    // (`mesh_cut_away`'s).
+    // x: the plant's tint seed (`INSTANCE_FLAG_TINT_SEED`: `impostor_tree_tint`),
+    // 0: none. y: the instance's mesh row (`mesh_cut_away`'s). One location for
+    // both: a program may pass sixteen.
+    @location(12) @interpolate(flat) tint_and_row: vec2<u32>,
+    // The point in the mesh's own space.
     @location(13) mesh_position: vec3<f32>,
-    @location(14) @interpolate(flat) mesh_row: u32,
+    // The mesh's vertex colour, linear (`material_vertex_color`).
+    @location(14) vertex_color: vec4<f32>,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -305,12 +309,12 @@ fn mesh_vertex(
     out.tex_coords         = v.tex_coords;
     out.tex_coords1        = v.lightmap_uv;
     out.material_id        = inst.material_id;
-    out.tint               = select(0u, inst.mesh_id, (inst.flags & INSTANCE_FLAG_TINT_SEED) != 0u);
+    out.tint_and_row       = vec2<u32>(select(0u, inst.mesh_id, (inst.flags & INSTANCE_FLAG_TINT_SEED) != 0u), inst.mesh_id);
     out.prev_clip_position = prev_clip;
     out.chain              = 0u;
     out.content_position   = content_pos.xyz;
     out.mesh_position      = local_position;
-    out.mesh_row           = inst.mesh_id;
+    out.vertex_color       = mesh_color(v.color);
     let moved = any(prev_model[0] != inst.transform[0]) || any(prev_model[1] != inst.transform[1])
         || any(prev_model[2] != inst.transform[2]) || any(prev_model[3] != inst.transform[3])
         || any(space_prev[0] != space[0]) || any(space_prev[1] != space[1])
@@ -353,7 +357,7 @@ fn fs_main(vertex: VertexOutput, @builtin(front_facing) front: bool) -> GBufferO
         && !mesh_dissolve_keeps_geometry(vec2<u32>(vertex.clip_position.xy), vertex.chain & 0xffffu, cameras[0], globals.frame, vertex.chain >> 16u) {
         discard;
     }
-    if MESH_CUT_AWAY && mesh_cut_away_hides(mesh_cut_away[vertex.mesh_row], vertex.mesh_position) { discard; }
+    if MESH_CUT_AWAY && mesh_cut_away_hides(mesh_cut_away[vertex.tint_and_row.y], vertex.mesh_position) { discard; }
     if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0].view_info.y, cameras[0].clip_plane, vertex.world_position) { discard; }
     let identity = mat3x3<f32>(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
     var shaded = mesh_fragment(vertex, front, identity, cameras[0].position_near.xyz);
@@ -371,7 +375,7 @@ fn fs_main(vertex: VertexOutput, @builtin(front_facing) front: bool) -> GBufferO
 @fragment
 fn fs_occurrence(vertex: VertexOutput, @builtin(front_facing) front: bool) -> GBufferOutput {
     occurrence_discard(vertex);
-    if MESH_CUT_AWAY && mesh_cut_away_hides(mesh_cut_away[vertex.mesh_row], vertex.mesh_position) { discard; }
+    if MESH_CUT_AWAY && mesh_cut_away_hides(mesh_cut_away[vertex.tint_and_row.y], vertex.mesh_position) { discard; }
     let chain = portal_chains[vertex.chain];
     let rotation = portal_chain_rotation(chain);
     let eye = transpose(rotation) * (cameras[0].position_near.xyz - chain.content_to_drawn[3].xyz);
@@ -470,6 +474,7 @@ fn mesh_face(vertex: VertexOutput, front: bool, material: GpuMaterial) -> Vertex
 // G-buffer normal rotates back into the projected frame's world.
 fn mesh_surface(input: VertexOutput, material: GpuMaterial, material_tex: MaterialTextureData, content_to_drawn: mat3x3<f32>, eye: vec3<f32>) -> SurfaceData {
     let drawn_to_content = transpose(content_to_drawn);
+    material_vertex_color = input.vertex_color;
     var surface = radiant_eval_surface(material, material_tex, MaterialInput(
         input.clip_position, input.content_position, drawn_to_content * input.world_normal,
         drawn_to_content * input.world_tangent, input.bitangent_sign, input.tex_coords, input.tex_coords1,
@@ -532,7 +537,7 @@ fn mesh_fragment(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32
         return gbuffer_output(mesh_debug_surface(vec4<f32>(albedo.rgb, albedo.a), N_geom, vec3<f32>(1.0, roughness, metallic)), vec2<f32>(0.0), compute_velocity(input));
     }
 
-    var surface = mesh_tinted(mesh_surface(input, material, material_tex, content_to_drawn, eye), input.tint);
+    var surface = mesh_tinted(mesh_surface(input, material, material_tex, content_to_drawn, eye), input.tint_and_row.x);
     surface.flags |= select(0u, SURFACE_FLAG_NO_OVERLAYS, (input.marks & MESH_MARK_NO_DECALS) != 0u);
     return gbuffer_output(surface, input.lightmap_uv, compute_velocity(input));
 }

@@ -315,8 +315,18 @@ fn material_slot(
                 alpha_cutoff: (material.gpu.flags & helio_mats::FLAG_ALPHA_TEST != 0)
                     .then_some(material.textures.alpha_cutoff),
                 emissive_lights_scene: material.gpu.flags & helio_mats::FLAG_GLOW_ONLY == 0,
+                vertex_colors: material.gpu.flags & helio_mats::FLAG_VERTEX_COLOR != 0,
             })
             .unwrap_or_default(),
+    }
+}
+
+/// What a section without a source material looks like: its vertex colours, if
+/// it has any.
+fn unbound_surface(tinted: bool) -> ImportedSurfaceMaterial {
+    ImportedSurfaceMaterial {
+        vertex_colors: tinted,
+        ..Default::default()
     }
 }
 
@@ -342,7 +352,11 @@ pub(crate) fn mesh_asset_from_part(
             None => MeshMaterialSlot {
                 source_material: None,
                 name: format!("Material {}", position + 1),
-                surface: ImportedSurfaceMaterial::default(),
+                surface: unbound_surface(
+                    part.sections
+                        .iter()
+                        .any(|section| section.material_index.is_none() && section.tinted),
+                ),
                 material_asset: String::new(),
             },
         })
@@ -357,6 +371,7 @@ pub(crate) fn mesh_asset_from_part(
             .map(|section| helio_asset_compat::ConvertedMeshSection {
                 indices: section.indices.clone(),
                 material_index: used.iter().position(|m| *m == section.material_index),
+                tinted: section.tinted,
             })
             .collect(),
     };
@@ -379,7 +394,7 @@ fn sectioned_asset(
                 material_slots.push(MeshMaterialSlot {
                     source_material: None,
                     name: format!("Material {}", index + 1),
-                    surface: ImportedSurfaceMaterial::default(),
+                    surface: unbound_surface(imported.tinted),
                     material_asset: String::new(),
                 });
                 index
@@ -764,7 +779,7 @@ mod tests {
         chunk.extend((0..400u32).map(|i| i as u8));
         let asset = MeshAssetUpload {
             geometry: MeshUpload {
-                vertices: vec![PackedVertex::zeroed(); 3],
+                vertices: vec![PackedVertex::default(); 3],
                 indices: vec![0, 1, 2],
             },
             sections: Vec::new(),
@@ -796,7 +811,7 @@ mod tests {
     #[test]
     fn welding_shares_identical_vertices_and_keeps_every_corner() {
         let vertex = |x: f32| {
-            let mut vertex = PackedVertex::zeroed();
+            let mut vertex = PackedVertex::default();
             vertex.position = [x, 0.0, 0.0];
             vertex
         };
@@ -827,6 +842,7 @@ mod tests {
             "plant",
             "normal_map_convention",
             "specular_texture",
+            "vertex_colors",
             "emissive_strength",
             "flip_uv_v",
             "repair_stretched_uvs",
@@ -896,7 +912,7 @@ mod tests {
     #[test]
     fn encode_decode_roundtrip() {
         let mesh = MeshUpload {
-            vertices: vec![PackedVertex::zeroed(); 3],
+            vertices: vec![PackedVertex::default(); 3],
             indices: vec![0u32, 1, 2],
         };
         let id = content_id_for_bytes(&mesh);
@@ -922,7 +938,7 @@ mod tests {
         // single source both `encode` (fresh import) and `decode`'s v1 arm
         // (backfill) call.
         let mesh = MeshUpload {
-            vertices: vec![PackedVertex::zeroed(); 2],
+            vertices: vec![PackedVertex::default(); 2],
             indices: vec![0u32, 1],
         };
         let mut v1 = Vec::new();
@@ -952,11 +968,11 @@ mod tests {
     #[test]
     fn different_geometry_never_collides_in_practice() {
         let a = MeshUpload {
-            vertices: vec![PackedVertex::zeroed(); 3],
+            vertices: vec![PackedVertex::default(); 3],
             indices: vec![0, 1, 2],
         };
         let b = MeshUpload {
-            vertices: vec![PackedVertex::zeroed(); 3],
+            vertices: vec![PackedVertex::default(); 3],
             indices: vec![0, 2, 1],
         };
         assert_ne!(content_id_for_bytes(&a), content_id_for_bytes(&b));
@@ -1013,7 +1029,7 @@ mod tests {
         let path = dir.join("m.mesh");
         let asset = MeshAssetUpload {
             geometry: MeshUpload {
-                vertices: vec![PackedVertex::zeroed(); 3],
+                vertices: vec![PackedVertex::default(); 3],
                 indices: vec![0, 1, 2],
             },
             sections: vec![MeshSection {
@@ -1036,7 +1052,7 @@ mod tests {
 
     fn triangle_asset() -> MeshAssetUpload {
         let geometry = MeshUpload {
-            vertices: vec![PackedVertex::zeroed(); 3],
+            vertices: vec![PackedVertex::default(); 3],
             indices: vec![0, 1, 2],
         };
         MeshAssetUpload {
@@ -1147,11 +1163,11 @@ mod tests {
             vertices: vec![
                 PackedVertex {
                     position: [-3.0, 2.0, 1.0],
-                    ..PackedVertex::zeroed()
+                    ..PackedVertex::default()
                 },
                 PackedVertex {
                     position: [4.0, -5.0, 8.0],
-                    ..PackedVertex::zeroed()
+                    ..PackedVertex::default()
                 },
             ],
             indices: vec![0, 1],
@@ -1186,7 +1202,7 @@ mod tests {
         let mesh = MeshUpload {
             vertices: vec![PackedVertex {
                 position: [1.0, 2.0, 3.0],
-                ..PackedVertex::zeroed()
+                ..PackedVertex::default()
             }],
             indices: vec![],
         };
@@ -1229,7 +1245,53 @@ mod tests {
         assert_eq!(decoded.bounds.max, [1.0, 2.0, 3.0]);
     }
 
-    /// The v6 file `bytes` as version 5 stored it.
+    /// The current file `bytes` as version 6 stored it.
+    fn as_v6(bytes: &[u8]) -> Vec<u8> {
+        let layout = Layout::parse(bytes).unwrap();
+        let (asset, _) = decode_asset(bytes).unwrap();
+        let mut v6 = bytes[..HEADER_V6].to_vec();
+        v6[4..8].copy_from_slice(&VERSION_WITHOUT_COLORS.to_le_bytes());
+        for vertex in &asset.geometry.vertices {
+            v6.extend_from_slice(&bytemuck::bytes_of(vertex)[..32]);
+        }
+        v6.extend_from_slice(&bytes[layout.index_start as usize..]);
+        v6
+    }
+
+    /// A version 6 file has no colours: it reads as unpainted, whatever else it
+    /// holds stays, and a rewrite of it is the file as written today.
+    #[test]
+    fn a_version_6_file_reads_as_unpainted_and_is_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.mesh");
+        let mut asset = triangle_asset();
+        for (at, vertex) in asset.geometry.vertices.iter_mut().enumerate() {
+            vertex.position = [at as f32, 1.0, 2.0];
+            vertex.tex_coords0 = [0.5, at as f32];
+            vertex.set_lightmap_uv([0.25, -3.0]);
+        }
+        asset.bounds = MeshLocalBounds::from_geometry(&asset.geometry).unwrap();
+        let id = content_id_for_bytes(&asset.geometry);
+        let current = encode_asset_with_vgeo(&asset, id, Some(b"clusters"));
+        std::fs::write(&path, as_v6(&current)).unwrap();
+        assert!(map_asset(&path).is_none());
+        let (read, read_id) = open_asset(&path).unwrap();
+        assert_eq!(read_id, id);
+        assert_eq!(&*read.vertices, &asset.geometry.vertices[..]);
+        assert_eq!(upgrade_asset(&path), Ok(true));
+        assert_eq!(std::fs::read(&path).unwrap(), current);
+
+        // Painting it is another geometry, and the file keeps the paint.
+        asset.geometry.vertices[1].set_linear_color([1.0, 0.0, 0.5, 0.25]);
+        let painted = content_id_for_bytes(&asset.geometry);
+        assert_ne!(painted, id);
+        std::fs::write(&path, encode_asset(&asset, painted)).unwrap();
+        let (mapped, _) = open_asset(&path).unwrap();
+        assert!(mapped.vertices.is_mapped());
+        assert_eq!(&*mapped.vertices, &asset.geometry.vertices[..]);
+    }
+
+    /// The current file `bytes` as version 5 stored it.
     fn as_v5(bytes: &[u8]) -> Vec<u8> {
         let layout = Layout::parse(bytes).unwrap();
         let (asset, _) = decode_asset(bytes).unwrap();
@@ -1352,13 +1414,13 @@ mod tests {
                     position: [-2.0, 1.0, 3.0],
                     // The sign of 1 in its last byte: the old formats keep a sign.
                     tangent: 127 << 24,
-                    ..PackedVertex::zeroed()
+                    ..PackedVertex::default()
                 },
                 PackedVertex {
                     position: [5.0, 7.0, -4.0],
                     // The sign of 1 in its last byte: the old formats keep a sign.
                     tangent: 127 << 24,
-                    ..PackedVertex::zeroed()
+                    ..PackedVertex::default()
                 },
             ],
             indices: vec![0, 1],

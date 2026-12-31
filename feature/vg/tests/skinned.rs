@@ -114,6 +114,7 @@ impl Arm {
                     bitangent_sign: 1.0,
                     uv0: [0.0; 2],
                     uv1: [0.0; 2],
+                    color: helio_vg_format::VertexAttr::WHITE,
                 }
                 .encode()
             })

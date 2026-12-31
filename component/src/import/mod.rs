@@ -334,6 +334,8 @@ fn factors_of(
         specular_weight: extras.specular_weight,
         clearcoat: extras.clearcoat,
         clearcoat_roughness: extras.clearcoat_roughness,
+        // The surface says it for every format.
+        vertex_colors: false,
         alpha: match factors.coverage {
             C::Opaque => SourceAlpha::Opaque,
             C::Mask { cutoff } => SourceAlpha::Mask { cutoff },
@@ -418,6 +420,9 @@ fn surfaces_of(
                     && scene.materials.get(slot).is_some_and(|material| {
                         material.gpu.flags & helio_mats::FLAG_DOUBLE_SIDED != 0
                     }),
+                vertex_colors: scene.materials.get(slot).is_some_and(|material| {
+                    material.gpu.flags & helio_mats::FLAG_VERTEX_COLOR != 0
+                }),
             };
             if complete {
                 let extras = document

@@ -71,6 +71,7 @@ struct BakePoint {
     duv_dy: vec2<f32>,
     t: f32,
     triangle: u32,
+    color: vec4<f32>,
 }
 
 // `helio_pass_impostor::BakeResult`.
@@ -129,8 +130,8 @@ struct Texel {
 // Nodes of 8 words (bounds min, first, bounds max, count), root first, then
 // triangles of 12 (corner, source index, edge, -, edge, -).
 @group(0) @binding(1) var<storage, read> bvh: array<u32>;
-// Views of 12 words (towards the viewer, right, up), vertices of 12
-// (position, u, normal, v, tangent), faces of 4 (corners, slot).
+// Views of 12 words (towards the viewer, right, up), vertices of 16
+// (position, u, normal, v, tangent, colour), faces of 4 (corners, slot).
 @group(0) @binding(2) var<storage, read> mesh: array<u32>;
 // A slot: its material row, its program, its flags.
 @group(0) @binding(3) var<storage, read> slots: array<vec4<u32>>;
@@ -418,15 +419,17 @@ struct Vertex {
     uv: vec2<f32>,
     normal: vec3<f32>,
     tangent: vec4<f32>,
+    color: vec4<f32>,
 }
 
 fn vertex_at(index: u32) -> Vertex {
-    let base = params.vertices + index * 12u;
+    let base = params.vertices + index * 16u;
     return Vertex(
         word3(base),
         vec2<f32>(bitcast<f32>(mesh[base + 3u]), bitcast<f32>(mesh[base + 7u])),
         word3(base + 4u),
         vec4<f32>(word3(base + 8u), bitcast<f32>(mesh[base + 11u])),
+        bitcast<vec4<f32>>(vec4<u32>(mesh[base + 12u], mesh[base + 13u], mesh[base + 14u], mesh[base + 15u])),
     );
 }
 
@@ -440,9 +443,9 @@ fn slot_of(face: vec4<u32>) -> vec4<u32> {
 }
 
 fn face_normal(face: vec4<u32>) -> vec3<f32> {
-    let a = word3(params.vertices + face.x * 12u);
-    let b = word3(params.vertices + face.y * 12u);
-    let c = word3(params.vertices + face.z * 12u);
+    let a = word3(params.vertices + face.x * 16u);
+    let b = word3(params.vertices + face.y * 16u);
+    let c = word3(params.vertices + face.z * 16u);
     return safe_normalize(cross(b - a, c - a), vec3<f32>(0.0, 1.0, 0.0));
 }
 
@@ -502,6 +505,7 @@ fn point_of(ray: Ray, hit: Hit, face: vec4<u32>, slot: vec4<u32>, id: u32) -> Ba
         uv_step(e1, e2, uv1, uv2, geometric, ray.direction, above * params.spacing),
         hit.t,
         hit.triangle,
+        a.color * w + b.color * hit.u + c.color * hit.v,
     );
 }
 

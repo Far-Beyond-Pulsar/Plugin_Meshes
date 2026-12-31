@@ -10,10 +10,15 @@ pub const RAY_ROWS_SNIPPET: helio_core::shader::ShaderSnippet =
 
 /// Mesh packed-vertex decode (`//!use mesh_vertex_decode`): `MESH_VERTEX_WORDS`,
 /// `mesh_vertex_position`, `mesh_vertex_uv`, `mesh_vertex_normal`,
-/// `mesh_vertex_tangent`, `mesh_vertex_bitangent_sign` over
+/// `mesh_vertex_tangent`, `mesh_vertex_bitangent_sign`, `mesh_vertex_color_word` over
 /// `vertices: array<u32>` (`MESH_VERTICES`).
 pub const MESH_VERTEX_DECODE_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_vertex_decode", "shaders/vertex_decode.wgsl");
+
+/// The vertex colour's decode (`//!use mesh_vertex_color`): `mesh_color`, linear
+/// from the word [`crate::PackedVertex::color`] holds.
+pub const MESH_VERTEX_COLOR_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_vertex_color", "shaders/vertex_color.wgsl");
 
 /// The meshes' surfaces as rays see them, for a tracer's WGSL
 /// (`//!use mesh_ray_surface`, with [`RAY_ROWS_SNIPPET`],

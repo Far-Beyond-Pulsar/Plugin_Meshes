@@ -13,7 +13,6 @@ gpu = [
     "dep:glam",
     "dep:helio-core",
     "dep:helio-mats",
-    "dep:helio-vg-format",
     "dep:wgpu",
     "pulsar_scenedb/gpu",
 ]
@@ -28,7 +27,7 @@ half = "2"
 glam = { workspace = true, optional = true }
 helio-core = { workspace = true, optional = true }
 helio-mats = { workspace = true, optional = true }
-helio-vg-format = { workspace = true, optional = true }
+helio-vg-format = { workspace = true }
 pulsar_scenedb = { workspace = true }
 wgpu = { workspace = true, optional = true }
 helio-components = { workspace = true, optional = true }

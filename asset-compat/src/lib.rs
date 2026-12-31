@@ -20,6 +20,7 @@ mod scene_converter;
 mod tangents;
 mod texture_loader;
 mod uv_repair;
+mod vertex_colors;
 
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -44,6 +45,7 @@ pub use scene_converter::{
 pub use solid_gltf::uri as gltf_uri;
 pub use tangents::{corner_tangents, Corner, CornerTangent};
 pub use texture_loader::TextureSemantic;
+pub use vertex_colors::{VertexColors, VERTEX_COLORS};
 
 use std::path::Path;
 
@@ -102,6 +104,9 @@ pub struct LoadConfig {
     /// or keeps its instances, has no limit here. USD sources get
     /// [`USD_BAKED_INSTANCE_BUDGET`] when unset.
     pub baked_instance_budget: Option<u64>,
+    /// What the colours of a source's vertices are for; unset, what its format
+    /// means by them.
+    pub vertex_colors: Option<VertexColors>,
 }
 
 impl Default for LoadConfig {
@@ -115,6 +120,7 @@ impl Default for LoadConfig {
             rig_node_animations: false,
             keep_instances: false,
             baked_instance_budget: None,
+            vertex_colors: None,
         }
     }
 }
@@ -165,6 +171,10 @@ impl LoadConfig {
             rig_node_animations: values.bool_or(RIG_NODE_ANIMATIONS, false),
             keep_instances: values.bool_or(KEEP_INSTANCES, false),
             baked_instance_budget: None,
+            vertex_colors: values
+                .get(VERTEX_COLORS)
+                .and_then(|v| v.as_str())
+                .and_then(VertexColors::from_option),
         }
     }
 }
@@ -235,8 +245,25 @@ pub fn load_scene_file_with_config<P: AsRef<Path>>(
 
     // Convert to Helio structures
     let config = config.limited_for(extension);
-    let mut scene = convert_scene(&solid_scene, &base_dir, &config)?;
+    let mut scene = convert_source(&mut solid_scene, &base_dir, &config, extension)?;
     gltf_materials::apply_file(path, &mut scene);
+    Ok(scene)
+}
+
+/// Convert a loaded source of `format`, its vertex colours used as `config`
+/// says.
+fn convert_source(
+    source: &mut solid_rs::scene::Scene,
+    base_dir: &Path,
+    config: &LoadConfig,
+    format: &str,
+) -> Result<ConvertedScene> {
+    let colors = config
+        .vertex_colors
+        .unwrap_or_else(|| VertexColors::of_format(format));
+    vertex_colors::to_linear(source, format, colors);
+    let mut scene = convert_scene(source, base_dir, config)?;
+    vertex_colors::mark_tinted(&mut scene, colors);
     Ok(scene)
 }
 
@@ -431,7 +458,7 @@ pub fn load_scene_file_with_values<P: AsRef<Path>>(
     // Honour the conversion-layer keys (uv flip, scale) during conversion; the
     // loader has already honoured the ones it understands.
     let config = LoadConfig::from_option_values(values).limited_for(extension);
-    let mut scene = convert_scene(&solid_scene, &base_dir, &config)?;
+    let mut scene = convert_source(&mut solid_scene, &base_dir, &config, extension)?;
     gltf_materials::apply_file(path, &mut scene);
     Ok(scene)
 }
@@ -486,7 +513,7 @@ pub fn load_scene_bytes_with_config(
         .unwrap_or_else(|| PathBuf::from("."));
 
     let config = config.limited_for(format_id);
-    let mut scene = convert_scene(&solid_scene, &conversion_base_dir, &config)?;
+    let mut scene = convert_source(&mut solid_scene, &conversion_base_dir, &config, format_id)?;
     if matches!(format_id, "gltf" | "glb") {
         gltf_materials::apply(bytes, &mut scene);
     }

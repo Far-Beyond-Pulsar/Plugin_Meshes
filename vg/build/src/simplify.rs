@@ -31,7 +31,7 @@ use crate::deviation::{uv_scale, Surface as Shaded};
 use crate::math::{add, dist, dot, edge_key, scale, sub, V3};
 use crate::mesh::{Tri, VertexStore};
 use crate::widen::{widen, Surface};
-use helio_vg_format::{VertexAttr, ATTR_STRIDE};
+use helio_vg_format::{VertexAttr, COLORED_STRIDE};
 use meshopt::SimplifyVertex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -52,7 +52,7 @@ pub enum NewAttr {
     /// An existing record (index for [`VertexStore::attr`]).
     Record(u32),
     /// A record the simplifier computed.
-    Bytes([u8; ATTR_STRIDE as usize]),
+    Bytes([u8; COLORED_STRIDE as usize]),
 }
 
 /// Position id of a [`NewVertex`].
@@ -174,13 +174,17 @@ fn nonmanifold(tris: &[[u32; 3]], pid: &dyn Fn(u32) -> u32) -> usize {
 /// * uv: object-space length per uv unit of the section
 ///   (`sqrt(area / uv area)`, per channel), i.e. how far the texture slides
 ///   along the surface.
+/// * colour, where vertices are painted: as the normal, a full step being the
+///   surface seen a radian off.
 ///
 /// Tangents carry no weight: they are re-derived from the normal when a
 /// record is written ([`VertexAttr::encode`]).
 struct AttrWeights([f32; ATTR_FLOATS]);
 
-/// Floats per vertex handed to the simplifier: normal xyz, uv0, uv1.
-const ATTR_FLOATS: usize = 7;
+/// Floats per vertex handed to the simplifier: normal xyz, uv0, uv1, colour. A mesh
+/// nobody painted has the first [`SHAPED_FLOATS`].
+const ATTR_FLOATS: usize = 11;
+const SHAPED_FLOATS: usize = 7;
 /// The most floats a vertex the simplifier takes.
 const MAX_FLOATS: usize = 32;
 
@@ -194,7 +198,7 @@ impl AttrWeights {
         let mean_edge = (sum / (3 * section.len().max(1)) as f64) as f32;
         let n = mean_edge * std::f32::consts::FRAC_1_SQRT_2;
         let [u0, u1] = uv_scale(section, surf);
-        Self([n, n, n, u0, u0, u1, u1])
+        Self([n, n, n, u0, u0, u1, u1, n, n, n, n])
     }
 }
 
@@ -207,6 +211,10 @@ fn attr_floats(a: &VertexAttr) -> [f32; ATTR_FLOATS] {
         a.uv0[1],
         a.uv1[0],
         a.uv1[1],
+        a.color[0],
+        a.color[1],
+        a.color[2],
+        a.color[3],
     ]
 }
 
@@ -801,9 +809,16 @@ fn simplify_anchored(
     let positions: Vec<V3> = ids.iter().map(|&g| vs.pos[g as usize]).collect();
     let records: Option<Vec<VertexAttr>> =
         attr.and_then(|attr| ids.iter().map(|&g| attr(g)).collect());
+    let used = if vs.painted() {
+        ATTR_FLOATS
+    } else {
+        SHAPED_FLOATS
+    };
     let (mut floats, mut weights): (Vec<f32>, Vec<f32>) = match (&records, attr) {
         (Some(r), Some(attr)) => (
-            r.iter().flat_map(attr_floats).collect(),
+            r.iter()
+                .flat_map(|r| attr_floats(r).into_iter().take(used))
+                .collect(),
             AttrWeights::of(
                 vs,
                 section,
@@ -813,8 +828,8 @@ fn simplify_anchored(
                     seam: &vs.seam,
                 },
             )
-            .0
-            .to_vec(),
+            .0[..used]
+                .to_vec(),
         ),
         _ => (Vec::new(), Vec::new()),
     };
@@ -993,9 +1008,14 @@ fn simplify_anchored(
                                     normal: [a[0], a[1], a[2]],
                                     uv0: [a[3], a[4]],
                                     uv1: [a[5], a[6]],
+                                    color: if used == ATTR_FLOATS {
+                                        [a[7], a[8], a[9], a[10]]
+                                    } else {
+                                        base.color
+                                    },
                                     ..base
                                 }
-                                .encode(),
+                                .encode_colored(),
                             )
                         }
                         _ => NewAttr::Record(vs.attr[g as usize]),

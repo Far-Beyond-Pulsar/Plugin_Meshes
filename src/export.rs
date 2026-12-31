@@ -139,6 +139,7 @@ fn primitive(
     vertices: &[PackedVertex],
     indices: &[u32],
     lightmap: bool,
+    colors: bool,
 ) -> Result<Map<String, Value>, String> {
     let mut remap: HashMap<u32, u32> = HashMap::new();
     let mut used: Vec<&PackedVertex> = Vec::new();
@@ -181,6 +182,10 @@ fn primitive(
         let uv1: Vec<[f32; 2]> = used.iter().map(|v| v.lightmap_uv()).collect();
         put("TEXCOORD_1", buffer.floats(&uv1, "VEC2", false));
     }
+    if colors {
+        let colors: Vec<[f32; 4]> = used.iter().map(|v| v.linear_color()).collect();
+        put("COLOR_0", buffer.floats(&colors, "VEC4", false));
+    }
     let indices = buffer.indices(&local);
     let mut primitive = Map::new();
     primitive.insert("attributes".to_string(), Value::Object(attributes));
@@ -210,9 +215,11 @@ fn imported_surface(slot: &MeshMaterialSlot) -> ReadSurface {
                     None if alpha < 1.0 => SourceAlpha::Blend,
                     None => SourceAlpha::Opaque,
                 },
+                vertex_colors: surface.vertex_colors,
                 ..SourceFactors::default()
             }),
             double_sided: false,
+            vertex_colors: false,
         },
         roughness_channel: 0,
         metallic_channel: 0,
@@ -500,16 +507,16 @@ fn write_glb(
 ) -> Result<Exported, String> {
     let geometry = &asset.geometry;
     let lightmap = geometry.vertices.iter().any(|v| v.tex_coords1 != [0, 0]);
-    let mut lost = vec![
-        "Vertex colours are not kept by the engine's meshes, so the file has none.".to_string(),
-    ];
+    let mut lost = Vec::new();
     let mut buffer = Buffer::default();
     let mut textures = Textures::default();
     let mut extensions = Vec::new();
 
     progress(0.2, "Writing geometry");
     let mut primitives = Vec::new();
-    let mut slots: BTreeMap<u32, usize> = BTreeMap::new();
+    // Each slot in use: its surface, and its material in the file.
+    let mut slots: BTreeMap<u32, (ReadSurface, usize)> = BTreeMap::new();
+    let mut unused_colors = false;
     for section in &asset.sections {
         if section.index_count == 0 {
             continue;
@@ -519,32 +526,53 @@ fn write_glb(
             .indices
             .get(start..start + section.index_count as usize)
             .ok_or("the mesh has a section past its last index")?;
-        let primitive = primitive(&mut buffer, &geometry.vertices, indices, lightmap)?;
-        primitives.push((section.material_slot, primitive));
-        if (section.material_slot as usize) < asset.material_slots.len() {
-            slots.insert(section.material_slot, 0);
+        if let Some(slot) = asset.material_slots.get(section.material_slot as usize) {
+            slots
+                .entry(section.material_slot)
+                .or_insert_with(|| (surface_of(slot, project_root, &mut lost), 0));
         }
+        // A glTF's colours always multiply the base colour: only what draws them
+        // so has them in the file.
+        let painted = indices.iter().any(|&i| {
+            let vertex = geometry.vertices.get(i as usize);
+            vertex.is_some_and(|v| v.color != PackedVertex::WHITE)
+        });
+        let shown = slots
+            .get(&section.material_slot)
+            .and_then(|(read, _)| read.surface.factors)
+            .is_some_and(|factors| factors.vertex_colors);
+        unused_colors |= painted && !shown;
+        let primitive = primitive(
+            &mut buffer,
+            &geometry.vertices,
+            indices,
+            lightmap,
+            painted && shown,
+        )?;
+        primitives.push((section.material_slot, primitive));
     }
     if primitives.is_empty() {
         return Err("the mesh has no triangles".to_string());
+    }
+    if unused_colors {
+        lost.push(
+            "The mesh has vertex colours that its material does not multiply its base colour by, \
+             which glTF cannot say, so they are left out."
+                .to_string(),
+        );
     }
 
     progress(0.4, "Writing materials");
     let mut materials = Vec::new();
     let count = slots.len().max(1);
-    for (&slot, index) in &mut slots {
+    for (read, index) in slots.values_mut() {
         progress(
             0.4 + 0.4 * materials.len() as f32 / count as f32,
             "Writing materials",
         );
         *index = materials.len();
-        let read = surface_of(
-            &asset.material_slots[slot as usize],
-            project_root,
-            &mut lost,
-        );
         materials.push(material(
-            &read,
+            read,
             &mut buffer,
             &mut textures,
             &mut extensions,
@@ -554,7 +582,7 @@ fn write_glb(
     let primitives: Vec<Value> = primitives
         .into_iter()
         .map(|(slot, mut primitive)| {
-            if let Some(material) = slots.get(&slot) {
+            if let Some((_, material)) = slots.get(&slot) {
                 primitive.insert("material".to_string(), json!(material));
             }
             Value::Object(primitive)

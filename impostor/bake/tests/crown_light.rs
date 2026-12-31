@@ -179,6 +179,7 @@ fn a_crown_under_the_sun_as_triangles_and_as_an_atlas() {
         normals: &normals,
         uvs: &uvs,
         tangents: &tangents,
+        colors: &[],
         indices: &indices,
         materials: &materials,
     };
@@ -368,6 +369,7 @@ fn atlas_points_against_the_leaves_and_against_their_own_atlas() {
         normals: &normals,
         uvs: &uvs,
         tangents: &tangents,
+        colors: &[],
         indices: &indices,
         materials: &materials,
     };
@@ -618,6 +620,7 @@ fn contact_shadows_on_the_crown_as_triangles_and_as_an_atlas() {
         normals: &normals,
         uvs: &uvs,
         tangents: &tangents,
+        colors: &[],
         indices: &indices,
         materials: &materials,
     };
@@ -727,6 +730,7 @@ fn traced_sun_on_opaque_and_on_thin_leaves() {
         normals: &normals,
         uvs: &uvs,
         tangents: &tangents,
+        colors: &[],
         indices: &indices,
         materials: &materials,
     };

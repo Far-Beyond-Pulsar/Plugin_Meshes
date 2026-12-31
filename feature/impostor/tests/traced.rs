@@ -139,6 +139,7 @@ fn leaves(
     let materials = vec![0; positions.len() / 3];
     let mesh = Mesh {
         tangents: &tangents,
+        colors: &[],
         positions: &positions,
         normals: &normals,
         uvs: &uvs,

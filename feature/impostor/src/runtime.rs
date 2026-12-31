@@ -592,6 +592,7 @@ mod tests {
             normals: &[Vec3::Z; 3],
             uvs: &[Vec2::ZERO; 3],
             tangents: &[Vec4::ZERO; 3],
+            colors: &[],
             indices: &[0, 1, 2],
             materials: &[0],
         };

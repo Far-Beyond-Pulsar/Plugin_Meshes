@@ -148,6 +148,11 @@ fn the_ray_surface_rows_match_the_rust() {
         constant(&m, "MESH_VERTEX_WORDS") as usize * 4,
         std::mem::size_of::<PackedVertex>()
     );
+    // `mesh_vertex_color_word` reads the last word.
+    assert_eq!(
+        std::mem::offset_of!(PackedVertex, color) + 4,
+        std::mem::size_of::<PackedVertex>()
+    );
     assert_eq!(
         u64::from(constant(&m, "RAY_PROXY_FLOATS")) * 4,
         RAY_PROXY_VERTEX_BYTES

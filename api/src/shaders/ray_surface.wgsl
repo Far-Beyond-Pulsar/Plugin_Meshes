@@ -85,6 +85,13 @@ fn ray_triangle(instance: RayInstance, primitive: u32) -> RayTriangle {
     return t;
 }
 
+// The words of the triangle's vertex colours (a proxy keeps none: white), for a
+// reader to decode (`mesh_color`) and blend.
+fn ray_triangle_colors(t: RayTriangle) -> vec3<u32> {
+    if t.proxy { return vec3<u32>(0xffffffffu); }
+    return vec3<u32>(mesh_vertex_color_word(t.vertices.x), mesh_vertex_color_word(t.vertices.y), mesh_vertex_color_word(t.vertices.z));
+}
+
 // The side the mesh calls outside at barycentrics `b` (object space, not
 // normalized): its vertex normals blended, or a proxy's winding (its face).
 fn ray_triangle_outside(t: RayTriangle, b: vec3<f32>) -> vec3<f32> {
