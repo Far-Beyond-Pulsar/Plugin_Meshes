@@ -11,6 +11,10 @@
 //! surface too. Glass (`helio_mats::MaterialGlass`) lets the scene behind
 //! through tinted, absorbed, refracted and blurred by its roughness; the
 //! composite ([`TransparentCompositePass`]) reads the opaque scene there.
+//!
+//! What portals show is drawn in the same passes: each occurrence through a
+//! chain (`helio_mesh_api::PortalOccurrenceFrameData`) with the pipeline its
+//! instance has, seen from the chain's camera (`helio_portal_api::PORTAL_VIEWS`).
 
 pub mod feature;
 mod ports;
@@ -195,12 +199,14 @@ impl MediumDetail {
 /// says, by the indirect light `surroundings` says and seen through the medium
 /// as `medium` says, on a device whose texture table is bound as `binding`: the
 /// full lamp model, the probes and the medium's pictures declare what they
-/// read, traced shadows the scene they are traced against.
+/// read, traced shadows the scene they are traced against. `portals`: with
+/// what draws through portals.
 pub fn shadowed_program(
     shadows: SurfaceShadows,
     lamps: ForwardLampModel,
     surroundings: SurroundingLight,
     medium: MediumDetail,
+    portals: bool,
     binding: helio_mats::MaterialBindingConfig,
 ) -> String {
     let mut program = [
@@ -213,6 +219,9 @@ pub fn shadowed_program(
     .concat();
     if lamps == ForwardLampModel::Full {
         program.push_str(include_str!("../shaders/lamps.wgsl"));
+    }
+    if portals {
+        program.push_str(include_str!("../shaders/portals.wgsl"));
     }
     match shadows {
         SurfaceShadows::None | SurfaceShadows::Maps => program,
@@ -236,14 +245,22 @@ const TRACED_VISIBILITY_SNIPPET: helio_core::shader::ShaderSnippet = helio_core:
 
 /// The snippets [`shadowed_program`] composes with: the meshes' rows, the
 /// lights' forward function with its lamps as `lamps` and its visibility as
-/// `shadows` says, the frame's BSDF, media and sky.
+/// `shadows` says, the frame's BSDF, media and sky, and the fragments a portal
+/// shows (all of them without `portals`).
 pub fn program_snippets(
     shadows: SurfaceShadows,
     lamps: ForwardLampModel,
+    portals: bool,
 ) -> Vec<helio_core::shader::ShaderSnippet> {
     let mut snippets = vec![
         helio_mesh_api::DRAW_ROWS_SNIPPET,
         helio_mesh_api::SKINNING_SNIPPET,
+        helio_portal_api::PORTAL_CHAIN_SNIPPET,
+        if portals {
+            helio_portal_api::PORTAL_SHOWS_SNIPPET
+        } else {
+            helio_portal_api::PORTAL_SHOWS_ALL_SNIPPET
+        },
         helio_frame_api::rays::stream::SNIPPET,
         helio_light_api::LIGHT_LIST_SNIPPET,
         helio_light_api::LIGHT_ZBINS_SNIPPET,
@@ -386,6 +403,10 @@ const LAMPS_FIRST_BINDING: u32 = 13;
 /// their frame, their records, then the light grid.
 const PROBES_FIRST_BINDING: u32 = 18;
 
+/// Where the portals' bindings are in group 0 (`shaders/portals.wgsl`): the
+/// chains, their stages, the aperture mask.
+const PORTALS_FIRST_BINDING: u32 = 22;
+
 /// Where the coordinate spaces are in group 0 (`shaders/transparent.wgsl`).
 const SPACES_BINDING: u32 = 21;
 
@@ -407,6 +428,7 @@ type TransparentBindGroup0Key = (
     [wgpu::Buffer; 8],
     [wgpu::TextureView; 4],
     Option<BoundLamps>,
+    Option<([wgpu::Buffer; 2], wgpu::TextureView)>,
     Option<([wgpu::Buffer; 2], wgpu::TextureView)>,
 );
 
@@ -457,6 +479,9 @@ pub struct TransparentPass {
     /// open sky's: the group's layout has them whatever the settings say.
     /// `None` where the device has no room for the probes beside the shadows.
     no_probes: Option<[wgpu::Buffer; 2]>,
+    /// The aperture mask of a frame without portals; `None` where the device
+    /// has no room to draw through them.
+    no_portal_mask: Option<wgpu::TextureView>,
     /// The probes' light through the view, for the layers that are no glass
     /// ([`Self::with_light_grid`]).
     light_grid: Option<LightGrid>,
@@ -713,6 +738,29 @@ impl TransparentPass {
                 },
             ]);
         }
+        let no_portal_mask =
+            Self::portals_fit(device).then(|| helio_portal_api::empty_aperture_mask(device));
+        if no_portal_mask.is_some() {
+            let rows = |binding| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            };
+            scene_entries.extend([
+                rows(PORTALS_FIRST_BINDING),
+                rows(PORTALS_FIRST_BINDING + 1),
+                texture_entry(
+                    PORTALS_FIRST_BINDING + 2,
+                    wgpu::TextureSampleType::Uint,
+                    wgpu::TextureViewDimension::D2,
+                ),
+            ]);
+        }
         let bgl_0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Transparent BGL 0"),
             entries: &scene_entries,
@@ -906,6 +954,7 @@ impl TransparentPass {
                 maps: false,
                 rays: false,
                 reactive: false,
+                portals: false,
             },
         );
 
@@ -943,8 +992,10 @@ impl TransparentPass {
                 // The default settings'; `with_settings` composes it again.
                 SurroundingLight::Sky,
                 MediumDetail::Grid,
+                no_portal_mask.is_some(),
                 material_binding,
             ),
+            no_portal_mask,
             local_templates: helio_mats::RadiantTemplateRegistry::new(),
             shared_registry: None,
             pipeline_layout,
@@ -986,6 +1037,7 @@ impl TransparentPass {
                 maps,
                 rays,
                 reactive: self.reactive_mask,
+                portals: self.no_portal_mask.is_some(),
             },
         );
         self.decls = decls;
@@ -1059,6 +1111,31 @@ impl TransparentPass {
                 // The light grid, where the probes are bound too.
                 + 1
                 + MediumDetail::FRONT_TEXTURES
+    }
+
+    /// Whether `device` has room for what draws the layers through portals
+    /// beside all of that; without, they are drawn in the frame's own view
+    /// alone.
+    fn portals_fit(device: &wgpu::Device) -> bool {
+        let limits = device.limits();
+        let shadows = if helio_mesh_api::ray_queries_supported(device) {
+            helio_mesh_api::RayOccluders::STORAGE_BUFFERS
+        } else {
+            helio_light_api::ForwardShadows::STORAGE_BUFFERS
+        };
+        limits.max_storage_buffers_per_shader_stage
+            >= Self::FRAGMENT_STORAGE_BUFFERS
+                + shadows
+                // The probes' records.
+                + 1
+                + helio_portal_api::SHOWS_STORAGE_BUFFERS
+            && limits.max_sampled_textures_per_shader_stage
+                >= Self::sampled_textures(device)
+                    + helio_light_api::ForwardShadows::SAMPLED_TEXTURES
+                    + ForwardLamps::SAMPLED_TEXTURES
+                    + 1
+                    + MediumDetail::FRONT_TEXTURES
+                    + helio_portal_api::SHOWS_SAMPLED_TEXTURES
     }
 
     fn medium_layout(device: &wgpu::Device, medium: MediumDetail) -> wgpu::BindGroupLayout {
@@ -1168,6 +1245,7 @@ impl TransparentPass {
             self.lamp_model(),
             self.surrounding_light(),
             self.medium_detail(),
+            self.no_portal_mask.is_some(),
             self.material_binding,
         );
     }
@@ -1909,6 +1987,7 @@ impl TransparentPass {
                 continue;
             }
             let layout = self.back_layout.clone();
+            let portals = self.no_portal_mask.is_some();
             let material_binding = helio_mats::MaterialBindingConfig::for_device(device);
             let template = self
                 .local_templates
@@ -1929,10 +2008,11 @@ impl TransparentPass {
                             lamps,
                             SurroundingLight::Sky,
                             MediumDetail::Grid,
+                            portals,
                             material_binding,
                         ),
                         "",
-                        &program_snippets(shadows, lamps),
+                        &program_snippets(shadows, lamps, portals),
                         material_binding,
                         helio_mats::ProgramRole::Shading,
                     );
@@ -1955,6 +2035,7 @@ impl TransparentPass {
                                     }),
                                     Some(helio_mesh_api::DRAW_SLOT_LAYOUT),
                                     Some(helio_mesh_api::DRAW_VERTEX_LAYOUT),
+                                    Some(helio_mesh_api::DRAW_CHAIN_LAYOUT),
                                 ],
                             },
                             // The second layer keeps only back faces behind the first.
@@ -2170,8 +2251,23 @@ impl TransparentPass {
         // Read before the pass changes itself: the bindings may borrow its stand-in.
         let feedback_origin = material_textures.feedback_origin;
         let sky_radiance = ctx.view(self.io.frame.sky_radiance);
+        // The meshes through the frame's portals, and the cameras both are
+        // drawn from.
+        let portals = self.io.portals;
+        let views = portals.and_then(|portals| ctx.try_buffer(portals.views));
+        let occurrences = portals
+            .filter(|_| views.is_some())
+            .and_then(|portals| ctx.try_value(portals.occurrences));
+        let portals = portals
+            .zip(self.no_portal_mask.as_ref())
+            .map(|(portals, none)| {
+                (
+                    [ctx.buffer(portals.chains), ctx.buffer(portals.stages)],
+                    ctx.try_view(portals.mask).unwrap_or_else(|| none.clone()),
+                )
+            });
         let bg0_key = [
-            ctx.camera.clone(),
+            views.unwrap_or_else(|| ctx.camera.clone()),
             batch.instances.clone(),
             skin_buf,
             palette_buf,
@@ -2229,88 +2325,102 @@ impl TransparentPass {
                     ),
                 )
             }),
+            portals,
         );
         if self.bind_group_key.as_ref() != Some(&bg0_key) {
-            let group = |glass_back: &wgpu::TextureView, normals: &wgpu::TextureView| {
-                let mut entries = vec![
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: ctx.camera.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.globals_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: batch.instances.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: bg0_key.0[2].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: bg0_key.0[3].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: bg0_key.0[4].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: bg0_key.0[5].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(&bg0_key.1[0]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: wgpu::BindingResource::Sampler(&self.sky_radiance_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 9,
-                        resource: wgpu::BindingResource::TextureView(&bg0_key.1[1]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 10,
-                        resource: wgpu::BindingResource::TextureView(glass_back),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 11,
-                        resource: wgpu::BindingResource::TextureView(normals),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 12,
-                        resource: bg0_key.0[6].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: SPACES_BINDING,
-                        resource: bg0_key.0[7].as_entire_binding(),
-                    },
-                ];
-                if let Some(lamps) = &bg0_key.2 {
-                    entries.extend(lamps.entries(LAMPS_FIRST_BINDING));
-                }
-                if let Some((probes, grid)) = &bg0_key.3 {
-                    entries.extend((PROBES_FIRST_BINDING..).zip(probes).map(
-                        |(binding, buffer)| wgpu::BindGroupEntry {
-                            binding,
-                            resource: buffer.as_entire_binding(),
+            let group =
+                |glass_back: &wgpu::TextureView, normals: &wgpu::TextureView| {
+                    let mut entries = vec![
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: bg0_key.0[0].as_entire_binding(),
                         },
-                    ));
-                    entries.push(wgpu::BindGroupEntry {
-                        binding: PROBES_FIRST_BINDING + 2,
-                        resource: wgpu::BindingResource::TextureView(grid),
-                    });
-                }
-                ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Transparent BG 0"),
-                    layout: &self.bind_group_layout_0,
-                    entries: &entries,
-                })
-            };
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.globals_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: batch.instances.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: bg0_key.0[2].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: bg0_key.0[3].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: bg0_key.0[4].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: bg0_key.0[5].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::TextureView(&bg0_key.1[0]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: wgpu::BindingResource::Sampler(&self.sky_radiance_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::TextureView(&bg0_key.1[1]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: wgpu::BindingResource::TextureView(glass_back),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 11,
+                            resource: wgpu::BindingResource::TextureView(normals),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 12,
+                            resource: bg0_key.0[6].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: SPACES_BINDING,
+                            resource: bg0_key.0[7].as_entire_binding(),
+                        },
+                    ];
+                    if let Some(lamps) = &bg0_key.2 {
+                        entries.extend(lamps.entries(LAMPS_FIRST_BINDING));
+                    }
+                    if let Some((probes, grid)) = &bg0_key.3 {
+                        entries.extend((PROBES_FIRST_BINDING..).zip(probes).map(
+                            |(binding, buffer)| wgpu::BindGroupEntry {
+                                binding,
+                                resource: buffer.as_entire_binding(),
+                            },
+                        ));
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: PROBES_FIRST_BINDING + 2,
+                            resource: wgpu::BindingResource::TextureView(grid),
+                        });
+                    }
+                    if let Some((rows, mask)) = &bg0_key.4 {
+                        entries.extend((PORTALS_FIRST_BINDING..).zip(rows).map(
+                            |(binding, buffer)| wgpu::BindGroupEntry {
+                                binding,
+                                resource: buffer.as_entire_binding(),
+                            },
+                        ));
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: PORTALS_FIRST_BINDING + 2,
+                            resource: wgpu::BindingResource::TextureView(mask),
+                        });
+                    }
+                    ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("Transparent BG 0"),
+                        layout: &self.bind_group_layout_0,
+                        entries: &entries,
+                    })
+                };
             self.bind_group = Some(group(&bg0_key.1[2], &bg0_key.1[3]));
             // The back faces' passes write the glass back faces: their groups
             // bind the stand-in where they write.
@@ -2377,6 +2487,13 @@ impl TransparentPass {
                 ),
             )
             .clone();
+        let no_chains = self.draw_slots.no_chains(ctx.device).clone();
+        // What is drawn: the instances where they are, then what portals show
+        // of them, by the instance and the chain of each.
+        let mut drawn = vec![(segments, &slots, &no_chains)];
+        if let Some(through) = occurrences.as_deref() {
+            drawn.push((&through.segments, &through.instances, &through.chains));
+        }
         let pool_vertices = ctx.rows(self.io.pool_vertices).map(|handle| handle.buffer);
         let numbers = helio_mesh_api::draw_vertices(pool_vertices.as_ref(), &slots).clone();
         let shadow_group = self
@@ -2425,18 +2542,22 @@ impl TransparentPass {
                 let mut rp = ctx.begin_render_pass(&descriptor);
                 rp.set_bind_group(0, group.as_ref().unwrap(), &[]);
                 rp.set_vertex_buffer(0, vertices.slice(..));
-                rp.set_vertex_buffer(1, slots.slice(..));
                 rp.set_vertex_buffer(2, numbers.slice(..));
                 rp.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-                for (index, segment) in
-                    segments.in_bucket(helio_mesh_api::ShadingBucket::Transparent)
-                {
-                    let reversed =
-                        helio_mesh_api::front_face(wgpu::FrontFace::Ccw, segment.raster_flags())
-                            != wgpu::FrontFace::Ccw;
-                    if let Some(pipeline) = &pipelines[usize::from(reversed)] {
-                        rp.set_pipeline(pipeline);
-                        segments.draw(&mut rp, index);
+                for (segments, slots, chains) in &drawn {
+                    rp.set_vertex_buffer(1, slots.slice(..));
+                    rp.set_vertex_buffer(3, chains.slice(..));
+                    for (index, segment) in
+                        segments.in_bucket(helio_mesh_api::ShadingBucket::Transparent)
+                    {
+                        let reversed = helio_mesh_api::front_face(
+                            wgpu::FrontFace::Ccw,
+                            segment.raster_flags(),
+                        ) != wgpu::FrontFace::Ccw;
+                        if let Some(pipeline) = &pipelines[usize::from(reversed)] {
+                            rp.set_pipeline(pipeline);
+                            segments.draw(&mut rp, index);
+                        }
                     }
                 }
             }
@@ -2470,25 +2591,28 @@ impl TransparentPass {
             }
         }
         rp.set_vertex_buffer(0, vertices.slice(..));
-        rp.set_vertex_buffer(1, slots.slice(..));
         rp.set_vertex_buffer(2, numbers.slice(..));
         rp.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
 
         // One draw per transparent material segment (see `DrawSegments`).
-        for (index, segment) in segments.in_bucket(helio_mesh_api::ShadingBucket::Transparent) {
-            let key = RadiantShaderKey {
-                template_id: segment.template_class(),
-                graph_hash: segment.graph_hash,
-                feature_flags: segment.raster_flags(),
-            };
-            if let Some(pipeline) = self.drawable_pipeline(&device, key) {
-                rp.set_pipeline(pipeline);
-                segments.draw(&mut rp, index);
-                if feedback {
-                    helio_mats::feedback::note_drawn_at(
-                        table.as_deref(),
-                        self.feedback_layout.divisor,
-                    );
+        for (segments, slots, chains) in &drawn {
+            rp.set_vertex_buffer(1, slots.slice(..));
+            rp.set_vertex_buffer(3, chains.slice(..));
+            for (index, segment) in segments.in_bucket(helio_mesh_api::ShadingBucket::Transparent) {
+                let key = RadiantShaderKey {
+                    template_id: segment.template_class(),
+                    graph_hash: segment.graph_hash,
+                    feature_flags: segment.raster_flags(),
+                };
+                if let Some(pipeline) = self.drawable_pipeline(&device, key) {
+                    rp.set_pipeline(pipeline);
+                    segments.draw(&mut rp, index);
+                    if feedback {
+                        helio_mats::feedback::note_drawn_at(
+                            table.as_deref(),
+                            self.feedback_layout.divisor,
+                        );
+                    }
                 }
             }
         }
@@ -2555,6 +2679,7 @@ impl TransparentPass {
         let role = self.role;
         let feedback = role == helio_mats::ProgramRole::Feedback;
         let (shadows, lamps) = (self.surface_shadows(), self.lamp_model());
+        let portals = self.no_portal_mask.is_some();
         let specular_aa = self.specular_aa.constants();
         let feedback_layout = self.feedback_layout;
         let label = format!(
@@ -2573,7 +2698,7 @@ impl TransparentPass {
                         feedback_layout,
                     ));
                 }
-                let snippets = program_snippets(shadows, lamps);
+                let snippets = program_snippets(shadows, lamps, portals);
                 let source = helio_mats::radiant::compose_program(
                     &template,
                     &program,
@@ -2664,6 +2789,7 @@ impl TransparentPass {
                                 }),
                                 Some(helio_mesh_api::DRAW_SLOT_LAYOUT),
                                 Some(helio_mesh_api::DRAW_VERTEX_LAYOUT),
+                                Some(helio_mesh_api::DRAW_CHAIN_LAYOUT),
                             ],
                         },
                         fragment: Some(wgpu::FragmentState {

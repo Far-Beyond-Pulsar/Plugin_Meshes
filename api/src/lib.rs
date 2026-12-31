@@ -112,8 +112,8 @@ pub use draw_segments::{
 };
 #[cfg(feature = "gpu")]
 pub use draw_slots::{
-    draw_vertices, identity_buffer, DrawSlots, DRAW_SLOT_LAYOUT, DRAW_SLOT_LOCATION,
-    DRAW_VERTEX_LAYOUT, DRAW_VERTEX_LOCATION,
+    draw_vertices, identity_buffer, DrawSlots, DRAW_CHAIN_LAYOUT, DRAW_CHAIN_LOCATION,
+    DRAW_SLOT_LAYOUT, DRAW_SLOT_LOCATION, DRAW_VERTEX_LAYOUT, DRAW_VERTEX_LOCATION,
 };
 #[cfg(feature = "gpu")]
 pub use emitters::{

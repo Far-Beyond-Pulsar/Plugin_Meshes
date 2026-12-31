@@ -69,6 +69,25 @@ pub const DRAW_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBu
     attributes: &DRAW_VERTEX_ATTRIBUTES,
 };
 
+/// The vertex location a drawer through portals reads the instance's chain from.
+pub const DRAW_CHAIN_LOCATION: u32 = 13;
+
+const DRAW_CHAIN_ATTRIBUTES: [wgpu::VertexAttribute; 1] = [wgpu::VertexAttribute {
+    format: wgpu::VertexFormat::Uint32,
+    offset: 0,
+    shader_location: DRAW_CHAIN_LOCATION,
+}];
+
+/// The per-instance vertex buffer layout of the portal chain each instance is
+/// drawn through: [`crate::PortalOccurrenceFrameData::chains`], with its
+/// `instances` as the slots, or [`DrawSlots::no_chains`]. One pipeline draws
+/// both.
+pub const DRAW_CHAIN_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: 4,
+    step_mode: wgpu::VertexStepMode::Instance,
+    attributes: &DRAW_CHAIN_ATTRIBUTES,
+};
+
 /// The buffer a drawer binds as [`DRAW_VERTEX_LAYOUT`]: `skin_vertices`, the
 /// rows of the drawer's [`crate::MESH_POOL_VERTICES`] port
 /// (`ctx.rows(port).map(|r| &r.buffer)`). With no skin cache no vertex is looked
@@ -97,6 +116,7 @@ pub fn identity_buffer(device: &wgpu::Device, label: &str, len: u32) -> wgpu::Bu
 #[derive(Default)]
 pub struct DrawSlots {
     buffer: Option<wgpu::Buffer>,
+    no_chains: Option<wgpu::Buffer>,
 }
 
 impl DrawSlots {
@@ -110,6 +130,23 @@ impl DrawSlots {
             self.buffer = Some(identity_buffer(device, "Draw slots", len));
         }
         self.buffer.as_ref().expect("allocated above")
+    }
+
+    /// As long as [`Self::buffer`]'s last, all bits set: instances drawn where
+    /// they are, through no chain ([`DRAW_CHAIN_LAYOUT`]).
+    pub fn no_chains(&mut self, device: &wgpu::Device) -> &wgpu::Buffer {
+        let bytes = self.buffer.as_ref().map_or(4, wgpu::Buffer::size);
+        if self.no_chains.as_ref().is_none_or(|b| b.size() < bytes) {
+            self.no_chains = Some(wgpu::util::DeviceExt::create_buffer_init(
+                device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("Draw slots: no chains"),
+                    contents: &vec![u8::MAX; bytes as usize],
+                    usage: wgpu::BufferUsages::VERTEX,
+                },
+            ));
+        }
+        self.no_chains.as_ref().expect("allocated above")
     }
 
     /// The slots an array of `bytes` bytes with `stride`-byte elements holds.
