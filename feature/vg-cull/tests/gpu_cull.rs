@@ -1946,6 +1946,45 @@ fn hysteresis_keeps_the_cut_still_under_jitter_and_releases_it_outside_the_band(
     assert_eq!(released, far_want, "the hold never releases");
 }
 
+/// A camera flying away and back, at a walk and in leaps: every frame draws at least the detail its
+/// own place asks for and at most what the hold may keep there, and detail only falls on the way
+/// out and only rises on the way in.
+#[test]
+fn a_flight_draws_the_detail_of_its_place_at_any_speed() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    let s = one_instance_scene(false);
+    let r = upload(&g, &s);
+    let (d_fine, _) = find_transition(&g, &s, &r);
+    let mut core = VgCullCore::new(&g.device, stability_config());
+    for (step, steps) in [(1.02f32, 48), (1.4, 9), (6.0, 2)] {
+        flush_history(&g, &mut core, &r);
+        let mut last = None;
+        for (i, out) in (0..=steps)
+            .map(|i| (i, true))
+            .chain((0..steps).rev().map(|i| (i, false)))
+        {
+            let eye = [-87.0, 0.0, d_fine * step.powi(i)];
+            let drawn = triangle_count(&s, &frame_at(&g, &mut core, &r, eye).0.items);
+            let v = set_camera(&g, &r, eye);
+            let at = |tau| triangle_count(&s, &expected(&s, &v, tau, VgMode::Auto).0);
+            let (least, most) = (at(1.0), at(1.0 / (1.0 + helio_pass_vg_cull::TAU_HYST)));
+            assert!(
+                (least..=most).contains(&drawn),
+                "step {step}, place {i}: {drawn} triangles, not {least} to {most}"
+            );
+            if let Some(last) = last {
+                assert!(
+                    if out { drawn <= last } else { drawn >= last },
+                    "step {step}, place {i}: {last} then {drawn} triangles"
+                );
+            }
+            last = Some(drawn);
+        }
+    }
+}
+
 #[test]
 fn the_sw_hw_edge_test_has_hysteresis() {
     let Some(g) = gpu() else {

@@ -184,6 +184,83 @@ impl helio_core::SceneDerivation for SceneRows {
     }
 }
 
+/// The rows that virtualise objects, as the meshes' host derives them.
+pub struct Virtualised {
+    pub instances: wgpu::Buffer,
+    /// By object row: [`helio_mesh_api::REPRESENTATION_SUPPRESSED`] where clusters draw it.
+    pub suppressed: wgpu::Buffer,
+}
+
+/// Which objects the editor has selected: each row is its own object's.
+pub struct Selection {
+    pub owners: wgpu::Buffer,
+    pub selected: wgpu::Buffer,
+}
+
+impl helio_core::SceneDerivation for Selection {
+    fn name(&self) -> &'static str {
+        "TestSelection"
+    }
+
+    fn derive(
+        &mut self,
+        _ctx: &helio_core::SceneDerivationContext<'_>,
+        _encoder: &mut wgpu::CommandEncoder,
+    ) -> helio_core::SceneDerivationOutput {
+        let handle = |buffer: &wgpu::Buffer| helio_core::BufferHandle {
+            buffer: buffer.clone(),
+            epoch: 1,
+            row_bytes: 4,
+            content_generation: 1,
+        };
+        helio_core::SceneDerivationOutput {
+            buffers: vec![
+                (
+                    helio_mesh_api::STATIC_OBJECT_OWNERS.key(),
+                    handle(&self.owners),
+                ),
+                (
+                    helio_frame_api::selection::OBJECT_SELECTED.key(),
+                    handle(&self.selected),
+                ),
+            ],
+            ..Default::default()
+        }
+    }
+}
+
+impl helio_core::SceneDerivation for Virtualised {
+    fn name(&self) -> &'static str {
+        "TestVirtualised"
+    }
+
+    fn derive(
+        &mut self,
+        _ctx: &helio_core::SceneDerivationContext<'_>,
+        _encoder: &mut wgpu::CommandEncoder,
+    ) -> helio_core::SceneDerivationOutput {
+        let handle = |buffer: &wgpu::Buffer, row_bytes| helio_core::BufferHandle {
+            buffer: buffer.clone(),
+            epoch: 1,
+            row_bytes,
+            content_generation: 1,
+        };
+        helio_core::SceneDerivationOutput {
+            buffers: vec![
+                (
+                    helio_mesh_api::VG_INSTANCE_ROWS.key(),
+                    handle(&self.instances, 16),
+                ),
+                (
+                    helio_mesh_api::CLASSIC_SUPPRESSED.key(),
+                    handle(&self.suppressed, 4),
+                ),
+            ],
+            ..Default::default()
+        }
+    }
+}
+
 pub fn read_image(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,

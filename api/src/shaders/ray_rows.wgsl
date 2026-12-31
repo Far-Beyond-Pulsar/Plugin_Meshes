@@ -68,6 +68,11 @@ fn ray_transform_vector(t: RayTransform, v: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(dot(t.rows[0].xyz, v), dot(t.rows[1].xyz, v), dot(t.rows[2].xyz, v));
 }
 
+// Whether it mirrors (a negative determinant).
+fn ray_transform_mirrors(t: RayTransform) -> bool {
+    return dot(t.rows[0].xyz, cross(t.rows[1].xyz, t.rows[2].xyz)) < 0.0;
+}
+
 // An object-space normal to the frame: by the inverse transpose (the
 // columns of the inverse are the rows' cross products over the
 // determinant), not normalized.

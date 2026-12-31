@@ -5,9 +5,11 @@
 //!
 //! - [`SelectionSelectPass`], compute before the phase: of this frame's
 //!   culled draws (the G-buffer's), each instance whose object is selected
-//!   becomes a draw of its own; instances with a ready impostor, which the
-//!   cull leaves out when the impostor draws them, are taken from the batch's
-//!   groups instead, so the outline does not depend on the representation. An instance finds its object through
+//!   becomes a draw of its own; instances that virtual geometry draws and those
+//!   with a ready impostor, which the cull leaves out, are taken from the batch's
+//!   groups instead, so an object has its outline whatever draws it (from the
+//!   triangles the batch holds: the simple copy of a mesh drawn as clusters). An
+//!   instance finds its object through
 //!   [`helio_mesh_api::STATIC_OBJECT_OWNERS`] (structure, written by the
 //!   scene join) and reads the host's selection rows
 //!   ([`helio_frame_api::selection::OBJECT_SELECTED`]), so a selection change
@@ -36,7 +38,7 @@ const DRAW_BYTES: u64 = std::mem::size_of::<helio_mesh_api::DrawIndexedIndirectA
 /// The bindings of `selection_select.wgsl` each entry point uses (the
 /// pipelines' layouts are derived from the shader).
 const CULLED_BINDINGS: [u32; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-const IMPOSTOR_BINDINGS: [u32; 9] = [0, 4, 5, 6, 7, 8, 9, 10, 11];
+const LEFT_OUT_BINDINGS: [u32; 9] = [0, 4, 5, 6, 7, 8, 9, 10, 11];
 
 /// The selected draws, published by [`SelectionSelectPass`] and drawn by
 /// [`SelectionMaskPass`].
@@ -166,7 +168,7 @@ pub struct SelectionSelectPass {
     /// Made by the first `prepare`, grown with the batch.
     output: Option<SelectionDraws>,
     pipeline: helio_core::shader::DeferredCompute,
-    impostors: helio_core::shader::DeferredCompute,
+    left_out: helio_core::shader::DeferredCompute,
     params: wgpu::Buffer,
     /// Bound as the draw count where the batch has no GPU count (the shader
     /// then ignores it). It cannot be the output count: a buffer bound
@@ -197,7 +199,7 @@ impl SelectionSelectPass {
             )
         };
         let pipeline = entry("cs_select");
-        let impostors = entry("cs_select_impostors");
+        let left_out = entry("cs_select_left_out");
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Mesh Selection Params"),
             size: std::mem::size_of::<SelectParams>() as u64,
@@ -217,7 +219,7 @@ impl SelectionSelectPass {
             editor: false,
             output: None,
             pipeline,
-            impostors,
+            left_out,
             params,
             no_count,
             bind: None,
@@ -322,7 +324,7 @@ impl RenderPass for SelectionSelectPass {
             };
             let groups = [
                 group(&self.pipeline, &CULLED_BINDINGS),
-                group(&self.impostors, &IMPOSTOR_BINDINGS),
+                group(&self.left_out, &LEFT_OUT_BINDINGS),
             ];
             self.bind = Some((bound, groups));
         }
@@ -337,7 +339,7 @@ impl RenderPass for SelectionSelectPass {
                 timestamp_writes: None,
             });
             let groups = &self.bind.as_ref().expect("bound above").1;
-            for (pipeline, bind) in [&self.pipeline, &self.impostors].into_iter().zip(groups) {
+            for (pipeline, bind) in [&self.pipeline, &self.left_out].into_iter().zip(groups) {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, bind, &[]);
                 // There are no more culled draws than groups.

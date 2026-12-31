@@ -178,9 +178,10 @@ fn mesh_hit_surface(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invo
     material_dn_dy = mesh_hit_normal_at(t, x, b2, normals.flipped) - n;
 
     // The tangent frame as the G-buffer's vertex stage builds it: tangents
-    // by the upper 3x3, the bitangent's sign turned with the normal.
+    // by the upper 3x3, the bitangent's sign turned with the normal and in a
+    // mirrored instance.
     let tangent = ray_triangle_tangent(t, b);
-    let sign = select(tangent.w, -tangent.w, normals.flipped);
+    let sign = select(tangent.w, -tangent.w, normals.flipped != ray_transform_mirrors(x));
 
     let material = material_at(instance.material);
     let material_tex = material_texture_data(material, instance.material);

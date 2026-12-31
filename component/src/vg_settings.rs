@@ -7,8 +7,8 @@
 //! The allowed error is in display pixels; each graph converts it (`helio_vg_stream::VgSettings`).
 
 use helio_settings::{
-    advanced, after_restart, choice, display_pixels, integer, live, number, only_when, pick,
-    replaces, toggle, Group, Resolved, WasUnit,
+    Group, Resolved, WasUnit, advanced, after_restart, choice, display_pixels, integer, live,
+    number, only_when, pick, replaces, toggle,
 };
 use helio_settings::{following, quality_preset};
 use pulsar_config::ConfigManager;
@@ -73,18 +73,21 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             "auto",
             "Off draws every mesh in full, whatever its own Virtual Geometry switch says. Near trees of foliage layers are not affected: Clade is their switch. Plain Drawing is for finding a fault",
         ))),
-        following(quality_preset!(Number: 2.5, 1.75, 1.33, 1.0), advanced(display_pixels(replaces(
-            "tau_pixels",
-            WasUnit::RenderPixels,
-            live(number(
-                "shape_error",
-                "Shape Error",
-                PAGE,
-                (0.1, 16.0, 0.01),
-                1.33,
-                "How far a simplified mesh may be from its real shape on the display. Higher draws fewer triangles and looks coarser; half the value draws up to four times as many",
-            )),
-        )))),
+        following(
+            quality_preset!(Number: 2.5, 1.75, 1.33, 1.0),
+            advanced(display_pixels(replaces(
+                "tau_pixels",
+                WasUnit::RenderPixels,
+                live(number(
+                    "shape_error",
+                    "Shape Error",
+                    PAGE,
+                    (0.1, 16.0, 0.01),
+                    1.33,
+                    "How far a simplified mesh may be from its real shape on the display. Higher draws fewer triangles and looks coarser; half the value draws up to four times as many",
+                )),
+            ))),
+        ),
         advanced(live(number(
             "plant_detail",
             "Plant Detail",
@@ -173,7 +176,7 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             LIMITS,
             (0, 16_384),
             0,
-            "Video memory for the simple copies of all meshes together. When they need more, copies get rougher one by one, the ones it shows least on first, but never rougher than Simple Copy Error allows, even over this limit. The structure ray tracing keeps over each copy comes on top. 0: automatic, what that needs and 256 MiB more",
+            "Video memory for the simple copies of all meshes together. When they need more, copies get rougher one by one, the ones it shows least on first, but never rougher than Simple Copy Error allows, even over this limit. The structure ray tracing keeps over each copy comes on top. 0: automatic, what that needs and more by the size of the card: an eighth of its memory, at least 256 MiB and at most 2048 MiB",
         ))),
         advanced(live(toggle(
             "two_phase_occlusion",
@@ -381,6 +384,8 @@ impl VirtualGeometrySettings {
                 0 => None,
                 mb => Some(u64::from(mb) << 20),
             },
+            // The host raises it once it has read the card (`detail_memory`).
+            automatic_extra: crate::copy_budget::AUTOMATIC_EXTRA,
         }
     }
 
