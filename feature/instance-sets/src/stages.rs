@@ -108,7 +108,7 @@ pub(crate) fn dispatch(
     });
     pass.set_pipeline(pipeline);
     for (index, (group, offsets)) in groups.iter().enumerate() {
-        pass.set_bind_group(index as u32, *group, *offsets);
+        pass.set_bind_group(index as u32, *group, offsets);
     }
     match count {
         Groups::Direct(x, y) => pass.dispatch_workgroups(x, y, 1),

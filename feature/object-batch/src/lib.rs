@@ -212,7 +212,7 @@ fn make_compute_pipeline(
         immediate_size: 0,
     });
     helio_core::shader::create_compute_pipeline_deferred(
-        &device,
+        device,
         wgpu::ComputePipelineDescriptor {
             label: Some(label),
             layout: Some(&layout),
@@ -237,7 +237,7 @@ fn make_compute_pipeline_with(
         immediate_size: 0,
     });
     helio_core::shader::create_compute_pipeline_deferred(
-        &device,
+        device,
         wgpu::ComputePipelineDescriptor {
             label: Some(label),
             layout: Some(&layout),

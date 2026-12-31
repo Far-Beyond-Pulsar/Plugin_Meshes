@@ -811,7 +811,6 @@ pub struct ImpostorGBufferPass {
 
 impl ImpostorGBufferPass {
     // What a graph sets this drawer up with, each from its own setting.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
         runtime: ImpostorRuntime,
@@ -1261,8 +1260,8 @@ impl RenderPass for ImpostorGBufferPass {
                 pass.set_pipeline(match (far, kit) {
                     (true, Some(kit)) if hexagon => &kit.hexagon_pipeline,
                     (true, Some(kit)) => &kit.far_pipeline,
-                    (true, None) if hexagon => &*self.hexagon_pipeline,
-                    (true, None) => &*self.far_pipeline,
+                    (true, None) if hexagon => &self.hexagon_pipeline,
+                    (true, None) => &self.far_pipeline,
                     (false, _) => pipeline,
                 });
                 for slot in 0..offer.slots.min(draws.slots) {

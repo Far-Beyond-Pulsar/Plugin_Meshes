@@ -21,6 +21,8 @@ log = { workspace = true }
 wgpu = { workspace = true }
 
 [dev-dependencies]
-helio-pass-vg-shade = { workspace = true }
-naga = { version = "31", features = ["wgsl-in"] }
-pollster = "0.4"
+naga = { workspace = true, features = ["wgsl-in"] }
+pollster = { workspace = true }
+
+[lints]
+workspace = true
