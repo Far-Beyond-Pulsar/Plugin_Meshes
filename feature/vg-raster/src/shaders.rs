@@ -46,7 +46,7 @@ pub const CHAIN_CLIP_NONE: &str = "fn vg_chain_clipped(instance: u32, world: vec
 /// (`helio_core::shader::hot::source_text`).
 fn file(name: &str, embedded: &'static str) -> std::borrow::Cow<'static, str> {
     helio_core::shader::hot::source_text(
-        env!("CARGO_MANIFEST_DIR"),
+        helio_core::source_dir!(),
         &format!("shaders/{name}"),
         embedded,
     )
@@ -130,7 +130,7 @@ pub fn tile_raster_source(clip: bool) -> String {
 pub fn hw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) -> String {
     let db = decode_bindings();
     let sb = scene_bindings();
-    let alpha = helio_mats::vg_alpha::bindings_wgsl(binding, 1, 0);
+    let alpha = helio_mats::vg_alpha::drawing_bindings_wgsl(binding, 1, 0);
     format!(
         "{}{}",
         helio_mats::vg_alpha::module_header(binding),

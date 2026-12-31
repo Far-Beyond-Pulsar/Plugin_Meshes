@@ -737,16 +737,23 @@ impl VirtualGeometryHost {
             applied += 1;
             match swap {
                 Swap::Full => {
-                    // Its file has to be read first: it keeps the fallback until then.
-                    let reading = world
-                        .get::<StaticMeshComponent>(entity)
-                        .is_some_and(|mesh| {
-                            matches!(&mesh.full_geometry, Some(FullGeometry::Asset { mesh, .. })
-                            if !mesh.ready_to_upload())
-                        });
-                    if reading {
-                        waiting.push_back((entity, Swap::Full));
-                        continue;
+                    // Its file has to be read first: it keeps the fallback until then, and
+                    // for good if the read was given up.
+                    let unread = world.get::<StaticMeshComponent>(entity).and_then(|mesh| {
+                        match &mesh.full_geometry {
+                            Some(FullGeometry::Asset { mesh, .. }) if !mesh.ready_to_upload() => {
+                                Some(mesh.read_failed())
+                            }
+                            _ => None,
+                        }
+                    });
+                    match unread {
+                        Some(false) => {
+                            waiting.push_back((entity, Swap::Full));
+                            continue;
+                        }
+                        Some(true) => continue,
+                        None => {}
                     }
                     if let Some(mut mesh) = world.get_mut::<StaticMeshComponent>(entity) {
                         mesh.show_full_geometry();
@@ -839,7 +846,7 @@ impl VirtualGeometryHost {
                 scale,
             })
             .collect();
-        let choice = choose(&copies, settings.budget_bytes);
+        let choice = choose(&copies, settings);
         for ((&(id, ..), cuts), level) in settled.iter().zip(&ladders).zip(&choice.levels) {
             let error = cuts.get(*level).map(|cut| cut.error);
             let Some(content) = self.contents.get_mut(&id) else {
@@ -2062,8 +2069,8 @@ impl Build {
             // atomically.
             Store::Embedded(path) => crate::mesh_cache::write_embedded_vgeo(path, content, &bytes)
                 .map(|()| path.as_path()),
-            // `write_file` creates the parent folders.
-            Store::File(path) => engine_fs::virtual_fs::write_file(path, &bytes)
+            // `save_file` creates the parent folders.
+            Store::File(path) => engine_fs::virtual_fs::save_file(path, &bytes)
                 .map(|()| path.as_path())
                 .map_err(|e| e.to_string()),
             Store::None => Err("no project is open".into()),

@@ -92,7 +92,7 @@ fn apart2(t: &[V3; 3], lo: V3, hi: V3) -> f32 {
 
 /// The nearest triangle found so far.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Near {
+pub struct Near {
     pub dist: f32,
     pub tri: u32,
 }
@@ -106,9 +106,9 @@ impl Near {
 
 /// What queries reuse between calls.
 #[derive(Default)]
-pub(crate) struct Stack(Vec<(f32, u32, u32)>);
+pub struct Stack(Vec<(f32, u32, u32)>);
 
-pub(crate) struct TriSet {
+pub struct TriSet {
     pub tris: Vec<[V3; 3]>,
     /// The triangles in Morton order, and which each is.
     sorted: Vec<([V3; 3], u32)>,

@@ -10,6 +10,7 @@
 //! hosts' `helio_mesh_host::ray_tracing`) already link this crate.
 
 use helio_settings::{choice, color, integer, live, number, pick, toggle, Group, Resolved};
+use helio_settings::{following, quality_preset};
 
 /// The meshes' ray-traced scene's host settings: a host lists it with its
 /// other settings groups.
@@ -18,14 +19,14 @@ pub static RAY_TRACING: Group = Group {
     title: "Ray Tracing",
     description: "Which meshes the ray-traced scene holds, and how much skinned geometry it refits a frame",
     settings: &[
-        live(number(
+        following(quality_preset!(Number: 150.0, 300.0, 500.0, 1000.0), live(number(
             "culling_radius",
             "Ray Tracing Culling Radius",
             "Ray Tracing",
             (0.0, 1_000_000.0, 10.0),
             300.0,
             "Metres from the eye inside which every mesh is traced; past it a mesh is traced only while it looks larger than the culling angle",
-        )),
+        ))),
         live(number(
             "culling_angle",
             "Ray Tracing Culling Angle",
@@ -80,14 +81,14 @@ pub static RAY_TRACING: Group = Group {
             256,
             "Changed meshes the ray-traced scene takes in a frame; the rest follow in later frames",
         )),
-        live(number(
+        following(quality_preset!(Number: 250.0, 500.0, 1000.0, 2000.0), live(number(
             "plant_radius",
             "Traced Plant Radius",
             "Ray Tracing",
             (0.0, 10_000.0, 50.0),
             1000.0,
             "Metres from the eye inside which a forest's plants are in the ray-traced scene, so reflections and bounced light see each of them: a plant is three triangles with its impostor's pictures. Memory grows with the area; 0 leaves them out. Needs the plants' impostors",
-        )),
+        ))),
         live(number(
             "canopy_cover_radius",
             "Canopy Cover Radius (m)",

@@ -106,6 +106,9 @@ unsafe impl pulsar_scenedb::Pod for StaticObjectRow {}
 /// The skinned meshes' per-vertex skin influences (a variable-length pool
 /// the skinned drawers read by instance range).
 pub const SKELETAL_SKIN_VERTICES: &str = "skeletal_skin_vertices";
+/// The vertices the morph targets of the skinned meshes move (a
+/// variable-length pool the skin cache reads by instance range).
+pub const SKELETAL_MORPHS: &str = "skeletal_morphs";
 /// The virtual-geometry instance rows (`GpuVgInstance`), one per VG-active
 /// instance, which the VG host derives and the VG passes read.
 pub const VG_INSTANCES: &str = "vg_instances";
@@ -114,6 +117,14 @@ pub const VG_INSTANCES: &str = "vg_instances";
 /// skinned drawers read by instance range.
 pub const SKIN_VERTICES: helio_core::PoolContract<SkinVertex> =
     helio_core::PoolContract::new(SKELETAL_SKIN_VERTICES);
+
+/// [`SKELETAL_MORPHS`] as a contract: a pool of words. A mesh's are where the
+/// entries of each of its vertices begin and the last end, counted from the
+/// mesh's first word, then the entries: the target, what it adds to the
+/// position (3 x f32), and half of what it adds to the normal (3 signed
+/// numbers of 10 bits).
+pub const SKIN_MORPHS: helio_core::PoolContract<u32> =
+    helio_core::PoolContract::new(SKELETAL_MORPHS);
 
 /// A vertex of the skin cache ([`SKIN_CACHE`]): a skinned instance's vertex
 /// as its pose places it this frame, in the mesh's space. 32 bytes, the

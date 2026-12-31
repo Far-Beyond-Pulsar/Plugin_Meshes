@@ -182,6 +182,9 @@ pub struct MaterialSource {
     pub name: String,
     pub factors: MaterialFactors,
     pub images: Vec<MaterialImage>,
+    /// What its texture slots name that is no file here: one that was not found
+    /// (as the source names it), or an image inside the source (its name there).
+    pub missing: Vec<(TextureSemantic, String)>,
 }
 
 fn material_factors(material: &solid_rs::scene::Material) -> MaterialFactors {
@@ -204,16 +207,19 @@ fn material_factors(material: &solid_rs::scene::Material) -> MaterialFactors {
 }
 
 /// The name and located image files of each source material, parallel to
-/// `scene.materials`. Slots whose image is embedded or cannot be found are
-/// left out.
+/// `scene.materials`.
 fn collect_material_sources(scene: &Scene, base_dir: &std::path::Path) -> Vec<MaterialSource> {
     scene
         .materials
         .iter()
-        .map(|material| MaterialSource {
-            name: material.name.clone(),
-            factors: material_factors(material),
-            images: [
+        .map(|material| {
+            let mut source = MaterialSource {
+                name: material.name.clone(),
+                factors: material_factors(material),
+                images: Vec::new(),
+                missing: Vec::new(),
+            };
+            for (slot, semantic) in [
                 (&material.base_color_texture, TextureSemantic::BaseColor),
                 (&material.normal_texture, TextureSemantic::Normal),
                 (
@@ -226,24 +232,26 @@ fn collect_material_sources(scene: &Scene, base_dir: &std::path::Path) -> Vec<Ma
                     &material.specular_color_texture,
                     TextureSemantic::SpecularColor,
                 ),
-            ]
-            .into_iter()
-            .filter_map(|(slot, semantic)| {
-                let texture = slot.as_ref()?;
-                let path = crate::texture_loader::locate_texture_file(
-                    scene,
-                    texture.texture_index,
-                    base_dir,
-                )?;
+            ] {
+                let Some(texture) = slot else {
+                    continue;
+                };
+                let index = texture.texture_index;
+                let Some(path) = crate::texture_loader::locate_texture_file(scene, index, base_dir)
+                else {
+                    let name = crate::texture_loader::texture_name(scene, index);
+                    source.missing.push((semantic, name));
+                    continue;
+                };
                 let read = crate::material_converter::convert_texture_ref(texture, semantic);
-                Some(MaterialImage {
+                source.images.push(MaterialImage {
                     semantic,
                     path,
                     uv_channel: read.uv_channel,
                     transform: read.transform,
-                })
-            })
-            .collect(),
+                });
+            }
+            source
         })
         .collect()
 }
@@ -357,9 +365,7 @@ fn node_path(scene: &Scene, node: solid_rs::scene::NodeId) -> String {
     // A malformed source may name a node as its own ancestor.
     while let Some(node) = next.filter(|_| names.len() <= scene.nodes.len()) {
         let Some(node) = scene.node(node) else { break };
-        // A text FBX keeps the class of an object in its name; a binary one
-        // does not.
-        names.push(node.name.strip_prefix("Model::").unwrap_or(&node.name));
+        names.push(node.name.as_str());
         next = node.parent;
     }
     names.reverse();
@@ -447,7 +453,9 @@ fn instanced_parts(
                 name: name.clone(),
                 vertices,
                 indices,
-                material_index: primitive.material_index,
+                material_index: primitive
+                    .material_index
+                    .filter(|&index| index < scene.materials.len()),
                 source_mesh: mesh_idx,
                 instance: 0,
                 source_name: name.clone(),
@@ -726,7 +734,9 @@ pub fn convert_scene(
                     name: mesh_name,
                     vertices,
                     indices,
-                    material_index: primitive.material_index,
+                    material_index: primitive
+                        .material_index
+                        .filter(|&index| index < scene.materials.len()),
                     source_mesh: mesh_idx,
                     instance,
                     source_name: source_name.clone(),

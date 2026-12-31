@@ -1,18 +1,22 @@
 //! HDR Display Output Demo.
 //!
-//! Demonstrates HDR10 (PQ ST 2084), scRGB, and Passthrough output modes
-//! with a scene containing emissive objects at extreme brightness levels.
+//! Shows emissive objects at extreme brightness levels on an HDR display: the
+//! renderer draws into a float target that holds light above white, and
+//! `DisplayEncoder` turns it into the surface's values (scRGB here).
 //!
 //! Controls:
 //!   WASD        — move forward/left/back/right
 //!   Space/Shift — move up/down
 //!   Mouse drag  — look around (click to grab cursor)
-//!   H           — cycle HDR output mode
+//!   H           — switch between SDR and HDR
 //!   Escape      — release cursor / exit
 
 use meshes_examples::v3_demo_common;
 
-use helio::{Camera, HdrOutputMode, Renderer, RendererBuilder, RendererConfig};
+use helio::{
+    Camera, DisplayEncoder, DisplayEncoding, DisplayOutput, Renderer, RendererBuilder,
+    RendererConfig, HDR_TARGET, SCRGB_WHITE_NITS,
+};
 use v3_demo_common::{
     cube_mesh, directional_light, make_material, new_scene_db_with_gpu_mirror, plane_mesh,
     point_light, scene_db_handle, spawn_light, spawn_material, spawn_mesh, spawn_object,
@@ -47,7 +51,10 @@ struct AppState {
     surface: wgpu::Surface<'static>,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
-    surface_format: wgpu::TextureFormat,
+    surface_config: wgpu::SurfaceConfiguration,
+    adapter: wgpu::Adapter,
+    sdr_format: wgpu::TextureFormat,
+    encoder: Option<DisplayEncoder>,
     renderer: Renderer,
     scene_db: pulsar_scenedb::SceneDb,
     last_frame: std::time::Instant,
@@ -59,7 +66,93 @@ struct AppState {
     cursor_grabbed: bool,
     mouse_delta: (f32, f32),
 
-    hdr_mode: u32,
+    hdr: bool,
+}
+
+impl AppState {
+    /// 200 cd/m² of white and a peak of 1000: a game asks the display
+    /// (`wgpu::Surface::display_hdr_info`).
+    fn output(&self) -> DisplayOutput {
+        if self.hdr {
+            DisplayOutput {
+                encoding: DisplayEncoding::ExtendedLinear,
+                white: 200.0 / SCRGB_WHITE_NITS,
+                headroom: 5.0,
+            }
+        } else {
+            DisplayOutput::SDR
+        }
+    }
+
+    fn show_hdr(&mut self, hdr: bool) {
+        let float = wgpu::TextureFormat::Rgba16Float;
+        let offered = self.surface.get_capabilities(&self.adapter);
+        let offers_hdr = offered
+            .color_spaces(float)
+            .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR);
+        if hdr && !offers_hdr {
+            log::warn!("[HDR Demo] The surface offers no HDR");
+            return;
+        }
+        self.hdr = hdr;
+        let (format, color_space, target) = if hdr {
+            let space = wgpu::SurfaceColorSpace::ExtendedSrgbLinear;
+            (float, space, HDR_TARGET)
+        } else {
+            let space = wgpu::SurfaceColorSpace::Auto;
+            (self.sdr_format, space, self.sdr_format)
+        };
+        self.surface_config.format = format;
+        self.surface_config.color_space = color_space;
+        self.surface.configure(&self.device, &self.surface_config);
+        self.renderer.set_surface_format(target);
+        let name = if hdr { "HDR" } else { "SDR" };
+        self.window.set_title(&format!("Helio — {name}"));
+    }
+
+    /// Draws into a target of the renderer's format and encodes it for the
+    /// display.
+    fn draw(&mut self, camera: &Camera) -> helio::Result<()> {
+        let format = self.renderer.target_format();
+        let (wgpu::CurrentSurfaceTexture::Success(image)
+        | wgpu::CurrentSurfaceTexture::Suboptimal(image)) = self.surface.get_current_texture()
+        else {
+            return Ok(());
+        };
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("HDR demo target"),
+            size: image.texture.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let picture = target.create_view(&Default::default());
+        self.renderer.render(camera, &picture)?;
+        let output = self.output();
+        let surface_format = image.texture.format();
+        if (self.encoder.as_ref()).is_none_or(|made| made.format() != surface_format) {
+            self.encoder = Some(DisplayEncoder::new(&self.device, surface_format));
+        }
+        let mut commands = self.device.create_command_encoder(&Default::default());
+        if let Some(display) = &mut self.encoder {
+            let surface = image.texture.create_view(&Default::default());
+            display.encode(
+                &self.device,
+                &self.queue,
+                &mut commands,
+                &picture,
+                &surface,
+                output,
+            );
+        }
+        self.queue.submit([commands.finish()]);
+        self.queue.present(image);
+        Ok(())
+    }
 }
 
 impl App {
@@ -90,7 +183,6 @@ impl ApplicationHandler for App {
             size.width.max(1),
             size.height.max(1),
             helio::HelioGraphicsConfig {
-                vr_support: true,
                 application_name: "Hdr Demo".into(),
                 ..Default::default()
             },
@@ -108,6 +200,8 @@ impl ApplicationHandler for App {
             .with_pass_build_context(Box::new(helio_mesh_host::presets::deferred))
             .build_with_graphics_context(&mut graphics)
             .expect("Helio renderer");
+        let surface_config = graphics.surface_config;
+        let adapter = graphics.adapter;
         let surface = graphics.surface;
         renderer.set_editor_mode(true);
 
@@ -205,7 +299,10 @@ impl ApplicationHandler for App {
             device,
             queue,
             scene_db,
-            surface_format,
+            surface_config,
+            adapter,
+            sdr_format: surface_format,
+            encoder: None,
             renderer,
             last_frame: std::time::Instant::now(),
             cam_pos: glam::Vec3::new(0.0, 3.0, 6.0),
@@ -214,7 +311,7 @@ impl ApplicationHandler for App {
             keys: HashSet::new(),
             cursor_grabbed: false,
             mouse_delta: (0.0, 0.0),
-            hdr_mode: 0,
+            hdr: false,
         });
     }
 
@@ -257,15 +354,7 @@ impl ApplicationHandler for App {
                 if key_state == ElementState::Pressed {
                     state.keys.insert(code);
                     if code == KeyCode::KeyH {
-                        state.hdr_mode = (state.hdr_mode + 1) % 4;
-                        let name = match state.hdr_mode {
-                            0 => "LDR (sRGB)",
-                            1 => "HDR10 (PQ)",
-                            2 => "scRGB",
-                            _ => "Passthrough",
-                        };
-                        log::info!("[HDR Demo] Switched to {}", name);
-                        state.window.set_title(&format!("Helio — HDR: {}", name));
+                        state.show_hdr(!state.hdr);
                     }
                 } else {
                     state.keys.remove(&code);
@@ -299,18 +388,11 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
-                    let config = wgpu::SurfaceConfiguration {
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                        format: state.surface_format,
-                        width: size.width,
-                        height: size.height,
-                        present_mode: wgpu::PresentMode::Fifo,
-                        alpha_mode: wgpu::CompositeAlphaMode::Auto,
-                        view_formats: vec![],
-                        desired_maximum_frame_latency: 2,
-                        color_space: wgpu::SurfaceColorSpace::Auto,
-                    };
-                    state.surface.configure(&state.device, &config);
+                    state.surface_config.width = size.width;
+                    state.surface_config.height = size.height;
+                    state
+                        .surface
+                        .configure(&state.device, &state.surface_config);
                     state.renderer.set_render_size(size.width, size.height);
                 }
             }
@@ -362,28 +444,12 @@ impl ApplicationHandler for App {
                     0.1,
                     200.0,
                 );
-                match state.hdr_mode {
-                    0 => {
-                        settings.hdr_output_mode = HdrOutputMode::Ldr;
-                        settings.tonemap_operator = helio::TonemapOperator::Aces;
-                    }
-                    1 => {
-                        settings.hdr_output_mode = HdrOutputMode::Hdr10;
-                        settings.tonemap_operator = helio::TonemapOperator::None;
-                    }
-                    2 => {
-                        settings.hdr_output_mode = HdrOutputMode::ScRgb;
-                        settings.tonemap_operator = helio::TonemapOperator::None;
-                    }
-                    _ => {
-                        settings.hdr_output_mode = HdrOutputMode::Passthrough;
-                        settings.tonemap_operator = helio::TonemapOperator::None;
-                    }
-                }
+                settings.tonemap_operator = helio::TonemapOperator::Aces;
+                settings.display_headroom = state.output().headroom;
 
                 v3_demo_common::set_post_baseline(&mut state.renderer, &settings);
                 v3_demo_common::flush_scene_db(&state.scene_db, &state.queue);
-                if let Err(e) = state.renderer.render_window_frame(&camera, &state.surface) {
+                if let Err(e) = state.draw(&camera) {
                     log::error!("Render error: {:?}", e);
                 }
                 state.window.request_redraw();

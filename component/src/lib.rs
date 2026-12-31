@@ -148,6 +148,9 @@ pub mod skin_cache;
 mod small_vg_findings;
 /// A mesh bent along a path.
 pub mod spline_mesh;
+/// One merged mesh with a small baked texture, standing for a square of a level.
+#[cfg(feature = "gpu")]
+pub mod square_bake;
 mod stored_geometry;
 /// How far a mesh matters, for a level that streams.
 pub mod streaming;
@@ -292,6 +295,39 @@ pub fn mesh_triangles(
             }
         }
     }
+}
+
+/// The triangles of [`mesh_triangles`] that `object` shows, for another thread,
+/// or that some of them are still loading.
+pub fn mesh_content(world: &World, object: Entity) -> engine_backend::scene::content::Content {
+    use engine_backend::scene::content::{Content, Triangles};
+    use pulsar_scenedb::AssetState;
+    let mut all: Vec<Triangles> = Vec::new();
+    for (_, mesh) in
+        pulsar_scene_model::attachments::enabled_components_of::<StaticMeshComponent>(world, object)
+    {
+        if mesh.source_key() == MeshGeometryKey::NONE && mesh.source_vertices().is_empty() {
+            let is_failed = matches!(world.asset_state(mesh.mesh), AssetState::Failed(_));
+            if mesh.mesh.source().is_some() && !is_failed {
+                return Content::Arriving;
+            }
+            continue;
+        }
+        let vertices = mesh.source_shared_vertices();
+        let indices = mesh.source_shared_indices();
+        all.push(std::sync::Arc::new(move |visit| {
+            for triangle in indices.chunks_exact(3) {
+                let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|index| {
+                    let vertex = vertices.get(index as usize);
+                    vertex.map(|vertex| glam::Vec3::from_array(vertex.position))
+                });
+                if let (Some(a), Some(b), Some(c)) = (a, b, c) {
+                    visit([a, b, c]);
+                }
+            }
+        }));
+    }
+    Content::There(all)
 }
 
 // ── What the root registers for the engine's hooks ──────────────────────────

@@ -2,10 +2,15 @@
 //! runtime contribution, grouped by the engine seam it plugs into.
 
 use engine_backend::scene::asset_geometry::AssetGeometryRegistration;
+#[cfg(feature = "gpu")]
+use engine_backend::scene::asset_users::AssetHolderRegistration;
+use engine_backend::scene::content::ContentRegistration;
 use engine_backend::scene::game_hooks::{
     AssetChangedRegistration, AssetLinksChangedRegistration, AssetReadAheadRegistration,
     ContentReportRegistration,
 };
+#[cfg(feature = "gpu")]
+use engine_backend::scene::level_streaming::squares::bake::SquareCutterRegistration;
 use engine_backend::scene::pick::PickRegistration;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use helio_component::asset_component::{AssetComponentRegistration, AssetReloadRegistration};
@@ -25,11 +30,21 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.components()
         .class::<StaticMeshComponent>(ClassSpec {
             streams: Some(meshes_component::streaming::static_mesh_reach),
+            scenery: true,
+            reach_assets: Some(meshes_component::streaming::static_mesh_assets),
             as_loaded: Some(meshes_component::streaming::static_mesh_as_loaded),
             ..ClassSpec::default()
         })
-        .class::<SkeletalMeshComponent>(ClassSpec::default())
-        .class::<InstancedMeshComponent>(ClassSpec::default())
+        .class::<SkeletalMeshComponent>(ClassSpec {
+            streams: Some(meshes_component::streaming::skeletal_mesh_reach),
+            reach_assets: Some(meshes_component::streaming::skeletal_mesh_assets),
+            ..ClassSpec::default()
+        })
+        .class::<InstancedMeshComponent>(ClassSpec {
+            // Sets far from every source let go of their mesh in a level that streams.
+            systems: &[meshes_component::instanced_mesh_host::distance::LEVEL],
+            ..ClassSpec::default()
+        })
         // Editor data: what it bakes is shown by the static mesh placed with it.
         .class::<SplineMeshComponent>(ClassSpec {
             requires: &["StaticMeshComponent"],
@@ -39,10 +54,12 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         // These two tune the object's mesh and reach no further than it.
         .class::<LODComponent>(ClassSpec {
             streams: Some(|_| Some(0.0)),
+            scenery: true,
             ..ClassSpec::default()
         })
         .class::<VirtualGeometryComponent>(ClassSpec {
             streams: Some(|_| Some(0.0)),
+            scenery: true,
             ..ClassSpec::default()
         });
 
@@ -54,6 +71,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         hit: Some(meshes_component::mesh_hit),
         triangles: Some(meshes_component::mesh_triangles),
         sub_objects: None,
+    });
+    p.add(ContentRegistration {
+        origin: p.origin(),
+        name: "meshes",
+        of: meshes_component::mesh_content,
     });
 
     // ── Scene ───────────────────────────────────────────────────────────────
@@ -141,6 +163,14 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         on_changed: components::skeleton_file_changed,
     });
 
+    // A material that cannot be loaded is listed with the meshes it is on.
+    #[cfg(feature = "gpu")]
+    p.add(AssetHolderRegistration {
+        origin: p.origin(),
+        name: "meshes.material_users",
+        users_of: meshes_component::mesh_materials::meshes_drawn_with,
+    });
+
     // A headless run reports the mesh components and how many bound geometry.
     p.add(ContentReportRegistration {
         origin: p.origin(),
@@ -156,6 +186,17 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         asset_kind: AssetKind::Mesh,
         class_name: "StaticMeshComponent",
         value_for: |path| Box::new(StaticMeshComponent::for_mesh_asset(path)),
+    });
+
+    // What stands for a far place, without what play destroyed there.
+    #[cfg(feature = "gpu")]
+    p.add(SquareCutterRegistration {
+        origin: p.origin(),
+        name: "meshes",
+        without: |mesh, owners, gone| {
+            let left = meshes_component::square_bake::shown_without(mesh, owners, gone)?;
+            Ok(left.map(|it| Box::new(it) as _))
+        },
     });
 
     // A changed mesh file reloads its mesh asset.

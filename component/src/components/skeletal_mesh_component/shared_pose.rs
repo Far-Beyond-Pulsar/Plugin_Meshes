@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 
-use helio_component::skinning::{OwnPose, SharedPose};
+use helio_component::skinning::{OwnPose, PoseCurves, SharedPose};
 use pulsar_scenedb::{Entity, World};
 use rayon::prelude::*;
 use skeletal_assets::skmesh::SkeletalMeshAsset;
@@ -26,13 +26,26 @@ pub struct ShownShared(pub Arc<SharedPose>);
 pub struct SharedPalette {
     /// One matrix per joint.
     pub joints: Vec<[[f32; 4]; 4]>,
+    /// Of each morph target; empty while all are 0.
+    pub weights: Vec<f32>,
     /// The sphere around the mesh in this pose.
     bounds: Option<[f32; 4]>,
 }
 
-/// The palettes of a world's shared poses, by mesh asset and pose.
+/// The palettes of a world's shared poses.
 #[derive(Default)]
-struct Palettes(RwLock<HashMap<(usize, u64), Kept>>);
+struct Palettes(RwLock<HashMap<PaletteKey, Kept>>);
+
+/// The mesh asset, the pose, and the morph targets set on the mesh.
+type PaletteKey = (usize, u64, u64);
+
+fn palette_key(
+    asset: &Arc<SkeletalMeshAsset>,
+    mesh: &SkeletalMeshComponent,
+    pose: &SharedPose,
+) -> PaletteKey {
+    (Arc::as_ptr(asset) as usize, pose.id(), mesh.morph_key())
+}
 
 struct Kept {
     palette: Arc<SharedPalette>,
@@ -61,7 +74,7 @@ impl Palettes {
         pose: &Arc<SharedPose>,
     ) -> Option<Arc<SharedPalette>> {
         let asset = mesh.loaded_mesh.as_ref()?;
-        let key = (Arc::as_ptr(asset) as usize, pose.id());
+        let key = palette_key(asset, mesh, pose);
         {
             let palettes = self.0.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(kept) = palettes.get(&key) {
@@ -69,9 +82,11 @@ impl Palettes {
             }
         }
         let joints = mesh.palette_of(&mesh.joint_bones(&pose.bones), &pose.pose);
+        let weights = mesh.weights_with(&pose.curves);
         let palette = Arc::new(SharedPalette {
-            bounds: mesh.skin_bounds.posed(&joints),
+            bounds: mesh.skin_bounds.posed(&joints, &weights),
             joints,
+            weights,
         });
         let mut palettes = self.0.write().unwrap_or_else(PoisonError::into_inner);
         if palettes.len() >= SWEEP_FROM && palettes.len().is_power_of_two() {
@@ -177,7 +192,7 @@ impl Palettes {
                 let Some(asset) = &mesh.loaded_mesh else {
                     continue;
                 };
-                match palettes.get(&(Arc::as_ptr(asset) as usize, pose.id())) {
+                match palettes.get(&palette_key(asset, mesh, pose)) {
                     Some(kept) => grown.extend(
                         (kept.palette.bounds)
                             .and_then(|bounds| around(mesh.bounds_local, bounds))
@@ -206,6 +221,7 @@ pub fn show_own_pose(
     instance: Entity,
     bones: Arc<[String]>,
     pose: Vec<[[f32; 4]; 4]>,
+    curves: PoseCurves,
 ) {
     show_own_poses(
         world,
@@ -213,6 +229,7 @@ pub fn show_own_pose(
             instance,
             bones,
             pose,
+            curves,
         }],
     );
 }
@@ -226,7 +243,7 @@ pub fn show_own_poses(world: &mut World, shown: Vec<OwnPose>) {
         .with_min_len(8)
         .map(|own| {
             let mesh = reader.get::<SkeletalMeshComponent>(own.instance)?;
-            Some(mesh.posed(&own.bones, &own.pose))
+            Some(mesh.posed(&own.bones, &own.pose, &own.curves))
         })
         .collect();
     for (own, posed) in shown.into_iter().zip(posed) {
@@ -238,7 +255,7 @@ pub fn show_own_poses(world: &mut World, shown: Vec<OwnPose>) {
         let Some(mut mesh) = world.get_mut::<SkeletalMeshComponent>(own.instance) else {
             continue;
         };
-        mesh.place(own.bones, own.pose, posed);
+        mesh.place(own.bones, own.pose, own.curves, posed);
         if shared {
             mesh.begin_anew();
         }
@@ -248,7 +265,8 @@ pub fn show_own_poses(world: &mut World, shown: Vec<OwnPose>) {
 /// Nobody shows `instance` shared poses any more: the last one is its own.
 pub(super) fn keep_shared_pose(world: &mut World, instance: Entity) {
     if let Some(ShownShared(pose)) = world.get::<ShownShared>(instance).cloned() {
-        show_own_pose(world, instance, pose.bones.clone(), pose.pose.clone());
+        let (bones, curves) = (pose.bones.clone(), pose.curves.clone());
+        show_own_pose(world, instance, bones, pose.pose.clone(), curves);
     }
 }
 
@@ -257,7 +275,10 @@ impl SkeletalMeshComponent {
     /// before, and its bounds are this pose's alone.
     fn begin_anew(&mut self) {
         self.previous_palette.clear();
-        if let Some(bounds) = self.skin_bounds.posed(&self.bone_palette) {
+        if let Some(bounds) = self
+            .skin_bounds
+            .posed(&self.bone_palette, &self.morphs.weights)
+        {
             self.bounds_local = bounds;
         }
     }
@@ -265,7 +286,7 @@ impl SkeletalMeshComponent {
 
 /// The sphere around both, with room to spare, or `None` where `held` holds
 /// `new` already.
-fn around(held: [f32; 4], new: [f32; 4]) -> Option<[f32; 4]> {
+pub(super) fn around(held: [f32; 4], new: [f32; 4]) -> Option<[f32; 4]> {
     const ROOM: f32 = 1.05;
     let center = |s: [f32; 4]| glam::Vec3::new(s[0], s[1], s[2]);
     let (a, b) = (center(held), center(new));

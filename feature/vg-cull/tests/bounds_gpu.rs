@@ -35,7 +35,8 @@ struct Answer {
     hidden: u32,
     px_per_unit: f32,
     radius: f32,
-    pad: u32,
+    // Bit i: outside plane i of the view.
+    outside_view: u32,
 }
 @group(0) @binding(0) var<storage, read> cases: array<Case>;
 @group(0) @binding(1) var<storage, read_write> answers: array<Answer>;
@@ -57,6 +58,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     a.hidden = u32(hiz_hides(hiz, r));
     a.px_per_unit = bound_px_per_unit(b, c.vp, c.eye, NEAR, 100.0);
     a.radius = bound_radius(b);
+    for (var i = 0u; i < 5u; i++) {
+        a.outside_view |= u32(bound_outside(b, frustum_plane(c.vp, i, 1.0))) << i;
+    }
     answers[id.x] = a;
 }
 ";
@@ -87,7 +91,7 @@ struct Answer {
     hidden: u32,
     px_per_unit: f32,
     radius: f32,
-    pad: u32,
+    outside_view: u32,
 }
 
 struct Random(u32);
@@ -510,6 +514,98 @@ fn a_bound_never_ends_inside_what_it_stands_for() {
     );
     // The pyramid is coarser than the pixels; most of what is hidden is still found.
     assert!(hidden * 2 > hideable, "{hidden} of {hideable}");
+}
+
+/// A bound that reaches into the view is never outside it, and one wholly past
+/// a side is always found so: bounds across the view's four edges and its near
+/// plane, their points judged in clip space, not by planes.
+#[test]
+fn a_bound_across_the_views_edge_is_in_view() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("skipping: no adapter");
+        return;
+    };
+    let mut r = Random(0x2468_ace1);
+    let cases: Vec<Case> = (0..4 * CASES)
+        .map(|i| {
+            let mut c = case(&mut r, i);
+            // Its centre on or beside a side of the view or the near plane.
+            let edge = |r: &mut Random| {
+                let side = if r.unit() < 0.5 { -1.0 } else { 1.0 };
+                side * r.within(0.9, 1.1)
+            };
+            let depth = if i % 3 == 0 {
+                NEAR * r.within(0.2, 3.0)
+            } else {
+                0.2 * 300.0f32.powf(r.unit())
+            };
+            let mut ndc = [r.within(-1.0, 1.0), r.within(-1.0, 1.0)];
+            if i % 3 != 0 {
+                ndc[i % 2] = edge(&mut r);
+            }
+            // Reversed Z: the depth of a point `depth` ahead (orthographic: `case`).
+            let z = if i % 16 == 15 {
+                1.0 - depth * 0.01
+            } else {
+                NEAR / depth
+            };
+            let at = c.vp.inverse().project_point3(Vec3::new(ndc[0], ndc[1], z));
+            let size = depth * 0.003 * 200.0f32.powf(r.unit());
+            if c.radius >= 0.0 {
+                (c.center, c.radius) = (at, size);
+            } else {
+                c.half *= size / c.half.x;
+                c.growth = c.growth.min(size);
+                c.m.w_axis = (at - c.m.transform_vector3(c.center)).extend(1.0);
+            }
+            c
+        })
+        .collect();
+    let answers = run(
+        &device,
+        &queue,
+        &cases,
+        &vec![0.0; (SCREEN[0] * SCREEN[1]) as usize],
+    );
+
+    // How many bounds have points on both sides of each plane and are seen, and how many are past it.
+    let (mut across, mut past) = ([0; 5], [0; 5]);
+    for (i, (c, a)) in cases.iter().zip(&answers).enumerate() {
+        let vp = c.vp.as_dmat4();
+        let points = points(c, &mut r);
+        // How far inside each plane a point is, as a share of its w.
+        let inside: Vec<[f64; 5]> = points
+            .iter()
+            .map(|p| {
+                let q = vp * p.extend(1.0);
+                [q.w + q.x, q.w - q.x, q.w + q.y, q.w - q.y, q.w - q.z].map(|v| v / q.w.abs())
+            })
+            .collect();
+        let e = 1.0e-3;
+        let seen = inside.iter().any(|p| p.iter().all(|&v| v > e));
+        assert!(
+            !seen || a.outside_view == 0,
+            "case {i}: in view, but outside planes {:05b}",
+            a.outside_view
+        );
+        for plane in 0..5 {
+            let outer = |p: &[f64; 5]| p[plane] < -e;
+            across[plane] += u32::from(seen && inside.iter().any(outer));
+            // A box's corners say it all; a round or grown one has more than these points.
+            if c.radius < 0.0 && c.growth == 0.0 && inside.iter().all(outer) {
+                past[plane] += 1;
+                assert!(
+                    a.outside_view >> plane & 1 != 0,
+                    "case {i}: wholly past plane {plane}, but not outside it"
+                );
+            }
+        }
+    }
+    println!("across each plane and seen {across:?}, past it {past:?}");
+    assert!(
+        across.iter().chain(&past).all(|&n| n > 200),
+        "{across:?} {past:?}"
+    );
 }
 
 /// A far strip two pixels wide beside the rectangle, inside the coarse texel that also holds the

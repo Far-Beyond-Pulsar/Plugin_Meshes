@@ -87,11 +87,7 @@ fn drawn(
         }
         records.extend(own);
     }
-    let object = [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-    ];
+    let object = MeshSetPlace::new(glam::DMat4::IDENTITY);
     let row = MeshSetRow {
         object,
         prev_object: object,
@@ -110,7 +106,9 @@ fn drawn(
         light_view_proj: (proj * view).to_cols_array(),
         ..GpuShadowMatrix::zeroed()
     };
+    let (origin_hi, _) = helio_scene_join::origin_pair(glam::DVec3::ZERO);
     let mut faces = Faces {
+        origin_hi,
         cells: cells.len() as u32,
         faces: 1,
         groups: 1,

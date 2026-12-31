@@ -10,8 +10,12 @@
 use std::path::{Path, PathBuf};
 
 use helio_asset_compat::gltf_materials::{MaterialExtras, split_glb};
+use helio_asset_compat::gltf_uri;
 use plugin_editor_api::SourceImageRole;
 use serde_json::Value;
+
+/// How many folders above the model's an image of a copied model may be.
+const MAX_STEPS_OUT: usize = 16;
 
 /// Extensions that only add a layer to the base material: a loader that does
 /// not know them still draws the base material, as the specification says.
@@ -43,12 +47,12 @@ pub struct SpecGloss {
 }
 
 /// The diffuse texture of a [`SpecGloss`]: an image of the document, a file
-/// beside it (`file`, the decoded uri) or embedded (`None`).
+/// (`file`, its path from the model's folder) or embedded (`None`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpecGlossTexture {
     pub image: usize,
     pub uv_set: u32,
-    pub file: Option<String>,
+    pub file: Option<PathBuf>,
 }
 
 /// A texture slot of a glTF material that points at an image the document
@@ -165,13 +169,7 @@ impl GltfDocument {
                 Some(SpecGlossTexture {
                     image,
                     uv_set: info["texCoord"].as_u64().unwrap_or(0) as u32,
-                    file: if self.image_is_embedded(image) {
-                        None
-                    } else {
-                        self.json["images"][image]["uri"]
-                            .as_str()
-                            .map(percent_decode)
-                    },
+                    file: image_path(&self.json["images"][image]),
                 })
             })
         };
@@ -267,10 +265,10 @@ impl GltfDocument {
     }
 
     /// The file of image `image`, for one the document does not hold itself
-    /// ([`Self::image_bytes`] otherwise).
+    /// ([`Self::image_bytes`] otherwise). `None` also for one that is not named
+    /// by its path from the document's folder.
     pub fn image_file(&self, image: usize) -> Option<PathBuf> {
-        let uri = self.json["images"].get(image)?["uri"].as_str()?;
-        (!uri.starts_with("data:")).then(|| self.dir.join(percent_decode(uri)))
+        image_path(self.json["images"].get(image)?).map(|path| self.dir.join(path))
     }
 
     /// The materials' names, in order (empty for one without).
@@ -292,20 +290,25 @@ impl GltfDocument {
     /// geometry is read). `None` when a primitive is not a triangle list.
     pub fn triangles(&self) -> Option<u64> {
         let of_mesh = |mesh: &Value| -> Option<u64> {
-            mesh["primitives"].as_array()?.iter().try_fold(0, |sum, p| {
-                let accessor = p["indices"]
-                    .as_u64()
-                    .or_else(|| p["attributes"]["POSITION"].as_u64())?;
-                let count = self.json["accessors"].get(accessor as usize)?["count"].as_u64()?;
-                (p["mode"].as_u64().unwrap_or(4) == 4).then_some(sum + count / 3)
-            })
+            mesh["primitives"]
+                .as_array()?
+                .iter()
+                .try_fold(0_u64, |sum, p| {
+                    let accessor = p["indices"]
+                        .as_u64()
+                        .or_else(|| p["attributes"]["POSITION"].as_u64())?;
+                    let count = self.json["accessors"].get(accessor as usize)?["count"].as_u64()?;
+                    (p["mode"].as_u64().unwrap_or(4) == 4)
+                        .then(|| sum.checked_add(count / 3))
+                        .flatten()
+                })
         };
         let nodes = self.json["nodes"].as_array()?;
         nodes
             .iter()
             .filter_map(|node| node["mesh"].as_u64())
-            .try_fold(0, |sum, mesh| {
-                Some(sum + of_mesh(self.json["meshes"].get(mesh as usize)?)?)
+            .try_fold(0_u64, |sum, mesh| {
+                sum.checked_add(of_mesh(self.json["meshes"].get(mesh as usize)?)?)
             })
     }
 
@@ -350,27 +353,35 @@ impl GltfDocument {
             None if buffer == 0 && self.is_glb => self.bin.clone()?,
             Some(uri) if uri.starts_with("data:") => decode_base64(uri.split_once(";base64,")?.1)?,
             Some(uri) => {
-                engine_fs::virtual_fs::read_file(&self.dir.join(percent_decode(uri))).ok()?
+                let file = gltf_uri::path_inside(&gltf_uri::decode(uri))?;
+                engine_fs::virtual_fs::read_file(&self.dir.join(file)).ok()?
             }
             None => return None,
         };
-        data.get(offset..offset + length).map(<[u8]>::to_vec)
+        data.get(offset..offset.checked_add(length)?)
+            .map(<[u8]>::to_vec)
     }
 
-    /// External files the document names (buffers, images), for a copy
-    /// beside which they must still be found.
-    fn external_files(&self) -> Vec<String> {
-        let mut files = Vec::new();
-        for list in ["buffers", "images"] {
-            for entry in self.json[list].as_array().into_iter().flatten() {
-                if let Some(uri) = entry["uri"].as_str() {
-                    if !uri.starts_with("data:") && !uri.contains("://") {
-                        files.push(percent_decode(uri));
-                    }
-                }
-            }
-        }
-        files
+    /// The files of the document's buffers, from its folder. `None` when one is
+    /// not in there.
+    fn buffer_files(&self) -> Option<Vec<PathBuf>> {
+        self.json["buffers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|buffer| buffer["uri"].as_str())
+            .filter(|uri| !uri.starts_with("data:"))
+            .map(|uri| gltf_uri::path_inside(&gltf_uri::decode(uri)))
+            .collect()
+    }
+
+    /// The files of the document's images, from its folder.
+    fn image_files(&self) -> Vec<PathBuf> {
+        let images = self.json["images"].as_array().into_iter().flatten();
+        images
+            .filter_map(image_path)
+            .filter(|file| gltf_uri::steps_out(file) <= MAX_STEPS_OUT)
+            .collect()
     }
 }
 
@@ -378,12 +389,32 @@ impl GltfDocument {
 /// requirements, removed when this is dropped.
 pub struct LoadablePath {
     path: PathBuf,
+    source: PathBuf,
     scratch: Option<PathBuf>,
 }
 
 impl LoadablePath {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Where the source has `file`, which the loader found beside the copy:
+    /// the copy's files go with it.
+    pub fn source_of(&self, file: &Path) -> PathBuf {
+        let (Some(scratch), Some(source)) = (&self.scratch, self.source.parent()) else {
+            return file.to_path_buf();
+        };
+        let mut from = source.to_path_buf();
+        for dir in self.path.ancestors().skip(1) {
+            if let Ok(rest) = file.strip_prefix(dir) {
+                return from.join(rest);
+            }
+            if dir == scratch {
+                break;
+            }
+            from.push("..");
+        }
+        file.to_path_buf()
     }
 }
 
@@ -401,6 +432,7 @@ impl Drop for LoadablePath {
 pub fn loadable(source: &Path, document: Option<&GltfDocument>) -> LoadablePath {
     let original = LoadablePath {
         path: source.to_path_buf(),
+        source: source.to_path_buf(),
         scratch: None,
     };
     let Some(document) = document.filter(|d| d.has_layer_requirements()) else {
@@ -415,20 +447,34 @@ pub fn loadable(source: &Path, document: Option<&GltfDocument>) -> LoadablePath 
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    if engine_fs::virtual_fs::create_dir_all(&scratch).is_err() {
+    let Some(buffers) = document.buffer_files() else {
+        // The loader says which buffer it can't take.
+        return original;
+    };
+    let images = document.image_files();
+    // An image may be beside the model's folder: the copy is as deep in the
+    // scratch folder as its images go out of its own, so they stay in there.
+    let out = images.iter().map(|file| gltf_uri::steps_out(file)).max();
+    let dir = (0..out.unwrap_or(0)).fold(scratch.clone(), |dir, _| dir.join("model"));
+    if engine_fs::virtual_fs::create_dir_all(&dir).is_err() {
         return original;
     }
-    let target = scratch.join(name);
+    let target = dir.join(name);
+    let copy = |file: &PathBuf| {
+        let to = dir.join(file);
+        to.parent()
+            .is_none_or(|p| engine_fs::virtual_fs::create_dir_all(p).is_ok())
+            && engine_fs::virtual_fs::copy(&document.dir.join(file), &to).is_ok()
+    };
+    // A missing image is reported by the import, and is no reason to stop here.
+    images.iter().for_each(|file| {
+        copy(file);
+    });
     let written = if document.is_glb {
         write_glb(&target, &document.patched_json(), document.bin.as_deref())
     } else {
-        let copied = document.external_files().iter().all(|file| {
-            let to = scratch.join(file);
-            to.parent()
-                .is_none_or(|p| engine_fs::virtual_fs::create_dir_all(p).is_ok())
-                && engine_fs::virtual_fs::copy(&document.dir.join(file), &to).is_ok()
-        });
-        copied && engine_fs::virtual_fs::write_file(&target, &document.patched_json()).is_ok()
+        buffers.iter().all(copy)
+            && engine_fs::virtual_fs::save_file(&target, &document.patched_json()).is_ok()
     };
     if !written {
         let _ = engine_fs::virtual_fs::delete_path(&scratch);
@@ -441,6 +487,7 @@ pub fn loadable(source: &Path, document: Option<&GltfDocument>) -> LoadablePath 
     );
     LoadablePath {
         path: target,
+        source: source.to_path_buf(),
         scratch: Some(scratch),
     }
 }
@@ -467,25 +514,14 @@ fn write_glb(path: &Path, json: &[u8], bin: Option<&[u8]>) -> bool {
         out.extend_from_slice(b"BIN\0");
         out.extend_from_slice(&bin);
     }
-    engine_fs::virtual_fs::write_file(path, &out).is_ok()
+    engine_fs::virtual_fs::save_file(path, &out).is_ok()
 }
 
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(value) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
-                out.push(value);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+/// The file of an image of the document from the document's folder. `None` for
+/// one the document holds, and for one named by a path of its own.
+fn image_path(image: &Value) -> Option<PathBuf> {
+    let uri = image["uri"].as_str()?;
+    gltf_uri::relative_path(&gltf_uri::decode(uri)).filter(|_| !uri.starts_with("data:"))
 }
 
 fn decode_base64(text: &str) -> Option<Vec<u8>> {
@@ -526,7 +562,7 @@ pub fn write_embedded_image(
     engine_fs::virtual_fs::create_dir_all(dir).ok()?;
     let path = dir.join(format!("{stem}_image{image}.{ext}"));
     if engine_fs::virtual_fs::read_file(&path).ok().as_deref() != Some(bytes.as_slice()) {
-        engine_fs::virtual_fs::write_file(&path, &bytes).ok()?;
+        engine_fs::virtual_fs::save_file(&path, &bytes).ok()?;
     }
     Some(path)
 }
@@ -635,6 +671,119 @@ mod tests {
     #[test]
     fn base64_decodes() {
         assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
-        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(gltf_uri::decode("a%20b"), "a b");
+    }
+
+    /// A folder with `model/` and what `write` puts in it.
+    fn folder(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("pulsar_gltf_{name}_{}", std::process::id()));
+        let _ = engine_fs::virtual_fs::delete_path(&root);
+        engine_fs::virtual_fs::create_dir_all(&root.join("model")).unwrap();
+        root
+    }
+
+    fn write(path: &Path, bytes: &[u8]) {
+        engine_fs::virtual_fs::create_dir_all(path.parent().unwrap()).unwrap();
+        engine_fs::virtual_fs::write_file(path, bytes).unwrap();
+    }
+
+    fn read(path: &Path) -> Vec<u8> {
+        engine_fs::virtual_fs::read_file(path).unwrap_or_default()
+    }
+
+    /// `model/model.gltf`, which needs a copy to be loaded.
+    fn gltf(root: &Path, buffer: &str, image: &str) -> (PathBuf, GltfDocument) {
+        let path = root.join("model/model.gltf");
+        let json = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "extensionsRequired": ["KHR_materials_sheen"],
+            "buffers": [{"uri": buffer, "byteLength": 4}],
+            "bufferViews": [{"buffer": 0, "byteLength": 4}],
+            "images": [{"uri": image}, {"bufferView": 0}],
+        });
+        write(&path, json.to_string().as_bytes());
+        let document = GltfDocument::read(&path).unwrap();
+        (path, document)
+    }
+
+    #[test]
+    fn the_copy_has_the_files_beside_the_model() {
+        let root = folder("beside");
+        write(&root.join("model/data/a b.bin"), b"data");
+        write(&root.join("textures/a.png"), b"image");
+        let (path, document) = gltf(&root, "data/a%20b.bin", "../textures/a.png");
+        let copy = loadable(&path, Some(&document));
+        assert_ne!(copy.path(), path);
+        let dir = copy.path().parent().unwrap();
+        assert_eq!(read(&dir.join("data/a b.bin")), b"data");
+        assert_eq!(read(&dir.join("../textures/a.png")), b"image");
+        assert!(
+            dir.join("../textures")
+                .starts_with(copy.scratch.as_ref().unwrap())
+        );
+        assert_eq!(document.image_bytes(1).unwrap().0, b"data");
+        assert!(
+            document
+                .image_file(0)
+                .unwrap()
+                .ends_with("../textures/a.png")
+        );
+        // The images are the source's, not the copy's, which goes.
+        assert_eq!(
+            copy.source_of(&dir.join("../textures/a.png")),
+            root.join("model/../textures/a.png")
+        );
+        let scratch = copy.scratch.clone().unwrap();
+        drop(copy);
+        assert!(!engine_fs::virtual_fs::exists(&scratch).unwrap());
+        engine_fs::virtual_fs::delete_path(&root).unwrap();
+    }
+
+    #[test]
+    fn a_file_elsewhere_is_neither_read_nor_written() {
+        let root = folder("elsewhere");
+        let outside = root.join("outside.bin");
+        write(&outside, b"mine");
+        let absolute = outside.to_str().unwrap();
+        for buffer in [
+            absolute,
+            "../outside.bin",
+            "%2e%2e/outside.bin",
+            "..\\outside.bin",
+            "data/../../outside.bin",
+        ] {
+            let (path, document) = gltf(&root, buffer, "a.png");
+            assert_eq!(loadable(&path, Some(&document)).path(), path, "{buffer}");
+            assert_eq!(read(&outside), b"mine", "{buffer}");
+            assert_eq!(document.image_bytes(1), None, "{buffer}");
+        }
+        write(&root.join("model/data.bin"), b"data");
+        for image in [absolute, "%2Fetc/passwd", "//host/share/a.png", "C:/a.png"] {
+            let (path, document) = gltf(&root, "data.bin", image);
+            assert_eq!(document.image_file(0), None, "{image}");
+            loadable(&path, Some(&document));
+            assert_eq!(read(&outside), b"mine", "{image}");
+        }
+        engine_fs::virtual_fs::delete_path(&root).unwrap();
+    }
+
+    #[test]
+    fn numbers_and_names_that_make_no_sense_are_no_crash() {
+        let most = u64::MAX;
+        let doc = document(serde_json::json!({
+            "buffers": [{"byteLength": 10}],
+            "bufferViews": [{"buffer": 0, "byteOffset": most, "byteLength": most}],
+            "images": [{"bufferView": 0}],
+            "accessors": [{"count": most}],
+            "meshes": [{"primitives": [
+                {"indices": 0, "attributes": {}}, {"indices": 0, "attributes": {}},
+                {"indices": 0, "attributes": {}}, {"indices": 0, "attributes": {}}
+            ]}],
+            "nodes": [{"mesh": 0}]
+        }));
+        assert_eq!(doc.image_bytes(0), None);
+        assert_eq!(doc.triangles(), None);
+        assert_eq!(gltf_uri::decode("%é%2"), "%é%2");
+        assert_eq!(gltf_uri::decode("a%20"), "a ");
     }
 }
