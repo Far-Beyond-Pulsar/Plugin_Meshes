@@ -16,8 +16,8 @@ fn mesh_at(stage: &mut Stage, x: f64, foliage_ground: bool) -> Entity {
         PackedVertex::from_components([x, 0.0, z], up, [0.0; 2], along, 1.0)
     };
     let mut mesh = StaticMeshComponent::default();
-    mesh.vertices = [vertex(0.0, 0.0), vertex(0.0, 1.0), vertex(1.0, 0.0)].into();
-    mesh.indices = [0, 1, 2].into();
+    mesh.vertices = vec![vertex(0.0, 0.0), vertex(0.0, 1.0), vertex(1.0, 0.0)].into();
+    mesh.indices = vec![0, 1, 2].into();
     mesh.mesh_sections = vec![MeshSection {
         first_index: 0,
         index_count: 3,
