@@ -416,6 +416,7 @@ fn sectioned_asset(
         indices,
     };
     ensure_uv0(&mut geometry);
+    helio_mesh_api::mark_facets(&mut geometry);
     let bounds = MeshLocalBounds::from_geometry(&geometry)?;
     Some(MeshAssetUpload {
         geometry,
@@ -674,6 +675,7 @@ fn sanitize_file_name(name: &str) -> String {
 /// placed meshes reload.
 pub fn write_mesh_asset(mut upload: MeshAssetUpload, native: &Path) -> Result<PathBuf, String> {
     carry_over_authored_metadata(native, &mut upload);
+    helio_mesh_api::mark_facets(&mut upload.geometry);
     let content_id = content_id_for_bytes(&upload.geometry);
     // A generated mesh's folder may not exist yet.
     if let Some(folder) = native.parent() {
@@ -1289,6 +1291,47 @@ mod tests {
         let (mapped, _) = open_asset(&path).unwrap();
         assert!(mapped.vertices.is_mapped());
         assert_eq!(&*mapped.vertices, &asset.geometry.vertices[..]);
+    }
+
+    /// Files written before facets hold none: they are found when one is read,
+    /// the mesh stays the same geometry to everything that knows it by its id,
+    /// and a file written today is taken as it is.
+    #[test]
+    fn an_older_file_gets_its_facets_when_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.mesh");
+        // Two faces that meet at a right angle, a triangle each.
+        let corner = |p: [f32; 3], n: [f32; 3]| {
+            PackedVertex::from_components(p, n, [0.0; 2], [1.0, 0.0, 0.0], 1.0)
+        };
+        let (up, front) = ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        let mut asset = triangle_asset();
+        asset.geometry.vertices = vec![
+            corner([0.0; 3], up),
+            corner([1.0, 0.0, 0.0], up),
+            corner([0.0, 0.0, -1.0], up),
+            corner([1.0, 0.0, 0.0], front),
+            corner([0.0; 3], front),
+            corner([0.0, -1.0, 0.0], front),
+        ];
+        asset.geometry.indices = (0..6).collect();
+        asset.bounds = MeshLocalBounds::from_geometry(&asset.geometry).unwrap();
+        let mut marked = asset.geometry.clone();
+        helio_mesh_api::mark_facets(&mut marked);
+        assert!(marked.vertices.iter().all(|v| v.facet() != 0));
+        let id = content_id_for_bytes(&asset.geometry);
+        assert_eq!(content_id_for_bytes(&marked), id);
+
+        let plain = encode_asset(&asset, id);
+        for old in [as_v5(&plain), as_v6(&plain)] {
+            std::fs::write(&path, old).unwrap();
+            let (read, read_id) = open_asset(&path).unwrap();
+            assert_eq!(read_id, id);
+            assert_eq!(&*read.vertices, &marked.vertices[..]);
+        }
+        std::fs::write(&path, plain).unwrap();
+        let (read, _) = open_asset(&path).unwrap();
+        assert_eq!(&*read.vertices, &asset.geometry.vertices[..]);
     }
 
     /// The current file `bytes` as version 5 stored it.

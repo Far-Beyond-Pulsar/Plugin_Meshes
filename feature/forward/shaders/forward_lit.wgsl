@@ -5,6 +5,7 @@
 //!use scene_texture_table
 //!use texture_feedback
 //!use mesh_draw_rows
+//!use mesh_facets
 //!use mesh_skinning
 //!use mesh_hashed_alpha
 //!use frame_motion
@@ -87,6 +88,9 @@ struct VertexOutput {
     @location(10) @interpolate(flat) surface_flags: u32,
     // The mesh's vertex colour, linear (`material_vertex_color`).
     @location(11) vertex_color:  vec4<f32>,
+    // The triangle's facet (`mesh_facet`) and the point in the mesh's own space.
+    @location(12) @interpolate(flat) facet: u32,
+    @location(13) mesh_position: vec3<f32>,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -148,6 +152,8 @@ fn vs_main(v: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u32) -
     out.tex_coords1    = v.tex_coords1;
     out.material_id    = inst.material_id;
     out.vertex_color   = mesh_color(v.color);
+    out.facet          = mesh_facet(v.normal);
+    out.mesh_position  = local_position;
     out.cut_coord      = vec3<f32>(2.0);
     if MESH_CUT_AWAY {
         let cut = mesh_cut_away[inst.mesh_id];
@@ -188,6 +194,7 @@ fn forward_surface(vertex: VertexOutput, front: bool) -> ForwardMeshSurface {
     // A two-sided material turns the normal of its back faces.
     let side = select(1.0, -1.0, !front && (material.flags & MATERIAL_FLAG_DOUBLE_SIDED) != 0u);
     material_vertex_color = vertex.vertex_color;
+    specular_aa_facet_turn = mesh_facet_turn(vertex.facet, mesh_pixel_size(dpdx(vertex.mesh_position), dpdy(vertex.mesh_position)));
     var surface = radiant_eval_surface(material, material_tex, MaterialInput(
         vertex.clip_position, vertex.world_position, vertex.world_normal * side,
         vertex.world_tangent, vertex.bitangent_sign * side, vertex.tex_coords, vertex.tex_coords1,

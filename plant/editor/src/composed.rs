@@ -495,6 +495,7 @@ mod tests {
             uv0: [0.25, 0.75],
             uv1: [0.0; 2],
             color: helio_vg_format::VertexAttr::WHITE,
+            facet: 0,
         };
         let record = helio_vg_format::cell_record(&attr, cover);
         let cells = [[0.0, 0.0, 0.0], [4.0, 2.0, 1.0]];

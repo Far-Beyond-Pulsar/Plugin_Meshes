@@ -40,6 +40,7 @@ fn patch(x: f32) -> Patch {
             uv0: p,
             uv1: [p[1], p[0]],
             color: helio_vg_format::VertexAttr::WHITE,
+            facet: 0,
         };
         ([p[0], p[1], height], attributes.encode())
     };

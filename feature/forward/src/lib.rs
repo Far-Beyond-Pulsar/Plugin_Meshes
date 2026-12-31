@@ -37,6 +37,7 @@ pub fn forward_program_snippets(
 ) -> Vec<helio_core::shader::ShaderSnippet> {
     let mut snippets = vec![
         helio_mesh_api::DRAW_ROWS_SNIPPET,
+        helio_mesh_api::FACETS_SNIPPET,
         helio_mesh_api::SKINNING_SNIPPET,
         helio_mesh_api::MESH_VERTEX_COLOR_SNIPPET,
         helio_mesh_api::HASHED_ALPHA_SNIPPET,

@@ -44,7 +44,8 @@ pub const LATTICE_BITS: u32 = 18;
 pub const LATTICE_MAX: u32 = (1 << LATTICE_BITS) - 1;
 /// Words of fixed header in a cluster position block (anchor x3, bits, attr offset).
 pub const POS_BLOCK_HEADER_WORDS: usize = 5;
-/// Bytes per vertex of the attribute stream: normal snorm8x4, tangent
+/// Bytes per vertex of the attribute stream: normal snorm8x3 and the mesh
+/// vertex's facet byte ([`VertexAttr::facet`]), tangent
 /// snorm8x4 (w = bitangent sign), uv0 f16x2, uv1 f16x2.
 pub const ATTR_STRIDE: u32 = 16;
 /// Bytes per vertex of the records a painted mesh is cooked from: an
@@ -64,6 +65,10 @@ pub struct VertexAttr {
     pub uv1: [f32; 2],
     /// The vertex colour, linear, its alpha last; not in the record.
     pub color: [f32; 4],
+    /// The facet byte of the mesh's vertex, kept as it is given
+    /// (`helio_mesh_api::PackedVertex::facet`); 0: none. A cell's record has its
+    /// cover there instead ([`cell_record`]).
+    pub facet: u8,
 }
 
 impl VertexAttr {
@@ -85,6 +90,7 @@ impl VertexAttr {
             uv0: [half(8), half(10)],
             uv1: [half(12), half(14)],
             color: Self::WHITE,
+            facet: record[3],
         })
     }
 
@@ -136,6 +142,7 @@ impl VertexAttr {
         let snorm = |x: f32| (x.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8;
         let mut out = [0u8; ATTR_STRIDE as usize];
         out[0..3].copy_from_slice(&n.map(snorm));
+        out[3] = self.facet;
         out[4..7].copy_from_slice(&t.map(snorm));
         out[7] = if self.bitangent_sign < 0.0 {
             0x81
@@ -1241,6 +1248,7 @@ mod tests {
                     uv0: [0.5, 0.25],
                     uv1: [0.0; 2],
                     color: VertexAttr::WHITE,
+                    facet: 0,
                 };
                 let corners = cell_leaf(at, &attr, cover, size, density);
                 let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -1369,6 +1377,7 @@ mod tests {
             uv0: [0.25, -3.5],
             uv1: [1024.0, 6.0e-5],
             color: VertexAttr::WHITE,
+            facet: 0,
         };
         let b = VertexAttr::decode(&a.encode()).unwrap();
         assert_eq!(b.normal, [0.0, 1.0, 0.0]);

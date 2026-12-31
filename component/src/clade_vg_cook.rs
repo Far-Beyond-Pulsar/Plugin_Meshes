@@ -146,6 +146,7 @@ fn append_level(
                 uv0: v.uv,
                 uv1: [0.0; 2],
                 color: helio_vg_format::VertexAttr::WHITE,
+                facet: 0,
             }
             .encode(),
         );

@@ -99,6 +99,13 @@ pub const OBJECT_ROW_SNIPPET: helio_core::shader::ShaderSnippet =
 pub const MESH_JOIN_ROWS_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_join_rows", "shaders/mesh_join_rows.wgsl");
 
+/// A vertex's facet in WGSL (`//!use mesh_facets`): `mesh_facet` of a packed
+/// normal, and `mesh_facet_turn`, what a pixel of a size (`mesh_pixel_size`)
+/// covers of the surface's turn there ([`crate::mark_facets`]). A drawer gives it
+/// to the material's specular anti-aliasing (`specular_aa_facet_turn`). No bindings.
+pub const FACETS_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_facets", "shaders/facets.wgsl");
+
 /// The meshes' skinning in WGSL (`//!use mesh_skinning`): the skin cache's
 /// rows ([`SkinnedVertex`], [`SkinCacheRow`]) and what a drawer reads,
 /// `mesh_skinned_vertex` / `mesh_skinned_position` (a skinned instance's

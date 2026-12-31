@@ -92,6 +92,7 @@ pub(crate) fn torn(
                 uv0: std::array::from_fn(|x| mix(&|a| a.uv0[x])),
                 uv1: std::array::from_fn(|x| mix(&|a| a.uv1[x])),
                 color: own.color,
+                facet: own.facet,
             };
             Some((own, on))
         };

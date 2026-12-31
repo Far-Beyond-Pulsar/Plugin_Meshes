@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use helio_mesh_api::{PackedVertex, SkinVertex};
+use helio_mesh_api::{MeshUpload, PackedVertex, SkinVertex};
 use pulsar_scenedb::{Entity, World};
 use skeletal_assets::skmesh::{MeshLod, SkeletalMeshAsset};
 
@@ -61,6 +61,11 @@ impl Level {
             let normal = glam::Vec3::from_array(v.normal).normalize_or_zero();
             PackedVertex::from_components(v.position, normal.to_array(), v.uv, [1.0, 0.0, 0.0], 1.0)
         });
+        let mut geometry = MeshUpload {
+            vertices: vertices.collect(),
+            indices: lod.indices.clone(),
+        };
+        helio_mesh_api::mark_facets(&mut geometry);
         let skin = lod.vertices.iter().map(|v| SkinVertex {
             joints: v.joints.map(u32::from),
             weights: v.weights,
@@ -72,8 +77,8 @@ impl Level {
         });
         Self {
             under: lod.screen_size_threshold,
-            vertices: vertices.collect(),
-            indices: lod.indices.as_slice().into(),
+            vertices: geometry.vertices.into(),
+            indices: geometry.indices.into(),
             skin: skin.collect(),
             morphs: super::morphs::words(lod).into(),
             sections: sections.collect(),
