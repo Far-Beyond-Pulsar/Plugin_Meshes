@@ -256,7 +256,7 @@ fn a_merged_square_shades_with_the_normals_of_its_sources() {
         }),
         transform: TextureTransform::IDENTITY,
     });
-    let material = Arc::new(Material::Opaque(Box::new(surface)));
+    let material = Arc::new(Material::Known(Box::new(surface)));
     let mesh = sheet(1);
     let sources: Vec<Source> = (0..144)
         .map(|i| {

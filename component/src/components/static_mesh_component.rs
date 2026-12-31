@@ -2023,7 +2023,7 @@ fn static_mesh_property_written(component: &mut StaticMeshComponent, property: O
 /// Derive the legacy GPU sphere from the mesh asset's authoritative AABB.
 /// PMSH v5 stores this metadata; older formats have the same AABB derived
 /// once by `decode_asset`, so hydration never rescans the vertex payload.
-fn local_bounding_sphere_from_bounds(bounds: crate::mesh_cache::MeshLocalBounds) -> [f32; 4] {
+pub(crate) fn local_bounding_sphere_from_bounds(bounds: crate::mesh_cache::MeshLocalBounds) -> [f32; 4] {
     if bounds.is_empty || !bounds.is_valid() {
         return [0.0, 0.0, 0.0, 0.5];
     }
