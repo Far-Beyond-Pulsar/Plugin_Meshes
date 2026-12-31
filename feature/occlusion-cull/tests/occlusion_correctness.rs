@@ -26,7 +26,7 @@
 
 use std::sync::Arc;
 
-use glam::{Mat4, Vec3};
+use glam::{DVec3, Mat4, Quat, Vec3};
 use helio_core::frame_values::COORDINATE_SPACES;
 use helio_core::graph::ports::{Io, Port, PortDecl, Value};
 use helio_core::{
@@ -575,5 +575,147 @@ fn a_gap_of_one_pixel_keeps_what_shows_through_it() {
                 );
             }
         }
+    });
+}
+
+/// Spheres of all sizes across the view's edges and its near plane, seen by cameras turned any way, before
+/// and behind a wall with holes. One that shows anywhere must stay: a point of it is on screen, past the near
+/// plane and nearer than the depth of its pixel. The points are projected in f64, not by the cull's rectangle.
+#[test]
+fn a_sphere_across_the_views_edge_or_near_plane_stays_when_it_shows() {
+    const SPHERES: usize = 1024;
+    const POINTS: usize = 256;
+    const TRIALS: usize = 12;
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut unit = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 24) as f32
+    };
+    pollster::block_on(async {
+        let Some((device, queue)) = test_device().await else {
+            return;
+        };
+        // Points spread evenly over a unit sphere.
+        let points: Vec<DVec3> = (0..POINTS)
+            .map(|k| {
+                let y = 1.0 - (2.0 * k as f64 + 1.0) / POINTS as f64;
+                let (sin, cos) = (k as f64 * 2.399_963_229_728_653).sin_cos();
+                let r = (1.0 - y * y).sqrt();
+                DVec3::new(r * cos, y, r * sin)
+            })
+            .collect();
+        let (mut hidden, mut at_edge, mut at_near) = (0, 0, 0);
+        for trial in 0..TRIALS {
+            let [width, height] = [[95, 79], [64, 48], [131, 37]][trial % 3];
+            let mut range = |lo: f32, hi: f32| lo + (hi - lo) * unit();
+            let turn = Quat::from_euler(
+                glam::EulerRot::YXZ,
+                range(-3.0, 3.0),
+                range(-1.5, 1.5),
+                range(-3.0, 3.0),
+            );
+            let eye = Vec3::new(range(-50.0, 50.0), range(-50.0, 50.0), range(-50.0, 50.0));
+            let view =
+                glam::camera::rh::view::look_to_mat4(eye, turn * Vec3::NEG_Z, turn * Vec3::Y);
+            let near = range(0.02, 0.5);
+            let tan_y = range(0.3, 1.2);
+            let aspect = width as f32 / height as f32;
+            let proj = helio_core::depth::perspective(2.0 * tan_y.atan(), aspect, near);
+            let camera = helio_core::GpuCameraUniforms::new(
+                view,
+                proj,
+                eye,
+                near,
+                1000.0,
+                0,
+                [0.0; 2],
+                proj * view,
+            );
+            let to_world = view.inverse();
+            let instances: Vec<_> = (0..SPHERES)
+                .map(|i| {
+                    // One in three around the near plane, the others from it to 40 m, over an edge mostly.
+                    let depth = if i % 3 == 0 {
+                        near * range(0.2, 3.0)
+                    } else {
+                        near + 40.0 * range(0.0, 1.0).powi(2)
+                    };
+                    let mut at = [range(-1.0, 1.0), range(-1.0, 1.0)];
+                    if i % 4 != 0 {
+                        at[i % 2] = range(0.85, 1.15) * at[i % 2].signum();
+                    }
+                    let place = Vec3::new(at[0] * tan_y * aspect, at[1] * tan_y, -1.0) * depth;
+                    let mut instance = make_instance(0.0, 0);
+                    instance.bounds = to_world
+                        .transform_point3(place)
+                        .extend(depth * 0.01 * 60f32.powf(range(0.0, 1.0)))
+                        .to_array();
+                    instance
+                })
+                .collect();
+            // Reversed Z: the wall stands `near / wall_depth` away.
+            let wall_depth = near / range(2.0 * near, 6.0);
+            let gaps: [[u32; 4]; 5] = std::array::from_fn(|_| {
+                let [x, y] = [width, height].map(|side| (range(0.0, 1.0) * side as f32) as u32);
+                let [w, h] =
+                    [width - x, height - y].map(|rest| rest.min(1 + range(0.0, 9.0) as u32));
+                [x, y, w, h]
+            });
+            let mut rig = Rig::new(
+                Arc::clone(&device),
+                Arc::clone(&queue),
+                [width, height],
+                camera,
+                &instances,
+                wall_depth,
+                &gaps,
+            );
+            rig.frame();
+            let left = rig.frame();
+
+            let view_proj = proj.as_dmat4() * view.as_dmat4();
+            for (i, (instance, left)) in instances.iter().zip(&left).enumerate() {
+                let [x, y, z, radius] = instance.bounds.map(f64::from);
+                let (mut shows, mut off_screen, mut before_near) = (false, false, false);
+                for point in &points {
+                    let clip = view_proj * (DVec3::new(x, y, z) + *point * radius).extend(1.0);
+                    if clip.z > clip.w {
+                        before_near = true;
+                        continue;
+                    }
+                    let ndc = clip.truncate() / clip.w;
+                    if ndc.x.abs() >= 1.0 || ndc.y.abs() >= 1.0 {
+                        off_screen = true;
+                        continue;
+                    }
+                    let px = ((ndc.x * 0.5 + 0.5) * f64::from(width)) as u32;
+                    let py = ((0.5 - ndc.y * 0.5) * f64::from(height)) as u32;
+                    let far = gaps
+                        .iter()
+                        .any(|[x, y, w, h]| (*x..x + w).contains(&px) && (*y..y + h).contains(&py));
+                    let depth = if far { 0.0 } else { f64::from(wall_depth) };
+                    shows |= ndc.z > depth * 1.0001;
+                }
+                assert!(
+                    *left || !shows,
+                    "trial {trial}, sphere {i} {:?}: shows, but is hidden",
+                    instance.bounds
+                );
+                hidden += usize::from(!left);
+                at_edge += usize::from(shows && off_screen);
+                at_near += usize::from(shows && before_near);
+            }
+        }
+        println!("{hidden} hidden; seen across an edge {at_edge}, across the near plane {at_near}");
+        // What is checked is there: spheres across both, and a cull that hides.
+        let all = TRIALS * SPHERES;
+        assert!(hidden * 10 > all, "only {hidden} of {all} are hidden");
+        assert!(at_edge * 10 > all, "only {at_edge} of {all} cross an edge");
+        assert!(
+            at_near * 20 > all,
+            "only {at_near} of {all} cross the near plane"
+        );
     });
 }
