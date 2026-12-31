@@ -4,6 +4,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::copy_budget;
 use engine_backend::services::card_memory;
 use helio_vg_format::PAGE_BYTES;
 use helio_vg_stream::{VgPoolStats, VgRuntime};
@@ -159,17 +160,36 @@ impl Watch {
     }
 }
 
-/// One renderer's detail memory.
-#[derive(Default)]
+/// One renderer's detail memory, and its readings of the card.
 pub(crate) struct DetailMemory {
     read: Option<Instant>,
+    /// What the simple copies may take over their floors by themselves
+    /// ([`copy_budget::automatic_extra`]).
+    copy_extra: u64,
     /// The last reading failed.
     unread: bool,
     watch: Watch,
     source: Source,
 }
 
+impl Default for DetailMemory {
+    fn default() -> Self {
+        Self {
+            read: None,
+            copy_extra: copy_budget::AUTOMATIC_EXTRA,
+            unread: false,
+            watch: Watch::default(),
+            source: Source::default(),
+        }
+    }
+}
+
 impl DetailMemory {
+    /// What the simple copies may take over their floors on this card.
+    pub(crate) fn copy_extra(&self) -> u64 {
+        self.copy_extra
+    }
+
     /// Once a frame: read the card when it is time, count the statistics, say
     /// what is short.
     pub(crate) fn update(
@@ -182,18 +202,21 @@ impl DetailMemory {
         let now = Instant::now();
         let settings = runtime.settings();
         let automatic = settings.page_budget_mb == 0;
-        if automatic
-            && self
-                .read
-                .is_none_or(|at| now.duration_since(at) >= READ_EVERY)
+        if self
+            .read
+            .is_none_or(|at| now.duration_since(at) >= READ_EVERY)
         {
             self.read = Some(now);
             let card = card_memory::read(device);
             self.unread = card.is_none();
-            runtime.set_card_memory(card.map(|card| helio_vg_stream::CardMemory {
-                budget: card.budget,
-                used: card.used,
-            }));
+            self.copy_extra =
+                copy_budget::automatic_extra(self.copy_extra, card.map(|card| card.budget));
+            if automatic {
+                runtime.set_card_memory(card.map(|card| helio_vg_stream::CardMemory {
+                    budget: card.budget,
+                    used: card.used,
+                }));
+            }
         }
         let pool = runtime
             .with_store(|store| store.stats())

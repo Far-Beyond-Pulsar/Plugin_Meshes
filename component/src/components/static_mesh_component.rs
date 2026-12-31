@@ -291,6 +291,27 @@ impl Warmth {
     const COLD: u8 = 0;
     const READING: u8 = 1;
     const READY: u8 = 2;
+    /// The task that read ended without having read.
+    const FAILED: u8 = 3;
+}
+
+/// Held by the task that reads: dropped while the geometry is not read in (the task panicked,
+/// or never ran), it gives the read up.
+struct Read(Arc<LoadedMesh>);
+
+impl Drop for Read {
+    fn drop(&mut self) {
+        let state = &self.0.warmth.0;
+        let gave_up = state.compare_exchange(
+            Warmth::READING,
+            Warmth::FAILED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if gave_up.is_ok() {
+            tracing::error!("mesh geometry could not be read in; it is not uploaded in full");
+        }
+    }
 }
 
 impl LoadedMesh {
@@ -309,13 +330,22 @@ impl LoadedMesh {
             Ordering::Acquire,
         );
         if was.is_ok() {
-            let mesh = Arc::clone(self);
+            let mesh = Read(Arc::clone(self));
             helio_tasks::submit(
                 helio_tasks::JobSpec::new("Read mesh geometry").owner("meshes"),
-                move |_| mesh.read_geometry(),
+                move |_| {
+                    let mesh = mesh;
+                    mesh.0.read_geometry();
+                },
             );
         }
         was == Err(Warmth::READY)
+    }
+
+    /// Whether reading the geometry in was given up: [`Self::ready_to_upload`] will not
+    /// become true, so there is nothing to wait for.
+    pub fn read_failed(&self) -> bool {
+        self.warmth.0.load(Ordering::Acquire) == Warmth::FAILED
     }
 
     /// Reads the full geometry in, on a thread that may wait.
@@ -2061,5 +2091,36 @@ mod tests {
         // Another project, another file.
         let other = tempfile::tempdir().unwrap();
         assert_eq!(mesh_source(other.path().to_str().unwrap(), cube), engines);
+    }
+}
+
+#[cfg(test)]
+mod warmth_tests {
+    use super::*;
+
+    #[test]
+    fn a_dead_read_is_given_up_and_not_started_again() {
+        let mesh = Arc::new(LoadedMesh {
+            vertices: vec![PackedVertex::default(); 3].into(),
+            indices: vec![0, 1, 2].into(),
+            sections: Vec::new(),
+            material_slots: Vec::new(),
+            bounds_local: [0.0; 4],
+            content_id: 1,
+            tiled_key: 0,
+            fallback: None,
+            warmth: Warmth::default(),
+        });
+        let state = &mesh.warmth.0;
+        state.store(Warmth::READING, Ordering::Release);
+        drop(Read(Arc::clone(&mesh)));
+        assert!(mesh.read_failed());
+
+        // A read that got through is left as read.
+        state.store(Warmth::READING, Ordering::Release);
+        let read = Read(Arc::clone(&mesh));
+        read.0.read_geometry();
+        drop(read);
+        assert!(!mesh.read_failed());
     }
 }

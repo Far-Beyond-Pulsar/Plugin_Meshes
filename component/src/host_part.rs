@@ -404,7 +404,10 @@ impl RenderHostPart for MeshesHostPart {
                         foliage_cull: clade.cull,
                         ..virtual_geometry_runtime_settings(settings, clade.enabled)
                     },
-                    settings.copies(),
+                    crate::copy_budget::CopySettings {
+                        automatic_extra: self.detail.copy_extra(),
+                        ..settings.copies()
+                    },
                 );
                 self.sync_micros[1] = started.elapsed().as_micros() as u64;
             }
