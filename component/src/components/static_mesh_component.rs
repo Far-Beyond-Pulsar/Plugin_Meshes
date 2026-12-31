@@ -1860,6 +1860,19 @@ fn apply_legacy_material_override(component: &mut StaticMeshComponent) {
 }
 
 impl StaticMeshComponent {
+    /// What this component shows on each slot of its mesh, whose slots are
+    /// `mesh`: for a reader that binds no mesh.
+    pub fn slots_over(&self, mesh: &[MeshMaterialSlot]) -> Vec<StaticMeshMaterialSlot> {
+        let mut slots = reconcile_material_slots(&self.material_slots, mesh).slots;
+        if let Some(legacy) = self.legacy_material_override.clone() {
+            let surface = legacy.into_surface();
+            for slot in &mut slots {
+                slot.surface_override = Some(surface);
+            }
+        }
+        slots
+    }
+
     /// The material slots that binding the mesh `loaded` shows gives this one.
     /// Nothing changes while `loaded` has no mesh yet.
     pub(crate) fn take_slots_as_loaded(&mut self, loaded: &Self) {
