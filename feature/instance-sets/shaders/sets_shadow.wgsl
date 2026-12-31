@@ -31,7 +31,8 @@ struct FaceJob {
     gate: u32,
     // The most triangles, in units of `TRIANGLE_UNIT`.
     triangles: u32,
-    _pad: u32,
+    // Its row in `cuts`.
+    cut: u32,
 }
 
 struct Faces {
@@ -112,7 +113,7 @@ const DREW_COARSE: u32 = 256u;
 // The record, its set over the face (3 bits) over the section (8 bits), and what
 // it is enlarged by (`f32`).
 @group(0) @binding(12) var<storage, read_write> entries: array<vec4<u32>>;
-// By face of the shadow views: its `F_CUT` the last time it was drawn, with `DREW_COARSE`.
+// By `FaceJob.cut`: the face's `F_CUT` the last time it was drawn, with `DREW_COARSE`.
 @group(0) @binding(13) var<storage, read_write> cuts: array<u32>;
 
 fn counter(at: u32, which: u32) -> u32 {
@@ -289,17 +290,17 @@ fn cut_for(sums: u32, at: u32, most: u32) -> u32 {
 fn cs_cut(@builtin(workgroup_id) group: vec3<u32>) {
     let at = group.x;
     if !due(at) { return; }
-    let face = params.each[at].face;
+    let own = params.each[at].cut;
     let most = params.each[at].triangles;
-    var cut = cuts[face] & (DREW_COARSE - 1u);
+    var cut = cuts[own] & (DREW_COARSE - 1u);
     // Boxes once the whole does not fit, and until it leaves a quarter of the budget free.
-    let drew = (cuts[face] & DREW_COARSE) != 0u;
+    let drew = (cuts[own] & DREW_COARSE) != 0u;
     let boxes = params.coarse != 0u && passes(at, select(most, most / 4u * 3u, drew));
     let sums = select(W_CLASSES, W_COARSE, boxes);
     if cut < cut_for(sums, at, most) || cut > cut_for(sums, at, most / 4u * 3u) {
         cut = cut_for(sums, at, most / 8u * 7u);
     }
-    cuts[face] = cut | select(0u, DREW_COARSE, boxes);
+    cuts[own] = cut | select(0u, DREW_COARSE, boxes);
     atomicStore(&work[counter(at, F_CUT)], cut);
     atomicStore(&work[counter(at, F_COARSE)], u32(boxes));
 }

@@ -4,6 +4,8 @@
 //! it draws into `Phase::ShadowCasters` (`MeshShadowDrawer`) against the shadow
 //! atlas owned and opened by `lights` (`ShadowAtlasPass`). Without the lights
 //! plugin or when the shadow atlas is not built, both build nothing.
+//! Where the sun is read from maps, `SunPageResolvePass` closes what the drawers of casters drew
+//! of the sun's pages (`crate::sun_pages`).
 
 use std::sync::Arc;
 
@@ -12,7 +14,17 @@ use helio_frame_api::{FrameNode, Phase};
 use helio_light_api::{LightDirtyFlags, ShadowAtlasControl, ShadowDirtyBuffers};
 use helio_pass_shadow_dirty::{ShadowDirtyPass, ShadowDirtyPorts};
 
-use crate::{MeshShadowDrawer, MeshShadowPorts};
+use crate::{MeshShadowDrawer, MeshShadowPorts, SunPageResolvePass, SunPageResolvePorts};
+
+/// After every drawer of casters that goes over the sun's page views, and before the lights
+/// close the phase.
+const RESOLVE_ORDER: i32 = 50;
+
+/// Whether the meshes fill the sun's pages: only where the sun is read from maps does anything
+/// read them, and only the main view has them.
+fn fills_sun_pages(env: &helio_feature_api::BuildEnv<'_>) -> bool {
+    helio_light_api::sun_reads_shadow_maps(env) && helio_frame_api::view::view_of(env).is_primary()
+}
 
 /// Meshes in the shadow atlas ([`crate`]).
 pub struct ShadowDrawers;
@@ -91,11 +103,7 @@ impl Feature for ShadowDrawers {
                     let mut drawer =
                         MeshShadowDrawer::new(build.env.device, dirty_buffers, control)
                             .with_proxies(proxies);
-                    // Only where the sun is read from maps does anything read
-                    // the pages the meshes would fill.
-                    if helio_light_api::sun_reads_shadow_maps(build.env)
-                        && helio_frame_api::view::view_of(build.env).is_primary()
-                    {
+                    if fills_sun_pages(build.env) {
                         let slot = build
                             .env
                             .shared(helio_light_api::SunPagesSlot::default)
@@ -110,6 +118,27 @@ impl Feature for ShadowDrawers {
             .with_ports::<MeshShadowPorts>()
             .once_per_frame()
             .drawer(Phase::ShadowCasters, 0),
+        );
+
+        registrar.node(
+            pass_node(
+                "mesh_sun_page_resolve",
+                "Shadows: Keep Sun Pages",
+                "Passes: Scene Prep",
+                "Copies the mesh casters drawn this frame into the sun's paged shadow map.",
+                |build| {
+                    if build.env.shared_existing::<LightDirtyFlags>().is_some()
+                        && fills_sun_pages(build.env)
+                    {
+                        let pass = SunPageResolvePass::new(build.env.device);
+                        build.graph.add_pass(Box::new(pass));
+                    }
+                    Ok(())
+                },
+            )
+            .with_ports::<SunPageResolvePorts>()
+            .once_per_frame()
+            .drawer(Phase::ShadowCasters, RESOLVE_ORDER),
         );
     }
 }

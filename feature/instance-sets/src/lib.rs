@@ -8,7 +8,8 @@
 //!                       VgRun::SETS      the others, through the cluster pipeline; between its
 //!                                        halves MeshSetLate: what the last frame's depth hid,
 //!                                        against this frame's
-//! shadow casters        MeshSetShadows   the casters of each static face drawn anew
+//! shadow casters        MeshSetShadows   the casters of each static face drawn anew, and of
+//!                                        each view of the sun's pages drawn this frame
 //! ```
 //!
 //! Nothing here runs per instance on the CPU, and nothing at all while the
