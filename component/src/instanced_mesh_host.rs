@@ -102,7 +102,7 @@ struct Set {
     /// Its mesh is not asked for ([`distance`]): the set is not drawn or traced.
     released: bool,
     /// Where its object was when that was last decided.
-    judged: [[f32; 4]; 3],
+    judged: MeshSetPlace,
     /// Tells this loading of the set from another in what a worker sends back.
     load: u64,
     state: Loading,
