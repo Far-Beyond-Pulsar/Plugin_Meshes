@@ -164,8 +164,9 @@ impl RenderPass for ImpostorForwardPass {
         "ImpostorForward"
     }
 
-    fn draws_nothing(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
-        self.draw.draws_nothing(&self.runtime)
+    /// Without an impostor there is no pass for them.
+    fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
+        !self.draw.draws_nothing(&self.runtime)
     }
 
     fn ports(&self) -> &[PortDecl] {

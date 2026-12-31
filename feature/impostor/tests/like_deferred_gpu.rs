@@ -160,6 +160,33 @@ impl Feature for TreeFeature {
     }
 }
 
+/// The meshes' host in small: says of every object that its geometry draws it.
+/// The impostors' cull waits for that word.
+struct Representation(wgpu::Buffer);
+
+impl helio_core::SceneDerivation for Representation {
+    fn name(&self) -> &'static str {
+        "TestRepresentation"
+    }
+
+    fn derive(
+        &mut self,
+        _ctx: &helio_core::SceneDerivationContext<'_>,
+        _encoder: &mut wgpu::CommandEncoder,
+    ) -> helio_core::SceneDerivationOutput {
+        let rows = helio_core::BufferHandle {
+            buffer: self.0.clone(),
+            epoch: 1,
+            row_bytes: 4,
+            content_generation: 1,
+        };
+        helio_core::SceneDerivationOutput {
+            buffers: vec![(helio_mesh_api::CLASSIC_SUPPRESSED.key(), rows)],
+            ..Default::default()
+        }
+    }
+}
+
 /// A box of half extent 1.
 fn solid() -> (Vec<helio_mesh_api::PackedVertex>, Vec<u32>) {
     let (mut vertices, mut indices) = (Vec::new(), Vec::new());
@@ -315,6 +342,14 @@ fn picture(
     .with_pass_build_context(Box::new(move |ctx| {
         presets::with(preset, &extra).build(ctx)
     }))
+    .with_scene_derivation(Box::new(Representation(device.create_buffer(
+        &wgpu::BufferDescriptor {
+            label: Some("representation"),
+            size: 1024,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        },
+    ))))
     .with_external_device()
     .build(
         Arc::clone(device),
