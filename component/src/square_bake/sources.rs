@@ -9,7 +9,7 @@ use std::sync::Arc;
 use glam::{DMat4, DVec3};
 use twox_hash::XxHash3_128;
 
-use super::{BakeSettings, Geometry, Layer, Material, Source, Surface, Why};
+use super::{BakeSettings, Geometry, Layer, Material, Owners, Source, Surface, Why};
 use crate::mesh_cache::{MeshAssetUpload, MeshLocalBounds, content_id_for_bytes};
 
 /// No UV or UV transform is as large as this; above it texels are no longer
@@ -23,6 +23,7 @@ pub(super) struct Kept<'a> {
     /// What the mesh with its materials is; equal for instances.
     pub look: u128,
     pub placement: DMat4,
+    pub owners: &'a Owners,
 }
 
 impl Kept<'_> {
@@ -88,11 +89,15 @@ impl Hashes {
         for material in &source.materials {
             look.write(&self.material(material).to_le_bytes());
         }
+        if let Owners::Many { of, .. } = &source.owners {
+            look.write(bytemuck::cast_slice(of));
+        }
         Ok(Kept {
             mesh,
             surfaces,
             look: look.finish_128(),
             placement,
+            owners: &source.owners,
         })
     }
 
@@ -100,7 +105,7 @@ impl Hashes {
         if let Some(hash) = self.materials.get(&Arc::as_ptr(material)) {
             return *hash;
         }
-        let Material::Opaque(surface) = &**material else {
+        let Material::Known(surface) = &**material else {
             return 0;
         };
         let mut bytes = serde_json::to_vec(&surface.values).unwrap_or_default();
@@ -154,12 +159,8 @@ fn surfaces_of<'a>(
     materials
         .iter()
         .map(|material| match &**material {
-            Material::Opaque(surface) if surface.values.alpha_cutoff.is_some() => Err(Why::Masked),
-            Material::Opaque(surface) if surface.values.alpha < 0.999 => Err(Why::Transparent),
-            Material::Opaque(surface) if broken(surface) => Err(Why::UnknownMaterial),
-            Material::Opaque(surface) => Ok(&**surface),
-            Material::Masked => Err(Why::Masked),
-            Material::Transparent => Err(Why::Transparent),
+            Material::Known(surface) if broken(surface) => Err(Why::UnknownMaterial),
+            Material::Known(surface) => Ok(&**surface),
             Material::Animated => Err(Why::Animated),
             Material::Unknown => Err(Why::UnknownMaterial),
         })

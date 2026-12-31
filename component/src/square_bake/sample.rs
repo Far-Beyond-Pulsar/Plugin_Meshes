@@ -120,11 +120,21 @@ fn byte(c: f32) -> u8 {
     (c.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// `glow` is the strength the emissive texels are a part of.
+/// How much of a texel has to be there for it to be there, by its place: over
+/// four by four texels as many are left as the holes leave. A mean of the holes
+/// would be all there or all gone from far away.
+fn threshold([x, y]: [u32; 2]) -> f32 {
+    const ORDER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+    (f32::from(ORDER[y as usize % 4][x as usize % 4]) + 0.5) / 16.0
+}
+
+/// `at` is its place in its chart, `glow` the strength the emissive texels are a
+/// part of.
 pub(super) fn texel(
     textures: &mut Textures,
     surface: &Surface,
     glow: f32,
+    at: [u32; 2],
     u: [f32; 2],
     v: [f32; 2],
 ) -> Texel {
@@ -146,8 +156,26 @@ pub(super) fn texel(
             (light / glow.max(f32::MIN_POSITIVE)).clamp(0.0, 1.0),
         ))
     };
+    let is_there = values.alpha_cutoff.is_none_or(|cutoff| {
+        let alpha = values.base_color[3] * values.alpha * base[3];
+        if surface.base_color.is_none() {
+            return alpha >= cutoff;
+        }
+        // How much is left of it: a mean at the cutoff is taken for half.
+        let cutoff = cutoff.clamp(1e-3, 0.999);
+        let left = match alpha < cutoff {
+            true => alpha / cutoff * 0.5,
+            false => 0.5 + (alpha - cutoff) / (1.0 - cutoff) * 0.5,
+        };
+        left > threshold(at)
+    });
     Texel {
-        base_color: [colour(0), colour(1), colour(2), 255],
+        base_color: [
+            colour(0),
+            colour(1),
+            colour(2),
+            if is_there { 255 } else { 0 },
+        ],
         normal: encode_normal(normal, surface.normal_scale),
         orm: [
             byte(1.0 + (occlusion[0] - 1.0) * surface.occlusion_strength),

@@ -325,7 +325,14 @@ fn bake_chart(want: &Want, textures: &mut Textures, glow: f32, [w, h]: [u32; 2])
             normal,
             orm,
             emissive,
-        } = texel(textures, want.surface, glow, span(x, w, 0), span(y, h, 1));
+        } = texel(
+            textures,
+            want.surface,
+            glow,
+            [x, y],
+            span(x, w, 0),
+            span(y, h, 1),
+        );
         [base_color, normal, orm, emissive]
     };
     let (width, height) = (w + 2 * GUTTER, h + 2 * GUTTER);

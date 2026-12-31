@@ -30,12 +30,13 @@ pub const SOURCE: &str = include_str!("../shaders/sets_shadow.wgsl");
 pub const DRAW_SOURCE: &str = include_str!("../shaders/sets_shadow_draw.wgsl");
 
 /// The snippets both shaders are compiled with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
     helio_frame_api::sampling::HASH_SNIPPET,
     helio_light_api::SHADOW_ATLAS_SNIPPET,
     helio_mesh_api::OBJECT_ROW_SNIPPET,
     helio_mesh_api::DRAW_ROWS_SNIPPET,
     helio_mesh_api::MESH_INSTANCE_RECORD_SNIPPET,
+    helio_scene_join::SCENE_JOIN_COMMON_SNIPPET,
     helio_mesh_api::MESH_INSTANCE_SETS_SNIPPET,
 ];
 
@@ -56,7 +57,9 @@ pub struct FaceJob {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Faces {
-    pub origin: [f32; 3],
+    /// The frame's world origin (`helio_scene_join::origin_pair`).
+    pub origin_hi: [f32; 4],
+    pub origin_lo: [f32; 3],
     pub cells: u32,
     pub eye: [f32; 3],
     pub faces: u32,
@@ -71,7 +74,7 @@ pub struct Faces {
     pub each: [FaceJob; FACES],
 }
 
-const _: () = assert!(std::mem::size_of::<Faces>() == 192);
+const _: () = assert!(std::mem::size_of::<Faces>() == 208);
 
 /// Words of the work buffer (`W_*` of the shader).
 mod word {
@@ -619,10 +622,12 @@ impl RenderPass for MeshSetShadowPass {
         let table = &self.table;
         let b = &self.buffers;
         let [x, y, z, _] = ctx.camera_data.position_near;
+        let (origin_hi, [low_x, low_y, low_z, _]) = helio_scene_join::origin_pair(ctx.world_origin);
         let mut params = vec![0u8; batches.len() * STRIDE as usize];
         for ((jobs, ..), bytes) in batches.iter().zip(params.chunks_exact_mut(STRIDE as usize)) {
             let mut faces = Faces {
-                origin: ctx.world_origin.as_vec3().to_array(),
+                origin_hi,
+                origin_lo: [low_x, low_y, low_z],
                 cells: table.cells,
                 eye: [x, y, z],
                 faces: jobs.len() as u32,

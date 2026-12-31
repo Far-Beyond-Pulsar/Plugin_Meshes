@@ -19,7 +19,7 @@ fn colour(rgb: [f32; 3]) -> ImportedSurfaceMaterial {
 }
 
 fn flat(rgb: [f32; 3]) -> Arc<Material> {
-    Arc::new(Material::Opaque(Box::new(Surface::flat(colour(rgb)))))
+    Arc::new(Material::Known(Box::new(Surface::flat(colour(rgb)))))
 }
 
 /// The engine's cube.
@@ -33,6 +33,7 @@ fn source(mesh: &Arc<MeshAssetUpload>, material: &Arc<Material>, placement: DMat
         geometry: Geometry::Static(mesh.clone()),
         materials: vec![material.clone(); mesh.material_slots.len().max(1)],
         placement,
+        owners: Owners::One(0),
     }
 }
 
@@ -224,7 +225,7 @@ fn textured(image: Arc<Image>, scale: f32) -> Arc<Material> {
             ..TextureTransform::IDENTITY
         },
     });
-    Arc::new(Material::Opaque(Box::new(surface)))
+    Arc::new(Material::Known(Box::new(surface)))
 }
 
 #[test]
@@ -453,7 +454,7 @@ fn normal_roughness_and_glow_reach_the_atlas() {
     surface.occlusion = one([102, 0, 0, 255]);
     let sources = [source(
         &cube(),
-        &Arc::new(Material::Opaque(Box::new(surface))),
+        &Arc::new(Material::Known(Box::new(surface))),
         placed(DVec3::splat(10.0), DVec3::ZERO),
     )];
     let out = bake(&sources, &settings(1.0, 20_000)).unwrap();
@@ -516,7 +517,7 @@ fn a_stand_in_is_input_for_a_larger_square() {
     let parents: Vec<Source> = (0..4)
         .map(|i| {
             let at = DVec3::new(f64::from(i % 2) * 512.0, 0.0, f64::from(i / 2) * 512.0);
-            child.as_source(DMat4::from_translation(at)).unwrap()
+            child.as_source(DMat4::from_translation(at), 0).unwrap()
         })
         .collect();
     let parent = bake(&parents, &settings(2.0, 20_000)).unwrap();
@@ -531,7 +532,7 @@ fn a_stand_in_is_input_for_a_larger_square() {
         assert!((a - b).abs() < 0.01, "{of_child:?} {of_parent:?}");
     }
     // Twice up: the colours of the city are still there.
-    let top = parent.as_source(DMat4::IDENTITY).unwrap();
+    let top = parent.as_source(DMat4::IDENTITY, 0).unwrap();
     let top = bake(&[top], &settings(4.0, 20_000)).unwrap();
     for (a, b) in of_child.iter().zip(mean_colour(&top)) {
         assert!((a - b).abs() < 0.02);
@@ -539,7 +540,7 @@ fn a_stand_in_is_input_for_a_larger_square() {
     assert!(
         bake(&[], &settings(1.0, 10))
             .unwrap()
-            .as_source(DMat4::IDENTITY)
+            .as_source(DMat4::IDENTITY, 0)
             .is_none()
     );
 }
@@ -597,22 +598,14 @@ fn what_cannot_be_baked_is_left_out_with_its_reason() {
     let mesh = cube();
     let here = placed(DVec3::splat(10.0), DVec3::ZERO);
     let other = |material: Material| source(&mesh, &Arc::new(material), here);
-    let mut cut = colour([1.0; 3]);
-    cut.alpha_cutoff = Some(0.5);
-    let mut glass = colour([1.0; 3]);
-    glass.alpha = 0.5;
     let mut unbound = source(&mesh, &flat([1.0; 3]), here);
     unbound.materials.clear();
     let mut skinned = source(&mesh, &flat([1.0; 3]), here);
     skinned.geometry = Geometry::Skinned;
     let flattened = placed(DVec3::new(10.0, 0.0, 10.0), DVec3::ZERO);
     let sources = [
-        other(Material::Masked),
-        other(Material::Transparent),
         other(Material::Animated),
         other(Material::Unknown),
-        other(Material::Opaque(Box::new(Surface::flat(cut)))),
-        other(Material::Opaque(Box::new(Surface::flat(glass)))),
         unbound,
         skinned,
         source(&mesh, &flat([1.0; 3]), flattened),
@@ -624,12 +617,8 @@ fn what_cannot_be_baked_is_left_out_with_its_reason() {
     assert_eq!(
         why,
         [
-            Masked,
-            Transparent,
             Animated,
             UnknownMaterial,
-            Masked,
-            Transparent,
             UnknownMaterial,
             Skinned,
             BrokenPlacement,
@@ -679,4 +668,166 @@ fn measure_large_bakes() {
         println!("{} triangles in", ball.geometry.indices.len() / 3);
         run("one sphere", &one, &settings(0.5, 20_000));
     }
+}
+
+/// The numbers of the objects that `stand_in` has triangles of.
+fn owners(stand_in: &StandIn) -> Vec<u32> {
+    let count = stand_in.mesh.geometry.indices.len() / 3;
+    assert_eq!(stand_in.owners.len(), count);
+    let mut owners = stand_in.owners.clone();
+    owners.sort_unstable();
+    owners.dedup();
+    owners
+}
+
+/// The objects of `city`, each with its number.
+fn numbered(mut sources: Vec<Source>) -> Vec<Source> {
+    for (number, source) in sources.iter_mut().enumerate() {
+        source.owners = Owners::One(number as u32);
+    }
+    sources
+}
+
+#[test]
+fn an_object_can_be_taken_out_of_a_stand_in_and_of_a_larger_one() {
+    let child = bake(&numbered(city(4)), &settings(1.0, 20_000)).unwrap();
+    assert_eq!(owners(&child), (0..16).collect::<Vec<_>>());
+    let parents = [3, 19].map(|first| {
+        let at = DVec3::new(f64::from(first / 16) * 512.0, 0.0, 0.0);
+        child.as_source(DMat4::from_translation(at), first)
+    });
+    let parents: Vec<Source> = parents.into_iter().flatten().collect();
+    let parent = bake(&parents, &settings(1.0, 20_000)).unwrap();
+    assert_eq!(owners(&parent), (3..35).collect::<Vec<_>>());
+
+    // The box in the second place of the first row, in the second city.
+    let gone = 19 + 1;
+    let left = without(parent.mesh.clone(), &parent.owners, |it| it == gone);
+    let all = triangles(&parent.mesh.geometry);
+    let is_in_it = |t: &[PackedVertex; 3]| {
+        let at = t.iter().map(|v| Vec3::from(v.position)).sum::<Vec3>() / 3.0;
+        (at.x - (512.0 + 30.0)).abs() < 7.0 && at.z.abs() < 7.0
+    };
+    let wanted: Vec<_> = all.iter().filter(|t| !is_in_it(t)).copied().collect();
+    assert_eq!(wanted.len(), all.len() - 12);
+    let positions = |all: &[[PackedVertex; 3]]| {
+        let mut all: Vec<_> = all
+            .iter()
+            .map(|t| t.map(|v| v.position.map(f32::to_bits)))
+            .collect();
+        all.sort_unstable();
+        all
+    };
+    assert_eq!(positions(&triangles(&left.geometry)), positions(&wanted));
+    assert_eq!(left.sections[0].index_count as usize, wanted.len() * 3);
+    assert_eq!(left.material_slots.len(), parent.mesh.material_slots.len());
+    let none = without(parent.mesh, &parent.owners, |_| true);
+    assert!(none.geometry.indices.is_empty() && none.sections.is_empty());
+}
+
+/// Where one surface goes round everything, each part of it is of what it is on.
+#[test]
+fn a_merged_surface_knows_what_it_is_round() {
+    let out = bake(&numbered(city(8)), &settings(1.0, 400)).unwrap();
+    assert!(out.mesh.geometry.indices.len() / 3 <= 400);
+    assert_eq!(owners(&out).len(), 64);
+    for (triangle, owner) in triangles(&out.mesh.geometry).iter().zip(&out.owners) {
+        let at = triangle
+            .iter()
+            .map(|v| Vec3::from(v.position))
+            .sum::<Vec3>()
+            / 3.0;
+        let of = Vec3::new((owner % 8) as f32 * 30.0, at.y, (owner / 8) as f32 * 30.0);
+        // The boxes are 30 m apart: in the middle between four it is 21 m.
+        assert!(at.distance(of) < 22.0, "{at} is of {owner}");
+    }
+}
+
+/// `half` of the picture is there, in stripes too thin for the atlas.
+fn stripes(half: bool) -> Arc<Material> {
+    let texel = |i: u32| {
+        let is_there = !half || i.is_multiple_of(2);
+        [40, 200, 40, if is_there { 255 } else { 0 }]
+    };
+    let image = Arc::new(Image {
+        width: 256,
+        height: 256,
+        rgba: (0..256 * 256).flat_map(texel).collect(),
+    });
+    let Material::Known(surface) = &*textured(image, 1.0) else {
+        unreachable!();
+    };
+    let mut surface = surface.clone();
+    surface.values.alpha_cutoff = Some(0.5);
+    Arc::new(Material::Known(surface))
+}
+
+#[test]
+fn leaves_keep_their_holes_and_panes_are_solid() {
+    let mesh = cube();
+    let mut glass = colour([0.2, 0.2, 0.9]);
+    glass.alpha = 0.3;
+    let glass = Arc::new(Material::Known(Box::new(Surface::flat(glass))));
+    let at = |x: f64| placed(DVec3::splat(20.0), DVec3::new(x, 0.0, 0.0));
+    let sources = numbered(vec![
+        source(&mesh, &stripes(true), at(0.0)),
+        source(&mesh, &glass, at(30.0)),
+    ]);
+    let out = bake(&sources, &settings(0.5, 20_000)).unwrap();
+    assert!(out.left_out.is_empty());
+    let cutoffs = out.mesh.material_slots.iter();
+    let cutoffs: Vec<_> = cutoffs.map(|slot| slot.surface.alpha_cutoff).collect();
+    assert_eq!(cutoffs, [None, Some(HOLES)]);
+    let image = &out.atlas.as_ref().unwrap().base_color;
+    let part = |number: usize| {
+        let section = out.mesh.sections[number];
+        let first = section.first_index as usize / 3;
+        let all = triangles(&out.mesh.geometry);
+        all[first..first + section.index_count as usize / 3].to_vec()
+    };
+    assert_eq!((part(0).len(), part(1).len()), (12, 12));
+    assert!(
+        part(0)
+            .iter()
+            .flatten()
+            .all(|v| texel(image, v.tex_coords0)[3] == 255)
+    );
+    // As much is left as the holes leave, in whole texels.
+    let (mut there, mut all) = (0, 0);
+    for t in part(1) {
+        for i in 1..40 {
+            for j in 1..40 - i {
+                let weights = [i, j, 40 - i - j].map(|it| it as f32 / 40.0);
+                let uv = [0, 1].map(|axis| {
+                    (0..3)
+                        .map(|c| t[c].tex_coords0[axis] * weights[c])
+                        .sum::<f32>()
+                });
+                let alpha = texel(image, uv)[3];
+                assert!(alpha == 0 || alpha == 255);
+                there += usize::from(alpha == 255);
+                all += 1;
+            }
+        }
+    }
+    let left = there as f32 / all as f32;
+    assert!((left - 0.5).abs() < 0.08, "{left}");
+
+    // Up to the next size, and in one surface round all: that is closed.
+    let top = bake(
+        &[out.as_source(DMat4::IDENTITY, 0).unwrap()],
+        &settings(0.5, 20_000),
+    );
+    assert_eq!(top.unwrap().mesh.sections.len(), 2);
+    let crowd: Vec<Source> = (0..400)
+        .map(|i| {
+            let at = DVec3::new(f64::from(i % 20) * 8.0, 0.0, f64::from(i / 20) * 8.0);
+            source(&mesh, &stripes(true), placed(DVec3::splat(7.0), at))
+        })
+        .collect();
+    let closed = bake(&crowd, &settings(0.5, 300)).unwrap();
+    assert_eq!(closed.mesh.sections.len(), 1);
+    assert_eq!(closed.mesh.material_slots[0].surface.alpha_cutoff, None);
+    let texels = &closed.atlas.unwrap().base_color.rgba;
+    assert!(texels.chunks(4).all(|it| it[3] == 255 || it[..3] == [0; 3]));
 }

@@ -838,7 +838,7 @@ mod tests {
             ("GLTF", Some("import_scale")),
             ("glb", Some("import_scale")),
             ("obj", Some("import_scale")),
-            ("usda", None),
+            ("usda", Some("import_scale")),
         ];
         for (ext, scale) in cases {
             let fields = options_schema(ext).expect(ext).fields;
