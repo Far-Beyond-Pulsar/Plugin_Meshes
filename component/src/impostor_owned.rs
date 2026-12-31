@@ -24,7 +24,7 @@ use pulsar_scenedb::{
 };
 
 use crate::components::{MeshAssetPath, StaticMeshComponent, mesh_asset_id, mesh_asset_residency};
-use crate::impostor_host::impostor_key;
+use crate::impostor_host::{AtEnd, impostor_key};
 
 /// A mesh asset (project-relative) and its material slots (JSON).
 pub(crate) type SourceKey = (String, String);
@@ -382,13 +382,23 @@ fn load_in_background(source: &SourceKey) -> Resolved {
     let name = std::path::Path::new(&path)
         .file_name()
         .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
+    let ends = fails_unanswered(Arc::clone(&cell));
     helio_tasks::submit(
         helio_tasks::JobSpec::new(format!("Load mesh for impostor: {name}")).owner("meshes"),
         move |_task| {
+            let _ends = ends;
             let _ = out.set(load_component(&path, &materials).map(LoadedSource::from));
         },
     );
     cell
+}
+
+/// Fails the load of `cell`'s mesh if it has no result yet when dropped
+/// ([`Owned::poll`] says so).
+fn fails_unanswered(cell: Resolved) -> AtEnd<impl Fn()> {
+    AtEnd(move || {
+        let _ = cell.set(Err("the job that loaded it ended without it".into()));
+    })
 }
 
 fn load_component(path: &str, materials: &str) -> Result<StaticMeshComponent, String> {
@@ -433,6 +443,22 @@ mod tests {
         let mut world = World::new();
         let entities = (0..n).map(|_| world.spawn()).collect();
         (world, entities)
+    }
+
+    #[test]
+    fn a_dead_load_job_ends_the_waiting() {
+        let (_world, e) = owners(1);
+        let mut owned = Owned::with_resolver(Box::new(|_| {
+            let cell = Resolved::default();
+            // The job ends without a result.
+            drop(fails_unanswered(Arc::clone(&cell)));
+            cell
+        }));
+        let want = ImpostorWant::new("assets/lost.mesh", "");
+        assert!(owned.set_owner(e[0], vec![want.clone()]));
+        assert!(owned.poll(), "settled");
+        assert_eq!(want.key(), None);
+        assert!(!owned.poll(), "nothing is loading");
     }
 
     #[test]

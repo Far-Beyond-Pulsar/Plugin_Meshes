@@ -2,6 +2,7 @@
 //! runtime contribution, grouped by the engine seam it plugs into.
 
 use engine_backend::scene::asset_geometry::AssetGeometryRegistration;
+use engine_backend::scene::asset_users::AssetHolderRegistration;
 use engine_backend::scene::content::ContentRegistration;
 use engine_backend::scene::game_hooks::{
     AssetChangedRegistration, AssetLinksChangedRegistration, AssetReadAheadRegistration,
@@ -153,6 +154,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "meshes.skeletal_rest_pose",
         on_changed: components::skeleton_file_changed,
+    });
+
+    // A material that cannot be loaded is listed with the meshes it is on.
+    p.add(AssetHolderRegistration {
+        origin: p.origin(),
+        name: "meshes.material_users",
+        users_of: meshes_component::mesh_materials::meshes_drawn_with,
     });
 
     // A headless run reports the mesh components and how many bound geometry.

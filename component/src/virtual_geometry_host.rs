@@ -737,16 +737,23 @@ impl VirtualGeometryHost {
             applied += 1;
             match swap {
                 Swap::Full => {
-                    // Its file has to be read first: it keeps the fallback until then.
-                    let reading = world
-                        .get::<StaticMeshComponent>(entity)
-                        .is_some_and(|mesh| {
-                            matches!(&mesh.full_geometry, Some(FullGeometry::Asset { mesh, .. })
-                            if !mesh.ready_to_upload())
-                        });
-                    if reading {
-                        waiting.push_back((entity, Swap::Full));
-                        continue;
+                    // Its file has to be read first: it keeps the fallback until then, and
+                    // for good if the read was given up.
+                    let unread = world.get::<StaticMeshComponent>(entity).and_then(|mesh| {
+                        match &mesh.full_geometry {
+                            Some(FullGeometry::Asset { mesh, .. }) if !mesh.ready_to_upload() => {
+                                Some(mesh.read_failed())
+                            }
+                            _ => None,
+                        }
+                    });
+                    match unread {
+                        Some(false) => {
+                            waiting.push_back((entity, Swap::Full));
+                            continue;
+                        }
+                        Some(true) => continue,
+                        None => {}
                     }
                     if let Some(mut mesh) = world.get_mut::<StaticMeshComponent>(entity) {
                         mesh.show_full_geometry();
