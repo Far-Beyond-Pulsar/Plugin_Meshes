@@ -120,6 +120,19 @@ impl Default for LoadConfig {
 }
 
 impl LoadConfig {
+    /// Scale a source by the unit it states (USD's `metersPerUnit`), so it
+    /// comes in as metres. `import_scale` applies on top. A file that states
+    /// none is left as it is.
+    fn in_stated_units(mut self, scene: &solid_rs::scene::Scene) -> Self {
+        let meters = scene.metadata.extra.get("metersPerUnit");
+        if let Some(meters) = meters.and_then(|value| value.as_float()) {
+            if meters.is_finite() && meters > 0.0 {
+                self.import_scale *= meters as f32;
+            }
+        }
+        self
+    }
+
     /// The limit of a source of `format` (an extension or a loader's format
     /// id). USD composes instances, so a small file can draw far more than
     /// memory holds; other formats have no limit here.
@@ -234,7 +247,7 @@ pub fn load_scene_file_with_config<P: AsRef<Path>>(
         .unwrap_or_else(|| PathBuf::from("."));
 
     // Convert to Helio structures
-    let config = config.limited_for(extension);
+    let config = config.limited_for(extension).in_stated_units(&solid_scene);
     let mut scene = convert_scene(&solid_scene, &base_dir, &config)?;
     gltf_materials::apply_file(path, &mut scene);
     Ok(scene)
@@ -430,7 +443,9 @@ pub fn load_scene_file_with_values<P: AsRef<Path>>(
 
     // Honour the conversion-layer keys (uv flip, scale) during conversion; the
     // loader has already honoured the ones it understands.
-    let config = LoadConfig::from_option_values(values).limited_for(extension);
+    let config = LoadConfig::from_option_values(values)
+        .limited_for(extension)
+        .in_stated_units(&solid_scene);
     let mut scene = convert_scene(&solid_scene, &base_dir, &config)?;
     gltf_materials::apply_file(path, &mut scene);
     Ok(scene)
@@ -485,7 +500,7 @@ pub fn load_scene_bytes_with_config(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let config = config.limited_for(format_id);
+    let config = config.limited_for(format_id).in_stated_units(&solid_scene);
     let mut scene = convert_scene(&solid_scene, &conversion_base_dir, &config)?;
     if matches!(format_id, "gltf" | "glb") {
         gltf_materials::apply(bytes, &mut scene);

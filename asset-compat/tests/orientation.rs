@@ -116,16 +116,19 @@ fn dir() -> std::path::PathBuf {
 #[test]
 fn a_centimetre_model_has_one_size_and_facing_in_every_format() {
     for (name, text, scale_key) in [
-        ("shape.obj", obj(), "import_scale"),
-        ("shape.gltf", gltf(), "import_scale"),
-        ("shape.fbx", fbx(), "unit_scale"),
-        ("shape.usda", usda(), "import_scale"),
+        ("shape.obj", obj(), Some("import_scale")),
+        ("shape.gltf", gltf(), Some("import_scale")),
+        ("shape.fbx", fbx(), Some("unit_scale")),
+        // The stage states centimetres, so it needs no scale.
+        ("shape.usda", usda(), None),
     ] {
         let path = dir().join(name);
         fs::write(&path, text).unwrap();
         let mut values = OptionValues::new();
         values.set("merge_meshes", OptionValue::Bool(true));
-        values.set(scale_key, OptionValue::Float(0.01));
+        if let Some(scale_key) = scale_key {
+            values.set(scale_key, OptionValue::Float(0.01));
+        }
         let scene =
             load_scene_file_with_values(&path, &values).unwrap_or_else(|e| panic!("{name}: {e}"));
         let mesh = scene.sectioned_mesh.expect("a mesh");
