@@ -13,8 +13,8 @@ use glam::{DMat4, DVec3, Mat4, Quat, Vec3};
 use helio_core::frame_values::COORDINATE_SPACES;
 use helio_core::graph::ports::{Io, Port, PortDecl, Value};
 use helio_core::{
-    DescriptorContext, GpuCameraUniforms, PassContext, PassIo, RenderGraph, RenderPass,
-    PortReads, Result as HelioResult,
+    DescriptorContext, GpuCameraUniforms, PassContext, PassIo, PortReads, RenderGraph, RenderPass,
+    Result as HelioResult,
 };
 use helio_mesh_api::{
     DrawIndexedIndirectArgs, GpuDrawCall, GpuInstanceData, IndirectDispatchArgs,
@@ -489,8 +489,18 @@ fn frustum_cull_matches_the_cpu_reference_over_random_views_and_places() {
         for (g, (draw, args)) in batch.draws.iter().zip(&indirect).enumerate() {
             let at = format!("trial {trial}, group {g}");
             assert_eq!(
-                (args.index_count, args.first_index, args.base_vertex, args.first_instance),
-                (draw.index_count, draw.first_index, draw.vertex_offset, draw.first_instance),
+                (
+                    args.index_count,
+                    args.first_index,
+                    args.base_vertex,
+                    args.first_instance
+                ),
+                (
+                    draw.index_count,
+                    draw.first_index,
+                    draw.vertex_offset,
+                    draw.first_instance
+                ),
                 "{at}"
             );
             let slots = draw.first_instance..draw.first_instance + draw.instance_count;
@@ -512,7 +522,10 @@ fn frustum_cull_matches_the_cpu_reference_over_random_views_and_places() {
                     .copied()
                     .filter(|&i| batch.over_a_pixel(&view, i as usize, 1.001))
                     .collect();
-                assert!(lost.is_empty(), "{at}: visible instances {lost:?} are not drawn");
+                assert!(
+                    lost.is_empty(),
+                    "{at}: visible instances {lost:?} are not drawn"
+                );
                 subpixel += usize::from(!must.is_empty());
                 continue;
             }
@@ -527,7 +540,10 @@ fn frustum_cull_matches_the_cpu_reference_over_random_views_and_places() {
                 );
             }
             for i in &drawn {
-                assert!(may.contains(i), "{at}: instance {i} is drawn from outside the view");
+                assert!(
+                    may.contains(i),
+                    "{at}: instance {i} is drawn from outside the view"
+                );
             }
             assert!(
                 drawn
