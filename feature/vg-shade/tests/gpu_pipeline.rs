@@ -14,6 +14,40 @@ use wgpu::util::DeviceExt;
 
 const HIDDEN_FROM_ROW: u32 = 52;
 const CLASSIC_DEPTH: f32 = 0.5;
+/// The handle of the first material's base colour texture, and the slot of the
+/// bound table that holds its image after an update.
+const COLOUR_TEXTURE: u32 = 1;
+const UPDATED_SLOT: u32 = 2;
+
+fn word(bytes: &[u8], i: usize) -> u32 {
+    let word = bytes[i * 4..].first_chunk().expect("a whole word");
+    u32::from_le_bytes(*word)
+}
+
+/// A texture of one colour, half as wide as [`texture`] makes them.
+fn coarse_texture(gpu: &Gpu, colour: [u8; 4]) -> wgpu::Texture {
+    const HALF: u32 = N / 2;
+    gpu.device.create_texture_with_data(
+        &gpu.queue,
+        &wgpu::TextureDescriptor {
+            label: Some("updated"),
+            size: wgpu::Extent3d {
+                width: HALF,
+                height: HALF,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &colour.repeat((HALF * HALF) as usize),
+    )
+}
 
 #[test]
 fn resolve_bin_shade_and_final_depth() {
@@ -112,7 +146,7 @@ fn resolve_bin_shade_and_final_depth() {
     rows.extend(row_b);
     let static_objects = init("static_objects", bytemuck::cast_slice(&rows), storage);
     let mut mat_a = material([0.8, 0.4, 0.2, 1.0], 0);
-    mat_a[12] = 0; // base colour texture 0 (white): exercises textureSampleGrad
+    mat_a[12] = COLOUR_TEXTURE; // white: exercises textureSampleGrad
     let mut materials_words = mat_a.to_vec();
     materials_words.extend(material([0.2, 0.6, 0.9, 1.0], 1)); // clear-coat class
     let materials = init("materials", bytemuck::cast_slice(&materials_words), storage);
@@ -141,7 +175,15 @@ fn resolve_bin_shade_and_final_depth() {
     let graph_textures = helio_mats::create_empty_graph_textures(device);
     let demand = helio_mats::create_demand_buffer(device, binding.max_textures);
     let feedback = helio_mats::create_feedback_buffer(device);
-    let views: Vec<&wgpu::TextureView> = (0..binding.max_textures).map(|_| &white_view).collect();
+    // What the colour texture becomes once it is updated: green, and as coarse as
+    // an update arrives, without the largest level.
+    let updated_view = coarse_texture(&gpu, [0, 255, 0, 255]).create_view(&Default::default());
+    let views: Vec<&wgpu::TextureView> = (0..binding.max_textures)
+        .map(|slot| match slot as u32 {
+            UPDATED_SLOT => &updated_view,
+            _ => &white_view,
+        })
+        .collect();
 
     // ── raster results, simulated on the CPU ──
     struct Expect {
@@ -395,7 +437,6 @@ fn resolve_bin_shade_and_final_depth() {
     }
 
     // ── each pixel's program, and a bin a program ──
-    let word = |b: &[u8], i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
     let pixel_programs = read_buffer(
         &gpu,
         pass.pixel_program_buffer().unwrap(),
@@ -498,6 +539,76 @@ fn resolve_bin_shade_and_final_depth() {
             None => assert_eq!(d, classic[i], "pixel {i} must keep the classic depth"),
         }
     }
+
+    // ── an updated texture: the same handle, another image in another slot ──
+    // The material row did not change, so its pixels show the new image at once, and
+    // the level they need is still named by that handle, counted from the whole image
+    // though the new one lacks its largest level.
+    let demanded = |label: &str| {
+        let words = read_buffer(&gpu, &demand, u64::from(UPDATED_SLOT + 1) * 4);
+        let named = word(&words, COLOUR_TEXTURE as usize);
+        assert_ne!(named, helio_mats::TEXTURE_DEMAND_UNSEEN, "{label}: unseen");
+        assert_ne!(
+            named,
+            helio_mats::TEXTURE_DEMAND_VACANT_NAMED,
+            "{label}: read while it had no image"
+        );
+        assert_eq!(
+            word(&words, UPDATED_SLOT as usize),
+            helio_mats::TEXTURE_DEMAND_UNSEEN,
+            "{label}: the slot is no handle"
+        );
+        named
+    };
+    let before = demanded("before the update");
+    let entry = pulsar_scenedb::gpu::texture_entry::TextureEntry {
+        physical: UPDATED_SLOT,
+        first_level: 1,
+        ..Default::default()
+    };
+    gpu.queue.write_buffer(
+        &entries,
+        u64::from(COLOUR_TEXTURE) * 8,
+        bytemuck::cast_slice(&entry.pack()),
+    );
+    gpu.queue
+        .write_buffer(&demand, 0, &[0xff; 4 * (UPDATED_SLOT as usize + 1)]);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    pass.encode(
+        device,
+        &gpu.queue,
+        &mut encoder,
+        N,
+        N,
+        &inputs!(None),
+        &VgShadeTargets {
+            albedo: &albedo_v,
+            normal: &normal_v,
+            orm: &orm_v,
+            emissive: &emissive_v,
+            surface_tag: &surface_v,
+            lobes: &lobes_v,
+            specular: &specular_v,
+            velocity: &velocity_v,
+            depth: &scene_depth_v,
+        },
+        &VgShadeGlobals {
+            screen_width: w,
+            screen_height: h,
+            ..Default::default()
+        },
+    );
+    gpu.queue.submit([encoder.finish()]);
+    let updated_px = read_texture(&gpu, &albedo, 4, wgpu::TextureAspect::All);
+    for (i, _) in (0..)
+        .zip(&expect)
+        .filter(|(_, e)| matches!(e, Some(e) if e.tri == 0))
+    {
+        let rgba = &updated_px[i * 4..i * 4 + 4];
+        assert_eq!((rgba[0], rgba[2]), (0, 0), "pixel {i} shows the old image");
+        assert!(rgba[1].abs_diff(102) <= 2, "pixel {i}: {rgba:?}");
+    }
+    assert_eq!(demanded("after the update"), before);
 
     // ── debug views: every view runs clean and writes what it should ──
     let zeros = |label: &str, bytes: usize| init(label, &vec![0u8; bytes], storage);

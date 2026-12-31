@@ -72,6 +72,14 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 property edit, and at a level save and at Play for a curve that changed. Splines is an optional requirement. The source
 is not subdivided, and roll is authored as a value at each end of the curve. It compiles; its tests and the editor flow have not been run.
 
+## Stand-ins of squares
+
+`meshes_component::square_bake` makes one far stand-in for one square of a level, on the CPU: the square's static
+opaque meshes merged and simplified within an error in metres and to a triangle limit, with their materials baked
+into one small atlas. Its input is decoded mesh data and resolved materials, its output a `.mesh` and images, and a
+stand-in is itself input for a larger square. Masked, transparent, animated and unknown materials and skinned meshes
+are left out with a reason. Nothing calls it yet, and nothing draws what it makes.
+
 ## Lights of a source file
 
 `helio-asset-compat` gives a source's lights as `ConvertedScene::lights`, one row for each visible node

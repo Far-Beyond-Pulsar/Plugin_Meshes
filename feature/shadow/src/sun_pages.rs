@@ -7,8 +7,8 @@
 //!
 //! A page is drawn when it is planned and kept from then on; all are drawn
 //! again when the static casters change. Casters a source draws itself
-//! (`ShadowProxySource`) have no way into a page yet, so a scene with one is
-//! left to the cascades.
+//! (`ShadowProxySource`) and those of mesh instance sets have no way into a
+//! page yet, so a scene with either is left to the cascades.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use helio_light_api::{
     DepthRange, GpuShadowMatrix, SunLayer, SunPageDraw, SunPageResolve, SunPages, SunPagesSlot,
     MAX_SHADOW_FACES, SUN_DRAW_SIDE,
 };
-use helio_mesh_api::ObjectBatchFrameData;
+use helio_mesh_api::{MeshSetLink, ObjectBatchFrameData};
 
 /// Metres of casters a page holds toward the sun and away from it, from the
 /// eye's depth, and the step that depth moves in: pages keep their near
@@ -91,6 +91,8 @@ pub(crate) struct SunPageFrame<'a> {
 /// The meshes' hold on the sun's pages and what it draws them with.
 pub(crate) struct SunPageFiller {
     slot: SunPagesSlot,
+    /// The scene's instance sets, whose casters are not in the pages.
+    sets: Option<MeshSetLink>,
     pages: Option<SunPages>,
     resolve: SunPageResolve,
     uploads: Option<helio_core::upload::FrameUploads>,
@@ -101,7 +103,7 @@ pub(crate) struct SunPageFiller {
 }
 
 impl SunPageFiller {
-    pub fn new(device: &wgpu::Device, slot: SunPagesSlot) -> Self {
+    pub fn new(device: &wgpu::Device, slot: SunPagesSlot, sets: Option<MeshSetLink>) -> Self {
         let drawn = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("MeshShadow/SunPageView"),
             size: wgpu::Extent3d {
@@ -119,6 +121,7 @@ impl SunPageFiller {
         });
         Self {
             slot,
+            sets,
             pages: None,
             resolve: SunPageResolve::new(device),
             uploads: None,
@@ -162,7 +165,8 @@ impl SunPageFiller {
         if let Some(uploads) = &self.uploads {
             uploads.end_frame();
         }
-        if frame.sources {
+        let sets = self.sets.as_ref().map(MeshSetLink::table);
+        if frame.sources || sets.is_some_and(|sets| sets.casts && sets.cells > 0) {
             self.pages = None;
             return Vec::new();
         }

@@ -2652,6 +2652,31 @@ fn diffuse_streams_skip_what_a_diffuse_consumer_does_not_read() {
     }
 }
 
+/// An instance with a negative scale has the bumps of one without: a normal
+/// map that leans up the quad leans up the mirrored quad too.
+#[test]
+fn a_mirrored_instance_has_the_same_bumps() {
+    let Some(gpu) = gpu() else { return };
+    let texture = mip_texture(gpu, 4, |_| [128, 210, 225, 255]);
+    let mut row = material(0.8, 0.0);
+    row.tex_normal = TEXTURE;
+    row.flags = helio_mats::FLAG_HAS_NORMAL_MAP;
+    let normals = [1.0, -1.0].map(|side| {
+        let quads = [Quad {
+            transform: Mat4::from_scale(Vec3::new(side, 1.0, 1.0)),
+            ..Default::default()
+        }];
+        let scene = scene(gpu, &quads);
+        let table = textured_materials(gpu, &quad_rows(&quads, &[row]), &texture);
+        let rays = rays_onto(1, 16, 0.0);
+        let (traced, _) = trace_detail(gpu, &rays, &scene, &table, SurfaceDetail::Full);
+        Vec3::from(stream::unpack_unit(traced.surfaces[5].normal))
+    });
+    let [plain, mirrored] = normals;
+    assert!(plain.y > 0.4, "it leans up: {plain}");
+    assert!(angle(plain, mirrored) < 0.02, "{mirrored}, not {plain}");
+}
+
 /// A metalness map whose texels are not here (streamed out, or on their way)
 /// is no metal: its row's factor is 1, and white times that would send no
 /// diffuse light back from any such surface.
