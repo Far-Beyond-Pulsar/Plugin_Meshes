@@ -1,19 +1,17 @@
-//! Color Grading Demo — interactive lift/gamma/gain, hue shift, LUT.
+//! Color Grading Demo — interactive lift/gamma/gain, hue shift, grading table.
 //!
 //! Controls:
 //!   WASD        — move
 //!   Space/Shift — up/down
 //!   Mouse drag  — look
-//!   1/2/3       — cycle grading mode (simple / lift-gamma-gain / LUT)
+//!   1/2/3       — cycle grading mode (simple / lift-gamma-gain / table)
 //!   Q/E         — adjust hue shift
-//!   R/F         — adjust LUT intensity
-//!   T/G         — cycle LUT size (16/32/64)
+//!   R/F         — adjust the grade's strength
 //!   Escape      — release / exit
 
 use meshes_examples::v3_demo_common;
 
 use helio::{Camera, Renderer, RendererConfig, TonemapOperator};
-use helio_pass_postprocess::LutBuilder;
 use pulsar_scenedb::SceneDb;
 use v3_demo_common::{
     build_default_renderer_with_context, cube_mesh, make_material, new_scene_db_with_gpu_mirror,
@@ -30,6 +28,51 @@ use winit::{
 
 use std::collections::HashSet;
 use std::sync::Arc;
+
+/// A warm film look as a grading table: an S curve on each channel, warm
+/// lights and cool shadows.
+fn warm_film_table(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    use wgpu::util::DeviceExt;
+    const SIZE: u32 = 33;
+    let mut texels = Vec::with_capacity((SIZE * SIZE * SIZE) as usize);
+    let at = |i: u32| i as f32 / (SIZE - 1) as f32;
+    for b in 0..SIZE {
+        for g in 0..SIZE {
+            for r in 0..SIZE {
+                let colour = [at(r), at(g), at(b)];
+                let warmth = 0.12 * (colour[0] * 0.3 + colour[1] * 0.6 + colour[2] * 0.1 - 0.5);
+                let look = [warmth, 0.0, -warmth];
+                let out: [u8; 3] = std::array::from_fn(|c| {
+                    let v = colour[c];
+                    let curve = v * v * (3.0 - 2.0 * v);
+                    (((v + curve) * 0.5 + look[c]).clamp(0.0, 1.0) * 255.0).round() as u8
+                });
+                texels.extend([out[0], out[1], out[2], 255]);
+            }
+        }
+    }
+    let texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("Color Grading Demo Table"),
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: SIZE,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &texels,
+    );
+    texture.create_view(&Default::default())
+}
 
 fn main() {
     env_logger::init();
@@ -65,14 +108,6 @@ struct AppState {
     grading_mode: u32, // 0=simple, 1=lift-gamma-gain, 2=LUT
     hue_shift: f32,
     lut_intensity: f32,
-    lut_size: u32,
-    lut_generation: u32,
-
-    // GPU LUT builder (manual dispatch before render)
-    lut_builder: Option<LutBuilder>,
-    /// The settings the LUT is built from (this host's, as the tone map's
-    /// baseline sees them).
-    settings_buffer: wgpu::Buffer,
 }
 
 impl App {
@@ -84,14 +119,13 @@ impl App {
         let mode = match state.grading_mode {
             0 => "Simple",
             1 => "Lift-Gamma-Gain",
-            _ => "3D LUT",
+            _ => "Table",
         };
         let title = format!(
-            "Color Grading — {} | Hue: {:.0}° | LUT: {:.0}% | {}³",
+            "Color Grading — {} | Hue: {:.0}° | Strength: {:.0}%",
             mode,
             state.hue_shift,
             state.lut_intensity * 100.0,
-            state.lut_size,
         );
         state.window.set_title(&title);
     }
@@ -207,16 +241,12 @@ impl ApplicationHandler for App {
             point_light([3.0, 4.0, -3.0], [1.0, 0.9, 0.7], 20.0, 15.0),
         );
 
-        // Create LUT builder
-        let lut_builder = LutBuilder::new(&device, 16);
-        let settings_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Color Grading Demo Settings"),
-            size: std::mem::size_of::<helio_pass_postprocess::GpuPostProcessUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM
-                | wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        renderer.set_scene_payload(
+            &helio_pass_postprocess::GRADING_TABLES,
+            Arc::new(helio_pass_postprocess::GradingTables(warm_film_table(
+                &device, &queue,
+            ))),
+        );
 
         self.state = Some(AppState {
             window,
@@ -236,10 +266,6 @@ impl ApplicationHandler for App {
             grading_mode: 0,
             hue_shift: 0.0,
             lut_intensity: 1.0,
-            lut_size: 16,
-            lut_generation: 1,
-            lut_builder: Some(lut_builder),
-            settings_buffer,
         });
 
         App::update_title(self.state.as_ref().unwrap());
@@ -294,7 +320,6 @@ impl ApplicationHandler for App {
                         }
                         KeyCode::Digit3 => {
                             state.grading_mode = 2;
-                            state.lut_generation += 1;
                             true
                         }
                         KeyCode::KeyQ => {
@@ -311,18 +336,6 @@ impl ApplicationHandler for App {
                         }
                         KeyCode::KeyF => {
                             state.lut_intensity = (state.lut_intensity + 0.1).clamp(0.0, 1.0);
-                            true
-                        }
-                        KeyCode::KeyT => {
-                            state.lut_size = match state.lut_size {
-                                16 => 32,
-                                32 => 64,
-                                _ => 16,
-                            };
-                            if let Some(ref mut b) = state.lut_builder {
-                                b.on_resize(&state.device, state.lut_size);
-                            }
-                            state.lut_generation += 1;
                             true
                         }
                         _ => false,
@@ -431,52 +444,21 @@ impl ApplicationHandler for App {
                 match state.grading_mode {
                     0 => {
                         // Simple: contrast + saturation boost
-                        settings.lut_platform = 0;
                         settings.color_contrast = [1.2, 1.2, 1.2];
                         settings.color_saturation = [1.3, 1.3, 1.3];
                     }
                     1 => {
                         // Lift/Gamma/Gain
-                        settings.lut_platform = 0;
                         settings.lift_color = [0.02, 0.01, 0.04]; // slight purple shadows
                         settings.gamma_color = [0.95, 1.0, 1.05];
                         settings.gain_color = [1.1, 1.0, 0.95]; // warm highlights
                         settings.hue_shift = state.hue_shift;
                     }
                     _ => {
-                        // 3D LUT
-                        settings.lut_platform = 1;
+                        // Grading table
+                        settings.lut_table = 1;
                         settings.lut_intensity = state.lut_intensity;
                         settings.hue_shift = state.hue_shift;
-                    }
-                }
-
-                state.queue.write_buffer(
-                    &state.settings_buffer,
-                    0,
-                    bytemuck::bytes_of(&settings.to_gpu()),
-                );
-                let resolved = state.settings_buffer.clone();
-                // Build LUT if needed
-                if let Some(ref mut builder) = state.lut_builder {
-                    let rebuilt = builder.build_if_needed(
-                        &state.device,
-                        &state.queue,
-                        &resolved,
-                        state.lut_generation,
-                    );
-                    // The builder rewrites one texture: the tone map is given its
-                    // view once (a feature setting, so the graph rebuilds once).
-                    let _ = rebuilt;
-                    if state
-                        .renderer
-                        .feature::<helio_pass_postprocess::ColorGradingLut>()
-                        .is_none()
-                    {
-                        let view = builder.lut_view().clone();
-                        state
-                            .renderer
-                            .set_feature(helio_pass_postprocess::ColorGradingLut(view));
                     }
                 }
 

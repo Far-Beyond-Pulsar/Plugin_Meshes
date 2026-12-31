@@ -297,6 +297,40 @@ pub const RAY_DRAWN_ERROR: helio_core::PayloadContract<f32> =
 pub const RAY_GROUND_ROWS: helio_core::PayloadContract<u32> =
     helio_core::PayloadContract::new("ray_ground_rows");
 
+/// The most boxes [`RayGroundChanges`] holds apart: past it they are one box
+/// around them all.
+pub const RAY_GROUND_CHANGE_BOXES: usize = 64;
+
+/// World boxes (axis-aligned, min and max) where the traced ground changed,
+/// kept until the ground's pass takes them: a mesh flagged
+/// [`RAY_INSTANCE_GROUND`] joined the traced scene, left it, moved or was
+/// refit. Never more than [`RAY_GROUND_CHANGE_BOXES`], taken or not.
+#[derive(Debug, Default)]
+pub struct RayGroundChanges(std::sync::Mutex<Vec<[glam::DVec3; 2]>>);
+
+impl RayGroundChanges {
+    pub fn push(&self, change: [glam::DVec3; 2]) {
+        let mut boxes = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        boxes.push(change);
+        if boxes.len() > RAY_GROUND_CHANGE_BOXES {
+            let all = boxes
+                .iter()
+                .fold(change, |[lo, hi], [a, b]| [lo.min(*a), hi.max(*b)]);
+            *boxes = vec![all];
+        }
+    }
+
+    /// The changes since the last call.
+    pub fn take(&self) -> Vec<[glam::DVec3; 2]> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// The frame's [`RayGroundChanges`], published with the TLAS: foliage on what
+/// changed is placed again.
+pub const RAY_GROUND_CHANGES: helio_core::PayloadContract<RayGroundChanges> =
+    helio_core::PayloadContract::new("ray_ground_changes");
+
 /// [`RayInstance::flags`]: where its coordinate space slot is (bits 8..16).
 pub const RAY_INSTANCE_SPACE_SHIFT: u32 = 8;
 

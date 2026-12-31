@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! component instance   InstancedMeshComponent, and written here:
-//!                      OwnedGeometryWants (its mesh, held by crate::owned_geometry_host)
+//!                      OwnedGeometryWants (its mesh, held by crate::owned_geometry_host;
+//!                      withdrawn far away in a level that streams, see [`distance`])
 //!                      InstancedMeshPlacements (what picking reads)
 //! a file               a worker reads its index once: sets and cells
 //! a set                gets a range of the records and one of the cells, then
@@ -46,6 +47,8 @@ use crate::instanced_mesh_rays::{RaySet, RaySets};
 use crate::instanced_mesh_settings::ray_standins;
 use crate::owned_geometry_host::OwnedGeometryHost;
 use crate::virtual_geometry_instances::Output;
+
+pub mod distance;
 
 /// Records read and uploaded at a time (8 MiB).
 const BATCH_RECORDS: u32 = 1 << 18;
@@ -96,6 +99,10 @@ struct Set {
     authored: InstancedMeshComponent,
     source: Source,
     want: OwnedGeometryWant,
+    /// Its mesh is not asked for ([`distance`]): the set is not drawn or traced.
+    released: bool,
+    /// Where its object was when that was last decided.
+    judged: [[f32; 4]; 3],
     /// Tells this loading of the set from another in what a worker sends back.
     load: u64,
     state: Loading,
@@ -203,6 +210,7 @@ pub(crate) struct InstancedMeshHost {
     places: Option<Places>,
     watched: HashSet<Entity>,
     arrivals: Arrivals,
+    distance: distance::Distance,
 }
 
 struct Places {
@@ -236,6 +244,7 @@ impl InstancedMeshHost {
             places: None,
             watched: HashSet::new(),
             arrivals: Arrivals::default(),
+            distance: Default::default(),
         }
     }
 
@@ -340,12 +349,14 @@ impl InstancedMeshHost {
     }
 
     /// Brings the sets up to date. `owned` has been synced this frame or is
-    /// synced after: a want is answered a frame or more later either way.
+    /// synced after: a want is answered a frame or more later either way. `pixels`: how many
+    /// pixels across a sphere of 1 m radius is at 1 m, once a camera has drawn.
     pub(crate) fn sync(
         &mut self,
         scene: &SharedScene,
         owned: &OwnedGeometryHost,
         runtime: &VgRuntime,
+        pixels: Option<f32>,
     ) {
         let mut writes: Vec<(Entity, Write)> = Vec::new();
         let mut changed = false;
@@ -380,6 +391,8 @@ impl InstancedMeshHost {
             changed |= self.take_batch();
             changed |= self.place(&mut writes);
             self.ask();
+            // What the sets hold, not where they are: a moving object is no reason to walk.
+            let remade = changed;
             let placed = self.places_changed(world, changed);
             let (ready, version) = runtime.asset_ready_rows(0);
             let wants = self
@@ -393,6 +406,7 @@ impl InstancedMeshHost {
             if placed || moved {
                 changed |= self.follow_objects(world);
             }
+            changed |= self.follow_distance(world, pixels, remade, &mut writes);
             if changed || moved || geometry {
                 self.seen = Some(now);
                 let slots: HashMap<[u32; 4], u32> = ready
@@ -419,6 +433,9 @@ impl InstancedMeshHost {
                         scene
                             .world
                             .insert(entity, InstancedMeshPlacements(placements));
+                    }
+                    Write::Release => {
+                        scene.world.remove::<OwnedGeometryWants>(entity);
                     }
                     Write::Nothing => {
                         scene.world.remove::<OwnedGeometryWants>(entity);
@@ -475,11 +492,14 @@ impl InstancedMeshHost {
             };
             let want = want_of(component);
             let old = self.sets.remove(&entity);
-            let same_want = old.as_ref().is_some_and(|set| set.want.key() == want.key());
+            // A new set asks for its mesh once it is judged ([`distance`]).
+            let released = old.as_ref().is_none_or(|set| set.released);
             let want = match &old {
-                Some(set) if same_want => set.want.clone(),
+                Some(set) if set.want.key() == want.key() => set.want.clone(),
                 _ => {
-                    writes.push((entity, Write::Want(want.clone())));
+                    if !released {
+                        writes.push((entity, Write::Want(want.clone())));
+                    }
                     want
                 }
             };
@@ -507,6 +527,8 @@ impl InstancedMeshHost {
                     authored: component.clone(),
                     source,
                     want,
+                    released,
+                    judged: object,
                     load,
                     state,
                     object,
@@ -915,7 +937,7 @@ impl InstancedMeshHost {
         let sets = self
             .sets
             .values()
-            .filter(|set| set.shown && set.holds_records())
+            .filter(|set| set.shown && !set.released && set.holds_records())
             .filter_map(|set| {
                 let Loading::Placed { placements, .. } = &set.state else {
                     return None;
@@ -968,7 +990,10 @@ impl InstancedMeshHost {
             };
             if let Loading::Placed { placements, .. } = &set.state {
                 *placements.mesh.write().unwrap_or_else(|p| p.into_inner()) =
-                    owned.holder(set.want.key());
+                    owned.holder(set.want.key()).filter(|_| !set.released);
+            }
+            if set.released {
+                continue;
             }
             let Some(info) = set.want.info().filter(|_| set.shown && set.holds_records()) else {
                 continue;
@@ -1166,6 +1191,8 @@ struct Group {
 enum Write {
     Want(OwnedGeometryWant),
     Placements(Arc<Placements>),
+    /// Takes the set's want off its component.
+    Release,
     Nothing,
 }
 

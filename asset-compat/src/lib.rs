@@ -6,6 +6,8 @@
 
 mod bvh;
 mod camera_converter;
+mod fbx_guard;
+mod fbx_scene;
 pub mod gltf_materials;
 mod ies;
 mod light_converter;
@@ -38,6 +40,8 @@ pub use scene_converter::{
     convert_scene, ConvertedMesh, ConvertedMeshSection, ConvertedScene, ConvertedSectionedMesh,
     LightSource, MaterialCoverage, MaterialFactors, MaterialImage, MaterialSource, MeshInstance,
 };
+/// Which files a glTF may name.
+pub use solid_gltf::uri as gltf_uri;
 pub use tangents::{corner_tangents, Corner, CornerTangent};
 pub use texture_loader::TextureSemantic;
 
@@ -203,6 +207,7 @@ pub fn load_scene_file_with_config<P: AsRef<Path>>(
     );
     log::info!("Detected extension: {}", extension);
 
+    fbx_guard::check_file(path, extension)?;
     let registry = import_registry();
 
     // Load the scene
@@ -211,9 +216,7 @@ pub fn load_scene_file_with_config<P: AsRef<Path>>(
     // working directory and fail for any glTF with external buffers.
     let mut options = solid_rs::traits::LoadOptions::default();
     options.base_dir = path.parent().map(Path::to_path_buf);
-    let mut solid_scene = registry
-        .load_file_with_options(path, &options)
-        .map_err(|e| AssetError::Solid(e))?;
+    let mut solid_scene = read_sound(|| registry.load_file_with_options(path, &options))?;
     apply_source_options(&mut solid_scene, extension, &OptionValues::new());
 
     log::info!(
@@ -308,6 +311,10 @@ pub fn options_schema_for_extension(ext: &str) -> Option<OptionsSchema> {
 fn apply_source_options(scene: &mut solid_rs::scene::Scene, format: &str, values: &OptionValues) {
     if format.eq_ignore_ascii_case("fbx") {
         scene.extensions.insert(light_converter::FbxLights);
+        fbx_scene::strip_class_prefixes(scene);
+        // Before any node is turned: the inverse bind matrices then lead from
+        // the mesh to the joint whatever turns the joints.
+        fbx_scene::bind_from_mesh_space(scene);
     }
     if !values.bool_or(IMPORT_ANIMATIONS, true) {
         scene.animations.clear();
@@ -392,18 +399,20 @@ pub fn load_scene_file_with_values<P: AsRef<Path>>(
         extension
     );
 
+    fbx_guard::check_file(path, extension)?;
     let registry = import_registry();
     // A glTF names its `.bin` and textures relative to the file, and
     // configured loading passes no base directory. The engine-package loader reads
     // options of its own, which only configured loading hands it.
-    let mut solid_scene = if matches!(extension.to_ascii_lowercase().as_str(), "uasset" | "umap") {
-        registry.load_file_configured(path, values)
-    } else {
-        let mut options = values.to_load_options();
-        options.base_dir = path.parent().map(Path::to_path_buf);
-        registry.load_file_with_options(path, &options)
-    }
-    .map_err(AssetError::Solid)?;
+    let mut solid_scene = read_sound(|| {
+        if matches!(extension.to_ascii_lowercase().as_str(), "uasset" | "umap") {
+            registry.load_file_configured(path, values)
+        } else {
+            let mut options = values.to_load_options();
+            options.base_dir = path.parent().map(Path::to_path_buf);
+            registry.load_file_with_options(path, &options)
+        }
+    })?;
     apply_source_options(&mut solid_scene, extension, values);
 
     log::info!(
@@ -456,6 +465,9 @@ pub fn load_scene_bytes_with_config(
     let mut options = solid_rs::traits::LoadOptions::default();
     options.base_dir = base_dir.map(Path::to_path_buf);
 
+    if format_id.eq_ignore_ascii_case("fbx") {
+        fbx_guard::check(bytes)?;
+    }
     let mut solid_scene = registry
         .load_from(Cursor::new(bytes), format_id, &options)
         .map_err(AssetError::Solid)?;
@@ -617,4 +629,12 @@ mod configurator_tests {
         assert!(config.flip_uv_y);
         assert_eq!(config.import_scale, glam::Vec3::splat(0.01));
     }
+}
+
+/// What `read` makes of a source file. A damaged file can break the arithmetic of
+/// a parser, which panics in a debug build: that is an error of the file, too.
+fn read_sound<T>(read: impl FnOnce() -> solid_rs::Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .map_err(|_| AssetError::InvalidData("the file is damaged".into()))?
+        .map_err(AssetError::Solid)
 }

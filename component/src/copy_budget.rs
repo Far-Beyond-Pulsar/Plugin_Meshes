@@ -31,8 +31,34 @@ const KEPT_AREA: f32 = 0.8;
 /// 9 did not at 1 % of their radius, and take 28 MiB more so that they do (calculated).
 const KEPT_COVER: f32 = 0.9;
 
-/// What copies may take over their floors where the project names no limit.
+/// The least copies may take over their floors where the project names no limit, and what they may
+/// take where the card's memory cannot be read (Metal, a browser).
 pub const AUTOMATIC_EXTRA: u64 = 256 << 20;
+
+/// The most copies take over their floors by themselves, however large the card.
+const MOST_AUTOMATIC_EXTRA: u64 = 2048 << 20;
+
+/// How far a card's share must be past a step before [`automatic_extra`] moves: the system's budget
+/// for a process moves as other programs start and stop, and every move settles all copies again.
+const STEP_MARGIN: u64 = 64 << 20;
+
+/// What copies may take over their floors on a card that lends this process `card_budget` bytes: an
+/// eighth of it in steps of [`AUTOMATIC_EXTRA`], at least one step and at most
+/// [`MOST_AUTOMATIC_EXTRA`]. `held` is the present figure.
+pub fn automatic_extra(held: u64, card_budget: Option<u64>) -> u64 {
+    let Some(budget) = card_budget else {
+        return held;
+    };
+    let share = budget / 8;
+    let step = |bytes: u64| {
+        (bytes / AUTOMATIC_EXTRA * AUTOMATIC_EXTRA).clamp(AUTOMATIC_EXTRA, MOST_AUTOMATIC_EXTRA)
+    };
+    let (lower, upper) = (
+        step(share.saturating_sub(STEP_MARGIN)),
+        step(share + STEP_MARGIN),
+    );
+    held.clamp(lower, upper)
+}
 
 /// Part of the budget that stays free when copies get finer again, so a scene at the edge of its
 /// budget does not cut its copies back and forth.
@@ -52,8 +78,10 @@ pub struct CopySettings {
     /// leaves it.
     pub coarsest: f32,
     /// Bytes of vertices and indices all copies may take together; `None`: their floors and
-    /// [`AUTOMATIC_EXTRA`].
+    /// [`Self::automatic_extra`].
     pub budget_bytes: Option<u64>,
+    /// What an automatic budget allows over the floors ([`automatic_extra`]).
+    pub automatic_extra: u64,
 }
 
 /// What is known of a mesh's cuts.
@@ -260,9 +288,11 @@ fn fit(copies: &[Copy], levels: &mut [usize], limit: u64) {
 }
 
 /// The cut to keep each copy at (module doc).
-pub fn choose(copies: &[Copy], budget: Option<u64>) -> Choice {
+pub fn choose(copies: &[Copy], settings: CopySettings) -> Choice {
     let floor = sum(copies, |i| copies[i].cuts.len().saturating_sub(1));
-    let limit = budget.unwrap_or(floor + AUTOMATIC_EXTRA);
+    let limit = settings
+        .budget_bytes
+        .unwrap_or(floor + settings.automatic_extra);
     let mut levels = vec![0; copies.len()];
     fit(copies, &mut levels, limit);
     if copies
@@ -525,11 +555,46 @@ mod tests {
         }
     }
 
+    fn limit(budget_bytes: Option<u64>) -> CopySettings {
+        CopySettings {
+            relative_error: 0.01,
+            largest_error: 0.02,
+            coarsest: 0.0,
+            budget_bytes,
+            automatic_extra: AUTOMATIC_EXTRA,
+        }
+    }
+
+    /// Over their floors the copies may take an eighth of the card, in steps, between one step and
+    /// the most; a budget that wavers by a step's edge does not move it.
+    #[test]
+    fn the_automatic_amount_follows_the_card() {
+        let gib = |n: u64| n << 30;
+        let mib = |n: u64| n << 20;
+        let from_start = |budget| automatic_extra(AUTOMATIC_EXTRA, Some(budget));
+        assert_eq!(from_start(gib(1)), mib(256), "never under one step");
+        assert_eq!(
+            from_start(gib(12)),
+            mib(1280),
+            "not past the step by enough"
+        );
+        assert_eq!(from_start(gib(13)), mib(1536));
+        assert_eq!(from_start(gib(48)), mib(2048), "never over the most");
+        assert_eq!(automatic_extra(mib(768), None), mib(768), "unread: kept");
+        // An eighth of 8 GiB is the edge of the 1024 MiB step.
+        for budget in [gib(8) - mib(100), gib(8) + mib(100)] {
+            assert_eq!(automatic_extra(mib(1024), Some(budget)), mib(1024));
+            assert_eq!(automatic_extra(mib(768), Some(budget)), mib(768));
+        }
+        assert_eq!(automatic_extra(mib(768), Some(gib(9))), mib(1024));
+        assert_eq!(automatic_extra(mib(1024), Some(gib(7))), mib(768));
+    }
+
     /// Within the budget every copy is what is asked for.
     #[test]
     fn copies_that_fit_are_as_fine_as_asked() {
         let a = cuts(&[0.01, 0.02, 0.05], 900);
-        let choice = choose(&[at(&a, 1.0, 0); 3], Some(2700));
+        let choice = choose(&[at(&a, 1.0, 0); 3], limit(Some(2700)));
         assert_eq!(choice.levels, [0, 0, 0]);
         let memory = choice.memory;
         assert_eq!(
@@ -546,13 +611,13 @@ mod tests {
     fn over_budget_the_least_wrong_copy_gives_way() {
         let a = cuts(&[0.01, 0.02, 0.05], 900);
         let all = [at(&a, 4.0, 0), at(&a, 1.0, 0), at(&a, 2.0, 0)];
-        let levels = |limit| choose(&all, Some(limit)).levels;
+        let levels = |most| choose(&all, limit(Some(most))).levels;
         assert_eq!(levels(2699), [0, 1, 0]);
         assert_eq!(levels(2100), [0, 1, 0]);
         // 0.02 at scale 2 is less wrong than 0.05 at scale 1.
         assert_eq!(levels(2099), [0, 1, 1]);
         assert_eq!(levels(1499), [0, 2, 1]);
-        let memory = choose(&all, Some(2099)).memory;
+        let memory = choose(&all, limit(Some(2099))).memory;
         assert_eq!((memory.coarser, memory.worst), (2, 0.04));
         assert!(memory.is_short(0.002) && !memory.is_short(0.02));
     }
@@ -564,7 +629,7 @@ mod tests {
         let one = cuts(&[0.01], 5000);
         let choice = choose(
             &[at(&a, 1.0, 0), at(&one, 1.0, 0), at(&[], 1.0, 0)],
-            Some(0),
+            limit(Some(0)),
         );
         assert_eq!(choice.levels, [2, 0, 0]);
         let memory = choice.memory;
@@ -579,7 +644,7 @@ mod tests {
         let big = cuts(&[0.02, 5.0], AUTOMATIC_EXTRA);
         let choice = choose(
             &[at(&big, 1.0, 1), at(&big, 3.0, 1), at(&big, 2.0, 1)],
-            None,
+            limit(None),
         );
         assert_eq!(choice.memory.limit, choice.memory.floor + AUTOMATIC_EXTRA);
         assert_eq!(choice.levels, [1, 0, 1]);
@@ -591,9 +656,9 @@ mod tests {
     #[test]
     fn a_copy_at_the_edge_of_the_budget_does_not_flip() {
         let a = cuts(&[0.01, 0.02], 900);
-        let first = |limit, current| {
-            let choice = choose(&[at(&a, 1.0, current), at(&a, 2.0, 0)], Some(limit));
-            assert!(choice.memory.floor + choice.memory.extra <= limit);
+        let first = |most, current| {
+            let choice = choose(&[at(&a, 1.0, current), at(&a, 2.0, 0)], limit(Some(most)));
+            assert!(choice.memory.floor + choice.memory.extra <= most);
             choice.levels[0]
         };
         assert_eq!(first(1799, 0), 1, "over");

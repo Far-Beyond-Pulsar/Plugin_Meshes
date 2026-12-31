@@ -130,6 +130,14 @@ fn instance_mirrors(inst: GpuInstanceData) -> bool {
     return dot(cross(t[0].xyz, t[1].xyz), t[2].xyz) < 0.0;
 }
 
+// The bitangent's sign of a vertex with the packed `tangent`, in the world. A
+// mirrored instance's bitangent lies on the other side of its normal and
+// tangent, so that bumps stay bumps.
+fn instance_bitangent_sign(inst: GpuInstanceData, tangent: u32) -> f32 {
+    let sign = unpack4x8snorm(tangent).w;
+    return select(sign, -sign, instance_mirrors(inst));
+}
+
 // A mesh instance's cut-away box (`helio_mesh_api::MeshCutAway`), in the
 // mesh's own space; by the mesh instance's entity row (`mesh_id`).
 struct MeshCutAway {

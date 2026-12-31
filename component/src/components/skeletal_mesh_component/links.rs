@@ -2,11 +2,12 @@
 //! mesh renamed, or indexed after the component that names it.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 use pulsar_scenedb::{AssetId, Entity, World};
 
-use super::{SkeletalMeshComponent, asset_id_for_ref, path_for_ref, rest_pose};
+use super::{
+    ProjectFile, SkeletalMeshComponent, asset_id_of_file, file_for_ref, path_for_ref, rest_pose,
+};
 
 /// Attach again every skinned mesh whose link now resolves to another file, and
 /// load again those whose skeleton does (its rest pose is read with the mesh).
@@ -17,22 +18,24 @@ use super::{SkeletalMeshComponent, asset_id_for_ref, path_for_ref, rest_pose};
 pub fn relink_skeletal_meshes(world: &mut World) -> usize {
     // One lookup a mesh: many components share one.
     let mut resolved: HashMap<String, AssetId> = HashMap::new();
-    let mut skeletons: HashMap<String, Option<PathBuf>> = HashMap::new();
+    let mut skeletons: HashMap<String, Option<ProjectFile>> = HashMap::new();
     let mut moved: Vec<Entity> = Vec::new();
-    let mut unrested: Vec<(Entity, PathBuf)> = Vec::new();
+    let mut unrested: Vec<(Entity, ProjectFile)> = Vec::new();
     for (entity, component) in world.query::<&SkeletalMeshComponent>() {
         let Some(mesh) = &component.mesh else {
             continue;
         };
         let now = *resolved
             .entry(mesh.as_str().to_string())
-            .or_insert_with(|| asset_id_for_ref(Some(mesh)));
+            .or_insert_with(|| {
+                path_for_ref(mesh).map_or(AssetId::ZERO, |path| asset_id_of_file(&path))
+            });
         if !now.is_zero() && now != component.mesh_asset_id {
             moved.push(entity);
         } else if let Some(skeleton) = &component.mesh_skeleton {
             let file = skeletons
                 .entry(skeleton.as_str().to_string())
-                .or_insert_with(|| path_for_ref(skeleton));
+                .or_insert_with(|| file_for_ref(skeleton));
             if let Some(file) = file {
                 if component.skeleton_file.as_ref() != Some(&*file) {
                     unrested.push((entity, file.clone()));

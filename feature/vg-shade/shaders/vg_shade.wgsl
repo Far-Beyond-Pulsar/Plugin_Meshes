@@ -246,7 +246,8 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     material_dn_dx = normalize(normal_mat * (a0.normal * bx.x + a1.normal * bx.y + a2.normal * bx.z)) - n_c;
     material_dn_dy = normalize(normal_mat * (a0.normal * by.x + a1.normal * by.y + a2.normal * by.z)) - n_c;
     input.world_tangent = model_mat3 * (a0.tangent * b.x + a1.tangent * b.y + a2.tangent * b.z);
-    input.bitangent_sign = a0.bitangent_sign;
+    // As `instance_bitangent_sign`: a mirrored object's is on the other side.
+    input.bitangent_sign = select(a0.bitangent_sign, -a0.bitangent_sign, vgs_transform_mirrored(transform, 0u));
     input.tex_coords = a0.uv0 * b.x + a1.uv0 * b.y + a2.uv0 * b.z;
     input.material_id = material_slot;
     input.lightmap_uv = GBUFFER_TAG_PLAIN;

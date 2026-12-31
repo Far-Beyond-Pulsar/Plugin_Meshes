@@ -66,17 +66,17 @@ fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     .ok()
 }
 
-/// A selected instance whose mesh has a ready impostor is outlined even though the
-/// cull left it out of the culled draws; a selected one without is taken from the
-/// culled draws, wherever in a crowd's draw it stands, and none is taken twice.
+/// A selected instance whose mesh has a ready impostor, or which virtual geometry
+/// draws, is outlined even though the cull left it out of the culled draws; a
+/// selected one of neither kind is taken from the culled draws, wherever in a crowd's
+/// draw it stands, and none is taken twice.
 #[test]
-fn a_selected_instance_the_impostor_draws_is_still_selected() {
+fn a_selected_instance_another_drawer_draws_is_still_selected() {
     use wgpu::util::DeviceExt;
     let Some((device, queue)) = device() else {
         eprintln!("no GPU adapter: skipped");
         return;
     };
-    const IMPOSTOR_READY: u32 = 128;
     let storage = |words: &[u32]| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
@@ -84,17 +84,26 @@ fn a_selected_instance_the_impostor_draws_is_still_selected() {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         })
     };
-    // One group: 1 and 2 have an impostor (culled away), the others none
-    // (visible). Selected are 0, 1 and 150.
+    // One group: 1 and 2 have an impostor, virtual geometry draws 3 and 4, and 5
+    // is both (all culled away); the others are visible. Selected are 0, 1, 3, 5
+    // and 150.
     const CROWD: u32 = 200;
-    let impostor = |i: u32| i == 1 || i == 2;
+    let flags = |i: u32| match i {
+        1 | 2 => helio_mesh_api::INSTANCE_FLAG_IMPOSTOR_READY,
+        3 | 4 => helio_mesh_api::INSTANCE_FLAG_CLASSIC_SUPPRESSED,
+        5 => {
+            helio_mesh_api::INSTANCE_FLAG_IMPOSTOR_READY
+                | helio_mesh_api::INSTANCE_FLAG_CLASSIC_SUPPRESSED
+        }
+        _ => 0,
+    };
     let mut instances = vec![0u32; CROWD as usize * 52];
     for (i, instance) in (0..CROWD).zip(instances.chunks_exact_mut(52)) {
-        instance[50] = if impostor(i) { IMPOSTOR_READY } else { 0 };
+        instance[50] = flags(i);
         instance[51] = i;
     }
-    let visible: Vec<u32> = (0..CROWD).filter(|i| !impostor(*i)).collect();
-    let is_selected = |i: u32| u32::from([0, 1, 150].contains(&i));
+    let visible: Vec<u32> = (0..CROWD).filter(|i| flags(*i) == 0).collect();
+    let is_selected = |i: u32| u32::from([0, 1, 3, 5, 150].contains(&i));
     let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
         // draw_capacity, out_capacity, gpu_count, count_word
@@ -138,7 +147,7 @@ fn a_selected_instance_the_impostor_draws_is_still_selected() {
     let mut encoder = device.create_command_encoder(&Default::default());
     for (entry, bindings) in [
         ("cs_select", &[0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10][..]),
-        ("cs_select_impostors", &[0, 4, 5, 6, 7, 8, 9, 10, 11][..]),
+        ("cs_select_left_out", &[0, 4, 5, 6, 7, 8, 9, 10, 11][..]),
     ] {
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: None,
@@ -194,5 +203,5 @@ fn a_selected_instance_the_impostor_draws_is_still_selected() {
         .map(|k| (rows[k * 2], rows[k * 2 + 1]))
         .collect();
     drawn.sort_unstable();
-    assert_eq!(drawn, [(0, 1), (1, 1), (150, 1)]);
+    assert_eq!(drawn, [(0, 1), (1, 1), (3, 1), (5, 1), (150, 1)]);
 }
