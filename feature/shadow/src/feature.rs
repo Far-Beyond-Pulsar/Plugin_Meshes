@@ -100,7 +100,8 @@ impl Feature for ShadowDrawers {
                             .env
                             .shared(helio_light_api::SunPagesSlot::default)
                             .clone();
-                        drawer = drawer.with_sun_pages(build.env.device, slot);
+                        let sets = build.env.setting::<helio_mesh_api::MeshSetLink>();
+                        drawer = drawer.with_sun_pages(build.env.device, slot, sets.cloned());
                     }
                     build.graph.add_pass(Box::new(drawer));
                     Ok(())
