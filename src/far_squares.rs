@@ -3,17 +3,19 @@
 //! materials of a square's objects, has
 //! [`square_bake`](meshes_component::square_bake) make one mesh of them, and
 //! writes that as an import writes one, so that it loads and draws as any other
-//! mesh: a `.mesh`, its images, and a material made of them.
+//! mesh: a `.mesh`, its images, and materials made of them, one for what is solid
+//! and one for what has holes. Beside it a list says which object each triangle is
+//! of.
 //!
-//! Skinned meshes, meshes made while the game runs and the parts of a mesh whose
-//! material has holes or blends are not in a stand-in.
+//! Skinned meshes and meshes made while the game runs are not in a stand-in. What
+//! blends, such as a window pane, is solid in it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use engine_backend::scene::level_streaming::squares::bake::{
-    BakedSquare, SquareBaker, SquareBakerRegistration, SquareJob,
+    BakedSquare, SquareBaker, SquareBakerRegistration, SquareBelow, SquareJob,
 };
 use engine_fs::virtual_fs;
 use glam::DMat4;
@@ -26,13 +28,13 @@ use meshes_component::components::{StaticMeshComponent, StaticMeshMaterialSlot};
 use meshes_component::mesh_cache::{self, ImportedSurfaceMaterial, MeshAssetUpload};
 use meshes_component::mesh_files;
 use meshes_component::square_bake::{
-    self, Atlas, BakeSettings, Geometry, Image, Layer, Material, Source, StandIn, Surface,
+    self, Atlas, BakeSettings, Geometry, Image, Layer, Material, Owners, Source, StandIn, Surface,
 };
 use plugin_editor_api::{SourceAlpha, SourceFactors, SourceImage, SourceImageRole, SourceSurface};
 use pulsar_scene_model::ComponentInstance;
 
 /// Raised when the files differ for the same input.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// How large an error and a texel may look, in radians: about a pixel of a
 /// screen 1080 high.
 const FINENESS: f64 = 0.0008;
@@ -48,6 +50,7 @@ const BASE_COLOR: &str = "base_color.png";
 const NORMAL: &str = "normal.png";
 const ORM: &str = "orm.png";
 const EMISSIVE: &str = "emissive.png";
+const OWNERS: &str = "square.owners";
 
 pub fn registration(origin: &'static str) -> SquareBakerRegistration {
     SquareBakerRegistration {
@@ -105,12 +108,13 @@ impl SquareBaker for Baker {
     fn bake(&self, job: &SquareJob) -> Result<BakedSquare, String> {
         let mut sources = Vec::new();
         let mut problems = Vec::new();
-        for (mesh, at) in &job.below {
-            sources.extend(read_stand_in(mesh)?.as_source(*at));
+        for below in &job.below {
+            sources.extend(read_stand_in(below)?.as_source(below.at, below.first));
         }
-        for part in &job.objects {
-            for component in part.components {
-                sources.extend(self.source(component, part.at, &mut problems));
+        for (number, object) in job.objects.iter().enumerate() {
+            for (part, component) in &object.components {
+                let at = object.at * *part;
+                sources.extend(self.source(component, at, number as u32, &mut problems));
             }
         }
         // Many objects may show the same broken one.
@@ -123,8 +127,10 @@ impl SquareBaker for Baker {
             ..BakeSettings::default()
         };
         let made = square_bake::bake(&sources, &settings).map_err(|error| error.to_string())?;
+        let asset = write_stand_in(job, made)?;
         Ok(BakedSquare {
-            asset: write_stand_in(job, made)?,
+            owners: asset.is_some().then(|| OWNERS.to_owned()),
+            asset,
             problems,
         })
     }
@@ -149,6 +155,7 @@ impl Baker {
         &self,
         component: &ComponentInstance,
         placement: DMat4,
+        owner: u32,
         problems: &mut Vec<String>,
     ) -> Option<Source> {
         let shown = shown_mesh(component)?;
@@ -170,30 +177,11 @@ impl Baker {
                 Arc::new(flat(slot.imported_surface))
             })
         };
-        let mut materials: Vec<_> = slots.iter().map(material).collect();
-        let is_solid = |it: &Arc<Material>| matches!(**it, Material::Opaque(_));
-        let mut mesh = mesh;
-        if let Some(solid) = materials.iter().find(|it| is_solid(it)).cloned() {
-            // A house stays without its panes.
-            let left: Vec<bool> = materials.iter().map(is_solid).collect();
-            if left.contains(&false) {
-                let some = self.meshes.get(&format!("{asset} {left:?}"), size, || {
-                    let mut some = (*mesh).clone();
-                    let is_left = |slot| left.get(slot as usize) == Some(&true);
-                    some.sections.retain(|it| is_left(it.material_slot));
-                    Ok(Arc::new(some))
-                });
-                mesh = some.ok().filter(|some| !some.sections.is_empty())?;
-                materials
-                    .iter_mut()
-                    .filter(|it| !is_solid(it))
-                    .for_each(|it| *it = solid.clone());
-            }
-        }
         Some(Source {
-            materials,
+            materials: slots.iter().map(material).collect(),
             geometry: Geometry::Static(mesh),
             placement,
+            owners: Owners::One(owner),
         })
     }
 
@@ -204,7 +192,7 @@ impl Baker {
             return Ok(Arc::new(flat(values)));
         }
         let size = |material: &Arc<Material>| match &**material {
-            Material::Opaque(surface) => layers(surface).map(|it| it.image.rgba.len()).sum(),
+            Material::Known(surface) => layers(surface).map(|it| it.image.rgba.len()).sum(),
             _ => 0,
         };
         let key = format!("{asset} {values:?}");
@@ -283,10 +271,7 @@ fn factors_of(values: &ImportedSurfaceMaterial) -> SourceFactors {
 
 /// A material of constants only: without a texture it has no holes.
 fn flat(values: ImportedSurfaceMaterial) -> Material {
-    if values.alpha < 1.0 {
-        return Material::Transparent;
-    }
-    Material::Opaque(Box::new(Surface::flat(ImportedSurfaceMaterial {
+    Material::Known(Box::new(Surface::flat(ImportedSurfaceMaterial {
         alpha_cutoff: None,
         ..values
     })))
@@ -301,11 +286,10 @@ fn read_material(
     let read = asset_export::read_surface(project, asset, &factors_of(&imported))
         .ok_or("no plugin reads that kind of material")??;
     let factors = read.surface.factors.unwrap_or_default();
-    match factors.alpha {
-        SourceAlpha::Mask { .. } => return Ok(Material::Masked),
-        SourceAlpha::Blend => return Ok(Material::Transparent),
-        SourceAlpha::Opaque => {}
-    }
+    let alpha_cutoff = match factors.alpha {
+        SourceAlpha::Mask { cutoff } => Some(cutoff),
+        SourceAlpha::Blend | SourceAlpha::Opaque => None,
+    };
     // The second set of UVs is the lightmap's, which a stand-in has not.
     let images = &read.surface.images;
     let image = |role| images.iter().find(|it| it.role == role && it.uv_set == 0);
@@ -313,7 +297,7 @@ fn read_material(
     let roughness = image(SourceImageRole::Roughness);
     let metallic = image(SourceImageRole::Metallic);
     let one = |role| image(role).map(read_layer).transpose();
-    Ok(Material::Opaque(Box::new(Surface {
+    Ok(Material::Known(Box::new(Surface {
         values: ImportedSurfaceMaterial {
             base_color: factors.base_color,
             roughness: factors.roughness,
@@ -322,7 +306,7 @@ fn read_material(
             emissive_intensity: strength(SourceImageRole::Emissive),
             alpha: 1.0,
             double_sided: factors.double_sided,
-            alpha_cutoff: None,
+            alpha_cutoff,
             ..imported
         },
         base_color: one(SourceImageRole::BaseColor)?,
@@ -422,7 +406,12 @@ fn packed(
 }
 
 /// What [`write_stand_in`] wrote.
-fn read_stand_in(mesh: &Path) -> Result<StandIn, String> {
+fn read_stand_in(below: &SquareBelow) -> Result<StandIn, String> {
+    let mesh = &below.asset;
+    let owners = below
+        .owners
+        .as_ref()
+        .ok_or("it has no list of its objects")?;
     let folder = mesh.parent().unwrap_or(Path::new(""));
     let image = |name: &str| read_image(&folder.join(name), 0).map(shared);
     let there = |name: &str| {
@@ -438,6 +427,7 @@ fn read_stand_in(mesh: &Path) -> Result<StandIn, String> {
             orm: image(ORM)?,
             emissive: there(EMISSIVE)?,
         }),
+        owners: square_bake::read_owners(owners)?,
         error: 0.0,
         left_out: Vec::new(),
     })
@@ -447,11 +437,15 @@ fn read_stand_in(mesh: &Path) -> Result<StandIn, String> {
 /// nothing for one that shows nothing.
 fn write_stand_in(job: &SquareJob, made: StandIn) -> Result<Option<String>, String> {
     let StandIn {
-        mut mesh, atlas, ..
+        mut mesh,
+        atlas,
+        owners,
+        ..
     } = made;
-    let (Some(atlas), Some(slot)) = (atlas, mesh.material_slots.first_mut()) else {
+    let Some(atlas) = atlas.filter(|_| !mesh.sections.is_empty()) else {
         return Ok(None);
     };
+    square_bake::write_owners(&job.folder.join(OWNERS), &owners)?;
     let name = format!("{NAME}.mesh");
     let file = job.folder.join(&name);
     let mut images = Vec::new();
@@ -477,13 +471,15 @@ fn write_stand_in(job: &SquareJob, made: StandIn) -> Result<Option<String>, Stri
     if let Some(emissive) = &atlas.emissive {
         write(EMISSIVE, emissive, &[SourceImageRole::Emissive])?;
     }
-    let surface = SourceSurface {
-        slot: 0,
-        name: NAME.to_owned(),
-        images,
+    let slots = mesh.material_slots.iter().zip(0..);
+    let surfaces = slots.map(|(slot, number)| SourceSurface {
+        slot: number,
+        name: slot.name.clone(),
+        images: images.clone(),
         factors: Some(factors_of(&slot.surface)),
         double_sided: slot.surface.double_sided,
-    };
+    });
+    let surfaces: Vec<_> = surfaces.collect();
     let writer = [MATERIAL_WRITER.to_owned()];
     let mut missing = Vec::new();
     let (_, materials) = asset_import::companion::run_companions(
@@ -491,17 +487,18 @@ fn write_stand_in(job: &SquareJob, made: StandIn) -> Result<Option<String>, Stri
         job.project,
         &file,
         &file,
-        &[surface],
+        &surfaces,
         &mut missing,
     );
-    let (_, material) = materials
-        .into_iter()
-        .next()
-        .ok_or_else(|| match missing.pop() {
+    if materials.len() < surfaces.len() {
+        return Err(match missing.pop() {
             Some(error) => error,
             None => "no enabled plugin writes materials".to_owned(),
-        })?;
-    slot.material_asset = material;
+        });
+    }
+    for (slot, material) in materials {
+        mesh.material_slots[slot as usize].material_asset = material;
+    }
     mesh_cache::write_mesh_asset(mesh, &file)?;
     Ok(Some(name))
 }
