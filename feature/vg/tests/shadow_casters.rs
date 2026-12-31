@@ -12,13 +12,22 @@
 //! - a redraw spread over several frames casts them once and loses none;
 //! - what moves casts into the dynamic layer from its clusters, where it moved to, by its own row or
 //!   by the rigid frame that carries it.
+//!
+//! The dynamic layer is also held against the mesh drawn by the test itself, through the view the
+//! face shows (the published one), which is what a shaded surface looks it up with:
+//!
+//! - a face that keeps an older view, or takes the one its spread redraw began with, holds the
+//!   clusters where that view sees them, not where the light has moved to since;
+//! - more faces than the drawer lists casters for in a frame hold what moves all the same.
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use common::Virtualised;
 use glam::{Mat4, Quat, Vec3};
 use helio::{Camera, Renderer, RendererBuilder, RendererConfig};
+use helio_light_api::ShadowFaceMode;
 use helio_light_host::LightComponent;
 use helio_mats::host_rows::MaterialComponent;
 use helio_mesh_host::{MeshComponent, StaticObjectComponent};
@@ -34,6 +43,14 @@ use wgpu::util::DeviceExt;
 const FINEST: f32 = 4096.0;
 /// Rows the scene's object columns hold: enough for every entity of the test.
 const ROWS: u32 = 64;
+/// Faces the shadow drawer lists what moves for in a frame (`CULL_REGIONS` of its `caster_cull`).
+/// Any more draw every moving caster's mesh whole, those with clusters too.
+const LISTED_FACES: usize = 8;
+/// The slices a face's redraw is spread over where a frame may redraw 32 triangles, once the balls
+/// cast from their clusters: the ground's 12 triangles, all that is left in the lists, count as 64.
+const GROUND_SLICES: u32 = 2;
+/// Where the scene's lamp is.
+const LAMP: Vec3 = Vec3::new(0.5, 3.0, 1.0);
 
 /// A ball with ridges, so its outline and its depth both have detail to lose.
 struct Ball {
@@ -173,6 +190,30 @@ fn placed(ball: usize, step: u32) -> Mat4 {
     Mat4::from_scale_rotation_translation(Vec3::new(size, size * 1.2, size), turn, at)
 }
 
+/// Puts `component` where `at` is. Its bounds keep their radius.
+fn place(component: &mut StaticObjectComponent, at: Mat4) {
+    component.prev_transform = component.transform;
+    component.transform = at.to_cols_array_2d();
+    let normal = glam::Mat3::from_mat4(at)
+        .inverse()
+        .transpose()
+        .to_cols_array_2d();
+    component.normal_mat = normal.map(|c| [c[0], c[1], c[2], 0.0]);
+    let centre = at.w_axis.truncate();
+    component.bounds = centre.extend(component.bounds[3]).to_array();
+}
+
+/// A lamp that casts shadows every way.
+fn lamp(at: Vec3) -> LightComponent {
+    LightComponent::from(helio_light_api::LightRow::from(helio_light_api::GpuLight {
+        position_range: at.extend(40.0).to_array(),
+        color_intensity: [1.0, 1.0, 1.0, 500.0],
+        shadow_index: 0,
+        light_type: helio_light_api::LightType::Point as u32,
+        ..Default::default()
+    }))
+}
+
 /// The rigid frame that carries the moving ball: with the ball's row still, the ball is where
 /// [`placed`] puts it.
 fn carrier(step: u32) -> Mat4 {
@@ -215,10 +256,15 @@ struct Side {
     queue: Arc<wgpu::Queue>,
     scene: pulsar_scenedb::SceneDb,
     movers: Vec<(pulsar_scenedb::Entity, StaticObjectComponent)>,
+    lamp: pulsar_scenedb::Entity,
     renderer: Renderer,
     runtime: Option<VgRuntime>,
     carried: bool,
     target: wgpu::TextureView,
+    /// Whether the asset and the pipelines have been waited for.
+    ready: bool,
+    /// The static casters each face was last given to draw from their meshes, since then.
+    classic: BTreeMap<usize, u32>,
 }
 
 impl Side {
@@ -246,7 +292,7 @@ impl Side {
         MeshComponent::register_gpu_columns_growable(&store, 16, device);
         MaterialComponent::register_gpu_columns_growable(&store, 16, device);
         StaticObjectComponent::register_gpu_columns_growable(&store, ROWS, device);
-        LightComponent::register_gpu_columns_growable(&store, 16, device);
+        LightComponent::register_gpu_columns_growable(&store, ROWS, device);
         scene
             .world
             .attach_gpu_mirror(GpuMirrorHandle::new(Arc::new(store), queue.clone()));
@@ -336,26 +382,19 @@ impl Side {
             rows.push(entity.index());
         }
         let sun = Vec3::new(0.35, -0.85, 0.2).normalize();
-        let mut light = |row: helio_light_api::GpuLight| {
-            let entity = world.spawn();
-            world.insert(
-                entity,
-                LightComponent::from(helio_light_api::LightRow::from(row)),
-            );
-        };
-        light(helio_light_api::GpuLight {
+        let light = world.spawn();
+        let row = helio_light_api::GpuLight {
             direction_outer: [sun.x, sun.y, sun.z, 0.0],
             shadow_index: 0,
             light_type: helio_light_api::LightType::Directional as u32,
             ..Default::default()
-        });
-        light(helio_light_api::GpuLight {
-            position_range: [0.5, 3.0, 1.0, 40.0],
-            color_intensity: [1.0, 1.0, 1.0, 500.0],
-            shadow_index: 0,
-            light_type: helio_light_api::LightType::Point as u32,
-            ..Default::default()
-        });
+        };
+        world.insert(
+            light,
+            LightComponent::from(helio_light_api::LightRow::from(row)),
+        );
+        let lit = world.spawn();
+        world.insert(lit, lamp(LAMP));
         world.flush_gpu_mirror(queue);
 
         let mut config = RendererConfig::new(320, 180, wgpu::TextureFormat::Rgba8Unorm);
@@ -430,10 +469,13 @@ impl Side {
             queue: Arc::clone(queue),
             scene,
             movers,
+            lamp: lit,
             renderer,
             runtime,
             carried,
             target: common::target(device),
+            ready: false,
+            classic: BTreeMap::new(),
         }
     }
 
@@ -452,22 +494,90 @@ impl Side {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
+        if self.runtime.is_some() {
+            self.note_classic();
+        }
     }
 
-    /// Draws until the balls' asset is there, then `frames` more.
+    /// Takes in the last frame's lists of static casters. A list is empty where its face was clean.
+    fn note_classic(&mut self) {
+        let Some((faces, kept)) = self
+            .renderer
+            .offered(helio_pass_shadow::CASTER_CULL)
+            .and_then(|report| report.last())
+            .filter(|(faces, _)| !faces.is_empty())
+        else {
+            return;
+        };
+        let kept = self.words(&kept);
+        let drawn = faces.into_iter().zip(kept).filter(|&(_, draws)| draws > 0);
+        self.classic.extend(drawn);
+    }
+
+    /// Whether frames may still draw the balls from their mesh: their asset is not there, or
+    /// pipelines are being compiled.
+    fn waits(&self) -> bool {
+        helio_core::compile::in_flight() > 0
+            || self
+                .runtime
+                .as_ref()
+                .is_some_and(|runtime| !runtime.any_ready())
+    }
+
+    /// Draws until the balls' asset and the pipelines are there, then `frames` more.
     fn settle(&mut self, frames: usize) {
         let start = std::time::Instant::now();
-        while self
-            .runtime
-            .as_ref()
-            .is_some_and(|runtime| !runtime.any_ready())
-        {
-            assert!(start.elapsed().as_secs() < 120, "the asset never landed");
+        let first = !self.ready;
+        while !self.ready || self.waits() {
+            assert!(
+                start.elapsed().as_secs() < 120,
+                "the asset or the pipelines never came"
+            );
+            let (waited, asked) = (self.waits(), helio_core::compile::started());
             self.frame();
+            // A frame may be the first to ask for a pipeline.
+            self.ready = !waited && helio_core::compile::started() == asked;
+        }
+        if first && self.runtime.is_some() {
+            // The lists until now may have had the balls' mesh, and a clean face gets none: every
+            // static layer again.
+            self.renderer
+                .offered(helio_light_api::SHADOW_ATLAS_CONTROL)
+                .expect("the atlas's control")
+                .invalidate_static();
+            self.classic.clear();
         }
         for _ in 0..frames {
             self.frame();
         }
+    }
+
+    /// Draws until no redraw of a static layer is spread over frames any more. A face that was drawn
+    /// before its casters had clusters counts their meshes' triangles, and takes 64 frames.
+    fn finish_spread(&mut self) {
+        let mut idle = 0;
+        for _ in 0..1024 {
+            self.frame();
+            let atlas = self
+                .renderer
+                .offered(helio_light_api::SHADOW_ATLAS_TARGET)
+                .expect("the shadow atlas");
+            idle = if atlas.spread.is_none() { idle + 1 } else { 0 };
+            if idle == 8 {
+                return;
+            }
+        }
+        panic!("the static layers are still being redrawn");
+    }
+
+    /// Only the ground is left in the lists of what is drawn from its mesh.
+    fn assert_clustered(&self) {
+        assert!(!self.classic.is_empty(), "no list of static casters");
+        assert!(
+            self.classic.values().all(|&draws| draws <= 1),
+            "drawn whole as well (face, casters): {:?}",
+            self.classic
+        );
     }
 
     fn move_to(&mut self, step: u32) {
@@ -476,19 +586,57 @@ impl Side {
             return;
         }
         for (entity, component) in &mut self.movers {
-            let at = placed(BALLS - 1, step);
-            component.prev_transform = component.transform;
-            component.transform = at.to_cols_array_2d();
-            let normal = glam::Mat3::from_mat4(at)
-                .inverse()
-                .transpose()
-                .to_cols_array_2d();
-            component.normal_mat = normal.map(|c| [c[0], c[1], c[2], 0.0]);
-            let centre = at.w_axis.truncate();
-            component.bounds = centre.extend(component.bounds[3]).to_array();
+            place(component, placed(BALLS - 1, step));
             self.scene.world.insert(*entity, *component);
         }
         self.scene.world.flush_gpu_mirror(&self.queue);
+    }
+
+    /// Another ball that moves, drawn from its mesh: it has no clusters.
+    fn spawn_mover(&mut self, at: Mat4) -> pulsar_scenedb::Entity {
+        let mut component = self.movers[0].1;
+        place(&mut component, at);
+        let entity = self.scene.world.spawn();
+        self.scene.world.insert(entity, component);
+        self.scene.world.flush_gpu_mirror(&self.queue);
+        entity
+    }
+
+    fn despawn(&mut self, entity: pulsar_scenedb::Entity) {
+        self.scene.world.despawn(entity);
+        self.scene.world.flush_gpu_mirror(&self.queue);
+    }
+
+    fn move_lamp(&mut self, at: Vec3) {
+        self.scene.world.insert(self.lamp, lamp(at));
+        self.scene.world.flush_gpu_mirror(&self.queue);
+    }
+
+    /// The faces the last frame visited, and how.
+    fn visits(&self) -> Vec<helio_light_api::ShadowFaceService> {
+        self.renderer
+            .offered(helio_light_api::SHADOW_ATLAS_TARGET)
+            .expect("the shadow atlas")
+            .selected
+            .to_vec()
+    }
+
+    /// Every face's view as the shaders read it, and as its light wants it.
+    fn views(&self) -> [Vec<Mat4>; 2] {
+        const ROW_WORDS: usize = std::mem::size_of::<helio_light_api::GpuShadowMatrix>() / 4;
+        let views = self
+            .renderer
+            .offered(helio_light_api::SHADOW_VIEWS)
+            .expect("the shadow views");
+        let desired = views.desired_matrices.as_ref().expect("this frame's views");
+        [&views.shadow_matrices, desired].map(|buffer| {
+            let words = self.words(buffer);
+            let rows = words.as_chunks::<ROW_WORDS>().0.iter();
+            rows.map(|row| {
+                Mat4::from_cols_array(&std::array::from_fn(|word| f32::from_bits(row[word])))
+            })
+            .collect()
+        })
     }
 
     fn tiles(&mut self) -> Vec<(usize, [u32; 3])> {
@@ -605,22 +753,18 @@ struct Apart {
     depth: f32,
 }
 
-fn compare(got: &mut Side, want: &mut Side, ground: &mut Side, moving: bool, when: &str) -> Apart {
-    let faces = want.tiles();
-    for side in [&mut *got, &mut *ground] {
-        assert_eq!(
-            side.tiles(),
-            faces,
-            "{when}: the runs placed faces differently"
-        );
-    }
-    // The sun's cascades and a lamp's faces.
-    assert!(faces.len() >= 8, "{when}: {faces:?}");
-    let (mut apart, mut depths) = (Apart::default(), Vec::new());
-    for (face, tile) in faces {
-        let empty = ground.depths(tile, moving);
-        let (a, b) = (got.depths(tile, moving), want.depths(tile, moving));
-        let size = tile[2] as i32;
+impl Apart {
+    /// Takes in two draws of a face `size` texels across, `empty` without its casters; the depths
+    /// apart go to `depths`. Returns the texels either holds a caster in.
+    fn add(
+        &mut self,
+        a: &[f32],
+        b: &[f32],
+        empty: &[f32],
+        size: u32,
+        depths: &mut Vec<f32>,
+    ) -> usize {
+        let size = size as i32;
         let holds = |of: &[f32], i: usize| of[i] < empty[i];
         // Whether a texel around `i`, or `i` itself, holds a caster (or is another face's).
         let near = |of: &[f32], i: usize, itself: bool| {
@@ -637,50 +781,280 @@ fn compare(got: &mut Side, want: &mut Side, ground: &mut Side, moving: bool, whe
         };
         let mut seen = 0;
         for i in 0..a.len() {
-            match (holds(&a, i), holds(&b, i)) {
+            match (holds(a, i), holds(b, i)) {
                 (false, false) => continue,
                 (true, true) => depths.push((a[i] - b[i]).abs() * 65536.0),
                 (one, _) => {
-                    apart.alone += 1;
-                    let (its, other) = if one { (&a, &b) } else { (&b, &a) };
+                    self.alone += 1;
+                    let (its, other) = if one { (a, b) } else { (b, a) };
                     if !near(other, i, true) {
                         if near(its, i, false) {
-                            apart.outside += 1;
+                            self.outside += 1;
                         } else {
-                            apart.specks += 1;
+                            self.specks += 1;
                         }
                     }
                 }
             }
             seen += 1;
         }
-        apart.held += seen;
+        self.held += seen;
+        seen
+    }
+
+    /// Both are the same mesh in the same view, but for the rounding of positions computed two ways.
+    fn assert_same(&self, when: &str) {
+        assert_eq!((self.outside, self.specks), (0, 0), "{when}: {self:?}");
+        assert!(
+            self.alone * 200 <= self.held && self.depth < 4.0,
+            "{when}: {self:?}"
+        );
+    }
+}
+
+/// The 99th percentile of the depths two draws are apart by.
+fn most_apart(depths: &mut [f32]) -> f32 {
+    depths.sort_by(f32::total_cmp);
+    depths
+        .get(depths.len().saturating_sub(1) * 99 / 100)
+        .copied()
+        .unwrap_or(0.0)
+}
+
+/// The ball's mesh drawn by the test, through a view it is given.
+struct Reference {
+    pipeline: wgpu::RenderPipeline,
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+}
+
+impl Reference {
+    fn new(device: &wgpu::Device, ball: &Ball) -> Self {
+        let init = |contents: &[u8], usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("reference ball"),
+                contents,
+                usage,
+            })
+        };
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("reference casters"),
+            source: wgpu::ShaderSource::Wgsl(
+                "// The view, then where each caster is.
+                 @group(0) @binding(0) var<storage, read> matrices: array<mat4x4f>;
+                 @vertex
+                 fn main(
+                     @location(0) position: vec3f,
+                     @builtin(instance_index) caster: u32,
+                 ) -> @builtin(position) vec4f {
+                     return matrices[0] * (matrices[1u + caster] * vec4f(position, 1.0));
+                 }"
+                .into(),
+            ),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("reference casters"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 12,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                })],
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            pipeline,
+            vertices: init(
+                bytemuck::cast_slice(&ball.positions),
+                wgpu::BufferUsages::VERTEX,
+            ),
+            indices: init(
+                bytemuck::cast_slice(&ball.indices),
+                wgpu::BufferUsages::INDEX,
+            ),
+        }
+    }
+
+    /// The depths of a tile `size` texels across that holds a ball at each of `casters`.
+    fn depths(&self, side: &Side, view: Mat4, casters: &[Mat4], size: u32) -> Vec<f32> {
+        let device = &side.device;
+        let matrices: Vec<[f32; 16]> = std::iter::once(&view)
+            .chain(casters)
+            .map(Mat4::to_cols_array)
+            .collect();
+        let matrices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("reference views"),
+            contents: bytemuck::cast_slice(&matrices),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: matrices.as_entire_binding(),
+            }],
+        });
+        let extent = wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        };
+        let tile = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("reference tile"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let out = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(size * size) * 4,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("reference casters"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &tile.create_view(&Default::default()),
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.set_vertex_buffer(0, self.vertices.slice(..));
+            pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+            let indices = (self.indices.size() / 4) as u32;
+            pass.draw_indexed(0..indices, 0, 0..casters.len() as u32);
+        }
+        // A tile is at least 128 texels across and a power of two: its rows need no padding.
+        encoder.copy_texture_to_buffer(
+            tile.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &out,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size * 4),
+                    rows_per_image: None,
+                },
+            },
+            extent,
+        );
+        side.queue.submit([encoder.finish()]);
+        side.words(&out).into_iter().map(f32::from_bits).collect()
+    }
+}
+
+/// Faces' dynamic layers against the reference drawn through the views they show.
+#[derive(Default)]
+struct Checked {
+    apart: Apart,
+    depths: Vec<f32>,
+    /// Faces that hold a caster.
+    faces: usize,
+}
+
+impl Checked {
+    fn face(
+        &mut self,
+        side: &mut Side,
+        reference: &Reference,
+        view: Mat4,
+        casters: &[Mat4],
+        tile: [u32; 3],
+    ) {
+        let want = reference.depths(side, view, casters, tile[2]);
+        let got = side.depths(tile, true);
+        let empty = vec![1.0; want.len()];
+        self.apart
+            .add(&got, &want, &empty, tile[2], &mut self.depths);
+        self.faces += usize::from(want.iter().any(|&depth| depth < 1.0));
+    }
+
+    fn assert_same(mut self, when: &str) {
+        self.apart.depth = most_apart(&mut self.depths);
+        eprintln!("{when}: {} faces, {:?}", self.faces, self.apart);
+        self.apart.assert_same(when);
+    }
+}
+
+/// A device that draws clusters into shadow faces, or `None` where there is none.
+fn gpu() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+    let Some((device, queue)) = common::device_with(false) else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: virtual geometry shadows");
+        return None;
+    };
+    let able = helio_pass_vg::virtual_geometry_supported(&device)
+        && device
+            .features()
+            .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+    if !able {
+        eprintln!("GPU_VALIDATION_SKIPPED_UNSUPPORTED: virtual geometry shadows");
+        return None;
+    }
+    Some((device, queue))
+}
+
+fn compare(got: &mut Side, want: &mut Side, ground: &mut Side, moving: bool, when: &str) -> Apart {
+    let faces = want.tiles();
+    for side in [&mut *got, &mut *ground] {
+        assert_eq!(
+            side.tiles(),
+            faces,
+            "{when}: the runs placed faces differently"
+        );
+    }
+    // The sun's cascades and a lamp's faces.
+    assert!(faces.len() >= 8, "{when}: {faces:?}");
+    let (mut apart, mut depths) = (Apart::default(), Vec::new());
+    for (face, tile) in faces {
+        let empty = ground.depths(tile, moving);
+        let (a, b) = (got.depths(tile, moving), want.depths(tile, moving));
+        let seen = apart.add(&a, &b, &empty, tile[2], &mut depths);
         if std::env::var_os("SHADOW_FACES").is_some() {
             eprintln!("  face {face} {tile:?}: {seen}");
         }
     }
-    depths.sort_by(f32::total_cmp);
-    apart.depth = depths
-        .get(depths.len().saturating_sub(1) * 99 / 100)
-        .copied()
-        .unwrap_or(0.0);
+    apart.depth = most_apart(&mut depths);
     eprintln!("{when}: {apart:?}");
     apart
 }
 
 #[test]
 fn clusters_cast_the_shadow_of_the_mesh_they_are_cut_from() {
-    let Some((device, queue)) = common::device_with(false) else {
-        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: virtual geometry shadows");
+    let Some((device, queue)) = gpu() else {
         return;
     };
-    if !helio_pass_vg::virtual_geometry_supported(&device)
-        || !device
-            .features()
-            .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
-    {
-        return;
-    }
     let ball = Ball::new(192, 256);
     let file = ball.file();
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -706,18 +1080,16 @@ fn clusters_cast_the_shadow_of_the_mesh_they_are_cut_from() {
                 carried,
             },
         );
-        clusters.settle(if triangles.is_some() { 96 } else { 48 });
+        clusters.settle(48);
+        if triangles.is_some() {
+            clusters.finish_spread();
+        }
         let mut check = |clusters: &mut Side, whole: &mut Side, moving: bool, when: String| {
             let apart = compare(clusters, whole, &mut ground, moving, &when);
             assert!(apart.held > 1000, "{when}: {apart:?}");
             assert_eq!(apart.outside, 0, "{when}: {apart:?}");
             if detail == FINEST {
-                // The rounding of positions computed two ways.
-                assert_eq!(apart.specks, 0, "{when}: {apart:?}");
-                assert!(
-                    apart.alone * 200 <= apart.held && apart.depth < 4.0,
-                    "{when}: {apart:?}"
-                );
+                apart.assert_same(&when);
             } else {
                 assert!(
                     apart.alone * 12 <= apart.held && apart.depth < 160.0,
@@ -732,18 +1104,10 @@ fn clusters_cast_the_shadow_of_the_mesh_they_are_cut_from() {
             true,
             format!("{name}, with what moves"),
         );
-        // Only the ground is left in the classic lists.
-        let (faces, kept) = clusters
-            .renderer
-            .offered(helio_pass_shadow::CASTER_CULL)
-            .and_then(|report| report.last())
-            .expect("a caster cull");
-        assert!(!faces.is_empty() || triangles.is_some());
-        let kept = clusters.words(&kept);
-        assert!(
-            kept[..faces.len()].iter().all(|&draws| draws <= 1),
-            "drawn whole as well: {kept:?}"
-        );
+        // A face that is redrawn over frames is in no list of these.
+        if triangles.is_none() {
+            clusters.assert_clustered();
+        }
         for step in 1..4 {
             for side in [&mut clusters, &mut whole] {
                 side.move_to(step);
@@ -769,6 +1133,148 @@ fn clusters_cast_the_shadow_of_the_mesh_they_are_cut_from() {
         "told to cast none",
     );
     assert_eq!((apart.held, apart.depth), (0, 0.0), "{apart:?}");
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "GPU validation: {error:?}");
+}
+
+/// The lamp moves in every frame and its static layers are redrawn over two, so its faces show older
+/// views than it has: a face that waits is `Held` and keeps the view it was last drawn with, and one
+/// whose redraw ends is `Swapped` and takes the view the redraw began with. What moves is drawn into
+/// either in every such frame. Drawn with the lamp's newest view instead, it stands texels away from
+/// where the shaders look for it.
+#[test]
+fn clusters_are_drawn_with_the_view_a_held_or_swapped_face_shows() {
+    let Some((device, queue)) = gpu() else {
+        return;
+    };
+    let ball = Ball::new(96, 128);
+    let file = ball.file();
+    let reference = Reference::new(&device, &ball);
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut side = Side::new(
+        &device,
+        &queue,
+        &ball,
+        Draw::Clusters {
+            carried: false,
+            file: &file,
+            detail: FINEST,
+            triangles: Some(32),
+        },
+    );
+    side.settle(48);
+    side.finish_spread();
+    let mover = [placed(BALLS - 1, 0)];
+    let (mut held, mut swapped) = (Checked::default(), Checked::default());
+    let mut clustered = false;
+    for step in 1..=240 {
+        // Around a circle, 0.3 m a frame: what a face sees moves by several texels.
+        let turn = 0.2 * step as f32;
+        side.move_lamp(LAMP + 1.5 * Vec3::new(turn.cos(), 0.0, turn.sin()));
+        side.frame();
+        let spread = side
+            .renderer
+            .offered(helio_light_api::SHADOW_ATLAS_TARGET)
+            .and_then(|atlas| atlas.spread);
+        if let Some(spread) = spread {
+            clustered = spread.slices == GROUND_SLICES;
+        }
+        let visits = side.visits();
+        if !clustered || visits.len() > LISTED_FACES {
+            // The mesh was drawn whole, into some of them at least.
+            continue;
+        }
+        let [shown, wanted] = side.views();
+        let tiles: BTreeMap<_, _> = side.tiles().into_iter().collect();
+        for visit in visits {
+            let checked = match visit.mode {
+                ShadowFaceMode::InPlace => continue,
+                ShadowFaceMode::Held => &mut held,
+                ShadowFaceMode::Swapped => &mut swapped,
+            };
+            // With the same view for both, a face says nothing of which it was drawn with.
+            if shown[visit.face] == wanted[visit.face] {
+                continue;
+            }
+            let tile = tiles[&visit.face];
+            checked.face(&mut side, &reference, shown[visit.face], &mover, tile);
+        }
+        if held.apart.held > 1000 && swapped.apart.held > 1000 {
+            break;
+        }
+    }
+    assert!(clustered, "the balls' meshes are still in the faces' lists");
+    for (checked, when) in [(held, "held"), (swapped, "swapped")] {
+        assert!(
+            checked.apart.held > 1000,
+            "hardly a {when} face with an older view held what moves: {:?}",
+            checked.apart
+        );
+        checked.assert_same(when);
+    }
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "GPU validation: {error:?}");
+}
+
+/// A caster that comes dirties the dynamic layer of every face, and one frame redraws them all: more
+/// than the drawer lists casters for. The faces left without a list hold the casters with clusters
+/// as well, and each face holds the new caster in that same frame.
+#[test]
+fn faces_beyond_the_listed_ones_hold_what_moves_in_the_frame_a_caster_comes() {
+    let Some((device, queue)) = gpu() else {
+        return;
+    };
+    let ball = Ball::new(96, 128);
+    let file = ball.file();
+    let reference = Reference::new(&device, &ball);
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut side = Side::new(
+        &device,
+        &queue,
+        &ball,
+        Draw::Clusters {
+            carried: false,
+            file: &file,
+            detail: FINEST,
+            triangles: None,
+        },
+    );
+    let mover = placed(BALLS - 1, 0);
+    // Lamps around what moves: a face of each looks at it, besides the sun's cascades.
+    for turn in 0..8 {
+        let turn = std::f32::consts::TAU * turn as f32 / 8.0;
+        let at = mover.w_axis.truncate() + Vec3::new(5.0 * turn.cos(), -3.0, 5.0 * turn.sin());
+        let entity = side.scene.world.spawn();
+        side.scene.world.insert(entity, lamp(at));
+    }
+    side.scene.world.flush_gpu_mirror(&side.queue);
+    side.settle(96);
+    let comes = Mat4::from_scale_rotation_translation(
+        Vec3::splat(0.8),
+        Quat::IDENTITY,
+        mover.w_axis.truncate() + Vec3::new(1.0, -1.5, -2.0),
+    );
+    // One comes and goes first, so the frame that is judged asks for nothing new.
+    let first = side.spawn_mover(comes);
+    side.settle(24);
+    side.despawn(first);
+    side.settle(24);
+    side.assert_clustered();
+
+    side.spawn_mover(comes);
+    side.frame();
+    let visits = side.visits().len();
+    let [shown, _] = side.views();
+    let mut checked = Checked::default();
+    for (face, tile) in side.tiles() {
+        checked.face(&mut side, &reference, shown[face], &[mover, comes], tile);
+    }
+    assert!(
+        visits > LISTED_FACES && checked.faces > LISTED_FACES,
+        "{visits} faces visited, {} with a caster: every one may have had a list",
+        checked.faces
+    );
+    checked.assert_same("a caster came");
     let error = pollster::block_on(scope.pop());
     assert!(error.is_none(), "GPU validation: {error:?}");
 }

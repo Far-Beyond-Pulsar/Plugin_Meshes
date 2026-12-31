@@ -565,6 +565,9 @@ pub struct ObjectBatchPass {
     /// grouping and the draw tables stand, and a change in the object rows
     /// can only be objects that moved.
     last_structure: Option<(u64, u64)>,
+    /// Decided in `prepare`, published by `publish`: this frame's run follows a
+    /// change of the structure, not only of placements.
+    structure_changed: bool,
     /// Decided in `prepare`, consumed by `execute`: only placements changed,
     /// so only the final gather (which copies each object's transform into
     /// its sorted slot) is recorded, not the whole sort.
@@ -952,6 +955,7 @@ impl ObjectBatchPass {
             skip_this_frame: false,
             gathered_origin: glam::DVec3::ZERO,
             last_structure: None,
+            structure_changed: false,
             transform_only: false,
             use_moved: false,
             moved_list: None,
@@ -1538,6 +1542,12 @@ impl ObjectBatchPass {
         self.readback.shadow_static_generation()
     }
 
+    /// [`helio_mesh_api::ObjectBatchFrameData::structure_changed`] of the last
+    /// prepared frame.
+    pub fn structure_changed(&self) -> bool {
+        self.structure_changed
+    }
+
     /// Runs the full pipeline once, outside a `RenderGraph`, blocking until
     /// the GPU is done -- for integration tests that need to read back
     /// results without standing up a full graph + `PassContext`. Mirrors
@@ -1716,6 +1726,7 @@ impl ObjectBatchPass {
             && self.last_inputs.is_some_and(|last| {
                 last[0] == stamp[0] && last[1] != stamp[1] && last[2..] == stamp[2..]
             });
+        let structure_changed = structure.is_none() || structure != self.last_structure;
         self.last_structure = structure;
         if self.last_inputs == Some(stamp) {
             self.skip_this_frame = self.settled;
@@ -1770,6 +1781,7 @@ impl ObjectBatchPass {
             self.skip_this_frame = false;
             self.settled = false;
         }
+        self.structure_changed = structure_changed && !self.skip_this_frame;
         if !self.skip_this_frame && self.transform_only {
             self.winding.placements_recorded();
         }
@@ -1857,6 +1869,7 @@ impl RenderPass for ObjectBatchPass {
         ports.publish(
             self.ports.batch,
             ObjectBatchFrameData {
+                structure_changed: self.structure_changed,
                 instances: self.scratch.instances_out.clone(),
                 aabbs: self.scratch.aabbs_out.clone(),
                 draw_calls: self.draw_calls_out.clone(),
