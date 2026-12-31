@@ -478,6 +478,8 @@ fn write_stand_in(job: &SquareJob, made: StandIn) -> Result<Option<String>, Stri
         images: images.clone(),
         factors: Some(factors_of(&slot.surface)),
         double_sided: slot.surface.double_sided,
+        // The baked mesh carries no vertex colours.
+        vertex_colors: false,
     });
     let surfaces: Vec<_> = surfaces.collect();
     let writer = [MATERIAL_WRITER.to_owned()];
