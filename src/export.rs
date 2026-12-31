@@ -276,7 +276,7 @@ fn embeddable(path: &Path, flip_green: bool) -> Result<(Vec<u8>, &'static str), 
             return Ok((bytes, "image/jpeg"));
         }
     }
-    let mut image = helio_component::image_files::decode(&bytes)?.to_rgba8();
+    let mut image = helio_textures::image_files::decode(&bytes)?.to_rgba8();
     if flip_green {
         for pixel in image.pixels_mut() {
             pixel.0[1] = 255 - pixel.0[1];
@@ -296,7 +296,7 @@ fn packed_metallic_roughness(
             source
                 .map(
                     |(path, channel)| -> Result<(image::RgbaImage, usize), String> {
-                        let image = helio_component::image_files::decode(&read_image(path)?)?;
+                        let image = helio_textures::image_files::decode(&read_image(path)?)?;
                         Ok((image.to_rgba8(), channel.min(3)))
                     },
                 )
