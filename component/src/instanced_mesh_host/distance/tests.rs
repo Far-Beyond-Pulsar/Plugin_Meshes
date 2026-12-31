@@ -73,11 +73,7 @@ impl Test {
             authored.mesh_asset.as_str().trim().to_owned(),
             Radius::Read(Some(radius)),
         );
-        let identity = [
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-        ];
+        let identity = MeshSetPlace::new(glam::DMat4::IDENTITY);
         self.host.sets.insert(
             entity,
             Set {
@@ -277,13 +273,13 @@ fn a_set_that_is_carried_away_lets_go_of_its_mesh() {
     let set = test.set("a.mesh", 0.1, &[0.0], 0.0);
     test.frame(0.0, 1000.0);
     let judged = test.host.distance.judged;
-    test.host.sets.get_mut(&set).unwrap().object[0][3] = 1.0;
+    test.host.sets.get_mut(&set).unwrap().object.rows[0][3] = 1.0;
     test.frame(0.0, 1000.0);
     assert_eq!(
         test.host.distance.judged, judged,
         "a metre is no reason to look"
     );
-    test.host.sets.get_mut(&set).unwrap().object[0][3] = 5000.0;
+    test.host.sets.get_mut(&set).unwrap().object.rows[0][3] = 5000.0;
     test.frame(0.0, 1000.0);
     assert!(!test.holds(set));
 }

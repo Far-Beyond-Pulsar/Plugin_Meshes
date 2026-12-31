@@ -102,12 +102,12 @@ struct Set {
     /// Its mesh is not asked for ([`distance`]): the set is not drawn or traced.
     released: bool,
     /// Where its object was when that was last decided.
-    judged: [[f32; 4]; 3],
+    judged: MeshSetPlace,
     /// Tells this loading of the set from another in what a worker sends back.
     load: u64,
     state: Loading,
-    object: [[f32; 4]; 3],
-    prev_object: [[f32; 4]; 3],
+    object: MeshSetPlace,
+    prev_object: MeshSetPlace,
     shown: bool,
 }
 
@@ -916,7 +916,7 @@ impl InstancedMeshHost {
 
     /// Reads where the sets' objects are and whether they are shown.
     fn follow_objects(&mut self, world: &World) -> bool {
-        let mut objects: HashMap<Entity, ([[f32; 4]; 3], bool)> = HashMap::new();
+        let mut objects: HashMap<Entity, (MeshSetPlace, bool)> = HashMap::new();
         let mut changed = false;
         for set in self.sets.values_mut() {
             let owner = set.owner;
@@ -943,13 +943,10 @@ impl InstancedMeshHost {
                     return None;
                 };
                 let mesh = (*placements.mesh.read().unwrap_or_else(|p| p.into_inner()))?;
-                let [x, y, z] = set.object;
                 Some(RaySet {
                     placements: Arc::clone(placements),
                     mesh,
-                    object: glam::Mat4::from_cols_array_2d(&[x, y, z, [0.0, 0.0, 0.0, 1.0]])
-                        .transpose()
-                        .as_dmat4(),
+                    object: set.object.matrix(),
                     bounds: world.get::<StaticMeshComponent>(mesh)?.bounds_local,
                     draw_distance: set.authored.fade().1,
                 })
@@ -1268,12 +1265,11 @@ fn want_of(component: &InstancedMeshComponent) -> OwnedGeometryWant {
     }
 }
 
-/// The object's matrix to the world, by rows.
-fn placed(world: &World, object: Entity) -> [[f32; 4]; 3] {
+/// Where the object is in the world.
+fn placed(world: &World, object: Entity) -> MeshSetPlace {
     let matrix = pulsar_scene_model::hierarchy_transform::world_matrix_of(world, object)
         .unwrap_or(glam::DMat4::IDENTITY);
-    let rows = matrix.transpose().as_mat4().to_cols_array_2d();
-    [rows[0], rows[1], rows[2]]
+    MeshSetPlace::new(matrix)
 }
 
 fn read_pieces(pieces: &[Piece]) -> Vec<Read> {

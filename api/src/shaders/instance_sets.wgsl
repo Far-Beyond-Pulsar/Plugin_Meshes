@@ -1,6 +1,6 @@
 // The mesh instance sets' rows in WGSL (helio-mesh-api
 // `MESH_INSTANCE_SETS_SNIPPET`, `//!use mesh_instance_sets`): mirrors
-// `instance_set_rows.rs`. Their records are `instance_record.wgsl`'s.
+// `instance_set_rows.rs`. Needs `//!use scene_join_common`. Their records are `instance_record.wgsl`'s.
 
 struct MeshSetCell {
     lo: vec3<f32>,
@@ -11,10 +11,16 @@ struct MeshSetCell {
     owner: u32,
 }
 
+// An object's matrix to the world: `rows`, whose position is the nearest f32, and
+// `low`, what that drops.
+struct MeshSetPlace {
+    rows: array<vec4<f32>, 3>,
+    low: vec4<f32>,
+}
+
 struct MeshSetRow {
-    // The matrices by rows.
-    object: array<vec4<f32>, 3>,
-    prev_object: array<vec4<f32>, 3>,
+    object: MeshSetPlace,
+    prev_object: MeshSetPlace,
     mesh_min: vec3<f32>,
     flags: u32,
     mesh_max: vec3<f32>,
@@ -44,13 +50,15 @@ const MESH_SET_REVERSED_FACES: u32 = 16u;
 const MESH_SET_NO_DECALS: u32 = 32u;
 const MESH_SET_MAX_SECTIONS: u32 = 256u;
 
-// A set's object matrix (its rows), with the frame's origin taken off.
-fn mesh_set_object(rows: array<vec4<f32>, 3>, origin: vec3<f32>) -> mat4x4<f32> {
+// A set's object matrix, with the frame's origin (`helio_scene_join::origin_pair`) taken off.
+fn mesh_set_object(place: MeshSetPlace, origin_hi: vec4<f32>, origin_lo: vec3<f32>) -> mat4x4<f32> {
+    let rows = place.rows;
+    let at = less_origin(vec3<f32>(rows[0].w, rows[1].w, rows[2].w), place.low.xyz, origin_hi, origin_lo);
     return mat4x4<f32>(
         vec4<f32>(rows[0].x, rows[1].x, rows[2].x, 0.0),
         vec4<f32>(rows[0].y, rows[1].y, rows[2].y, 0.0),
         vec4<f32>(rows[0].z, rows[1].z, rows[2].z, 0.0),
-        vec4<f32>(rows[0].w - origin.x, rows[1].w - origin.y, rows[2].w - origin.z, 1.0));
+        vec4<f32>(at, 1.0));
 }
 
 // A box: its middle and half its size.

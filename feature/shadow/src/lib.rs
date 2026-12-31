@@ -210,16 +210,19 @@ impl MeshShadowDrawer {
         self
     }
 
-    /// Draws the static casters into the sun's pages of `slot` too.
+    /// Draws the static casters into the sun's pages of `slot` too, while none of
+    /// `sets` casts: their drawer reaches the cascades alone.
     pub fn with_sun_pages(
         mut self,
         device: &wgpu::Device,
         slot: helio_light_api::SunPagesSlot,
+        sets: Option<helio_mesh_api::MeshSetLink>,
     ) -> Self {
         let culls = self.caster_cull.is_some();
         let cull =
             culls.then(|| caster_cull::CasterCull::new(device, caster_cull::CULL_REGIONS, false));
-        self.sun_pages = Some((sun_pages::SunPageFiller::new(device, slot), cull));
+        let filler = sun_pages::SunPageFiller::new(device, slot, sets);
+        self.sun_pages = Some((filler, cull));
         self
     }
 
