@@ -7,7 +7,7 @@ use helio_core::graph::DescriptorContext;
 use helio_core::{
     Demands, PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
-use helio_light_api::{ForwardLighting, FragmentRoom};
+use helio_light_api::{ForwardLightParts, ForwardLighting, FragmentRoom};
 
 mod ports;
 use helio_mats::radiant::RadiantShaderKey;
@@ -31,8 +31,10 @@ pub fn forward_program() -> &'static str {
 
 /// The snippets [`forward_program`] composes with: the meshes' draw rows and
 /// skin cache, the frame's outputs and all of the lights' (reading the shadow
-/// maps where the light is `shadowed`).
-pub fn forward_program_snippets(shadowed: bool) -> Vec<helio_core::shader::ShaderSnippet> {
+/// maps and the bounced light of `light`).
+pub fn forward_program_snippets(
+    light: ForwardLightParts,
+) -> Vec<helio_core::shader::ShaderSnippet> {
     let mut snippets = vec![
         helio_mesh_api::DRAW_ROWS_SNIPPET,
         helio_mesh_api::SKINNING_SNIPPET,
@@ -40,7 +42,7 @@ pub fn forward_program_snippets(shadowed: bool) -> Vec<helio_core::shader::Shade
         helio_frame_api::gbuffer::MOTION_SNIPPET,
         helio_frame_api::forward::OUTPUT_SNIPPET,
     ];
-    snippets.extend(ForwardLighting::snippets(shadowed));
+    snippets.extend(ForwardLighting::snippets(light));
     snippets
 }
 
@@ -303,7 +305,7 @@ impl ForwardLitPass {
         };
         let hashed_alpha = key.feature_flags & helio_mesh_api::RASTER_FLAG_HASHED_ALPHA != 0;
         let role = self.role;
-        let shadowed = self.light.as_ref().is_some_and(ForwardLighting::shadowed);
+        let light = self.light.as_ref().map(ForwardLighting::parts);
         let feedback = role == helio_mats::ProgramRole::Feedback;
         let label = format!(
             "ForwardLit{} template {} graph {:x} flags {:x}",
@@ -338,7 +340,7 @@ impl ForwardLitPass {
                     &template,
                     forward_program(),
                     &graph_wgsl,
-                    &forward_program_snippets(shadowed),
+                    &forward_program_snippets(light.unwrap_or_default()),
                     material_binding,
                     role,
                 );

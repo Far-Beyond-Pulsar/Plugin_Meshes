@@ -11,6 +11,11 @@ use std::sync::Arc;
 
 use glam::{Mat4, Quat, Vec3};
 use helio::{required_wgpu_limits, Camera, RendererBuilder, RendererConfig};
+use helio_core::graph::ports::{Buffer, Io, Port, PortDecl, Ports};
+use helio_core::{PassContext, PassIo, PrepareContext, RenderPass, Result as HelioResult};
+use helio_feature_api::{pass_node, Feature, FeatureRegistrar, FeatureSet};
+use helio_frame_api::lighting::{inputs_order, InputsOrder};
+use helio_frame_api::{FrameNode, Slot};
 use helio_light_host::LightComponent;
 use helio_mats::host_rows::MaterialComponent;
 use helio_mats::{BINDLESS_MATERIAL_FEATURES, FLAG_DOUBLE_SIDED};
@@ -196,6 +201,7 @@ async fn picture(
     adapter: &wgpu::Adapter,
     features: wgpu::Features,
     preset: Preset,
+    extra: FeatureSet,
 ) -> (Vec<u8>, Vec<&'static str>) {
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
@@ -221,12 +227,14 @@ async fn picture(
             contact_distance: 0.0,
             ..Default::default()
         });
-    let sky = helio_feature_api::FeatureSet::new().with(helio_pass_sky::SkyFeature);
+    let extra = extra.with(helio_pass_sky::SkyFeature);
     let mut renderer = RendererBuilder::new(
         config.clone(),
         scene.world.gpu_mirror().cloned().expect("mirror"),
     )
-    .with_pass_build_context(Box::new(move |ctx| presets::with(preset, &sky).build(ctx)))
+    .with_pass_build_context(Box::new(move |ctx| {
+        presets::with(preset, &extra).build(ctx)
+    }))
     .with_external_device()
     .build(
         Arc::clone(&device),
@@ -299,8 +307,14 @@ async fn picture(
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let mapped = staging.slice(..).get_mapped_range().expect("range");
     let rows = mapped.chunks(stride as usize);
-    let bytes = rows.flat_map(|line| &line[..row as usize]).copied();
-    (bytes.collect(), renderer.graph_members())
+    let bytes: Vec<u8> = rows
+        .flat_map(|line| &line[..row as usize])
+        .copied()
+        .collect();
+    // A pipeline that did not build draws black, like any other.
+    let lit = bytes.chunks(4).filter(|p| p[..3].iter().any(|&c| c > 16));
+    assert!(lit.count() * 8 > bytes.len(), "{preset:?} drew nothing");
+    (bytes, renderer.graph_members())
 }
 
 fn keep(name: &str, picture: &[u8]) {
@@ -312,10 +326,15 @@ fn keep(name: &str, picture: &[u8]) {
     std::fs::write(std::path::Path::new(&folder).join(name), ppm).expect("picture");
 }
 
+fn mean_difference(a: &[u8], b: &[u8]) -> f64 {
+    let off = a.iter().zip(b).map(|(a, b)| f64::from(a.abs_diff(*b)));
+    off.sum::<f64>() / a.len() as f64
+}
+
 /// The two pictures differ by rounding.
 fn assert_alike(a: &[u8], b: &[u8]) {
     let off: Vec<u8> = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).collect();
-    let mean = off.iter().map(|d| f64::from(*d)).sum::<f64>() / off.len() as f64;
+    let mean = mean_difference(a, b);
     let far = off.chunks(4).filter(|p| p.iter().any(|d| *d > 8)).count();
     let share = far as f64 / (off.len() / 4) as f64;
     eprintln!("mean difference {mean:.3} of 255, {share:.4} of the pixels off by over 8");
@@ -325,21 +344,205 @@ fn assert_alike(a: &[u8], b: &[u8]) {
     );
 }
 
+#[derive(Clone, Copy)]
+struct ProbePorts {
+    frame: Port<Buffer>,
+    records: Port<Buffer>,
+}
+
+impl Ports for ProbePorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            frame: io.publish("gi_frame", helio_gi_api::GI_FRAME),
+            records: io.publish("gi_probes", helio_gi_api::GI_PROBES),
+        }
+    }
+}
+
+/// GI's probes without its rays: every probe holds the same light, more of it
+/// from one side, on a clipmap round the eye.
+struct Probes {
+    decls: Vec<PortDecl>,
+    io: ProbePorts,
+    frame: wgpu::Buffer,
+    records: wgpu::Buffer,
+}
+
+impl Probes {
+    fn new(device: &wgpu::Device) -> Self {
+        let mut io = Io::default();
+        let ports = ProbePorts::declare(&mut io);
+        let buffer = |size, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("test probes"),
+                size,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let bytes = u64::from(helio_gi_api::PROBES * helio_gi_api::PROBE_WORDS) * 4;
+        Self {
+            decls: io.into_ports(),
+            io: ports,
+            frame: buffer(helio_gi_api::FRAME_BYTES, wgpu::BufferUsages::UNIFORM),
+            records: buffer(bytes, wgpu::BufferUsages::STORAGE),
+        }
+    }
+
+    /// A probe's record (`gi_common.wgsl`): its harmonics, red and green in one
+    /// word and blue with the next one's red, its state, and its glow.
+    fn record() -> Vec<u32> {
+        let half2 = |a: f32, b: f32| {
+            u32::from(half::f16::from_f32(a).to_bits())
+                | u32::from(half::f16::from_f32(b).to_bits()) << 16
+        };
+        // Harmonics by basis function: constant, y, z, x.
+        let harmonics = |h: [[f32; 3]; 4]| {
+            let [c, y, z, x] = h;
+            [
+                half2(c[0], c[1]),
+                half2(c[2], y[0]),
+                half2(y[1], y[2]),
+                half2(z[0], z[1]),
+                half2(z[2], x[0]),
+                half2(x[1], x[2]),
+            ]
+        };
+        let mut record = vec![0; helio_gi_api::PROBE_WORDS as usize];
+        let ambient = [
+            [0.9, 0.5, 0.3],
+            [-0.2, -0.1, 0.1],
+            [0.1, 0.2, 0.0],
+            [0.3, 0.0, -0.1],
+        ];
+        record[..6].copy_from_slice(&harmonics(ambient));
+        // Active, and updated often.
+        record[6] = 1 | 255 << 8;
+        let glow = [[0.1, 0.3, 0.1], [0.0; 3], [0.0; 3], [0.0, 0.1, 0.0]];
+        let at = helio_gi_api::GLOW_WORD as usize;
+        record[at..at + 6].copy_from_slice(&harmonics(glow));
+        record
+    }
+}
+
+impl RenderPass for Probes {
+    fn name(&self) -> &'static str {
+        "TestProbes"
+    }
+
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
+    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        let eye = helio_gi_api::eye(ctx);
+        let clipmap = helio_gi_api::Clipmap::around(eye, helio_gi_api::DEFAULT_FINEST_SPACING);
+        let frame = helio_gi_api::GpuFrame {
+            levels: clipmap.levels(eye),
+            sky: [0.0; 4],
+            ground: [0.0; 4],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            turns: 0,
+            reset: 0,
+            pixels_sampled: 0,
+            pace: 1.0,
+        };
+        ctx.queue
+            .write_buffer(&self.frame, 0, bytemuck::bytes_of(&frame));
+        if ctx.frame_num < 2 {
+            let records = Self::record().repeat(helio_gi_api::PROBES as usize);
+            ctx.queue
+                .write_buffer(&self.records, 0, bytemuck::cast_slice(&records));
+        }
+        Ok(())
+    }
+
+    fn execute(&mut self, _ctx: &mut PassContext) -> HelioResult<()> {
+        Ok(())
+    }
+
+    fn publish(&self, ports: &mut PassIo) {
+        ports.publish_buffer(self.io.frame, &self.frame);
+        ports.publish_buffer(self.io.records, &self.records);
+    }
+}
+
+/// [`Probes`] where GI updates its own, and GI's own resolve of them for the
+/// deferred lighting.
+struct ProbesFeature;
+
+impl Feature for ProbesFeature {
+    fn id(&self) -> &'static str {
+        "test.probes"
+    }
+
+    fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
+        registrar.node(
+            pass_node("test_probes", "Test: Probes", "Test", "", |build| {
+                let pass = Probes::new(build.env.device);
+                build.graph.add_pass(Box::new(pass));
+                Ok(())
+            })
+            .with_ports::<ProbePorts>()
+            .in_slot(Slot::Geometry, 0),
+        );
+        registrar.node(
+            pass_node("test_resolve", "Test: Resolve", "Test", "", |build| {
+                if inputs_order(build.env) == InputsOrder::BeforeLighting {
+                    let pass = helio_pass_gi::GiResolvePass::new(build.env.device);
+                    build.graph.add_pass(Box::new(pass));
+                }
+                Ok(())
+            })
+            .with_ports::<helio_pass_gi::GiResolvePorts>()
+            .in_slot(Slot::LightingInputs, 0),
+        );
+    }
+}
+
+/// The adapter and the least features both tests draw with.
+async fn adapter(test: &str) -> Option<(wgpu::Adapter, wgpu::Features)> {
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
+    let Ok(adapter) = instance.request_adapter(&Default::default()).await else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: {test}");
+        return None;
+    };
+    let needed = wgpu::Features::INDIRECT_FIRST_INSTANCE | BINDLESS_MATERIAL_FEATURES;
+    if !adapter.features().contains(needed) {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_BINDLESS_TIER: {test}");
+        return None;
+    }
+    Some((adapter, needed))
+}
+
+#[test]
+fn forward_takes_the_light_of_the_probes_as_deferred_does() {
+    pollster::block_on(async {
+        let Some((adapter, needed)) = adapter("the probes' light").await else {
+            return;
+        };
+        let probes = || FeatureSet::new().with(ProbesFeature);
+        let (deferred, _) = picture(&adapter, needed, Preset::DeferredFxaa, probes()).await;
+        let (forward, _) = picture(&adapter, needed, Preset::Forward, probes()).await;
+        keep("deferred_probes.ppm", &deferred);
+        keep("forward_probes.ppm", &forward);
+        assert_alike(&deferred, &forward);
+        // The probes' light is in the picture: without them it is another one.
+        let (dark, _) = picture(&adapter, needed, Preset::Forward, FeatureSet::new()).await;
+        let changed = mean_difference(&forward, &dark);
+        assert!(changed > 2.0, "the probes change {changed:.3} of 255");
+    });
+}
+
 #[test]
 fn forward_draws_the_deferred_picture() {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
-        let Ok(adapter) = instance.request_adapter(&Default::default()).await else {
-            eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: forward like deferred");
+        let Some((adapter, needed)) = adapter("forward like deferred").await else {
             return;
         };
-        let needed = wgpu::Features::INDIRECT_FIRST_INSTANCE | BINDLESS_MATERIAL_FEATURES;
-        if !adapter.features().contains(needed) {
-            eprintln!("GPU_VALIDATION_SKIPPED_NO_BINDLESS_TIER: forward like deferred");
-            return;
-        }
-        let (deferred, _) = picture(&adapter, needed, Preset::DeferredFxaa).await;
-        let (forward, _) = picture(&adapter, needed, Preset::Forward).await;
+        let (deferred, _) =
+            picture(&adapter, needed, Preset::DeferredFxaa, FeatureSet::new()).await;
+        let (forward, _) = picture(&adapter, needed, Preset::Forward, FeatureSet::new()).await;
         keep("deferred.ppm", &deferred);
         keep("forward.ppm", &forward);
         assert_alike(&deferred, &forward);
@@ -351,7 +554,8 @@ fn forward_draws_the_deferred_picture() {
             eprintln!("GPU_VALIDATION_SKIPPED_NO_RAY_QUERIES: forward beside traced lights");
             return;
         }
-        let (beside_rays, passes) = picture(&adapter, traced, Preset::Forward).await;
+        let (beside_rays, passes) =
+            picture(&adapter, traced, Preset::Forward, FeatureSet::new()).await;
         eprintln!("forward's passes with ray queries: {passes:?}");
         assert!(
             !passes

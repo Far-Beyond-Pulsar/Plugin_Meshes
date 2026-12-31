@@ -5,7 +5,7 @@
 //! (its light has no room for them there). A
 //! validation error here is a layout the shader does not fit.
 
-use helio_light_api::ForwardLighting;
+use helio_light_api::{ForwardLightParts, ForwardLighting};
 use helio_mats::{
     MaterialBindingConfig, MaterialBindingMode, ProgramRole, RadiantTemplateRegistry,
 };
@@ -42,7 +42,8 @@ fn both_roles_create_their_pipelines_at_baseline_limits() {
         };
         let scene = group(scene_layout_entries());
         let material = group(material_layout_entries(config, role));
-        let light = (!feedback).then(|| group(ForwardLighting::layout_entries(false)));
+        let light = (!feedback)
+            .then(|| group(ForwardLighting::layout_entries(ForwardLightParts::default())));
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(&scene), Some(&material), None, light.as_ref()],
@@ -52,7 +53,7 @@ fn both_roles_create_their_pipelines_at_baseline_limits() {
             template,
             forward_program(),
             "",
-            &forward_program_snippets(false),
+            &forward_program_snippets(ForwardLightParts::default()),
             config,
             role,
         );

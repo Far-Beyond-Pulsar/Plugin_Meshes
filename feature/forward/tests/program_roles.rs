@@ -5,7 +5,7 @@
 //! layout puts them. The feedback pass also binds far fewer
 //! storage buffers than the shading pass, within baseline WebGPU's limit.
 
-use helio_light_api::{ForwardLighting, FORWARD_LIGHT_GROUP};
+use helio_light_api::{ForwardLightParts, ForwardLighting, FORWARD_LIGHT_GROUP};
 use helio_mats::{
     MaterialBindingConfig, MaterialBindingMode, ProgramRole, RadiantTemplateRegistry,
 };
@@ -32,15 +32,29 @@ fn configs() -> [MaterialBindingConfig; 2] {
     ]
 }
 
+/// The light with no room for more, with the shadow maps, and with the probes too.
+const BARE: ForwardLightParts = ForwardLightParts {
+    shadows: false,
+    probes: false,
+};
+const SHADOWED: ForwardLightParts = ForwardLightParts {
+    shadows: true,
+    probes: false,
+};
+const FULL: ForwardLightParts = ForwardLightParts {
+    shadows: true,
+    probes: true,
+};
+
 /// The layout of every group of a pass of `role`, the shading pass's light with
-/// the shadow maps or without: `(group, entry)`.
+/// `parts`: `(group, entry)`.
 fn layout(
     config: MaterialBindingConfig,
     role: ProgramRole,
-    shadowed: bool,
+    parts: ForwardLightParts,
 ) -> Vec<(u32, wgpu::BindGroupLayoutEntry)> {
     let light = match role {
-        ProgramRole::Shading => ForwardLighting::layout_entries(shadowed),
+        ProgramRole::Shading => ForwardLighting::layout_entries(parts),
         ProgramRole::Feedback => Vec::new(),
     };
     scene_layout_entries()
@@ -76,7 +90,7 @@ fn storage_buffers(layout: &[(u32, wgpu::BindGroupLayoutEntry)], stage: ShaderSt
 fn programs(
     config: MaterialBindingConfig,
     role: ProgramRole,
-    shadowed: bool,
+    parts: ForwardLightParts,
 ) -> Vec<(String, String)> {
     let mut registry = RadiantTemplateRegistry::new();
     for (name, source) in [
@@ -99,7 +113,7 @@ fn programs(
                 template,
                 forward_program(),
                 "",
-                &forward_program_snippets(shadowed),
+                &forward_program_snippets(parts),
                 config,
                 role,
             );
@@ -146,12 +160,13 @@ fn reached(source: &str, name: &str) -> Vec<(String, Vec<(u32, u32, String)>)> {
 #[test]
 fn every_entry_point_reaches_only_what_its_layout_binds() {
     for config in configs() {
-        for (role, shadowed) in [
-            (ProgramRole::Shading, true),
-            (ProgramRole::Shading, false),
-            (ProgramRole::Feedback, false),
+        for (role, parts) in [
+            (ProgramRole::Shading, FULL),
+            (ProgramRole::Shading, SHADOWED),
+            (ProgramRole::Shading, BARE),
+            (ProgramRole::Feedback, BARE),
         ] {
-            let layout = layout(config, role, shadowed);
+            let layout = layout(config, role, parts);
             let entries = match role {
                 ProgramRole::Shading => [
                     ("vs_main", ShaderStages::VERTEX),
@@ -162,11 +177,8 @@ fn every_entry_point_reaches_only_what_its_layout_binds() {
                     ("fs_feedback", ShaderStages::FRAGMENT),
                 ],
             };
-            for (class, source) in programs(config, role, shadowed) {
-                let name = format!(
-                    "forward {role:?} (shadowed: {shadowed}) / {class} / {:?}",
-                    config.mode
-                );
+            for (class, source) in programs(config, role, parts) {
+                let name = format!("forward {role:?} {parts:?} / {class} / {:?}", config.mode);
                 let reached = reached(&source, &name);
                 for (entry_point, stage) in entries {
                     let (_, globals) = reached
@@ -220,7 +232,8 @@ fn every_entry_point_reaches_only_what_its_layout_binds() {
                         for global in ["lights", "sky_table", "sky_radiance"] {
                             assert!(touches("fs_main", global), "{name}: {global}");
                         }
-                        assert_eq!(touches("fs_main", "shadow_atlas"), shadowed, "{name}");
+                        assert_eq!(touches("fs_main", "shadow_atlas"), parts.shadows, "{name}");
+                        assert_eq!(touches("fs_main", "gi_probes"), parts.probes, "{name}");
                     }
                 }
             }
@@ -231,8 +244,8 @@ fn every_entry_point_reaches_only_what_its_layout_binds() {
 #[test]
 fn the_feedback_pass_binds_far_fewer_storage_buffers() {
     for config in configs() {
-        let shading = layout(config, ProgramRole::Shading, false);
-        let feedback = layout(config, ProgramRole::Feedback, false);
+        let shading = layout(config, ProgramRole::Shading, BARE);
+        let feedback = layout(config, ProgramRole::Feedback, BARE);
         for stage in [ShaderStages::VERTEX, ShaderStages::FRAGMENT] {
             let (shading_count, feedback_count) = (
                 storage_buffers(&shading, stage),
@@ -254,10 +267,12 @@ fn the_feedback_pass_binds_far_fewer_storage_buffers() {
                 assert_eq!(feedback_count, 7, "{:?}", config.mode);
             }
         }
-        // The shadow maps take one more buffer: only a device with room for it
-        // binds them (`ForwardLighting::shadows_fit`).
-        let shadowed = layout(config, ProgramRole::Shading, true);
-        assert_eq!(storage_buffers(&shadowed, ShaderStages::FRAGMENT), 9);
+        // The shadow maps and the probes take one more each: only a device with
+        // room for them binds them (`ForwardLighting::parts_that_fit`).
+        for (parts, count) in [(SHADOWED, 9), (FULL, 10)] {
+            let layout = layout(config, ProgramRole::Shading, parts);
+            assert_eq!(storage_buffers(&layout, ShaderStages::FRAGMENT), count);
+        }
     }
 }
 
@@ -302,7 +317,7 @@ fn a_transmitting_graph_composes_into_the_default_template() {
                 template,
                 forward_program(),
                 &graph,
-                &forward_program_snippets(true),
+                &forward_program_snippets(FULL),
                 config,
                 role,
             );
