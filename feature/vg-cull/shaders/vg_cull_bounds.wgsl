@@ -52,6 +52,24 @@ fn bound_reach(b: VgBound, n: vec3<f32>) -> f32 {
     return abs(dot(n, b.x)) + abs(dot(n, b.y)) + abs(dot(n, b.z));
 }
 
+// Normalised frustum plane `i` of 5 of the view-projection `vp`, inside when
+// dot(n, p) + d >= 0. No far plane (infinite reversed-Z projection); mirrors
+// helio_core::depth::frustum_planes. `reach`: how far out the sides are, 1 for
+// the view's own.
+fn frustum_plane(vp: mat4x4<f32>, i: u32, reach: f32) -> vec4<f32> {
+    let rows = transpose(vp);
+    let w = rows[3] * select(1.0, reach, i < 4u);
+    var p: vec4<f32>;
+    switch i {
+        case 0u: { p = w + rows[0]; }
+        case 1u: { p = w - rows[0]; }
+        case 2u: { p = w + rows[1]; }
+        case 3u: { p = w - rows[1]; }
+        default: { p = w - rows[2]; }
+    }
+    return p / length(p.xyz);
+}
+
 // The radius of the bound around its centre: a box's farthest corner.
 fn bound_radius(b: VgBound) -> f32 {
     if b.r >= 0.0 { return b.r; }

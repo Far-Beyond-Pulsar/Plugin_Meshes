@@ -146,6 +146,9 @@ pub mod skin_cache;
 mod small_vg_findings;
 /// A mesh bent along a path.
 pub mod spline_mesh;
+/// One merged mesh with a small baked texture, standing for a square of a level.
+#[cfg(feature = "gpu")]
+pub mod square_bake;
 mod stored_geometry;
 /// How far a mesh matters, for a level that streams.
 pub mod streaming;
