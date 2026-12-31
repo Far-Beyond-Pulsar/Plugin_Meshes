@@ -5,9 +5,10 @@
 //! the chain, inside the frustum once mapped through it), packs them per
 //! group without a reserved region (count, scan, write) and compacts the
 //! groups' records into the occlusion cull's material segments, with the
-//! same range compaction. The G-buffer's occurrence draw reads the result
-//! ([`helio_mesh_api::PortalOccurrenceFrameData`]) and draws each segment
-//! with the material's pipeline, as the direct draw does.
+//! same range compaction, the opaque ones and the transparent ones. The
+//! G-buffer's occurrence draw and the transparent drawer read the result
+//! ([`helio_mesh_api::PortalOccurrenceFrameData`]) and draw each segment of
+//! theirs with the material's pipeline, as the direct draw does.
 //!
 //! The output buffers grow from the total the GPU found (read back a frame
 //! later); a frame that finds more occurrences than they hold draws the
@@ -40,6 +41,8 @@ struct OccurrenceParams {
     groups_per_row: u32,
 }
 
+/// The shading buckets drawn through portals: opaque, transparent.
+const DRAWN_BUCKETS: u32 = 2;
 /// The fewest occurrences the buffers hold.
 const MIN_OCCURRENCES: u32 = 1024;
 /// Workgroups along x before the dispatch folds into z.
@@ -111,7 +114,11 @@ pub struct PortalOccurrencePass {
 }
 
 fn storage_buffer(device: &wgpu::Device, label: &str, size: u64, indirect: bool) -> wgpu::Buffer {
-    let mut usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+    // A drawer may read an occurrence's instance and chain as vertex data
+    // (`helio_mesh_api::DRAW_CHAIN_LAYOUT`).
+    let mut usage = wgpu::BufferUsages::STORAGE
+        | wgpu::BufferUsages::COPY_DST
+        | wgpu::BufferUsages::VERTEX;
     if indirect {
         usage |= wgpu::BufferUsages::INDIRECT;
     }
@@ -342,16 +349,18 @@ impl RenderPass for PortalOccurrencePass {
         };
         ctx.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let segment_count = ctx.value(self.ports.culled).segments.segments.len() as u32;
-        ctx.write_buffer(
-            &self.compaction.params,
-            0,
-            bytemuck::bytes_of(&RangeCompactParams {
-                slots: batch.range_slot_capacity,
-                bucket: 0,
-                segment_count,
-                _pad: 0,
-            }),
-        );
+        for bucket in 0..DRAWN_BUCKETS {
+            ctx.write_buffer(
+                &self.compaction.params,
+                bucket as u64 * 256,
+                bytemuck::bytes_of(&RangeCompactParams {
+                    slots: batch.range_slot_capacity,
+                    bucket,
+                    segment_count,
+                    _pad: 0,
+                }),
+            );
+        }
         Ok(())
     }
 
@@ -418,8 +427,8 @@ impl RenderPass for PortalOccurrencePass {
                 self.readback = Some((buffer, Arc::new(AtomicBool::new(false)), false));
             }
         }
-        // The groups' records into the occlusion cull's segments (the
-        // opaque bucket: the G-buffer draws it).
+        // The groups' records into the occlusion cull's segments, bucket by
+        // bucket.
         if batch.range_slot_capacity != 0 && !culled.segments.is_empty() {
             let compaction_group = self
                 .compaction
@@ -446,8 +455,13 @@ impl RenderPass for PortalOccurrencePass {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.compaction.pipeline);
-            pass.set_bind_group(0, &compaction_group, &[0]);
-            pass.dispatch_workgroups_indirect(&batch.range_counts_gpu, 16);
+            for bucket in 0..DRAWN_BUCKETS {
+                pass.set_bind_group(0, &compaction_group, &[bucket * 256]);
+                pass.dispatch_workgroups_indirect(
+                    &batch.range_counts_gpu,
+                    16 + bucket as u64 * 12,
+                );
+            }
         }
         Ok(())
     }
