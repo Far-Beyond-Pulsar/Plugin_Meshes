@@ -27,6 +27,16 @@ fn view(away: f32) -> RefView {
 /// How often the level changes over `frames` as the distance alternates 5% either side of `AT`,
 /// starting `first` of it. `memory`: whether last frame's refinement is handed to the cut.
 fn level_changes(first: f32, frames: u32, memory: bool, hysteresis: f32) -> u32 {
+    let away = |frame| AT * if frame % 2 == 0 { first } else { 2.0 - first };
+    changes_over(
+        (0..frames).map(|frame| view(away(frame))),
+        memory,
+        hysteresis,
+    )
+}
+
+/// How often the level changes as the group is seen from each of `views` in turn.
+fn changes_over(views: impl Iterator<Item = RefView>, memory: bool, hysteresis: f32) -> u32 {
     let mut inst = GpuVgInstance::zeroed();
     inst.lod_error_scale = 1.0;
     let inst = RefInstance::translated_scaled([0.0; 3], 1.0, inst);
@@ -50,8 +60,7 @@ fn level_changes(first: f32, frames: u32, memory: bool, hysteresis: f32) -> u32 
     ) = (SPHERE, error, SPHERE, INF_ERROR);
 
     let (mut held, mut level, mut changes) = (false, None, 0);
-    for frame in 0..frames {
-        let v = view(AT * if frame % 2 == 0 { first } else { 2.0 - first });
+    for v in views {
         let was = held;
         let draws = |c: &GpuCluster| {
             cut_draws_held_by(&v, TAU, hysteresis, &inst, c, true, &|_, _| memory && was)
@@ -81,6 +90,41 @@ fn a_distance_wavering_about_a_level_change_changes_level_at_most_once() {
     );
     // Without the memory the same camera changes level every frame.
     assert_eq!(level_changes(0.95, 32, false, TAU_HYST), 31);
+}
+
+/// A camera that comes nearer and goes away again changes level once each way, whether it takes a
+/// thousand frames or passes the whole band in one.
+#[test]
+fn a_flight_past_a_level_change_changes_level_once_each_way_at_any_speed() {
+    const TRIPS: u32 = 3;
+    for step in [1.001f32, 1.01, 1.1, 1.7, 8.0] {
+        let steps = (16f32.ln() / step.ln()).ceil() as i32;
+        // From a quarter of the distance to four times it, and back.
+        let trip = (0..steps).chain((1..=steps).rev());
+        let flight = (0..TRIPS).flat_map(|_| trip.clone()).chain([0]);
+        let views = flight.map(|i| view(AT * 0.25 * step.powi(i).min(16.0)));
+        assert_eq!(
+            changes_over(views, true, TAU_HYST),
+            2 * TRIPS,
+            "each frame {step} times as far as the last"
+        );
+    }
+}
+
+/// A picture whose resolution follows the frame time changes the size of an error in pixels as a
+/// change of distance does, and is held in the same way. A resolution that stays changed is
+/// followed.
+#[test]
+fn a_resolution_wavering_about_a_level_change_changes_level_at_most_once() {
+    let at_scale = |scale: f32| RefView {
+        screen_height: 1080.0 * scale,
+        ..view(AT)
+    };
+    let wavering = |frame: u32| at_scale(if frame % 2 == 0 { 1.05 } else { 0.95 });
+    let changes = |memory| changes_over((0..32).map(wavering), memory, TAU_HYST);
+    assert_eq!((changes(true), changes(false)), (0, 31));
+    let halved = (0..32).map(|frame| at_scale(if frame < 8 { 1.05 } else { 0.5 }));
+    assert_eq!(changes_over(halved, true, TAU_HYST), 1);
 }
 
 /// The setting at 0 is the cut without memory, whatever was drawn last frame.
