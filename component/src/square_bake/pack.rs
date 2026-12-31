@@ -6,42 +6,42 @@ use super::atlas::{Chart, Charts, GUTTER, Place, Uses, Want};
 use super::{Atlas, Image};
 
 pub(super) struct Packed {
-    width: u32,
-    height: u32,
-    at: Vec<[u32; 2]>,
+    pub width: u32,
+    pub height: u32,
+    pub at: Vec<[u32; 2]>,
 }
 
-/// The charts in rows, tallest first, in the smallest powers of two up to
-/// `max`.
-pub(super) fn pack(charts: &[Chart], max: u32) -> Option<Packed> {
+/// Charts of `sizes` in rows, tallest first, in the smallest powers of two up
+/// to `max`.
+pub(super) fn pack(sizes: &[[u32; 2]], max: u32) -> Option<Packed> {
     let max = if max.is_power_of_two() {
         max
     } else {
         max.next_power_of_two() / 2
     };
-    let mut order: Vec<usize> = (0..charts.len()).collect();
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
     order.sort_by_key(|&i| {
-        let chart = &charts[i];
-        (std::cmp::Reverse((chart.height, chart.width)), i)
+        let [width, height] = sizes[i];
+        (std::cmp::Reverse((height, width)), i)
     });
-    let area: u64 = charts
+    let area: u64 = sizes
         .iter()
-        .map(|c| u64::from(c.width) * u64::from(c.height))
+        .map(|&[width, height]| u64::from(width) * u64::from(height))
         .sum();
-    let widest = charts.iter().map(|c| c.width).max().unwrap_or(1);
+    let widest = sizes.iter().map(|s| s[0]).max().unwrap_or(1);
     let side = (area as f64).sqrt().ceil().min(f64::from(u32::MAX / 2)) as u32;
     let mut width = side.max(widest).max(4).next_power_of_two();
     while width <= max {
-        let mut at = vec![[0; 2]; charts.len()];
+        let mut at = vec![[0; 2]; sizes.len()];
         let (mut x, mut y, mut row) = (0u32, 0u32, 0u32);
         for &i in &order {
-            let chart = &charts[i];
-            if x + chart.width > width {
+            let [wide, high] = sizes[i];
+            if x + wide > width {
                 (x, y, row) = (0, y + row, 0);
             }
             at[i] = [x, y];
-            x += chart.width;
-            row = row.max(chart.height);
+            x += wide;
+            row = row.max(high);
         }
         let height = (y + row).max(4).next_power_of_two();
         if height <= max {
@@ -82,16 +82,21 @@ pub(super) fn place(
             (look, sections.collect())
         })
         .collect();
-    let image = |layer: usize| Arc::new(compose(charts, packed, layer));
     Charts {
-        textures: Some(Atlas {
-            base_color: image(0),
-            normal: normal.then(|| image(1)),
-            orm: image(2),
-            emissive: glows.then(|| image(3)),
-        }),
+        textures: Some(images(charts, packed, normal, glows)),
         places,
         side: packed.width.max(packed.height),
+    }
+}
+
+/// The textures of the charts where they were put.
+pub(super) fn images(charts: &[Chart], packed: &Packed, normal: bool, glows: bool) -> Atlas {
+    let image = |layer: usize| Arc::new(compose(charts, packed, layer));
+    Atlas {
+        base_color: image(0),
+        normal: normal.then(|| image(1)),
+        orm: image(2),
+        emissive: glows.then(|| image(3)),
     }
 }
 

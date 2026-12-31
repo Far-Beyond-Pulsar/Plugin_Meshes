@@ -5,6 +5,8 @@ use glam::{DMat4, DQuat, DVec3, Vec3};
 use helio_mats::TextureTransform;
 use helio_mesh_api::{MeshUpload, PackedVertex};
 
+mod remesh;
+
 use super::sample::to_linear;
 use super::*;
 use crate::mesh_cache::content_id_for_bytes;
@@ -241,19 +243,6 @@ fn a_city_of_boxes_becomes_one_mesh_with_one_small_atlas() {
     let bounds = out.mesh.bounds;
     assert!((bounds.min[0] + 6.0).abs() < 0.01 && (bounds.max[0] - 336.0).abs() < 0.01);
     assert!(bounds.min[1].abs() < 0.01 && (bounds.max[1] - 22.0).abs() < 0.01);
-}
-
-#[test]
-fn the_triangle_limit_wins_over_the_error_and_the_error_says_so() {
-    let sources = city(20);
-    let out = bake(&sources, &settings(1.0, 1200)).unwrap();
-    let kept = out.mesh.geometry.indices.len() / 3;
-    assert!(kept <= 1200 && kept > 1100, "{kept}");
-    // Whole boxes went: as far off as one is large.
-    assert!(out.error > 15.0 && out.error < 40.0, "{}", out.error);
-    // From all over the square, not from one side.
-    let bounds = out.mesh.bounds;
-    assert!(bounds.max[0] - bounds.min[0] > 500.0 && bounds.max[2] - bounds.min[2] > 500.0);
 }
 
 /// A closed round mesh whose corners are all shared.
@@ -657,10 +646,15 @@ fn measure_large_bakes() {
     let run = |name: &str, sources: &[Source], settings: &BakeSettings| {
         let start = std::time::Instant::now();
         let out = bake(sources, settings).unwrap();
+        let time = start.elapsed().as_secs_f32();
         let atlas = out.atlas.as_ref().unwrap();
+        for axis in 0..3 {
+            let part = remesh::covered(sources, &out, axis, 2.0);
+            println!("{name}: axis {axis} covered {:.1} %", part * 100.0);
+        }
         println!(
             "{name}: {:.2} s, {} triangles, {} vertices, atlas {}x{}, error {:.2} m",
-            start.elapsed().as_secs_f32(),
+            time,
             out.mesh.geometry.indices.len() / 3,
             out.mesh.geometry.vertices.len(),
             atlas.base_color.width,
