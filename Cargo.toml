@@ -63,6 +63,7 @@ helio-clade-format = { workspace = true, optional = true }
 asset_preparation = { workspace = true, optional = true }
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false }
 helio_component = { workspace = true }
+helio_textures = { workspace = true }
 helio-mats = { path = "../materials/api", default-features = false }
 plugin_editor_api = { workspace = true }
 pulsar_scenedb = { workspace = true }

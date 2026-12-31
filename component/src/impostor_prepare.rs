@@ -25,8 +25,6 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
 use asset_preparation::{Job, TaskContext};
-use helio_component::texture_demand::{self, DemandEntry};
-use helio_component::texture_tiles;
 use helio_impostor_bake::{BakeOptions, Texel};
 use helio_impostor_format::Identity;
 use helio_mats::MaterialTextureTable;
@@ -34,6 +32,8 @@ use helio_pass_impostor::{
     BakeAnswer, BakeBatch, BakeJob, BakeReply, BakeSlot, Baker, ImpostorRuntime, MAX_LAYERS,
     cutout_layers,
 };
+use helio_textures::texture_demand::{self, DemandEntry};
+use helio_textures::texture_tiles;
 use pulsar_scenedb::Entity;
 use pulsar_scenedb::gpu::GpuMirrorHandle;
 
@@ -825,7 +825,7 @@ impl Tracing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helio_component::texture_demand::HeldTexture;
+    use helio_textures::texture_demand::HeldTexture;
 
     #[test]
     fn a_batch_is_accepted_only_if_its_tiles_were_resident_throughout() {

@@ -24,6 +24,7 @@ helio_snapshot = { workspace = true }
 image = { workspace = true }
 # A graph material's texture, for its still picture.
 helio_component = { workspace = true }
+helio_textures = { workspace = true }
 helio-mats = { workspace = true }
 # The one CPU rasteriser of still pictures (`helio_clade_build::raster`).
 helio-clade-build = { workspace = true }

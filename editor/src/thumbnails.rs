@@ -150,7 +150,7 @@ fn slot_material(meta: &MeshMaterialSlot) -> (Material, TextureTransform) {
 /// the tint (white), with a warning.
 fn still_material(still: &StillSurface) -> (Material, TextureTransform) {
     let albedo = still.texture.as_deref().and_then(|path| {
-        helio_component::image_files::open(path)
+        helio_textures::image_files::open(path)
             .map_err(|error| tracing::warn!("mesh thumbnail texture {path:?}: {error}"))
             .ok()
             .map(|image| linear_texture(&image))
