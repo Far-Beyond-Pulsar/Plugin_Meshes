@@ -325,27 +325,6 @@ fn hyst_mark(key: u32) {
     }
 }
 
-fn vp_row(r: u32) -> vec4<f32> {
-    let m = cameras[view].view_proj;
-    return vec4<f32>(m[0][r], m[1][r], m[2][r], m[3][r]);
-}
-
-// Normalised frustum planes, inside when dot(n, p) + d >= 0. No far plane
-// (infinite reversed-Z projection); mirrors helio_core::depth::frustum_planes.
-// `reach`: how far out the sides are, 1 for the view's own.
-fn frustum_plane(i: u32, reach: f32) -> vec4<f32> {
-    let r3 = vp_row(3u) * select(1.0, reach, i < 4u);
-    var p: vec4<f32>;
-    switch i {
-        case 0u: { p = r3 + vp_row(0u); }
-        case 1u: { p = r3 - vp_row(0u); }
-        case 2u: { p = r3 + vp_row(1u); }
-        case 3u: { p = r3 - vp_row(1u); }
-        default: { p = r3 - vp_row(2u); }
-    }
-    return p / length(p.xyz);
-}
-
 // The view's clip plane (`helio_core::view`: a reflection's water, a portal's
 // destination), normalised, and whether the view has one.
 fn view_clip() -> vec4<f32> {
@@ -1865,8 +1844,8 @@ fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>, wor
 fn cs_traverse(@builtin(local_invocation_index) lid: u32) {
     view = lid / 5u;
     if lid < PLANES && view < arrayLength(&cameras) {
-        wg_planes[lid] = frustum_plane(lid % 5u, 1.0);
-        wg_ask_planes[lid] = frustum_plane(lid % 5u, 1.0 + 2.0 * max(params.ask_margin, 0.0));
+        wg_planes[lid] = frustum_plane(cameras[view].view_proj, lid % 5u, 1.0);
+        wg_ask_planes[lid] = frustum_plane(cameras[view].view_proj, lid % 5u, 1.0 + 2.0 * max(params.ask_margin, 0.0));
     }
     if lid == 0u {
         atomicStore(&wg_top, 0u);
