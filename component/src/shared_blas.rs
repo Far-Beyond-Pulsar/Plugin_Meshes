@@ -31,7 +31,7 @@ use crate::ray_budget::{RayBudget, Want};
 
 /// What one BLAS is: the loaded geometry, each traced section's first index, index count and
 /// opacity, and what decides the parts of each that is a cut-out (empty: of none).
-pub(crate) type SharedKey = (u128, Arc<[(u32, u32, bool)]>, Vec<Option<CutOut>>);
+pub(crate) type SharedKey = (u128, Arc<[(u32, u32, bool)]>, Arc<[Option<CutOut>]>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SharedState {
@@ -346,7 +346,8 @@ mod tests {
         let triangles = u64::from(count / 3);
         let store = SharedBlases::of(&device);
         let mut shared = store.lock();
-        let key = |i: u32| -> SharedKey { (u128::from(i), [(0, count, true)].into(), Vec::new()) };
+        let key =
+            |i: u32| -> SharedKey { (u128::from(i), [(0, count, true)].into(), Arc::default()) };
         let build = |shared: &mut SharedInner, i: u32| {
             shared.ledger.acquire(&key(i));
             let segments = vec![BlasSegment {

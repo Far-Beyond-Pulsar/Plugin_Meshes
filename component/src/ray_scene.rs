@@ -283,7 +283,7 @@ enum BlasKey {
         sections: Segments,
         /// What decides the parts of each section that is a cut-out, where
         /// micromaps are used; empty for a mesh of none.
-        cut_outs: Vec<Option<CutOut>>,
+        cut_outs: Arc<[Option<CutOut>]>,
     },
     /// A skinned instance's own deforming BLAS (its entity's bits), its
     /// mesh and traced sections as a mesh's.
@@ -2702,7 +2702,7 @@ impl WorldRayScene {
                 BlasKey::Mesh {
                     geometry: mesh.geometry_key.0,
                     sections: traced_sections,
-                    cut_outs: cut_outs.as_ref().map_or(Vec::new(), |mesh| {
+                    cut_outs: cut_outs.as_ref().map_or_else(Arc::default, |mesh| {
                         let sections = mesh.sections.iter();
                         sections.map(|s| s.as_ref().map(|s| s.cut_out)).collect()
                     }),
@@ -2861,26 +2861,28 @@ impl WorldRayScene {
         // Held until the static builds are submitted, so no scene sees one before.
         let shared_blases = Arc::clone(&self.shared);
         let mut shared = shared_blases.lock();
-        // Those that wait for memory, in their order.
-        let mut held_back = Vec::new();
-        while let Some(key) = self.build_queue.front() {
+        // Those that wait for memory stay at the front, in their order: the first `held`.
+        let mut held = 0;
+        while let Some(key) = self.build_queue.get(held) {
             let Some(blas) = self.blases.get(key) else {
-                self.build_queue.pop_front();
+                self.build_queue.remove(held);
                 continue;
             };
             if blas.state != BlasState::Queued && !blas.refit_due {
-                self.build_queue.pop_front();
+                self.build_queue.remove(held);
                 continue;
             }
             let due = blas.triangles;
+            let shared_key = key.shared();
             // A static mesh another scene has built (or could not) costs this one nothing.
-            let done = key
-                .shared()
-                .and_then(|shared_key| match shared.ledger.state(&shared_key) {
-                    Some(SharedState::Built) => Some(BlasState::Built),
-                    Some(SharedState::Failed) => Some(BlasState::Failed),
-                    Some(SharedState::Pending) | None => None,
-                });
+            let done =
+                shared_key
+                    .as_ref()
+                    .and_then(|shared_key| match shared.ledger.state(shared_key) {
+                        Some(SharedState::Built) => Some(BlasState::Built),
+                        Some(SharedState::Failed) => Some(BlasState::Failed),
+                        Some(SharedState::Pending) | None => None,
+                    });
             if let Some(state) = done {
                 if let Some(blas) = self.blases.get_mut(key) {
                     blas.state = state;
@@ -2888,20 +2890,20 @@ impl WorldRayScene {
                         self.micromaps_due.push(key.clone());
                     }
                 }
-                self.build_queue.pop_front();
+                self.build_queue.remove(held);
                 continue;
             }
             if built_any && due > budget {
                 break;
             }
             if self.settings.structure_bytes.is_some()
-                && let Some(shared_key) = key.shared()
-                && (!held_back.is_empty() || shared.is_full(&shared_key, due, self.now))
+                && let Some(shared_key) = &shared_key
+                && (held > 0 || shared.is_full(shared_key, due, self.now))
             {
-                held_back.extend(self.build_queue.pop_front());
+                held += 1;
                 continue;
             }
-            let key = self.build_queue.pop_front().expect("front");
+            let key = self.build_queue.remove(held).expect("queued");
             let blas = self.blases.get_mut(&key).expect("present");
             let refit = blas.refit_due;
             blas.refit_due = false;
@@ -3028,9 +3030,9 @@ impl WorldRayScene {
             budget = budget.saturating_sub(triangles);
             built_any = true;
         }
-        self.held_back = !held_back.is_empty();
-        for key in held_back.into_iter().rev() {
-            self.build_queue.push_front(key);
+        self.held_back = held > 0;
+        if self.settings.structure_bytes.is_some() {
+            shared.budget.waits(self.budget_id, held > 0);
         }
         if let (Some(vertex_pool), Some(index_pool)) = (&vertex_pool, &index_pool) {
             let pools = (&vertex_pool.buffer, &index_pool.buffer);
@@ -4498,7 +4500,7 @@ mod culling_tests {
             let key = BlasKey::Mesh {
                 geometry: 1,
                 sections: [(0, 3, true)].into(),
-                cut_outs: Vec::new(),
+                cut_outs: Arc::default(),
             };
             rays.blases
                 .insert(key.clone(), blas(1 << 40, 1, BlasState::Built));
@@ -4632,7 +4634,7 @@ mod culling_tests {
                             0
                         },
                     sections: [(0, 3, true)].into(),
-                    cut_outs: Vec::new(),
+                    cut_outs: Arc::default(),
                 };
                 let source = (Source::Skinned { first_index: 0 }, 1);
                 let mut traced =
@@ -4745,7 +4747,7 @@ mod culling_tests {
             let key = BlasKey::Mesh {
                 geometry: 5000 + u128::from(i),
                 sections: [(0, 3, true)].into(),
-                cut_outs: Vec::new(),
+                cut_outs: Arc::default(),
             };
             let mut traced = traced(
                 key.clone(),
@@ -4879,7 +4881,7 @@ mod culling_tests {
         let key = |id: u64| BlasKey::Mesh {
             geometry: u128::from(id),
             sections: [(0, 3, true)].into(),
-            cut_outs: Vec::new(),
+            cut_outs: Arc::default(),
         };
         for id in 0..48u64 {
             rays.blases.insert(key(id), blas(id, 1, BlasState::Built));
