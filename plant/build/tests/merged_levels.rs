@@ -25,7 +25,7 @@ fn options() -> helio_clade_build::coarse::MergeOptions {
 
 /// What a cooked plant is made of.
 #[test]
-#[ignore]
+#[ignore = "a report to read; needs a cooked plant from outside the repository"]
 fn describe() {
     let Some((name, plant)) = load() else { return };
     let (pieces, foliage, protos) = assemble(&plant);
@@ -131,7 +131,7 @@ fn picture(name: &str, full: &Proto, level: &Proto, materials: &[Material], pixe
 /// Recipes compared: the whole plant's triangles where a pixel is so many units, each placement at
 /// its cheapest level that is the same picture there. `RECIPES`: `bend,leaf,group,twig;...`.
 #[test]
-#[ignore]
+#[ignore = "a report to read; needs a cooked plant from outside the repository"]
 fn compare_recipes() {
     use helio_clade_build::acceptance::Acceptance;
     use helio_clade_build::anatomy::{joined, Anatomy, Balance, Recipe};
@@ -260,7 +260,7 @@ fn original_triangles() -> u64 {
 /// high, 60 degrees, half a pixel of error) before and with them, and pictures of every level at
 /// the size it takes over (`CLADE_OUT`).
 #[test]
-#[ignore]
+#[ignore = "a report to read; needs a cooked plant from outside the repository"]
 fn chains() {
     use helio_clade_build::coarse::{prototype_levels, MergedLevel};
     let Some((name, plant)) = load() else { return };
@@ -426,7 +426,7 @@ fn chains() {
 /// The levels of a prototype's leaves (`ONLY`, else the first with foliage): triangles and how far
 /// each outline is off, as a share of the leaf's length.
 #[test]
-#[ignore]
+#[ignore = "a report to read; needs a cooked plant from outside the repository"]
 fn leaves() {
     let Some((name, plant)) = load() else { return };
     let (_, foliage, protos) = assemble(&plant);
@@ -475,7 +475,7 @@ fn leaves() {
 /// The plant's proxy chain: each level's triangles, error and the width it takes over at, and the
 /// gate's verdict on it there; pictures of each (`CLADE_OUT`).
 #[test]
-#[ignore]
+#[ignore = "a report to read; needs a cooked plant from outside the repository"]
 fn proxies() {
     use helio_clade_build::coarse::{proxy_levels, MergeOptions};
     use helio_clade_build::fidelity::Placement;
@@ -550,7 +550,7 @@ fn proxies() {
 /// against the ones in the `.clade`: triangles of the whole plant from its pieces alone, unthinned.
 /// `CLADE_SAVE` names a file for the new plant (never the one read).
 #[test]
-#[ignore]
+#[ignore = "a report to read; needs a cooked plant from outside the repository"]
 fn piece_chains() {
     use helio_clade_format::source::PlantSource;
     let Some((name, old)) = load() else { return };
@@ -649,7 +649,7 @@ fn piece_chains() {
 /// The plant drawn from its pieces alone, against the full plant: `CLADE_COOKED` as it is and, if
 /// `CLADE_SAVE` names one ([`piece_chains`] wrote it), the newly cooked one.
 #[test]
-#[ignore]
+#[ignore = "a report to read; needs a cooked plant from outside the repository"]
 fn gate_of_pieces() {
     use helio_clade_build::cook::{apply, choose, roles, Thinning, DEFAULT_PIXEL_ERROR};
     use helio_clade_build::fidelity::Camera;
@@ -715,7 +715,7 @@ fn gate_of_pieces() {
 /// farthest, and the share of the full form's bark farther than that from the level's. With
 /// `CLADE_OUT`, bark alone and the whole, full beside level, at that pixel and four times finer.
 #[test]
-#[ignore]
+#[ignore = "a report to read; needs a cooked plant from outside the repository"]
 fn stray_bark() {
     use helio_clade_build::coarse::prototype_levels;
     use rayon::prelude::*;
