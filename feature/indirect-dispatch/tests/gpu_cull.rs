@@ -438,6 +438,7 @@ fn frustum_cull_matches_the_cpu_reference_over_random_views_and_places() {
         readback_shadow_transmissive_draw_count: 0,
         shadow_static_generation: 0,
         draw_counts: None,
+        structure_changed: false,
     };
 
     let mut io = Io::with_params(Vec::new());
