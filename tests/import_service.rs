@@ -277,3 +277,31 @@ fn a_moved_project_keeps_its_imports() {
     let id = submit_reimport(new.clone(), "models/cube.fbx").expect("linked");
     assert_eq!(wait(id), (TaskStatus::Succeeded, None));
 }
+
+#[test]
+fn a_preview_says_what_the_settings_make_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("cube.fbx");
+    std::fs::copy(cube(), &source).unwrap();
+    let importer = asset_import::importer_for("fbx").expect("registered");
+    assert!(importer.previews());
+    let preview = |scale: f64| {
+        let asset = importer.asset_path(dir.path(), &source);
+        let saved = serde_json::json!({ "unit_scale": scale });
+        let options = importer.stored_options(&asset, "fbx", Some(&saved));
+        importer.preview(&source, &options).expect("a preview")
+    };
+    let value = |lines: &[(String, String)], label: &str| {
+        let line = lines.iter().find(|line| line.0.starts_with(label));
+        line.unwrap_or_else(|| panic!("no {label} in {lines:?}"))
+            .1
+            .clone()
+    };
+    let small = preview(1.0);
+    assert_eq!(value(&small, "Mesh assets"), "1");
+    assert_eq!(value(&small, "Triangles"), "12");
+    let large = preview(10.0);
+    assert_ne!(value(&small, "Size"), value(&large, "Size"));
+    let written = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(written, 1, "only the source is there");
+}

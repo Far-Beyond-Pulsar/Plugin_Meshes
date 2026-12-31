@@ -20,12 +20,21 @@ struct Piece {
     error: f32,
 }
 
-/// All of `kept` as one mesh within the settings, and how far it is off.
+/// What the reduction of the meshes came to.
+pub(super) enum Merged {
+    /// Within the triangle limit, and how far it is off.
+    Fits(MeshUpload, f32),
+    /// The limit would cost whole parts: everything that was placed, and how
+    /// far its pieces already are off.
+    Over(MeshUpload, f32),
+}
+
+/// All of `kept` as one mesh within the settings.
 ///
 /// Each mesh is first simplified once, however often it is placed, so that the
 /// merged mesh stays small in memory. Parts that share no edge are simplified
 /// alike alone or merged, so the merged mesh gets only the error left over.
-pub(super) fn merge(kept: &[Kept], charts: &Charts, settings: &BakeSettings) -> (MeshUpload, f32) {
+pub(super) fn merge(kept: &[Kept], charts: &Charts, settings: &BakeSettings) -> Merged {
     // Metres that one unit of an atlas UV stands for.
     let uv_metres = charts.side as f32 * settings.metres_per_texel;
     let mut scales: HashMap<u128, f64> = HashMap::new();
@@ -55,15 +64,13 @@ pub(super) fn merge(kept: &[Kept], charts: &Charts, settings: &BakeSettings) -> 
     let left = (settings.error - before).max(0.0);
     let (mut mesh, mut error) = reduce::within(&merged, left, uv_metres);
     if mesh.indices.len() / 3 > settings.max_triangles as usize {
-        (mesh, error) = reduce::to_limit(
-            &merged,
-            mesh,
-            settings.max_triangles as usize,
-            settings.error,
-            uv_metres,
-        );
+        let limit = settings.max_triangles as usize;
+        match reduce::to_limit(&merged, mesh, limit, settings.error, uv_metres) {
+            Some(reduced) => (mesh, error) = reduced,
+            None => return Merged::Over(merged, before),
+        }
     }
-    (reduce::compact(&mesh), before + error)
+    Merged::Fits(reduce::compact(&mesh), before + error)
 }
 
 /// The mesh with each section's UVs moved to its charts.
