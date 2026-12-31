@@ -100,7 +100,8 @@ pub(super) fn build(
             continue;
         }
         let (images, of_want, smallest) = bake_charts(&wants, &mut textures, glow, shrink, largest);
-        if let Some(packed) = pack(&images, settings.max_atlas) {
+        let sizes: Vec<[u32; 2]> = images.iter().map(|it| [it.width, it.height]).collect();
+        if let Some(packed) = pack(&sizes, settings.max_atlas) {
             let normal = kept
                 .iter()
                 .any(|it| it.surfaces.iter().any(|s| s.normal.is_some()));
