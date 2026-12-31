@@ -254,6 +254,7 @@ fn impostor_shaded(in: VertexOutput, pixel: ImpostorPixel) -> ImpostorShaded {
         || any(inst.prev_model[2] != inst.transform[2]) || any(inst.prev_model[3] != inst.transform[3])
         || any(space_prev[0] != space[0]) || any(space_prev[1] != space[1])
         || any(space_prev[2] != space[2]) || any(space_prev[3] != space[3]);
+    surface.flags |= select(0u, SURFACE_FLAG_MOVES, moved);
     let motion = gbuffer_motion(camera.proj, camera.view, in.clip.xy, depth, world.xyz, prev, globals.screen, select(0u, 1u, moved));
     return ImpostorShaded(surface, world.xyz, motion, depth);
 }

@@ -188,6 +188,7 @@ fn forward_surface(vertex: VertexOutput, front: bool) -> ForwardMeshSurface {
         cameras[0].position_near.xyz, globals.frame,
     ));
     surface.flags |= vertex.surface_flags;
+    surface.flags |= select(0u, SURFACE_FLAG_MOVES, vertex.moving != 0u);
     return ForwardMeshSurface(surface, threshold);
 }
 
