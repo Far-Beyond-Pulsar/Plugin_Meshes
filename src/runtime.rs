@@ -42,7 +42,10 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         })
         .class::<InstancedMeshComponent>(ClassSpec {
             // Sets far from every source let go of their mesh in a level that streams.
-            systems: &[meshes_component::instanced_mesh_host::distance::LEVEL],
+            systems: &[
+                #[cfg(feature = "gpu")]
+                meshes_component::instanced_mesh_host::distance::LEVEL,
+            ],
             ..ClassSpec::default()
         })
         // Editor data: what it bakes is shown by the static mesh placed with it.
