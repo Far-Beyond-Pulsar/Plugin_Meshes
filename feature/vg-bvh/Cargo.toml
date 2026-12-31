@@ -12,7 +12,6 @@ helio-vg-format = { workspace = true }
 wgpu = { workspace = true }
 glam = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
-log = { workspace = true }
 
 [dev-dependencies]
 naga = { workspace = true, features = ["wgsl-in", "hlsl-out"] }

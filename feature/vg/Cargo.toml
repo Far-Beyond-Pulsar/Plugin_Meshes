@@ -38,7 +38,6 @@ pulsar_scenedb = { workspace = true }
 glam = { workspace = true }
 pollster = { workspace = true }
 helio-mesh-host = { workspace = true }
-helio-components = { workspace = true }
 helio-presets = { workspace = true }
 helio-vg-build = { workspace = true }
 

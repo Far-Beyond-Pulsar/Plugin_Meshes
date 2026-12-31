@@ -18,15 +18,11 @@ helio-frame-api = { workspace = true }
 # What portal chains show (the occurrence mode, its WGSL).
 helio-portal-api = { workspace = true }
 helio-feature-api = { workspace = true }
-pulsar_reflection = { workspace = true }
 helio-core  = { workspace = true }
 helio-mats  = { workspace = true }
-glam      = { workspace = true }
 wgpu      = { workspace = true }
 bytemuck  = { workspace = true, features = ["derive"] }
 log       = { workspace = true }
-pulsar_scenedb = { workspace = true }
-serde_json = { workspace = true }
 image = { workspace = true }
 
 [dev-dependencies]

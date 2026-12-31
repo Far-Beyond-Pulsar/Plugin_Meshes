@@ -16,17 +16,14 @@ helio-pass-gbuffer = { workspace = true }
 helio-mats = { workspace = true }
 wgpu      = { workspace = true }
 bytemuck  = { workspace = true, features = ["derive"] }
-log       = { workspace = true }
 glam      = { workspace = true }
 
 [dev-dependencies]
 # The lights' shadow views, which the tests compose with the casters.
-helio-pass-shadow-matrix = { workspace = true }
 helio-light-host = { workspace = true }
 helio = { workspace = true }
 pulsar_scenedb = { workspace = true }
 helio-mesh-host = { workspace = true }
-helio-components = { workspace = true }
 helio-mats = { workspace = true, features = ["host-rows"] }
 pollster = { workspace = true }
 naga = { workspace = true, features = ["wgsl-in"] }

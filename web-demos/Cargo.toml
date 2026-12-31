@@ -53,12 +53,8 @@ helio-feature-api = { workspace = true }
 helio-mesh-host = { workspace = true }
 helio-mats = { workspace = true, features = ["host-rows"] }
 helio-mesh-api = { workspace = true }
-bytemuck = { workspace = true }
-helio-components = { workspace = true }
 helio-wasm = { workspace = true }
 helio               = { workspace = true }
-helio-core          = { workspace = true }
-helio-presets = { workspace = true }
 helio-asset-compat  = { workspace = true }
 pulsar_scenedb      = { workspace = true }
 helio-pass-fxaa     = { workspace = true, optional = true }
@@ -75,7 +71,6 @@ getrandom    = { version = "0.2", features = ["js"] }
 getrandom03  = { workspace = true, features = ["wasm_js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-env_logger = { workspace = true }
 # The `web` builder and server (src/bin/web.rs).
 tiny_http = { workspace = true }
 ratatui = { workspace = true }

@@ -93,7 +93,6 @@ lights_plugin = { workspace = true }
 pollster = { workspace = true }
 editor_task_queue = { workspace = true }
 parking_lot = { workspace = true }
-pulsar_game = { workspace = true }
 naga = { workspace = true, features = ["wgsl-in"] }
 tempfile = { workspace = true }
 glam = { workspace = true, features = ["serde"] }
@@ -107,7 +106,6 @@ helio-core = { workspace = true }
 helio-frame-api = { workspace = true }
 helio-asset-compat = { workspace = true }
 helio-vg-format = { workspace = true }
-helio-vg-build = { workspace = true }
 helio-vg-stream = { workspace = true }
 helio-pass-object-batch = { workspace = true }
 # The virtual-geometry debug pass's shader (`tests/clade_highlight.rs`).
@@ -122,7 +120,6 @@ pulsar_reflection = { workspace = true, features = ["prims-gpui"] }
 # The render graph node test (`tests/graph_node.rs`).
 helio-graph-asset = { workspace = true }
 helio-presets = { workspace = true }
-helio-feature-api = { workspace = true }
 pulsar_scenedb = { workspace = true }
 
 [lints]
