@@ -346,8 +346,8 @@ pub mod report;
 pub mod run;
 pub mod skin;
 pub use run::{
-    VgInstanceSource, VgPublished, VgRun, VgRunGate, VgRunNames, VgRunTree, INSTANCE_COUNT_WORD,
-    INSTANCE_COUNT_WORDS, NO_REMAP,
+    VgIdle, VgInstanceSource, VgPublished, VgRun, VgRunGate, VgRunNames, VgRunTree,
+    INSTANCE_COUNT_WORD, INSTANCE_COUNT_WORDS, NO_REMAP,
 };
 pub mod testing;
 

@@ -285,6 +285,7 @@ pub struct VgShadePass {
     impostor_switch: helio_mesh_api::ImpostorSwitch,
     globals: VgShadeGlobals,
     run: &'static VgRun,
+    idle: Option<helio_vg_format::VgIdle>,
     gate: Option<helio_vg_format::VgRunGate>,
     owned: Option<helio_mesh_api::OwnedGeometryLink>,
     /// The programs listed last frame, by key, and the list made of them.
@@ -338,6 +339,7 @@ impl VgShadePass {
             impostor_switch: Default::default(),
             globals: VgShadeGlobals::default(),
             run,
+            idle: None,
             gate: None,
             owned: sources.owned.clone(),
             keys: Default::default(),
@@ -374,6 +376,12 @@ impl VgShadePass {
         self.shade.set_programs(&self.programs);
     }
 
+    /// Asks `idle` whether the run draws nothing ([`RenderPass::draws_nothing`]).
+    pub fn with_idle(mut self, idle: helio_vg_format::VgIdle) -> Self {
+        self.idle = Some(idle);
+        self
+    }
+
     /// Schedule this pass only while `gate` is open (a run whose content
     /// another pass decides, [`helio_vg_format::VgRunGate`]).
     pub fn with_gate(mut self, gate: helio_vg_format::VgRunGate) -> Self {
@@ -408,6 +416,10 @@ impl RenderPass for VgShadePass {
     /// A gated run's pass is a member only while its gate is open.
     fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
         self.gate.as_ref().is_none_or(|gate| gate.is_open())
+    }
+
+    fn draws_nothing(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
+        self.idle.as_ref().is_some_and(|idle| idle())
     }
 
     fn name(&self) -> &'static str {

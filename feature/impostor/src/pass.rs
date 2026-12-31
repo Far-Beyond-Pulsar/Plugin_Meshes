@@ -999,6 +999,15 @@ impl RenderPass for ImpostorGBufferPass {
         }
     }
 
+    /// Without an atlas of a mesh, nor an instance another plugin offers.
+    fn draws_nothing(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
+        let offered = |source: &std::sync::Arc<dyn helio_mesh_api::ImpostorInstanceSource>| {
+            source.buffers().is_some_and(|offer| offer.slots > 0)
+        };
+        let own = !self.late && self.switch.size.0 > 0.0 && self.runtime.any();
+        !own && !self.sources.sources().iter().any(offered)
+    }
+
     fn ports(&self) -> &[PortDecl] {
         &self.decls
     }
