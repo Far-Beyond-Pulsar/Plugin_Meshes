@@ -894,11 +894,6 @@ impl SceneDbRayTracing {
                 ),
                 _ => (0.0, 0),
             };
-            // TEMPORARY DIAG
-            let (copy_error, cut) = if cut != 0 {
-                eprintln!("DIAG row copy_error {copy_error}");
-                (if std::env::var_os("LEAK_NO_ERR").is_some() { 0.0 } else { copy_error }, if std::env::var_os("LEAK_NO_CUT").is_some() { 0 } else { cut })
-            } else if std::env::var_os("LEAK_CLASSIC_CUT").is_some() { (0.0050141704, helio_mesh_api::RAY_INSTANCE_CUT) } else { (copy_error, cut) };
             let (id, first_index, base_vertex, flags) = match lookup {
                 Lookup::Pending => unsupported!("virtual geometry whose proxy is not built yet"),
                 Lookup::OverBudget => {
