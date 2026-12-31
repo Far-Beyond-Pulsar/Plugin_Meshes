@@ -19,7 +19,6 @@ gpui-ce = { workspace = true }
 rust-i18n = { workspace = true }
 # Asset-browser thumbnails (`thumbnails`): source models through the
 # meshes' snapshot renderer, `.mesh` files rasterised on the CPU.
-ui_common = { workspace = true }
 helio_snapshot = { workspace = true }
 image = { workspace = true }
 # A graph material's texture, for its still picture.

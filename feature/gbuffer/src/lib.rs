@@ -802,7 +802,7 @@ impl RenderPass for GBufferPass {
                     let group = occurrences
                         .group
                         .get_or_create(
-                            &ctx.device,
+                            ctx.device,
                             &wgpu::BindGroupDescriptor {
                                 label: Some("GBuffer Occurrences BG 3"),
                                 layout: &occurrences.layout,
@@ -860,7 +860,7 @@ impl RenderPass for GBufferPass {
             // The materials' texture table, or the stand-in without them.
             let stand_in = self
                 .stand_in
-                .get_or_insert_with(|| helio_mats::MaterialStandIn::new(&ctx.device, ctx.queue));
+                .get_or_insert_with(|| helio_mats::MaterialStandIn::new(ctx.device, ctx.queue));
             let table = ctx.try_value(self.io.table);
             if self.role == helio_mats::ProgramRole::Feedback
                 && helio_mats::feedback::skips(
@@ -1022,7 +1022,7 @@ impl RenderPass for GBufferPass {
             // The slot indexes `compacted_indices`.
             let slots = self
                 .draw_slots
-                .buffer(&ctx.device, DrawSlots::len_of(compacted_indices.size(), 4))
+                .buffer(ctx.device, DrawSlots::len_of(compacted_indices.size(), 4))
                 .clone();
             let pool_vertices = ctx.rows(self.io.pool_vertices).map(|handle| handle.buffer);
             let numbers = helio_mesh_api::draw_vertices(pool_vertices.as_ref(), &slots).clone();
@@ -1061,7 +1061,7 @@ impl RenderPass for GBufferPass {
                     graph_hash: 0,
                     feature_flags: 0,
                 };
-                if let Some(pipeline) = self.drawable_pipeline(&ctx.device, key) {
+                if let Some(pipeline) = self.drawable_pipeline(ctx.device, key) {
                     pass.set_pipeline(pipeline);
                     multi_draw_indexed_indirect(&mut pass, &indirect, 0, max_draws, draw_count);
                     if feedback {
@@ -1080,7 +1080,7 @@ impl RenderPass for GBufferPass {
                     };
                     // A variant still compiling draws with the default material's
                     // pipeline, and with nothing before that one is ready.
-                    if let Some(pipeline) = self.drawable_pipeline(&ctx.device, key) {
+                    if let Some(pipeline) = self.drawable_pipeline(ctx.device, key) {
                         pass.set_pipeline(pipeline);
                         segments.draw(&mut pass, index);
                         if feedback {

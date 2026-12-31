@@ -209,7 +209,7 @@ fn encode_cluster(
         .map(|i| 32 - (hi[i] - lo[i]).leading_zeros())
         .collect();
     let per_vert = (bits[0] + bits[1] + bits[2]) as usize;
-    let stream_words = (per_vert * q.len() + 31) / 32;
+    let stream_words = (per_vert * q.len()).div_ceil(32);
     let mut words = vec![0u32; POS_BLOCK_HEADER_WORDS + stream_words];
     words[0..3].copy_from_slice(&lo);
     words[3] = bits[0] | (bits[1] << 8) | (bits[2] << 16);
@@ -338,7 +338,7 @@ fn build_hierarchy(levels: &[Vec<Item>]) -> Vec<GpuHierarchyNode> {
 }
 
 fn align(v: usize, a: usize) -> usize {
-    (v + a - 1) / a * a
+    v.div_ceil(a) * a
 }
 
 pub fn write_vgeo(

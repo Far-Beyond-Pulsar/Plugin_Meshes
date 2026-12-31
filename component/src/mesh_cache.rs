@@ -362,10 +362,11 @@ pub fn content_id_for_path(abs_path: &Path) -> Option<u128> {
         let cache = content_id_cache()
             .lock()
             .expect("content id cache mutex poisoned");
-        if let Some(&(cached_mtime, cached_len, id)) = cache.get(&canonical) {
-            if cached_mtime == mtime && cached_len == len {
-                return Some(id);
-            }
+        if let Some(&(cached_mtime, cached_len, id)) = cache.get(&canonical)
+            && cached_mtime == mtime
+            && cached_len == len
+        {
+            return Some(id);
         }
     }
 

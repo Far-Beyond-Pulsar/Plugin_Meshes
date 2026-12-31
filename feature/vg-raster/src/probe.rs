@@ -42,7 +42,7 @@ pub fn enabled(run: &str) -> bool {
 }
 
 /// Logs a finished read-back and, every 120 calls, records the next one after `rec`'s raster.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn record(
     device: &wgpu::Device,
     rec: &mut helio_core::CommandRecorder<'_>,
@@ -77,7 +77,7 @@ pub fn record(
     }
     let mut frame = FRAME.lock().unwrap_or_else(|p| p.into_inner());
     *frame += 1;
-    if *frame % 120 != 0 {
+    if !(*frame).is_multiple_of(120) {
         return;
     }
     let state_bytes = STATE_WORDS * 4;

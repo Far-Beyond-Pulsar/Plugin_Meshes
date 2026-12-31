@@ -936,7 +936,7 @@ impl WorldRayScene {
     /// which did `skin_frame` this frame). Call after the world's GPU mirror is
     /// flushed (the BLASes read the mirrored geometry), then let go of the
     /// world and [`Self::record`].
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         world: &World,
@@ -1696,10 +1696,10 @@ impl WorldRayScene {
                             revise(&mut self.material_revisions, world, *entity);
                         }
                         for (mesh, entry) in self.entries.iter() {
-                            if let Ok(traced) = &entry.state {
-                                if traced.materials.iter().any(|m| changed.contains(m)) {
-                                    dirty.insert(*mesh);
-                                }
+                            if let Ok(traced) = &entry.state
+                                && traced.materials.iter().any(|m| changed.contains(m))
+                            {
+                                dirty.insert(*mesh);
                             }
                         }
                     }
@@ -2382,11 +2382,9 @@ impl WorldRayScene {
             }
             self.awaiting_blas.remove(&entity);
             self.skinned.remove(&entity);
-            if skinned {
-                if let Some(blas) = self.blases.get_mut(&key) {
-                    self.blas.remove_blas(blas.id);
-                    blas.state = BlasState::Queued;
-                }
+            if skinned && let Some(blas) = self.blases.get_mut(&key) {
+                self.blas.remove_blas(blas.id);
+                blas.state = BlasState::Queued;
             }
         } else {
             self.culled -= 1;
@@ -2489,7 +2487,7 @@ impl WorldRayScene {
 
     /// What the skinned mesh `entity` traces now: its traced sections, from
     /// the skin cache.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn trace_skinned(
         &mut self,
         world: &World,
@@ -2591,7 +2589,6 @@ impl WorldRayScene {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn trace(
         &mut self,
         world: &World,

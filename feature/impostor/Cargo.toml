@@ -28,6 +28,9 @@ helio-light-host = { workspace = true }
 helio-mesh-host = { workspace = true }
 helio-presets = { workspace = true }
 helio-mats = { workspace = true, features = ["host-rows"] }
-half = "2"
-pollster = "0.4"
-naga = { version = "31", features = ["wgsl-in"] }
+half = { workspace = true }
+pollster = { workspace = true }
+naga = { workspace = true, features = ["wgsl-in"] }
+
+[lints]
+workspace = true

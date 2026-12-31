@@ -1544,12 +1544,12 @@ impl ImpostorHost {
         if self.instances.get(&entity).copied() == key {
             return false;
         }
-        if let Some(old) = self.instances.remove(&entity) {
-            if let Some(set) = self.by_key.get_mut(&old) {
-                set.remove(&entity);
-                if set.is_empty() {
-                    self.by_key.remove(&old);
-                }
+        if let Some(old) = self.instances.remove(&entity)
+            && let Some(set) = self.by_key.get_mut(&old)
+        {
+            set.remove(&entity);
+            if set.is_empty() {
+                self.by_key.remove(&old);
             }
         }
         if let Some(key) = key {

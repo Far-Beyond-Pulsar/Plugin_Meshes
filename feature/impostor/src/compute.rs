@@ -427,7 +427,9 @@ impl Frame {
         let storage = wgpu::BufferUsages::STORAGE;
         let cleared = storage | wgpu::BufferUsages::COPY_DST;
         let limits = device.limits();
-        let most = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        let most = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
         let max_instances = u64::from(settings.max_instances).min(most / ROW_BYTES) as u32;
         let tiles = u64::from(screen[0].div_ceil(TILE)) * u64::from(screen[1].div_ceil(TILE));
         Self {

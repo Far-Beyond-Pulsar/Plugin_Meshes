@@ -7,10 +7,10 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 bytemuck = { workspace = true }
-meshopt = "=0.7.0"
-rayon = "1"
+meshopt = { workspace = true }
+rayon = { workspace = true }
 serde_json = { workspace = true }
-helio-clade-format = { path = "../format" }
+helio-clade-format = { workspace = true }
 
 
 [dev-dependencies]
@@ -18,3 +18,6 @@ helio-clade-format = { path = "../format" }
 helio-vg-build = { workspace = true }
 helio-vg-format = { workspace = true }
 image = { workspace = true }
+
+[lints]
+workspace = true

@@ -149,7 +149,7 @@ fn content_hash(bytes: &[u8]) -> u64 {
 /// cut-out, no glass) of a classic mesh whose material may emit. Its shape's
 /// key and row and whether both faces emit; `positions` caches each mesh's
 /// positions' hash (a mesh that may deform: new positions are a new shape).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emitter_shape(
     world: &World,
     store: &pulsar_scenedb::gpu::SceneGpuStore,

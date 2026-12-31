@@ -788,7 +788,6 @@ pub struct ImpostorGBufferPass {
 
 impl ImpostorGBufferPass {
     // What a graph sets this drawer up with, each from its own setting.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
         runtime: ImpostorRuntime,

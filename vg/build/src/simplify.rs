@@ -786,7 +786,7 @@ fn lost_tips(from: &[V3], of: &[usize], tris: Vec<[V3; 3]>, limit: f32) -> Vec<u
 /// not move (shared with other groups, the open border, or non-manifold).
 /// Edges the section shares with the group's other material
 /// sections are locked too. Returns (triangles, locked vertices, vertices).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn simplify_anchored(
     vs: &VertexStore,
     section: &[[u32; 3]],

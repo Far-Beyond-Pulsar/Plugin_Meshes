@@ -79,7 +79,7 @@ impl DepthMaterialBindings {
     pub fn update(&mut self, ctx: &PassContext, ports: &DepthMaterialPorts) -> bool {
         let stand_in = self
             .stand_in
-            .get_or_insert_with(|| helio_mats::MaterialStandIn::new(&ctx.device, ctx.queue));
+            .get_or_insert_with(|| helio_mats::MaterialStandIn::new(ctx.device, ctx.queue));
         let rows = ctx.rows(ports.materials);
         let materials = rows
             .as_ref()

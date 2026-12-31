@@ -695,7 +695,7 @@ impl OcclusionCullPass {
             ("STAT_INSTANCES", INSTANCES),
         ]);
         let pipeline = helio_core::shader::create_compute_pipeline_deferred(
-            &device,
+            device,
             wgpu::ComputePipelineDescriptor {
                 label: Some("OcclusionCull Pipeline"),
                 layout: Some(&pl),
@@ -774,7 +774,7 @@ impl OcclusionCullPass {
         let group = self
             .range_compaction
             .bind_group(
-                &ctx.device,
+                ctx.device,
                 &mut self.range_compact_group,
                 [
                     source_indirect,

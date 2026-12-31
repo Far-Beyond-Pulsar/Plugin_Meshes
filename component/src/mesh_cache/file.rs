@@ -21,7 +21,7 @@ const _: () = {
     assert!(offset_of!(PackedVertex, tangent) == 28);
     assert!(offset_of!(PackedVertex, color) == 32);
     assert!(std::mem::size_of::<UncoloredVertex>() == 32);
-    assert!(HEADER_V6 % 64 == 0);
+    assert!(HEADER_V6.is_multiple_of(64));
 };
 
 /// What a `.mesh` header says, and where each part of the file lies.

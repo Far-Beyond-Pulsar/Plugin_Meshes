@@ -84,7 +84,6 @@ pub struct ShadowDirtyPass {
     ports: ShadowDirtyPorts,
     /// The [`STAGES`], run in that order.
     pipelines: [helio_core::shader::DeferredCompute; STAGES.len()],
-    #[allow(dead_code)]
     bgl: wgpu::BindGroupLayout,
 
     /// Uniform buffer holding per-frame parameters.

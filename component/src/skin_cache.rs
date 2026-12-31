@@ -1224,7 +1224,6 @@ impl SkinCache {
     }
 
     /// Pose `entity` from its component, if its palette or mesh changed.
-    #[allow(clippy::too_many_arguments)] // The frame's state, passed down once.
     fn pose(
         &mut self,
         world: &World,
@@ -1529,7 +1528,6 @@ impl SkinCache {
     /// Skin the pose `entity` shows on its mesh, for every instance that shows
     /// it (`key`). `None` while the mesh is not mirrored yet, or there is no
     /// room.
-    #[allow(clippy::too_many_arguments)] // The frame's state, passed down once.
     fn skin_shared(
         &mut self,
         world: &World,

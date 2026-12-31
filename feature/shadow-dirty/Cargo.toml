@@ -13,7 +13,10 @@ bytemuck = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
 # The shader validation test.
-naga = { version = "31", features = ["wgsl-in"] }
+naga = { workspace = true, features = ["wgsl-in"] }
 # The GPU test of which faces and pages a moved caster dirties.
 glam = { workspace = true }
-pollster = { version = "0.4" }
+pollster = { workspace = true }
+
+[lints]
+workspace = true
