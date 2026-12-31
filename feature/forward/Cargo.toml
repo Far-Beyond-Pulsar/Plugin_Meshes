@@ -18,5 +18,14 @@ pulsar_scenedb = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+# A frame of each pipeline, compared (`like_deferred_gpu`): the lights' host and
+# the sky's rows light it.
+helio = { workspace = true }
+helio-light-host = { workspace = true }
+helio-mesh-host = { workspace = true }
+helio-pass-sky = { workspace = true, features = ["host-rows"] }
+helio-presets = { workspace = true }
+helio-mats = { workspace = true, features = ["host-rows"] }
+glam = { workspace = true }
 naga = { version = "31", features = ["wgsl-in"] }
 pollster = { version = "0.4" }

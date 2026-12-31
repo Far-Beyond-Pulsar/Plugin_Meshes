@@ -1,14 +1,16 @@
 //! Both roles' pipelines of the forward program create on a real device at
 //! baseline WebGPU's limits (the device's defaults: 8 storage buffers per
-//! stage, no binding arrays): the expanded texture bindings, the sparse
-//! feedback layout, no colour target, the shading pass's own layout. A
+//! stage, no binding arrays): the expanded texture bindings, the
+//! feedback pass without a colour target, the shading pass lit without shadows
+//! (its light has no room for them there). A
 //! validation error here is a layout the shader does not fit.
 
+use helio_light_api::ForwardLighting;
 use helio_mats::{
     MaterialBindingConfig, MaterialBindingMode, ProgramRole, RadiantTemplateRegistry,
 };
 use helio_pass_forward_lit::{
-    forward_program_snippets, material_layout_entries, scene_layout_entries, FORWARD_PROGRAM,
+    forward_program, forward_program_snippets, material_layout_entries, scene_layout_entries,
 };
 
 fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -38,18 +40,19 @@ fn both_roles_create_their_pipelines_at_baseline_limits() {
                 entries: &entries,
             })
         };
-        let scene = group(scene_layout_entries(role));
+        let scene = group(scene_layout_entries());
         let material = group(material_layout_entries(config, role));
+        let light = (!feedback).then(|| group(ForwardLighting::layout_entries(false)));
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[Some(&scene), Some(&material)],
+            bind_group_layouts: &[Some(&scene), Some(&material), None, light.as_ref()],
             immediate_size: 0,
         });
         let source = helio_mats::radiant::compose_program(
             template,
-            FORWARD_PROGRAM,
+            forward_program(),
             "",
-            &forward_program_snippets(),
+            &forward_program_snippets(false),
             config,
             role,
         );
@@ -63,11 +66,8 @@ fn both_roles_create_their_pipelines_at_baseline_limits() {
                 .into_iter()
                 .filter(|_| feedback),
         );
-        let color_targets = [Some(wgpu::ColorTargetState {
-            format: wgpu::TextureFormat::Rgba16Float,
-            blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
-        })];
+        let color_targets =
+            helio_frame_api::forward::color_targets(wgpu::TextureFormat::Rgba16Float);
         let _pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("forward program"),
             layout: Some(&layout),

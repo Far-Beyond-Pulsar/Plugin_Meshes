@@ -1,15 +1,16 @@
 //! The forward program composed for each role (the shading pass, the texture
-//! feedback pass) with every material template, in the native and the
+//! feedback pass) and light (with the shadow maps, without) with every material template, in the native and the
 //! baseline-WebGPU (expanded) texture bindings: it validates, and each entry
 //! point reaches only bindings its pass's layout holds, at the positions the
-//! layout puts them. The feedback pass's sparse layout also binds far fewer
+//! layout puts them. The feedback pass also binds far fewer
 //! storage buffers than the shading pass, within baseline WebGPU's limit.
 
+use helio_light_api::{ForwardLighting, FORWARD_LIGHT_GROUP};
 use helio_mats::{
     MaterialBindingConfig, MaterialBindingMode, ProgramRole, RadiantTemplateRegistry,
 };
 use helio_pass_forward_lit::{
-    forward_program_snippets, material_layout_entries, scene_layout_entries, FORWARD_PROGRAM,
+    forward_program, forward_program_snippets, material_layout_entries, scene_layout_entries,
 };
 use wgpu::{BindingType, BufferBindingType, ShaderStages};
 
@@ -31,12 +32,18 @@ fn configs() -> [MaterialBindingConfig; 2] {
     ]
 }
 
-/// The layout of both groups of a pass of `role`: `(group, entry)`.
+/// The layout of every group of a pass of `role`, the shading pass's light with
+/// the shadow maps or without: `(group, entry)`.
 fn layout(
     config: MaterialBindingConfig,
     role: ProgramRole,
+    shadowed: bool,
 ) -> Vec<(u32, wgpu::BindGroupLayoutEntry)> {
-    scene_layout_entries(role)
+    let light = match role {
+        ProgramRole::Shading => ForwardLighting::layout_entries(shadowed),
+        ProgramRole::Feedback => Vec::new(),
+    };
+    scene_layout_entries()
         .into_iter()
         .map(|entry| (0, entry))
         .chain(
@@ -44,6 +51,7 @@ fn layout(
                 .into_iter()
                 .map(|entry| (1, entry)),
         )
+        .chain(light.into_iter().map(|entry| (FORWARD_LIGHT_GROUP, entry)))
         .collect()
 }
 
@@ -63,9 +71,13 @@ fn storage_buffers(layout: &[(u32, wgpu::BindGroupLayoutEntry)], stage: ShaderSt
         .count()
 }
 
-/// Composes `FORWARD_PROGRAM` with every class of the materials' registry
+/// Composes `forward_program` with every class of the materials' registry
 /// (and the demo's custom ones) for `role` in `config`, as the pass does.
-fn programs(config: MaterialBindingConfig, role: ProgramRole) -> Vec<(String, String)> {
+fn programs(
+    config: MaterialBindingConfig,
+    role: ProgramRole,
+    shadowed: bool,
+) -> Vec<(String, String)> {
     let mut registry = RadiantTemplateRegistry::new();
     for (name, source) in [
         ("opal", helio_mats::templates::OPAL),
@@ -85,9 +97,9 @@ fn programs(config: MaterialBindingConfig, role: ProgramRole) -> Vec<(String, St
             let template = registry.get(class).unwrap();
             let source = helio_mats::radiant::compose_program(
                 template,
-                FORWARD_PROGRAM,
+                forward_program(),
                 "",
-                &forward_program_snippets(),
+                &forward_program_snippets(shadowed),
                 config,
                 role,
             );
@@ -134,8 +146,12 @@ fn reached(source: &str, name: &str) -> Vec<(String, Vec<(u32, u32, String)>)> {
 #[test]
 fn every_entry_point_reaches_only_what_its_layout_binds() {
     for config in configs() {
-        for role in [ProgramRole::Shading, ProgramRole::Feedback] {
-            let layout = layout(config, role);
+        for (role, shadowed) in [
+            (ProgramRole::Shading, true),
+            (ProgramRole::Shading, false),
+            (ProgramRole::Feedback, false),
+        ] {
+            let layout = layout(config, role, shadowed);
             let entries = match role {
                 ProgramRole::Shading => [
                     ("vs_main", ShaderStages::VERTEX),
@@ -146,8 +162,11 @@ fn every_entry_point_reaches_only_what_its_layout_binds() {
                     ("fs_feedback", ShaderStages::FRAGMENT),
                 ],
             };
-            for (class, source) in programs(config, role) {
-                let name = format!("forward {role:?} / {class} / {:?}", config.mode);
+            for (class, source) in programs(config, role, shadowed) {
+                let name = format!(
+                    "forward {role:?} (shadowed: {shadowed}) / {class} / {:?}",
+                    config.mode
+                );
                 let reached = reached(&source, &name);
                 for (entry_point, stage) in entries {
                     let (_, globals) = reached
@@ -192,13 +211,16 @@ fn every_entry_point_reaches_only_what_its_layout_binds() {
                         assert!(touches("fs_feedback", "texture_feedback_depth"), "{name}");
                         assert!(touches("fs_feedback", "texture_feedback"), "{name}");
                         // No lighting: not one of the shading pass's bindings.
-                        for global in ["lights", "tile_light_lists", "tile_light_counts"] {
+                        for global in ["lights", "light_zbin_data", "sky_frame"] {
                             assert!(!touches("fs_feedback", global), "{name}: {global}");
                         }
                     }
                     ProgramRole::Shading => {
                         assert!(!touches("fs_main", "texture_demand"), "{name}");
-                        assert!(touches("fs_main", "lights"), "{name}");
+                        for global in ["lights", "sky_table", "sky_radiance"] {
+                            assert!(touches("fs_main", global), "{name}: {global}");
+                        }
+                        assert_eq!(touches("fs_main", "shadow_atlas"), shadowed, "{name}");
                     }
                 }
             }
@@ -209,8 +231,8 @@ fn every_entry_point_reaches_only_what_its_layout_binds() {
 #[test]
 fn the_feedback_pass_binds_far_fewer_storage_buffers() {
     for config in configs() {
-        let shading = layout(config, ProgramRole::Shading);
-        let feedback = layout(config, ProgramRole::Feedback);
+        let shading = layout(config, ProgramRole::Shading, false);
+        let feedback = layout(config, ProgramRole::Feedback, false);
         for stage in [ShaderStages::VERTEX, ShaderStages::FRAGMENT] {
             let (shading_count, feedback_count) = (
                 storage_buffers(&shading, stage),
@@ -232,12 +254,10 @@ fn the_feedback_pass_binds_far_fewer_storage_buffers() {
                 assert_eq!(feedback_count, 7, "{:?}", config.mode);
             }
         }
-        // The sparse group: no light bindings, and the numbers are not contiguous.
-        let scene: Vec<u32> = scene_layout_entries(ProgramRole::Feedback)
-            .iter()
-            .map(|entry| entry.binding)
-            .collect();
-        assert_eq!(scene, [0, 1, 2, 3, 9, 10, 11, 18]);
+        // The shadow maps take one more buffer: only a device with room for it
+        // binds them (`ForwardLighting::shadows_fit`).
+        let shadowed = layout(config, ProgramRole::Shading, true);
+        assert_eq!(storage_buffers(&shadowed, ShaderStages::FRAGMENT), 9);
     }
 }
 
@@ -280,9 +300,9 @@ fn a_transmitting_graph_composes_into_the_default_template() {
         for role in [ProgramRole::Shading, ProgramRole::Feedback] {
             let source = helio_mats::radiant::compose_program(
                 template,
-                FORWARD_PROGRAM,
+                forward_program(),
                 &graph,
-                &forward_program_snippets(),
+                &forward_program_snippets(true),
                 config,
                 role,
             );

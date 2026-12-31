@@ -5,6 +5,7 @@
 
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::{phase_settings, FrameNode, Phase, Slot};
+use helio_light_api::ForwardLighting;
 
 use crate::{ForwardLitPass, ForwardLitPorts};
 
@@ -13,6 +14,14 @@ fn specular_aa(env: &helio_feature_api::BuildEnv<'_>) -> helio_mats::SpecularAa 
     env.setting::<helio_mats::SpecularAa>()
         .copied()
         .unwrap_or_default()
+}
+
+/// The materials' surface templates in the graph being built (the G-buffer's).
+fn with_templates(pass: ForwardLitPass, env: &helio_feature_api::BuildEnv<'_>) -> ForwardLitPass {
+    match env.setting::<helio_mats::MaterialTemplates>() {
+        Some(templates) => pass.with_template_registry(templates.opaque.clone()),
+        None => pass,
+    }
 }
 
 /// Meshes lit in one forward pass ([`crate`]).
@@ -42,10 +51,14 @@ impl Feature for ForwardDrawers {
                     if phase_settings(build.env).runs(Phase::GBuffer) {
                         return Ok(());
                     }
-                    let mut pass = ForwardLitPass::new(build.env.device, build.env.scene_format())
-                        .with_specular_aa(specular_aa(build.env))
-                        .with_lamps(helio_light_api::ForwardLamps::of(build.env));
-                    pass.render_all_opaque = true;
+                    let light = ForwardLighting::of(
+                        build.env,
+                        ForwardLitPass::fragment_room(build.env.device),
+                    );
+                    let pass =
+                        ForwardLitPass::new(build.env.device, build.env.scene_format(), light)
+                            .with_specular_aa(specular_aa(build.env));
+                    let mut pass = with_templates(pass, build.env);
                     pass.view = helio_frame_api::view::view_of(build.env);
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
@@ -79,11 +92,10 @@ impl Feature for ForwardDrawers {
                     if !layout.enabled {
                         return Ok(());
                     }
-                    let mut pass =
-                        ForwardLitPass::feedback(build.env.device, build.env.scene_format())
-                            .with_feedback_layout(layout)
-                            .with_specular_aa(specular_aa(build.env));
-                    pass.render_all_opaque = true;
+                    let pass = ForwardLitPass::feedback(build.env.device, build.env.scene_format())
+                        .with_feedback_layout(layout)
+                        .with_specular_aa(specular_aa(build.env));
+                    let mut pass = with_templates(pass, build.env);
                     pass.view = helio_frame_api::view::view_of(build.env);
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
