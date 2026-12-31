@@ -622,6 +622,8 @@ impl RenderHostPart for MeshesHostPart {
                     &helio_mesh_api::RAY_GROUND_ROWS,
                     Arc::new(rays.ground_rows()),
                 );
+                renderer
+                    .set_scene_payload(&helio_mesh_api::RAY_GROUND_CHANGES, rays.ground_changes());
                 // In display pixels: never fewer than the rendered ones a ray's footprint counts in.
                 renderer.set_scene_payload(
                     &helio_mesh_api::RAY_DRAWN_ERROR,
