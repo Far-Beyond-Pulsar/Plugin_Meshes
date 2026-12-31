@@ -1041,12 +1041,11 @@ impl TransparentPass {
             helio_light_api::ForwardShadows::STORAGE_BUFFERS
         };
         device.limits().max_storage_buffers_per_shader_stage
-            >= Self::FRAGMENT_STORAGE_BUFFERS + shadows + 1
+            > Self::FRAGMENT_STORAGE_BUFFERS + shadows
             && device.limits().max_sampled_textures_per_shader_stage
-                >= Self::sampled_textures(device)
+                > Self::sampled_textures(device)
                     + helio_light_api::ForwardShadows::SAMPLED_TEXTURES
                     + ForwardLamps::SAMPLED_TEXTURES
-                    + 1
     }
 
     /// Whether `device` has room for the media in front of each pixel beside

@@ -1260,7 +1260,7 @@ impl VgShade {
                 },
                 wgpu::BindGroupEntry {
                     binding: 13,
-                    resource: buf(self.published_words(&inputs)),
+                    resource: buf(self.published_words(inputs)),
                 },
                 wgpu::BindGroupEntry {
                     binding: 15,

@@ -297,7 +297,7 @@ impl NearInstances {
 
     /// Puts the instances on the ends of the lists. `template` answers a holder's BLAS
     /// and rows once its BLAS is built.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn attach<'a>(
         &mut self,
         template: impl Fn(Entity) -> Option<(u64, &'a [RayInstance])>,

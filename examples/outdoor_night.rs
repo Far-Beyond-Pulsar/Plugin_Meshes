@@ -212,31 +212,32 @@ impl ApplicationHandler for App {
             2.5,
         );
 
-        let mut _light_ids: Vec<Entity> = Vec::new();
-        _light_ids.push(spawn_light(
-            &mut scene_db.world,
-            point_light([-5.0, 5.1, -5.0], [1.0, 0.72, 0.3], 6.0, 14.0),
-        ));
-        _light_ids.push(spawn_light(
-            &mut scene_db.world,
-            point_light([5.0, 5.1, -5.0], [1.0, 0.72, 0.3], 6.0, 14.0),
-        ));
-        _light_ids.push(spawn_light(
-            &mut scene_db.world,
-            point_light([-5.0, 5.1, 5.0], [1.0, 0.72, 0.3], 6.0, 14.0),
-        ));
-        _light_ids.push(spawn_light(
-            &mut scene_db.world,
-            point_light([5.0, 5.1, 5.0], [1.0, 0.72, 0.3], 6.0, 14.0),
-        ));
-        _light_ids.push(spawn_light(
-            &mut scene_db.world,
-            point_light([8.0, 12.0, -5.8], [1.0, 0.05, 0.8], 5.0, 12.0),
-        ));
-        _light_ids.push(spawn_light(
-            &mut scene_db.world,
-            point_light([0.0, 16.5, -14.0], [0.05, 0.9, 1.0], 4.0, 10.0),
-        ));
+        let _light_ids: Vec<Entity> = vec![
+            spawn_light(
+                &mut scene_db.world,
+                point_light([-5.0, 5.1, -5.0], [1.0, 0.72, 0.3], 6.0, 14.0),
+            ),
+            spawn_light(
+                &mut scene_db.world,
+                point_light([5.0, 5.1, -5.0], [1.0, 0.72, 0.3], 6.0, 14.0),
+            ),
+            spawn_light(
+                &mut scene_db.world,
+                point_light([-5.0, 5.1, 5.0], [1.0, 0.72, 0.3], 6.0, 14.0),
+            ),
+            spawn_light(
+                &mut scene_db.world,
+                point_light([5.0, 5.1, 5.0], [1.0, 0.72, 0.3], 6.0, 14.0),
+            ),
+            spawn_light(
+                &mut scene_db.world,
+                point_light([8.0, 12.0, -5.8], [1.0, 0.05, 0.8], 5.0, 12.0),
+            ),
+            spawn_light(
+                &mut scene_db.world,
+                point_light([0.0, 16.5, -14.0], [0.05, 0.9, 1.0], 4.0, 10.0),
+            ),
+        ];
         renderer.set_feature_live(helio::AmbientLight {
             color: [0.1, 0.15, 0.3],
             intensity: 0.06,

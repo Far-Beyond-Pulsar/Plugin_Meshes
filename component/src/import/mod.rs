@@ -200,11 +200,11 @@ pub fn assign_default_materials(
         .collect();
     let mut changed = false;
     for (slot, material) in assignments {
-        if let Some(current) = materials.get_mut(*slot as usize) {
-            if current.is_empty() {
-                *current = material.clone();
-                changed = true;
-            }
+        if let Some(current) = materials.get_mut(*slot as usize)
+            && current.is_empty()
+        {
+            *current = material.clone();
+            changed = true;
         }
     }
     if changed {

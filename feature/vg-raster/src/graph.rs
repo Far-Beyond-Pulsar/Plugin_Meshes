@@ -913,7 +913,7 @@ impl VgHizPass {
 
     /// Records the pyramid of `frame_depth`, and for the late cull's of `run`
     /// (what the run's phase 0 drew), into `texture`. All are `width x height`.
-    #[allow(clippy::too_many_arguments)] // The sources of one pyramid.
+    #[expect(clippy::too_many_arguments)] // The sources of one pyramid.
     pub fn record(
         &mut self,
         device: &wgpu::Device,

@@ -246,12 +246,12 @@ impl Owned {
         if !source.settled {
             self.unsettled -= 1;
         }
-        if let Some(atlas) = source.key {
-            if let Some(from) = self.keys.get_mut(&atlas) {
-                from.remove(&key);
-                if from.is_empty() {
-                    self.keys.remove(&atlas);
-                }
+        if let Some(atlas) = source.key
+            && let Some(from) = self.keys.get_mut(&atlas)
+        {
+            from.remove(&key);
+            if from.is_empty() {
+                self.keys.remove(&atlas);
             }
         }
     }

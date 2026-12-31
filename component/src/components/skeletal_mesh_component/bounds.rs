@@ -165,7 +165,7 @@ impl SkinBounds {
             .fold(0.0, f32::max);
         // The GPU blends in `f32`: its rounding grows with the coordinates.
         let radius = radius + radius * 1e-4 + center.abs().max_element() * 1e-5;
-        (center.is_finite() && radius.is_finite()).then(|| [center.x, center.y, center.z, radius])
+        (center.is_finite() && radius.is_finite()).then_some([center.x, center.y, center.z, radius])
     }
 
     /// How much the morph targets at `weights` widen each joint's sphere, and

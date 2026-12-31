@@ -215,7 +215,7 @@ pub fn load_scene_file_with_config<P: AsRef<Path>>(
     options.base_dir = path.parent().map(Path::to_path_buf);
     let mut solid_scene = registry
         .load_file_with_options(path, &options)
-        .map_err(|e| AssetError::Solid(e))?;
+        .map_err(AssetError::Solid)?;
     apply_source_options(&mut solid_scene, extension, &OptionValues::new());
 
     log::info!(

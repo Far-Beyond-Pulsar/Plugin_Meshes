@@ -365,7 +365,7 @@ impl CladeEditor {
     }
 
     /// A piece's thumbnail. `list` names where it stands (the parts list or the atlas).
-    #[allow(clippy::too_many_arguments)] // One call each from the two lists.
+    #[expect(clippy::too_many_arguments)] // One call each from the two lists.
     pub(crate) fn tile(
         &self,
         list: &'static str,

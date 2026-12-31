@@ -36,10 +36,10 @@ pub fn relink_skeletal_meshes(world: &mut World) -> usize {
             let file = skeletons
                 .entry(skeleton.as_str().to_string())
                 .or_insert_with(|| file_for_ref(skeleton));
-            if let Some(file) = file {
-                if component.skeleton_file.as_ref() != Some(&*file) {
-                    unrested.push((entity, file.clone()));
-                }
+            if let Some(file) = file
+                && component.skeleton_file.as_ref() != Some(&*file)
+            {
+                unrested.push((entity, file.clone()));
             }
         }
     }
