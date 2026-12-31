@@ -44,7 +44,7 @@ pub const CARD_TRANSMISSION_SCALE: f32 = 8.0;
 /// Plants an owner bakes into one acceleration structure together.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RayPlantGroup {
-    /// The owner's name for it, unchanged while its source is.
+    /// The owner's name for it, unchanged while its source is. A name always stands for the same plants.
     pub id: u32,
     /// What its plants' positions count from, world metres.
     pub origin: [f64; 3],
@@ -73,10 +73,15 @@ pub struct RayPlant {
     pub kind: u32,
 }
 
-/// Where plants come from. Its groups and kinds are fixed for its life: another set is another source.
+/// Where plants come from. Its kinds, and what each group holds, are fixed for its life: other plants are
+/// another source. Which groups it has may change, and [`Self::revision`] says so.
 pub trait RayPlantSource: Send + Sync {
     /// The atlas of each kind of plant.
     fn kinds(&self) -> &[ImpostorWant];
+    /// Moves when groups have come or gone: what is baked of the others stands.
+    fn revision(&self) -> u64 {
+        0
+    }
     /// Appends the groups with any plant within `radius` metres of `eye`.
     fn groups_near(&self, eye: [f64; 3], radius: f32, out: &mut Vec<RayPlantGroup>);
     /// Appends the plants of group `id`.
