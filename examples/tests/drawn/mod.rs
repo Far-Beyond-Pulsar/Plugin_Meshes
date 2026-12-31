@@ -232,7 +232,12 @@ impl Drawn {
     }
 
     /// A mesh at the origin wearing `row`: its material.
-    pub fn object(&mut self, mesh: helio_mesh_api::MeshUpload, radius: f32, row: MaterialRow) -> Entity {
+    pub fn object(
+        &mut self,
+        mesh: helio_mesh_api::MeshUpload,
+        radius: f32,
+        row: MaterialRow,
+    ) -> Entity {
         let world = &mut self.scene.world;
         let material = spawn_material(world, row.into());
         let mesh = spawn_mesh(world, mesh);
