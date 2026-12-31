@@ -8,15 +8,14 @@
 //! **What goes.** A structure is worth the largest angle one of its instances spans from the eye of
 //! any scene: not the distance, because a mountain far away covers more of a reflection than a pebble
 //! nearby. The most important ones that fit are kept, and one that does not fit is passed over for
-//! smaller ones behind it. Alone that lets one huge mesh push out dozens of small ones, so a second
-//! choice takes the most important for the memory they need ([`Order::ForMemory`]), and the choice
-//! whose meshes span more in all is the plan. Neither is best everywhere: the second leaves out the
-//! large and detailed mesh that the view is about when small ones fill the memory. A mesh that is left
-//! out is in no reflection, ray-traced shadow or bounced light.
+//! smaller ones behind it. Alone that lets one huge mesh push out dozens of others, so a second choice
+//! takes those over half the limit last ([`Order::HugeLast`]), and the choice whose meshes cover more of
+//! the view in all (the squares of their angles) is the plan. A mesh that is left out is in no
+//! reflection, ray-traced shadow or bounced light.
 //!
-//! **No flicker.** A kept structure counts for [`KEPT`] times its angle, in both choices and between them, and a size once known is
-//! remembered while the structure is wanted. A plan made again from the same wants is therefore the
-//! same plan.
+//! **No flicker.** A kept structure counts for [`KEPT`] times its angle, in both choices and between
+//! them, and a size once known is remembered while the structure is wanted. A plan made again from the
+//! same wants is therefore the same plan.
 //!
 //! **Sizes.** What a structure takes is known once it is compacted. Until then it is estimated from
 //! its triangles, at the rate of those that are known.
@@ -45,9 +44,8 @@ pub(crate) struct Want {
 enum Order {
     /// Those that span the largest angle.
     Largest,
-    /// Those that span the most for each triangle. Of triangles, not bytes: those are known before it
-    /// is built, so the order does not change while a level loads.
-    ForMemory,
+    /// The same, but the structures that take over half the limit come after all others.
+    HugeLast,
 }
 
 /// A structure a plan decides about.
@@ -60,26 +58,35 @@ struct Candidate<K> {
     takes: u64,
 }
 
-/// Which of `of` are kept under `limit` bytes when taken in `order`, and what they are worth in all.
+/// Which of `of` are kept under `limit` bytes when taken in `order`, and how much of the view they cover.
 fn choose<K>(of: &[Candidate<K>], limit: u64, order: Order) -> (Vec<bool>, f64) {
-    let rank = |at: usize| match order {
-        Order::Largest => of[at].worth,
-        Order::ForMemory => of[at].worth / of[at].want.triangles.max(1) as f64,
+    let goes_last = |one: &Candidate<K>| match order {
+        Order::Largest => false,
+        Order::HugeLast => one.takes > limit / 2,
     };
     let mut ranked: Vec<usize> = (0..of.len()).collect();
-    ranked.sort_by(|&a, &b| rank(b).total_cmp(&rank(a)));
-    let (mut kept, mut worth, mut taken) = (vec![false; of.len()], 0.0, 0u64);
-    for at in ranked {
-        let one = &of[at];
-        let must = one.worth == f64::INFINITY;
-        kept[at] = must || taken.saturating_add(one.takes) <= limit;
-        if kept[at] {
+    ranked.sort_by(|&a, &b| {
+        let (a, b) = (&of[a], &of[b]);
+        let last = goes_last(a).cmp(&goes_last(b));
+        last.then(b.worth.total_cmp(&a.worth))
+    });
+    let (mut kept, mut covered, mut taken) = (vec![false; of.len()], 0.0, 0u64);
+    // What must stay is in every choice, so it says nothing between them.
+    for (at, one) in of.iter().enumerate() {
+        if one.worth == f64::INFINITY {
+            kept[at] = true;
             taken = taken.saturating_add(one.takes);
-            // What must stay is in every choice.
-            worth += if must { 0.0 } else { one.worth };
         }
     }
-    (kept, worth)
+    for at in ranked {
+        let one = &of[at];
+        if !kept[at] && taken.saturating_add(one.takes) <= limit {
+            kept[at] = true;
+            taken = taken.saturating_add(one.takes);
+            covered += one.worth * one.worth;
+        }
+    }
+    (kept, covered)
 }
 
 struct Planned {
@@ -211,12 +218,12 @@ impl<K: Clone + Eq + Hash> RayBudget<K> {
         for one in &mut of {
             one.takes = one.bytes.unwrap_or_else(|| self.guess(one.want.triangles));
         }
-        let (largest, for_memory) = (
+        let (largest, huge_last) = (
             choose(&of, limit, Order::Largest),
-            choose(&of, limit, Order::ForMemory),
+            choose(&of, limit, Order::HugeLast),
         );
-        let kept = if for_memory.1 > largest.1 {
-            for_memory.0
+        let kept = if huge_last.1 > largest.1 {
+            huge_last.0
         } else {
             largest.0
         };
@@ -322,27 +329,43 @@ mod tests {
         assert!(!budget.leaves_out(&9), "unknown: not decided yet");
     }
 
-    /// The two levels the choice was measured in. `small`: twenty that take 10 each beside a huge one.
+    /// The angles and sizes of two real levels, thinned out.
     #[test]
-    fn a_huge_structure_goes_for_many_others_but_not_for_a_few_pebbles() {
-        let plan = |huge: (f64, u64), small: f64, limit| {
-            let want = |importance, triangles| Want {
-                importance,
-                triangles,
-            };
-            let mut of: HashMap<u32, Want> = (1..=20).map(|key| (key, want(small, 10))).collect();
-            of.insert(0, want(huge.0, huge.1));
+    fn a_huge_structure_goes_for_many_others_but_a_detailed_one_that_looks_large_stays() {
+        let plan = |of: &[(f64, u64, u32)], limit| {
+            let mut wants = HashMap::new();
+            let mut sizes = Vec::new();
+            for &(importance, bytes, count) in of {
+                for _ in 0..count {
+                    let want = Want {
+                        importance,
+                        triangles: bytes,
+                    };
+                    wants.insert(sizes.len() as u32, want);
+                    sizes.push(bytes);
+                }
+            }
             let mut budget = RayBudget::default();
-            let bytes = |key: &u32| Some(if *key == 0 { huge.1 } else { 10 });
-            budget.publish(1, limit, of, 0, bytes);
-            left_out(&budget, 21)
+            let mut plan = |work| {
+                budget.publish(1, limit, wants.clone(), work, |key| {
+                    Some(sizes[*key as usize])
+                });
+                left_out(&budget, sizes.len() as u32)
+            };
+            let first = plan(0);
+            assert_eq!(plan(1), first, "it settles at once");
+            first
         };
-        // As much as all the others, which are walls and columns: it goes.
-        assert_eq!(plan((2.0, 200), 0.5, 300), [0]);
-        // The building the view is about, among things that hardly show: it stays.
-        let gone = plan((1.0, 150), 0.02, 200);
-        assert_eq!(gone.len(), 15);
+        // Ivy that takes half of all, 50 meshes that look larger or like it, and 64 smaller ones.
+        let ivy = [(1.55, 99_700, 1), (1.6, 960, 50), (0.29, 780, 64)];
+        assert_eq!(plan(&ivy, 147_000), [0]);
+        // Alone in the view but for pebbles, it stays.
+        let gone = plan(&[(1.55, 99_700, 1), (0.02, 780, 64)], 100_000);
+        assert_eq!(gone.len(), 64);
         assert!(!gone.contains(&0));
+        // A pyramid four times as detailed as the trees around it.
+        let trees = [(1.09, 7_790, 1), (1.5, 1_900, 30), (0.4, 1_900, 50)];
+        assert!(!plan(&trees, 87_000).contains(&0));
     }
 
     #[test]

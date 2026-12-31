@@ -47,7 +47,7 @@ pub static RAY_TRACING: Group = Group {
             "Ray Tracing",
             (0, 65_536),
             0,
-            "The most video memory the ray structures of all static meshes may take together. When they need more, meshes that look small from the camera, or that are very detailed for their size, are left out of reflections, bounced light and ray-traced shadows until there is room. Any limit also drops the structures of meshes out of reach, as Stream Ray Structures does. Characters and other meshes that change shape come on top. 0: no limit",
+            "The most video memory the ray structures of all static meshes may take together. When they need more, those that look smallest from the camera, or one that takes most of it, are left out of reflections, bounced light and ray-traced shadows until there is room. Any limit also drops the structures of meshes out of reach, as Stream Ray Structures does. Characters and other meshes that change shape come on top. 0: no limit",
         )),
         live(toggle(
             "cut_out_micromaps",

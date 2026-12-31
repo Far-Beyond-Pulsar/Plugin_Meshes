@@ -96,13 +96,13 @@
 //!
 //! - **A limit on their memory** (`structure_memory_mb`, off by default). The
 //!   structures are streamed as above, and where those of the meshes within the
-//!   criterion take more than the limit, the meshes that look smallest, or take the
-//!   most memory for how large they look, are left out as if culled ([`crate::ray_budget`] decides, for all scenes of the
-//!   device). The re-test measures how large each structure's meshes look, so the
-//!   choice is made again when the eye has moved, when meshes came, and when the
-//!   size of a structure became known. Builds wait while the memory they need is
-//!   still being given back, so the limit holds while a level loads too, but for
-//!   the one structure that crosses it.
+//!   criterion take more than the limit, the meshes that look smallest, or one that
+//!   takes most of it, are left out as if culled ([`crate::ray_budget`] decides, for
+//!   all scenes of the device). The re-test measures how large each structure's
+//!   meshes look, so the choice is made again when the eye has moved, when meshes
+//!   came, and when the size of a structure became known. Builds wait while the memory they need is
+//!   still being given back, so while a level loads the limit is passed only
+//!   by what new structures take before they are compacted.
 //!
 //! What it traces: every enabled, visible static or skinned mesh section
 //! whose material is opaque or a cut-out, within the culling criterion.
@@ -4098,7 +4098,7 @@ impl ShortFinding {
             )
             .detail(format!(
                 "Their ray structures do not fit in {} MiB; about {} MiB more would hold all that are in \
-                 reach. The meshes that show least for their memory are left out. Raise Ray Structures Memory (Project \
+                 reach. The meshes that look smallest are left out, or one that takes most of it. Raise Ray Structures Memory (Project \
                  Settings, Ray Tracing), or set it to 0 for no limit.",
                 limit >> 20,
                 missing >> 20,
