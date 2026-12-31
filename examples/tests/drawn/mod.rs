@@ -232,7 +232,12 @@ impl Drawn {
     }
 
     /// A mesh at the origin wearing `row`: its material.
-    pub fn object(&mut self, mesh: helio_mesh_api::MeshUpload, radius: f32, row: MaterialRow) -> Entity {
+    pub fn object(
+        &mut self,
+        mesh: helio_mesh_api::MeshUpload,
+        radius: f32,
+        row: MaterialRow,
+    ) -> Entity {
         let world = &mut self.scene.world;
         let material = spawn_material(world, row.into());
         let mesh = spawn_mesh(world, mesh);
@@ -375,7 +380,8 @@ impl Drawn {
         self.read(&staging)
     }
 
-    fn read(&self, buffer: &wgpu::Buffer) -> Vec<u8> {
+    /// The bytes of `buffer`.
+    pub fn read(&self, buffer: &wgpu::Buffer) -> Vec<u8> {
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: buffer.size(),
