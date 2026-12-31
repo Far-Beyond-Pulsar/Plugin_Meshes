@@ -4,6 +4,7 @@
 //!use mesh_object_row
 //!use mesh_draw_rows
 //!use mesh_instance_record
+//!use scene_join_common
 //!use mesh_instance_sets
 // The mesh instance sets' casters of a batch of shadow faces
 // (`helio_pass_instance_sets::shadow`): the cells, then the instances each face's
@@ -34,7 +35,8 @@ struct FaceJob {
 }
 
 struct Faces {
-    origin: vec3<f32>,
+    origin_hi: vec4<f32>,
+    origin_lo: vec3<f32>,
     cells: u32,
     // What draw distances are measured from.
     eye: vec3<f32>,
@@ -180,7 +182,7 @@ fn cs_cells(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id
     if cell.count == 0u || cell.owner >= arrayLength(&sets) { return; }
     let s = sets[cell.owner];
     if !casts(s) { return; }
-    let m = mesh_set_object(s.object, params.origin);
+    let m = mesh_set_object(s.object, params.origin_hi, params.origin_lo);
     let local = mesh_set_cell_box(cell, s);
     if !in_face(face, m, local) { return; }
     let world = mesh_set_box_under(m, local);
@@ -237,7 +239,7 @@ fn caster(group: vec3<u32>, lane: u32) -> Caster {
     if lane >= cell.count || record >= arrayLength(&records) { return out; }
     let s = sets[cell.owner];
     let placed = records[record];
-    let m = mesh_set_object(s.object, params.origin) * mesh_record_matrix(placed);
+    let m = mesh_set_object(s.object, params.origin_hi, params.origin_lo) * mesh_record_matrix(placed);
     let mesh = mesh_set_mesh_box(s);
     if !in_face(face, m, mesh) { return out; }
     let world = mesh_set_box_under(m, mesh);

@@ -205,13 +205,8 @@ impl Distance {
             Some(None) => return Verdict::Wanted(0.0),
             Some(Some(radius)) => f64::from(radius),
         };
-        let [x, y, z] = set.object.map(|row| Vec3::from_slice(&row).as_dvec3());
-        let linear = DMat3::from_cols(x, y, z).transpose();
-        let offset = DVec3::new(
-            f64::from(set.object[0][3]),
-            f64::from(set.object[1][3]),
-            f64::from(set.object[2][3]),
-        );
+        let object = set.object.matrix();
+        let (linear, offset) = (DMat3::from_mat4(object), object.w_axis.truncate());
         let stretch = linear
             .x_axis
             .length()
@@ -276,7 +271,7 @@ impl InstancedMeshHost {
         let step = (level.cell_size / 16.0) as f32;
         self.sets.values().any(|set| {
             (0..3).any(|row| {
-                let (now, was) = (set.object[row], set.judged[row]);
+                let (now, was) = (set.object.rows[row], set.judged.rows[row]);
                 (now[3] - was[3]).abs() > step || (0..3).any(|k| (now[k] - was[k]).abs() > 0.01)
             })
         })
