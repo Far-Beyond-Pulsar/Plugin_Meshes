@@ -225,6 +225,8 @@ async fn picture(
         })
         .with_feature(helio_light_api::ShadowSettings {
             contact_distance: 0.0,
+            // Deferred reads the same maps with an edge one texel wide.
+            forward_sun_edge_texels: 0.5,
             ..Default::default()
         });
     let extra = extra.with(helio_pass_sky::SkyFeature);
