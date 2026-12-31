@@ -481,37 +481,6 @@ fn rewrite_metadata(path: &Path, edit: impl FnOnce(&mut MeshAssetFile)) -> Resul
     Ok(())
 }
 
-/// Which of `slots`, those of an earlier import, is the slot of source material
-/// `source` named `name`: the one with that name, for the modelling program may have
-/// put the materials in another order; by its place in the source only where the
-/// source gave no name, or gave the earlier slot none.
-pub(crate) fn previous_slot<'a, T>(
-    slots: &'a [T],
-    source: Option<u32>,
-    name: &str,
-    key: impl Fn(&T) -> (Option<u32>, &str),
-) -> Option<&'a T> {
-    // The names slots get here when the source has none.
-    let unnamed = |source: Option<u32>, name: &str| {
-        name.is_empty()
-            || source.is_some_and(|index| name == format!("Material {}", index + 1))
-            || name
-                .strip_prefix("Material Slot ")
-                .is_some_and(|number| number.parse::<u32>().is_ok())
-    };
-    let at_its_place = |slot: &&T| source.is_some() && key(slot).0 == source;
-    let named = || slots.iter().filter(|slot| key(slot).1 == name);
-    let by_name = || named().find(at_its_place).or_else(|| named().next());
-    if unnamed(source, name) {
-        slots.iter().find(at_its_place).or_else(by_name)
-    } else {
-        by_name().or_else(|| {
-            let mut slots = slots.iter().filter(at_its_place);
-            slots.find(|slot| unnamed(source, key(slot).1))
-        })
-    }
-}
-
 /// A reimport rewrites the `.mesh`; keep the default materials and asset
 /// settings authored on the previous version ([`previous_slot`]). A first import starts with
 /// [`MeshAssetSettings::for_import`].
