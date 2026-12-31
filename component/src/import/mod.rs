@@ -41,6 +41,16 @@ impl Importer for ModelImporter {
     fn asset_path(&self, dir: &Path, source: &Path) -> PathBuf {
         mesh_cache::native_mesh_path(dir, source)
     }
+    fn remedy(&self, problem: &str) -> Option<String> {
+        if problem.contains("no sectioned mesh geometry") || problem.contains("no geometry") {
+            return Some(
+                "The file holds no triangles to import: export the meshes themselves, not only \
+                 cameras, lights or empties, and apply modifiers that make the geometry"
+                    .into(),
+            );
+        }
+        None
+    }
     fn may_write(&self, asset: &Path, file: &Path) -> bool {
         may_write(asset, file)
     }
