@@ -62,7 +62,7 @@ pub fn import(
             source_skin: None,
         }],
         surfaces,
-        parts: Vec::new(),
+        ..Default::default()
     })
 }
 

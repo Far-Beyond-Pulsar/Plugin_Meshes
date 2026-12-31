@@ -301,7 +301,7 @@ fn mesh_vertex(
     // As long as it comes: the material's frame takes its direction, and a mesh
     // without one has none (`material_normal_frame`).
     out.world_tangent      = model_mat3 * local_tangent;
-    out.bitangent_sign     = unpack4x8snorm(v.tangent).w;
+    out.bitangent_sign     = instance_bitangent_sign(inst, v.tangent);
     out.tex_coords         = v.tex_coords;
     out.tex_coords1        = v.lightmap_uv;
     out.material_id        = inst.material_id;

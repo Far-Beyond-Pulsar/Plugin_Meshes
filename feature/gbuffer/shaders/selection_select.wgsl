@@ -6,10 +6,11 @@
 // list:
 //
 // - `cs_select`: of this frame's culled draws (the G-buffer's,
-//   `CulledBatchFrameData::indirect`), the instances without a ready impostor.
-// - `cs_select_impostors`: the instances with a ready impostor, from the
-//   batch's groups: the cull leaves out whichever the impostor draws in this
-//   view, and the outline must not depend on the representation.
+//   `CulledBatchFrameData::indirect`), the instances only the classic drawers
+//   draw.
+// - `cs_select_left_out`: the instances virtual geometry draws and those with a
+//   ready impostor, from the batch's groups: the cull leaves them out where the
+//   other representation draws them, and the outline must not depend on it.
 //
 // Both run one workgroup per group, whose lanes share its instances: a crowd
 // is one group of thousands.
@@ -62,8 +63,9 @@ fn instance_selected(instance: u32) -> u32 {
     return 0u;
 }
 
-fn has_ready_impostor(instance: u32) -> bool {
-    return (instances[instance].flags & INSTANCE_FLAG_IMPOSTOR_READY) != 0u;
+// Whether the cull may leave the instance out for another representation.
+fn may_be_left_out(instance: u32) -> bool {
+    return (instances[instance].flags & (INSTANCE_FLAG_IMPOSTOR_READY | INSTANCE_FLAG_CLASSIC_SUPPRESSED)) != 0u;
 }
 
 fn add_draw(instance: u32, value: u32, index_count: u32, first_index: u32, base_vertex: i32) {
@@ -91,7 +93,7 @@ fn cs_select(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id)
     let drawn = min(draw.instance_count, slots - min(draw.first_instance, slots));
     for (var i = lid.x; i < drawn; i += 64u) {
         let instance = compacted_indices[draw.first_instance + i];
-        if instance >= arrayLength(&instances) || has_ready_impostor(instance) {
+        if instance >= arrayLength(&instances) || may_be_left_out(instance) {
             continue;
         }
         let value = instance_selected(instance);
@@ -102,7 +104,7 @@ fn cs_select(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id)
 }
 
 @compute @workgroup_size(64)
-fn cs_select_impostors(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn cs_select_left_out(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     if wg.x >= params.draw_capacity || wg.x >= arrayLength(&groups) {
         return;
     }
@@ -111,7 +113,7 @@ fn cs_select_impostors(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
     let drawn = min(group.instance_count, slots - min(group.first_instance, slots));
     for (var i = lid.x; i < drawn; i += 64u) {
         let instance = group.first_instance + i;
-        if !has_ready_impostor(instance) {
+        if !may_be_left_out(instance) {
             continue;
         }
         let value = instance_selected(instance);

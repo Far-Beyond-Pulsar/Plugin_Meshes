@@ -1,6 +1,7 @@
 //!use shadow_atlas
 //!use mesh_object_row
 //!use mesh_instance_record
+//!use scene_join_common
 //!use mesh_instance_sets
 // Draws the casters `sets_shadow.wgsl` listed for a face, straight from their
 // records. Composed behind the depth materials
@@ -15,7 +16,8 @@ struct FaceJob {
 }
 
 struct Faces {
-    origin: vec3<f32>,
+    origin_hi: vec4<f32>,
+    origin_lo: vec3<f32>,
     cells: u32,
     eye: vec3<f32>,
     faces: u32,
@@ -49,7 +51,7 @@ fn vs_main(
 ) -> SetShadowVertex {
     let entry = entries[slot];
     let s = sets[entry.y >> 11u];
-    let m = mesh_set_object(s.object, params.origin) * mesh_record_matrix(records[entry.x]);
+    let m = mesh_set_object(s.object, params.origin_hi, params.origin_lo) * mesh_record_matrix(records[entry.x]);
     // A caster that stands for narrower ones left out is drawn larger, about its middle.
     // A box (`entry.w`) takes its corners, not the mesh's vertices.
     let boxed = entry.w != 0u;

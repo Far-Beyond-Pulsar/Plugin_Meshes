@@ -17,6 +17,7 @@ helio-mats = { workspace = true }
 wgpu      = { workspace = true }
 bytemuck  = { workspace = true, features = ["derive"] }
 log       = { workspace = true }
+glam      = { workspace = true }
 
 [dev-dependencies]
 # The lights' shadow views, which the tests compose with the casters.
@@ -28,5 +29,4 @@ helio-mesh-host = { workspace = true }
 helio-components = { workspace = true }
 helio-mats = { workspace = true, features = ["host-rows"] }
 pollster = { version = "0.4" }
-glam = { workspace = true }
 naga = { version = "31", features = ["wgsl-in"] }

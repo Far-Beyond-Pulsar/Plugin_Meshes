@@ -28,10 +28,19 @@ helio-mats = { workspace = true }
 # The one CPU rasteriser of still pictures (`helio_clade_build::raster`).
 helio-clade-build = { workspace = true }
 tracing = { workspace = true }
+# Baking spline meshes (`spline_mesh`): the curve (the splines plugin's api, an optional
+# requirement), the project and the world the baked mesh is shown in.
+splines_api = { workspace = true }
+glam = { workspace = true }
+engine_backend = { workspace = true }
+engine_state = { workspace = true }
+engine_fs = { workspace = true }
+pulsar_events = { workspace = true }
+pulsar_world_registry = { workspace = true }
+plugin_editor_api = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-engine_fs = { workspace = true }
 helio-mesh-api = { workspace = true }
 
 [lints]

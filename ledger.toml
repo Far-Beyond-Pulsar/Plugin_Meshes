@@ -30,6 +30,17 @@ test = "plugins/installed/tests/render_acceptance.rs (authored_mesh_lod_changes_
 status = "verified"
 
 [[class]]
+name = "SplineMeshComponent"
+category = "Rendering"
+world_registered = true
+own_gpu_columns = false
+owner = "meshes_component::components::spline_mesh_component"
+disposition = "editor data: the source mesh, forward axis, scale and roll of a mesh bent along the object's spline. The editor bakes it into an ordinary mesh asset (meshes_component::spline_mesh) that the object's StaticMeshComponent shows, so nothing of it is drawn or run in a game"
+target_contract = "docs/public/docs/guides/game-dev/splines.md"
+test = "plugins/vendor/meshes/component/src/spline_mesh.rs (tests)"
+status = "unverified"
+
+[[class]]
 name = "VirtualGeometryComponent"
 category = "Rendering"
 world_registered = true
@@ -110,7 +121,7 @@ status = "verified"
 [[schema]]
 type = "SkeletalMeshComponent"
 path = "meshes_component::components::skeletal_mesh_component::SkeletalMeshComponent"
-buffers = ["builtin_mesh_index", "builtin_mesh_vertex", "skeletal_skin_vertices"]
+buffers = ["builtin_mesh_index", "builtin_mesh_vertex", "skeletal_morphs", "skeletal_skin_vertices"]
 clears_on_remove = true
 releases_var_len = true
 registered = true
@@ -390,9 +401,19 @@ test = "plugins/vendor/meshes/component/tests/skin_cache.rs (the_skin_cache_pose
 status = "verified"
 
 [[buffer]]
+key = "skeletal_morphs"
+producers = ["SkeletalMeshComponent"]
+consumers = ["meshes_component"]
+owner = "meshes_component::components::skeletal_mesh_component::morphs (written); meshes_component::skin_cache (read)"
+disposition = "keep: for each vertex the morph targets that move it, once a level of detail; empty for a mesh without any; only the skin cache reads them"
+target_contract = "03-gpu-reflection-and-rendering.md"
+test = "plugins/vendor/meshes/component/tests/skin_cache.rs (morph_targets_move_the_vertices_before_the_skin_does)"
+status = "verified"
+
+[[buffer]]
 key = "builtin_mesh_index"
 producers = ["MeshComponent", "SkeletalMeshComponent", "StaticMeshComponent"]
-consumers = ["helio-mesh-api", "helio-mesh-host", "helio-pass-cables", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-instance-sets", "helio-pass-mesh-rays", "helio-pass-shadow", "meshes_component"]
+consumers = ["helio-mesh-api", "helio-mesh-host", "helio-pass-cables", "helio-pass-foliage-place", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-instance-sets", "helio-pass-mesh-rays", "helio-pass-shadow", "meshes_component"]
 owner = "helio_component (StaticMeshComponent pools); also declared by gbuffer's MeshComponent"
 disposition = "keep: same as builtin_mesh_vertex"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
@@ -402,7 +423,7 @@ status = "verified"
 [[buffer]]
 key = "builtin_mesh_vertex"
 producers = ["MeshComponent", "SkeletalMeshComponent", "StaticMeshComponent"]
-consumers = ["helio-mesh-api", "helio-mesh-host", "helio-pass-cables", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-instance-sets", "helio-pass-mesh-rays", "helio-pass-shadow", "meshes_component"]
+consumers = ["helio-mesh-api", "helio-mesh-host", "helio-pass-cables", "helio-pass-foliage-place", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-instance-sets", "helio-pass-mesh-rays", "helio-pass-shadow", "meshes_component"]
 owner = "helio_component (StaticMeshComponent pools); also declared by gbuffer's MeshComponent"
 disposition = "keep: authored StaticMeshComponent pools are the canonical geometry; retire or merge the second, pass-owned producer"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
@@ -584,7 +605,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-shadow"
 in_default_graph = false
-reads = ["builtin_mesh_index", "builtin_mesh_vertex", "classic_suppressed", "materials", "mesh_pool_vertices", "skin_cache", "skin_cache_rows", "skin_poses", "static_objects", "vg_instances"]
+reads = ["builtin_mesh_index", "builtin_mesh_vertex", "classic_suppressed", "directional_lights", "materials", "mesh_pool_vertices", "skin_cache", "skin_cache_rows", "skin_poses", "static_objects", "vg_instances"]
 owner = "helio-presets (mapping); helio-pass-shadow (algorithm)"
 disposition = "keep: draws the casters of the joined lights into their shadow maps: from the authored mesh pools, and from clusters where the virtual geometry offers a drawer (ShadowProxies::offer_clusters), whose instances it reads to cull them for each face"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
@@ -862,7 +883,7 @@ status = "verified"
 [[buffer]]
 key = "skin_poses"
 producers = []
-consumers = ["helio-pass-shadow", "helio-pass-vg"]
+consumers = ["helio-pass-shadow", "helio-pass-vg", "meshes_component"]
 owner = "helio_mesh_api (contract SKIN_POSES); written by meshes_component::skin_cache"
 disposition = "keep: the pose table virtual geometry poses its clusters by"
 target_contract = "SceneDB#84; 03-gpu-reflection-and-rendering.md"
@@ -894,7 +915,7 @@ status = "verified"
 [[site]]
 pattern = "change-cursor"
 file = "plugins/vendor/meshes/component/src/ray_scene.rs"
-count = 10
+count = 9
 owner = "meshes_component::ray_scene (WorldRayScene)"
 disposition = "keep: independent cursors over the meshes, their materials, owners, visibility, hierarchy, transforms and spaces; a change re-evaluates or re-places only the meshes it touches, an overflow looks at everything"
 target_contract = "Phase 5; 04-state-notifications.md"
@@ -925,7 +946,7 @@ status = "unverified"
 [[site]]
 pattern = "asset-pump"
 file = "plugins/vendor/meshes/component/src/virtual_geometry_host.rs"
-count = 1
+count = 2
 owner = "plugins/vendor/meshes/component/src/virtual_geometry_host.rs"
 disposition = "keep: asset preparation pumps the prepared rows into the host (docs/public/docs/engine-dev/rendering/asset-preparation.md)"
 target_contract = "docs/public/docs/engine-dev/rendering/asset-preparation.md"
@@ -1021,3 +1042,13 @@ disposition = "keep: how many rows of mesh_plant_list are live, written by the V
 target_contract = "Phase 3; docs/public/docs/engine-dev/foundations/plugin-system.md"
 test = "plugins/installed/tests/mesh_object_clade.rs (a_mesh_object_with_a_clade_draws_it_and_off_restores_the_mesh)"
 status = "verified"
+
+[[site]]
+pattern = "change-cursor"
+file = "plugins/vendor/meshes/component/src/mesh_places.rs"
+count = 3
+owner = "meshes_component::mesh_places (where a renderer's meshes are)"
+disposition = "keep: the owner, parent and transform journals say which meshes moved, so a place is made again only for those"
+target_contract = "docs/public/docs/engine-dev/rendering/render-graph.md"
+test = "none: no named test covers this site"
+status = "unverified"

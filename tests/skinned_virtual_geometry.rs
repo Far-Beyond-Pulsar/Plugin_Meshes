@@ -65,6 +65,7 @@ fn limb() -> SkeletalMeshAsset {
             vertices: vertices.collect(),
             indices,
             sections,
+            morphs: Vec::new(),
         }
     };
     let mut asset = SkeletalMeshAsset::new(None);
@@ -236,9 +237,19 @@ fn a_character_is_prepared_beside_its_mesh_loaded_and_posed() {
     let mut cache = SkinCache::new(device.clone());
     cache.set_clusters(host.draws());
     for entity in [plain, own] {
-        show_own_pose(&mut world, entity, bones.clone(), pose(1.0));
+        show_own_pose(
+            &mut world,
+            entity,
+            bones.clone(),
+            pose(1.0),
+            Default::default(),
+        );
     }
-    let together = Arc::new(SharedPose::new(bones.clone(), pose(5.0)));
+    let together = Arc::new(SharedPose::new(
+        bones.clone(),
+        pose(5.0),
+        Default::default(),
+    ));
     for entity in [first, second] {
         show_shared_pose(&mut world, entity, &together);
     }
@@ -251,7 +262,13 @@ fn a_character_is_prepared_beside_its_mesh_loaded_and_posed() {
         table[second.index() as usize],
         "held once"
     );
-    show_own_pose(&mut world, own, bones.clone(), pose(2.0));
+    show_own_pose(
+        &mut world,
+        own,
+        bones.clone(),
+        pose(2.0),
+        Default::default(),
+    );
     let table = frame(&world, &mut cache);
     assert_eq!(
         shown(&table, own, 1.5),

@@ -54,6 +54,8 @@ pub use file::{
 pub use helio_vg_format::skin::Influences;
 pub use math::sphere_contains;
 pub use mesh::{BuildError, MeshInput, VertexStore};
+// Nearest-triangle queries, also for measuring how far a simpler mesh is off.
+pub use nearest::{Near, Stack, TriSet};
 pub use pack::{write_vgeo, BuildOptions, MAX_ROOT_PAGES};
 pub use part_chains::{
     build_part_chains, part_chain_dag, part_row, PartChain, PartChainsAsset, PartChainsInput,

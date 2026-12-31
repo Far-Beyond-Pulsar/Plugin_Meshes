@@ -24,10 +24,25 @@ primitives!(
     "SM_Torus"
 );
 
-fn embedded_primitive(path: &Path) -> Option<crate::mesh_cache::MeshAssetUpload> {
+fn primitive_bytes(path: &Path) -> Option<&'static [u8]> {
     let stem = path.file_stem()?.to_str()?;
     let (_, bytes) = PRIMITIVES.iter().find(|(name, _)| *name == stem)?;
-    crate::mesh_cache::decode_asset(bytes).map(|(asset, _)| asset)
+    Some(bytes)
+}
+
+fn embedded_primitive(path: &Path) -> Option<crate::mesh_cache::MeshAssetUpload> {
+    crate::mesh_cache::decode_asset(primitive_bytes(path)?).map(|(asset, _)| asset)
+}
+
+/// The local bounds of the primitive that `path` names, measured on what is
+/// drawn for it: a project may have a model of its own there. Primitives are
+/// small, so one that is a source model is converted for it.
+pub(crate) fn primitive_bounds(path: &Path) -> Option<crate::mesh_cache::MeshLocalBounds> {
+    if is_native(path) {
+        return None;
+    }
+    primitive_bytes(path)?;
+    crate::mesh_cache::MeshLocalBounds::from_geometry(&load_source(path)?.geometry)
 }
 
 /// Load a mesh file from disk (or an embedded primitive) into a
@@ -173,7 +188,7 @@ mod tests {
                 let id = crate::mesh_cache::content_id_for_bytes(&want.geometry);
                 let baked = crate::mesh_cache::encode_asset(&want, id);
                 let to = root.join("primitives").join(name).with_extension("mesh");
-                engine_fs::virtual_fs::write_file(&to, &baked).expect("written");
+                engine_fs::virtual_fs::save_file(&to, &baked).expect("written");
                 continue;
             }
             let (got, _) = crate::mesh_cache::decode_asset(bytes).expect("a native mesh");
