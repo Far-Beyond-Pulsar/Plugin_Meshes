@@ -16,6 +16,7 @@ mod common;
 
 use std::sync::Arc;
 
+use common::Virtualised;
 use glam::{Mat4, Quat, Vec3};
 use helio::{Camera, Renderer, RendererBuilder, RendererConfig};
 use helio_light_host::LightComponent;
@@ -179,44 +180,6 @@ fn carrier(step: u32) -> Mat4 {
     let still =
         Mat4::from_rotation_translation(Quat::from_rotation_y(0.8), Vec3::new(400.0, -30.0, 90.0));
     placed(BALLS - 1, step) * placed(BALLS - 1, 0).inverse() * still
-}
-
-/// The rows that virtualise objects, as the meshes' host derives them.
-struct Virtualised {
-    instances: wgpu::Buffer,
-    suppressed: wgpu::Buffer,
-}
-
-impl helio_core::SceneDerivation for Virtualised {
-    fn name(&self) -> &'static str {
-        "TestVirtualised"
-    }
-
-    fn derive(
-        &mut self,
-        _ctx: &helio_core::SceneDerivationContext<'_>,
-        _encoder: &mut wgpu::CommandEncoder,
-    ) -> helio_core::SceneDerivationOutput {
-        let handle = |buffer: &wgpu::Buffer, row_bytes| helio_core::BufferHandle {
-            buffer: buffer.clone(),
-            epoch: 1,
-            row_bytes,
-            content_generation: 1,
-        };
-        helio_core::SceneDerivationOutput {
-            buffers: vec![
-                (
-                    helio_mesh_api::VG_INSTANCE_ROWS.key(),
-                    handle(&self.instances, 16),
-                ),
-                (
-                    helio_mesh_api::CLASSIC_SUPPRESSED.key(),
-                    handle(&self.suppressed, 4),
-                ),
-            ],
-            ..Default::default()
-        }
-    }
 }
 
 /// [`carrier`] as the host hands it to the renderer (slot 1).

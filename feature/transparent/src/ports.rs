@@ -12,7 +12,10 @@ use helio_frame_api::lighting::sky::{SKY_FRAME, SKY_RADIANCE, SKY_TABLE};
 use helio_frame_api::media;
 use helio_light_api::{ForwardLampPorts, ForwardLamps, ForwardShadowPorts, ForwardShadows};
 use helio_mats::ProgramRole;
-use helio_mesh_api::{CulledBatchFrameData, ObjectBatchFrameData, OccluderScene, RayOccluderPorts};
+use helio_mesh_api::{
+    CulledBatchFrameData, ObjectBatchFrameData, OccluderScene, PortalOccurrenceFrameData,
+    RayOccluderPorts,
+};
 
 use crate::SurfaceShadows;
 
@@ -41,6 +44,7 @@ pub(crate) struct Shape {
     pub(crate) maps: bool,
     pub(crate) rays: bool,
     pub(crate) reactive: bool,
+    pub(crate) portals: bool,
 }
 
 impl Shape {
@@ -52,6 +56,7 @@ impl Shape {
         maps: true,
         rays: true,
         reactive: true,
+        portals: true,
     };
 
     pub(crate) fn shadows(shadows: SurfaceShadows) -> (bool, bool) {
@@ -98,6 +103,18 @@ pub(crate) struct FrameLight {
     pub(crate) sky_radiance: Port<Texture>,
 }
 
+/// What draws the meshes through the frame's portals, and hides what stands
+/// behind one.
+#[derive(Clone, Copy)]
+pub(crate) struct PortalIo {
+    pub(crate) occurrences: Opt<Value<PortalOccurrenceFrameData>>,
+    /// The cameras the chains are drawn from, the frame's own first.
+    pub(crate) views: Opt<Buffer>,
+    pub(crate) chains: Port<Buffer>,
+    pub(crate) stages: Port<Buffer>,
+    pub(crate) mask: Opt<Texture>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct TransparentIo {
     /// The frame's depth, attached read-only and sampled.
@@ -110,6 +127,7 @@ pub(crate) struct TransparentIo {
     pub(crate) skin_rows: Port<Buffer>,
     pub(crate) spaces: Port<Buffer>,
     pub(crate) frame: FrameLight,
+    pub(crate) portals: Option<PortalIo>,
     pub(crate) lit: Option<LitIo>,
 }
 
@@ -129,6 +147,16 @@ impl TransparentIo {
             sky_table: io.optional("sky_table", SKY_TABLE),
             sky_radiance: io.optional("sky_radiance", SKY_RADIANCE),
         };
+        let portals = shape.portals.then(|| PortalIo {
+            occurrences: io.maybe(
+                "mesh_portal_occurrences",
+                helio_mesh_api::PORTAL_OCCURRENCES,
+            ),
+            views: io.maybe("portal_views", helio_portal_api::PORTAL_VIEWS),
+            chains: io.optional("portal_chains", helio_portal_api::PORTAL_CHAINS),
+            stages: io.optional("portal_stages", helio_portal_api::PORTAL_STAGES),
+            mask: io.maybe("portal_mask", helio_portal_api::PORTAL_MASK),
+        });
         let lit = (role == ProgramRole::Shading).then(|| LitIo {
             lights: io.scene(helio_light_api::SCENE_LIGHTS),
             zbins: io.maybe("light_zbin_data", helio_light_api::LIGHT_ZBIN_DATA),
@@ -169,6 +197,7 @@ impl TransparentIo {
             skin_rows,
             spaces,
             frame,
+            portals,
             lit,
         }
     }

@@ -1229,14 +1229,15 @@ impl GBufferPass {
                 }
             }
             None => {
-                if key.template_id != 0 {
+                let built_in = helio_mats::radiant::RadiantTemplateRegistry::new();
+                let class = built_in.get(key.template_id).or_else(|| {
                     log::warn!(
-                        "Radiant: no shared template registry synced yet; class {} unavailable, using class 0",
+                        "Radiant: no shared template registry; class {} unavailable, using class 0",
                         key.template_id,
                     );
-                }
-                helio_mats::radiant::RadiantTemplateRegistry::new()
-                    .get(0)
+                    built_in.get(0)
+                });
+                class
                     .expect("Default PBR template (class 0) missing")
                     .clone()
             }

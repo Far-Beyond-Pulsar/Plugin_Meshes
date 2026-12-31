@@ -260,3 +260,6 @@ path = "cloud_engine_curve.rs"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 openxr = "0.21"
+
+[dev-dependencies]
+helio-frame-api = { workspace = true }

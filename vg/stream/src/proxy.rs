@@ -872,6 +872,28 @@ pub struct ProxyCacheStats {
     pub rejected_over_budget: u64,
 }
 
+/// A job's way back. Dropped unused (the job panicked, or never ran), it answers that the build
+/// failed, so the job's place is free again.
+struct Reply(u64, Option<mpsc::Sender<(u64, Result<ProxyBuild, String>)>>);
+
+impl Reply {
+    fn send(mut self, result: Result<ProxyBuild, String>) {
+        if let Some(tx) = self.1.take() {
+            let _ = tx.send((self.0, result));
+        }
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if let Some(tx) = self.1.take() {
+            let failed = "the job that built the proxy ended without it";
+            log::warn!("virtual geometry: {failed} (key {:x})", self.0);
+            let _ = tx.send((self.0, Err(failed.into())));
+        }
+    }
+}
+
 /// Background proxy builder with a memory budget. All methods are cheap and
 /// non-blocking; the heavy work runs on spawned threads.
 pub struct ProxyCache {
@@ -958,7 +980,7 @@ impl ProxyCache {
     pub fn poll(&mut self, frame: u64) -> Vec<u64> {
         while self.in_flight < self.max_jobs && !self.queued.is_empty() {
             let (key, source) = self.queued.remove(0);
-            let tx = self.tx.clone();
+            let reply = Reply(key, Some(self.tx.clone()));
             let opts = self.options;
             let cancel = self.cancel.clone();
             self.in_flight += 1;
@@ -967,7 +989,7 @@ impl ProxyCache {
                 helio_tasks::JobSpec::new("Build a virtual geometry proxy").owner("meshes"),
                 move |_| {
                     let r = build_proxy(source.as_ref(), &opts, Some(&cancel));
-                    let _ = tx.send((key, r));
+                    reply.send(r);
                 },
             );
         }
@@ -1117,5 +1139,45 @@ mod cover_tests {
         );
         // Finer than anything measured: what was asked for.
         assert_eq!(table([0.0; 5]).error_covering(0.001, 0.9), 0.001);
+    }
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::*;
+
+    /// A file whose reading panics.
+    struct Broken;
+
+    impl VgeoSource for Broken {
+        fn header(&self) -> VgeoHeader {
+            panic!("expected by the test");
+        }
+        fn hierarchy(&self) -> Result<Vec<GpuHierarchyNode>, String> {
+            unreachable!()
+        }
+        fn group_refs(&self) -> Result<Vec<GpuGroupRef>, String> {
+            unreachable!()
+        }
+        fn read_page(&self, _: u32) -> Result<Vec<u8>, String> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_dead_build_fails_its_entry_and_frees_its_place() {
+        let mut cache = ProxyCache::new(1 << 20, ProxyOptions::trace(0.1));
+        cache.request(7, Arc::new(Broken), 0);
+        let started = std::time::Instant::now();
+        cache.poll(0);
+        while cache.in_flight != 0 {
+            assert!(started.elapsed().as_secs() < 30, "still waiting");
+            std::thread::yield_now();
+            cache.poll(1);
+        }
+        assert!(matches!(cache.state(7), Some(ProxyState::Failed(_))));
+        cache.request(7, Arc::new(Broken), 2);
+        cache.poll(2);
+        assert_eq!(cache.stats.jobs_started, 1, "not started again");
     }
 }

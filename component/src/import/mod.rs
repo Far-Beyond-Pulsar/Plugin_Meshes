@@ -8,6 +8,7 @@ pub mod instances;
 mod placed;
 #[cfg(feature = "prepare")]
 mod plant;
+mod preview;
 pub mod rig;
 pub mod settings;
 mod simpler;
@@ -40,6 +41,27 @@ impl Importer for ModelImporter {
     }
     fn asset_path(&self, dir: &Path, source: &Path) -> PathBuf {
         mesh_cache::native_mesh_path(dir, source)
+    }
+    fn previews(&self) -> bool {
+        true
+    }
+    fn preview(
+        &self,
+        source: &Path,
+        options: &OptionValues,
+    ) -> Result<Vec<(String, String)>, String> {
+        let scene = mesh_cache::load_import_scene(source, options, false)?;
+        Ok(preview::lines(&scene, &Settings::read(options)))
+    }
+    fn remedy(&self, problem: &str) -> Option<String> {
+        if problem.contains("no sectioned mesh geometry") || problem.contains("no geometry") {
+            return Some(
+                "The file holds no triangles to import: export the meshes themselves, not only \
+                 cameras, lights or empties, and apply modifiers that make the geometry"
+                    .into(),
+            );
+        }
+        None
     }
     fn may_write(&self, asset: &Path, file: &Path) -> bool {
         may_write(asset, file)
