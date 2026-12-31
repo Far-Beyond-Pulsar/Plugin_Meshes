@@ -5,6 +5,7 @@
 //!use mesh_draw_rows
 //!use mesh_representation
 //!use mesh_instance_record
+//!use scene_join_common
 //!use mesh_instance_sets
 // The mesh instance sets of a view (`helio_pass_instance_sets::cull`):
 //
@@ -24,7 +25,8 @@
 // into `deferred`, at most one entry a cell, so nothing is ever a frame late.
 
 struct Params {
-    origin: vec3<f32>,
+    origin_hi: vec4<f32>,
+    origin_lo: vec3<f32>,
     cells: u32,
     // The view's left, right, bottom, top and near planes, frame space.
     planes: array<vec4<f32>, 5>,
@@ -161,7 +163,7 @@ fn cs_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
     if cell.count == 0u || cell.owner >= arrayLength(&sets) { return; }
     let s = sets[cell.owner];
     if !set_draws(s) { return; }
-    let m = mesh_set_object(s.object, params.origin);
+    let m = mesh_set_object(s.object, params.origin_hi, params.origin_lo);
     let local = mesh_set_cell_box(cell, s);
     if !in_view(m, local) { return; }
     let world = mesh_set_box_under(m, local);
@@ -170,7 +172,7 @@ fn cs_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
     let widest = 2.0 * length(cell.reach) * farthest * mesh_set_stretch(m);
     if widest * pixels_a_metre(world) < params.min_px { return; }
     if in_run(s) && (params.flags & FLAG_LAST_DEPTH) != 0u
-        && hides(cameras[0].prev_view_proj, mesh_set_object(s.prev_object, params.origin), local) {
+        && hides(cameras[0].prev_view_proj, mesh_set_object(s.prev_object, params.origin_hi, params.origin_lo), local) {
         let slot = atomicAdd(&work[W_DEFERRED], 1u);
         if slot < arrayLength(&deferred) { deferred[slot] = array<u32, 4>(id, 0xffffffffu, 0xffffffffu, 1u); }
         return;
@@ -235,7 +237,7 @@ fn place(at: u32, s: MeshSetRow) -> Placed {
     if at >= arrayLength(&records) { return p; }
     p.record = records[at];
     p.local = mesh_record_matrix(p.record);
-    p.m = mesh_set_object(s.object, params.origin) * p.local;
+    p.m = mesh_set_object(s.object, params.origin_hi, params.origin_lo) * p.local;
     let mesh = mesh_set_mesh_box(s);
     if !in_view(p.m, mesh) { return p; }
     let world = mesh_set_box_under(p.m, mesh);
@@ -258,7 +260,7 @@ fn place(at: u32, s: MeshSetRow) -> Placed {
 
 fn last_matrix(s: MeshSetRow, p: Placed) -> mat4x4<f32> {
     if (s.flags & MESH_SET_MOVING) == 0u { return p.m; }
-    return mesh_set_object(s.prev_object, params.origin) * p.local;
+    return mesh_set_object(s.prev_object, params.origin_hi, params.origin_lo) * p.local;
 }
 
 fn columns(m: mat4x4<f32>) -> array<array<f32, 4>, 4> {
@@ -401,7 +403,7 @@ fn cs_late(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_in
     if lane >= cell.count || (entry[1u + lane / 32u] & (1u << (lane % 32u))) == 0u { return; }
     let s = sets[cell.owner];
     // A cell deferred whole is asked for whole first: most stay hidden.
-    if entry[3] != 0u && hides(cameras[0].view_proj, mesh_set_object(s.object, params.origin), mesh_set_cell_box(cell, s)) { return; }
+    if entry[3] != 0u && hides(cameras[0].view_proj, mesh_set_object(s.object, params.origin_hi, params.origin_lo), mesh_set_cell_box(cell, s)) { return; }
     let p = place(cell.first + lane, s);
     if !p.draws || hides(cameras[0].view_proj, p.m, mesh_set_mesh_box(s)) { return; }
     let row = write_run(s, p);

@@ -1,7 +1,7 @@
 //! The view's stages on the GPU against the same tests on the CPU, with a
 //! million records, and with no room for what they find.
 
-use glam::{Mat3, Mat4, Vec3};
+use glam::{DMat4, DVec3, Mat3, Mat4, Vec3};
 use helio_core::{CommandRecorder, GpuCameraUniforms};
 use helio_mesh_api::instance_set_rows::*;
 use helio_mesh_api::{sort_into_cells, GpuVgInstance, MeshInstanceRecord, StaticObjectRow};
@@ -62,6 +62,8 @@ fn scattered(count: usize, edge: f32) -> Vec<MeshInstanceRecord> {
 struct Scene {
     records: Vec<MeshInstanceRecord>,
     row: MeshSetRow,
+    /// The frame's world origin.
+    origin: DVec3,
     table: MeshSetTable,
     camera: GpuCameraUniforms,
     buffers: [wgpu::Buffer; 6],
@@ -87,8 +89,7 @@ fn scene(
         })
         .collect();
     let object = Mat4::from_translation(Vec3::new(5.0, 1.0, -3.0)) * Mat4::from_rotation_y(0.4);
-    let rows = object.transpose().to_cols_array_2d();
-    let object = [rows[0], rows[1], rows[2]];
+    let object = MeshSetPlace::new(object.as_dmat4());
     let row = MeshSetRow {
         object,
         prev_object: object,
@@ -168,6 +169,7 @@ fn scene(
     Scene {
         records,
         row,
+        origin: DVec3::ZERO,
         table,
         camera,
         buffers,
@@ -177,9 +179,7 @@ fn scene(
 impl Scene {
     /// Where the CPU says record `r` is, if the view sees it. `slack` widens (or, below 0, narrows) every test.
     fn seen(&self, r: &MeshInstanceRecord, slack: f32) -> Option<Mat4> {
-        let o = self.row.object;
-        let object =
-            Mat4::from_cols_array_2d(&[o[0], o[1], o[2], [0.0, 0.0, 0.0, 1.0]]).transpose();
+        let object = self.row.object.matrix().as_mat4();
         let local =
             Mat4::from_mat3_translation(Mat3::from_cols_array_2d(&r.columns()), r.position.into());
         let m = object * local;
@@ -230,7 +230,7 @@ impl Scene {
             let params = cull.params(
                 &self.table,
                 self.camera.view_proj,
-                glam::DVec3::ZERO,
+                self.origin,
                 SIZE.1,
                 flags,
             );
@@ -365,6 +365,40 @@ fn a_million_records_leave_what_the_view_sees() {
             let n = Vec3::new(normal[0][0], normal[0][1], normal[0][2]);
             assert!(n.dot(held.x_axis.truncate()) > 0.0);
         }
+    }
+}
+
+/// On a planet a position has steps of half a metre in `f32`. A set there, seen from an origin there,
+/// is drawn where the same set in the middle of the world is seen from the middle.
+#[test]
+fn a_set_far_from_the_worlds_middle_is_drawn_where_it_stands() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut scene = scene(&device, scattered(2_000, 120.0), true, 220.0);
+    // Off the steps of `f32` out there, or the rounding of both would cancel.
+    let near = DMat4::from_translation(DVec3::new(0.21, 0.0, 0.13)) * scene.row.object.matrix();
+    let mut drawn_from = |origin: DVec3| -> Vec<Mat4> {
+        scene.origin = origin;
+        scene.row.object = MeshSetPlace::new(DMat4::from_translation(origin) * near);
+        scene.row.prev_object = scene.row.object;
+        queue.write_buffer(&scene.buffers[2], 0, bytemuck::bytes_of(&scene.row));
+        let mut cull = SetCull::new(&device);
+        let words = scene.run(&device, &queue, &mut cull, 8);
+        let bytes = words[word::OBJECTS] as u64 * std::mem::size_of::<StaticObjectRow>() as u64;
+        let rows: Vec<StaticObjectRow> = read(&device, &queue, &cull.buffers.objects, bytes);
+        rows.iter()
+            .map(|row| Mat4::from_cols_array_2d(&row.transform))
+            .collect()
+    };
+    let middle = drawn_from(DVec3::ZERO);
+    let planet = drawn_from(DVec3::new(4_504_977.303, 12.71, -4_504_976.862));
+    assert!(middle.len() > 200, "{}", middle.len());
+    assert_eq!(planet.len(), middle.len());
+    for row in &planet {
+        let off = middle
+            .iter()
+            .map(|other| row.w_axis.distance(other.w_axis))
+            .fold(f32::MAX, f32::min);
+        assert!(off < 1.0e-3, "{off} m from where it stands: {row}");
     }
 }
 

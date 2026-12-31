@@ -33,6 +33,7 @@ impl Feature for ShadowDrawers {
         registrar.consumes(helio_mesh_api::VG_INSTANCE_ROWS);
         registrar.consumes(helio_mesh_api::STATIC_OBJECTS);
         registrar.consumes(helio_mesh_api::SKIN_POSES);
+        registrar.consumes(helio_light_api::DIRECTIONAL_LIGHTS_ROW);
         registrar.swap_shares::<LightDirtyFlags, ShadowDirtyPass>();
         registrar.swap_shares::<LightDirtyFlags, MeshShadowDrawer>();
 
@@ -87,10 +88,22 @@ impl Feature for ShadowDrawers {
                         .env
                         .shared(helio_mesh_api::ShadowProxies::default)
                         .clone();
-                    build.graph.add_pass(Box::new(
+                    let mut drawer =
                         MeshShadowDrawer::new(build.env.device, dirty_buffers, control)
-                            .with_proxies(proxies),
-                    ));
+                            .with_proxies(proxies);
+                    // Only where the sun is read from maps does anything read
+                    // the pages the meshes would fill.
+                    if helio_light_api::sun_reads_shadow_maps(build.env)
+                        && helio_frame_api::view::view_of(build.env).is_primary()
+                    {
+                        let slot = build
+                            .env
+                            .shared(helio_light_api::SunPagesSlot::default)
+                            .clone();
+                        let sets = build.env.setting::<helio_mesh_api::MeshSetLink>();
+                        drawer = drawer.with_sun_pages(build.env.device, slot, sets.cloned());
+                    }
+                    build.graph.add_pass(Box::new(drawer));
                     Ok(())
                 },
             )

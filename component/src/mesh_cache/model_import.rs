@@ -85,7 +85,11 @@ pub fn option_values_from_json(
 /// Serialize importer settings for storage in an import database record.
 pub fn option_values_to_json(map: &HashMap<String, Box<dyn Any + Send>>) -> serde_json::Value {
     let mut json = serde_json::Map::new();
-    for (key, value) in map {
+    // By name: the same options are written the same way every time, also
+    // where the map keeps the order it was filled in.
+    let mut entries: Vec<_> = map.iter().collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    for (key, value) in entries {
         if let Ok(value) = RUNTIME_TYPE_REGISTRY.serialize_json_for_any(value.as_ref()) {
             json.insert(key.clone(), value);
         }
@@ -497,37 +501,6 @@ fn rewrite_metadata(path: &Path, edit: impl FnOnce(&mut MeshAssetFile)) -> Resul
     Ok(())
 }
 
-/// Which of `slots`, those of an earlier import, is the slot of source material
-/// `source` named `name`: the one with that name, for the modelling program may have
-/// put the materials in another order; by its place in the source only where the
-/// source gave no name, or gave the earlier slot none.
-pub(crate) fn previous_slot<'a, T>(
-    slots: &'a [T],
-    source: Option<u32>,
-    name: &str,
-    key: impl Fn(&T) -> (Option<u32>, &str),
-) -> Option<&'a T> {
-    // The names slots get here when the source has none.
-    let unnamed = |source: Option<u32>, name: &str| {
-        name.is_empty()
-            || source.is_some_and(|index| name == format!("Material {}", index + 1))
-            || name
-                .strip_prefix("Material Slot ")
-                .is_some_and(|number| number.parse::<u32>().is_ok())
-    };
-    let at_its_place = |slot: &&T| source.is_some() && key(slot).0 == source;
-    let named = || slots.iter().filter(|slot| key(slot).1 == name);
-    let by_name = || named().find(at_its_place).or_else(|| named().next());
-    if unnamed(source, name) {
-        slots.iter().find(at_its_place).or_else(by_name)
-    } else {
-        by_name().or_else(|| {
-            let mut slots = slots.iter().filter(at_its_place);
-            slots.find(|slot| unnamed(source, key(slot).1))
-        })
-    }
-}
-
 /// A reimport rewrites the `.mesh`; keep the default materials and asset
 /// settings authored on the previous version ([`previous_slot`]). A first import starts with
 /// [`MeshAssetSettings::for_import`].
@@ -883,7 +856,7 @@ mod tests {
             ("GLTF", Some("import_scale")),
             ("glb", Some("import_scale")),
             ("obj", Some("import_scale")),
-            ("usda", None),
+            ("usda", Some("import_scale")),
         ];
         for (ext, scale) in cases {
             let fields = options_schema(ext).expect(ext).fields;

@@ -800,9 +800,11 @@ fn spawn(
         &options,
     );
     let store = Store::of(mesh, identity);
+    let ends = fails_unanswered(Arc::clone(&atlas));
     helio_tasks::submit(
         helio_tasks::JobSpec::new(format!("Load impostor: {name}")).owner("meshes"),
         move |task| {
+            let _ends = ends;
             let result = read_stored(task, identity, &store, materials, compress).map(
                 |(texels, identity)| {
                     tracing::info!("impostor: {name} {} KiB of texels", texels.bytes() / 1024);
@@ -834,6 +836,34 @@ fn spawn(
             let _ = atlas.result.set(result);
         },
     );
+}
+
+/// Runs when dropped. A job holds one, so that its end answers whoever waits for it, even
+/// when it panicked or never ran.
+pub(crate) struct AtEnd<F: Fn()>(pub(crate) F);
+
+impl<F: Fn()> Drop for AtEnd<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+/// Fails the load of `atlas` if it has no result yet when dropped.
+fn fails_unanswered(atlas: Arc<Atlas>) -> AtEnd<impl Fn()> {
+    AtEnd(move || {
+        let why = "the job that loaded it ended without it";
+        let failed = Err(Failure::Failed(why.into()));
+        if atlas.result.set(failed).is_ok() {
+            tracing::error!("the impostor of {} could not be loaded: {why}", atlas.name);
+        }
+    })
+}
+
+/// Answers that the file could not be read if `cell` has nothing yet when dropped.
+fn unread_unanswered(cell: Reading) -> AtEnd<impl Fn()> {
+    AtEnd(move || {
+        let _ = cell.set(None);
+    })
 }
 
 /// The preparation an atlas waits for, in a build that can prepare.
@@ -1097,9 +1127,11 @@ impl ImpostorHost {
         let cell = Arc::new(OnceLock::new());
         wanted.loading = Some((base, Arc::clone(&cell)));
         let atlas = Arc::clone(&wanted.atlas);
+        let ends = unread_unanswered(Arc::clone(&cell));
         helio_tasks::submit(
             helio_tasks::JobSpec::new(format!("Stream impostor: {}", atlas.name)).owner("meshes"),
             move |_| {
+                let _ends = ends;
                 let texels = match atlas.result.get() {
                     Some(Ok(loaded)) => loaded
                         .origin
@@ -1766,6 +1798,17 @@ mod tests {
             indices: vec![0, 1, 2].into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_dead_load_job_fails_the_atlas_and_a_dead_read_reads_nothing() {
+        let atlas = Arc::new(Atlas::new("lost.mesh".into(), 0x10_57));
+        drop(fails_unanswered(Arc::clone(&atlas)));
+        assert!(matches!(atlas.result.get(), Some(Err(Failure::Failed(_)))));
+
+        let cell = Reading::default();
+        drop(unread_unanswered(Arc::clone(&cell)));
+        assert!(matches!(cell.get(), Some(None)));
     }
 
     #[test]

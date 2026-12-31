@@ -47,12 +47,12 @@ const IMPORT_ANIMATIONS: &str = "import_animations";
 /// Turns the textures upside down.
 const FLIP_TEXTURES: &str = "flip_uv_v";
 
-/// The key a format's scale is stored under, which is the loaders' own. USD
-/// files say what their units are; the scale of those is not offered.
+/// The key a format's scale is stored under, which is the loaders' own. A USD
+/// file's `metersPerUnit` is not read yet, so it is offered for USD too.
 fn scale_key(ext: &str) -> Option<&'static str> {
     match ext {
         "fbx" => Some("unit_scale"),
-        "gltf" | "glb" | "obj" => Some("import_scale"),
+        "gltf" | "glb" | "obj" | "usd" | "usda" | "usdc" | "usdz" => Some("import_scale"),
         _ => None,
     }
 }

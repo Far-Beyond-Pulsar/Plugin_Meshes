@@ -460,6 +460,55 @@ fn the_page_pool_follows_its_settings_without_a_restart() {
     check();
 }
 
+/// An asset whose coarsest pages do not fit the pool is not half there: it has
+/// no ready row (its host's own geometry stays on screen), it is named, the
+/// assets beside it load, and a limit it fits brings it in.
+#[test]
+fn an_asset_that_does_not_fit_the_pool_is_named_and_comes_when_it_does() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no wgpu adapter; skipping");
+        return;
+    };
+    let settings = |page_budget_mb| VgRuntimeSettings {
+        page_budget_mb,
+        ..Default::default()
+    };
+    let runtime = VgRuntime::new(settings(1));
+    // 1 MiB is 8 pages: 20 never fit, 2 do.
+    runtime.request_asset(1, Arc::new(FakeSource::new(1, 24, 20)));
+    runtime.report_asset(
+        1,
+        helio_vg_stream::VgAssetReport {
+            name: "cathedral".into(),
+            ..Default::default()
+        },
+    );
+    runtime.request_asset(2, Arc::new(FakeSource::new(2, 4, 2)));
+    let ready = || {
+        let rows = runtime.asset_ready_rows(0).0;
+        rows.iter()
+            .filter(|row| **row != VgAssetReadyRow::PADDING)
+            .count()
+    };
+    let left_out = || -> Vec<String> {
+        let reports = runtime.assets_over_budget();
+        reports.into_iter().map(|report| report.name).collect()
+    };
+    for _ in 0..3 {
+        runtime.service(&device, &queue);
+        runtime.update(true);
+    }
+    assert_eq!((ready(), left_out()), (1, vec!["cathedral".to_owned()]));
+    assert!(runtime.has_asset(1), "still asked for");
+
+    runtime.set_settings(settings(4));
+    for _ in 0..3 {
+        runtime.update(true);
+        runtime.service(&device, &queue);
+    }
+    assert_eq!((ready(), left_out()), (2, Vec::new()));
+}
+
 /// The global id of page `local` of the only asset.
 fn page_of(store: &VgAssetStore, local: u32) -> u32 {
     store

@@ -365,9 +365,7 @@ fn node_path(scene: &Scene, node: solid_rs::scene::NodeId) -> String {
     // A malformed source may name a node as its own ancestor.
     while let Some(node) = next.filter(|_| names.len() <= scene.nodes.len()) {
         let Some(node) = scene.node(node) else { break };
-        // A text FBX keeps the class of an object in its name; a binary one
-        // does not.
-        names.push(node.name.strip_prefix("Model::").unwrap_or(&node.name));
+        names.push(node.name.as_str());
         next = node.parent;
     }
     names.reverse();
@@ -455,7 +453,9 @@ fn instanced_parts(
                 name: name.clone(),
                 vertices,
                 indices,
-                material_index: primitive.material_index,
+                material_index: primitive
+                    .material_index
+                    .filter(|&index| index < scene.materials.len()),
                 source_mesh: mesh_idx,
                 instance: 0,
                 source_name: name.clone(),
@@ -739,7 +739,9 @@ pub fn convert_scene(
                     name: mesh_name,
                     vertices,
                     indices,
-                    material_index: primitive.material_index,
+                    material_index: primitive
+                        .material_index
+                        .filter(|&index| index < scene.materials.len()),
                     source_mesh: mesh_idx,
                     instance,
                     source_name: source_name.clone(),

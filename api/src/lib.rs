@@ -115,8 +115,8 @@ pub use draw_segments::{
 };
 #[cfg(feature = "gpu")]
 pub use draw_slots::{
-    draw_vertices, identity_buffer, DrawSlots, DRAW_SLOT_LAYOUT, DRAW_SLOT_LOCATION,
-    DRAW_VERTEX_LAYOUT, DRAW_VERTEX_LOCATION,
+    draw_vertices, identity_buffer, DrawSlots, DRAW_CHAIN_LAYOUT, DRAW_CHAIN_LOCATION,
+    DRAW_SLOT_LAYOUT, DRAW_SLOT_LOCATION, DRAW_VERTEX_LAYOUT, DRAW_VERTEX_LOCATION,
 };
 #[cfg(feature = "gpu")]
 pub use emitters::{
@@ -145,11 +145,11 @@ pub use instance_record::MESH_INSTANCE_RECORD_SNIPPET;
 pub use instance_record::{random_of, MeshInstanceRecord};
 #[cfg(feature = "gpu")]
 pub use instance_set_rows::{
-    MeshSetCell, MeshSetDraw, MeshSetLimits, MeshSetLink, MeshSetProxy, MeshSetReport, MeshSetRow,
-    MeshSetRun, MeshSetTable, MESH_INSTANCE_SETS_SNIPPET, MESH_SETS, MESH_SET_CASTS_SHADOW,
-    MESH_SET_CELLS, MESH_SET_DRAWS, MESH_SET_ENABLED, MESH_SET_MAX_SECTIONS, MESH_SET_MOVING,
-    MESH_SET_NO_DECALS, MESH_SET_PROXIES, MESH_SET_PROXY_INDICES, MESH_SET_RECORDS,
-    MESH_SET_REVERSED_FACES, MESH_SET_VIRTUAL_GEOMETRY,
+    MeshSetCell, MeshSetDraw, MeshSetLimits, MeshSetLink, MeshSetPlace, MeshSetProxy,
+    MeshSetReport, MeshSetRow, MeshSetRun, MeshSetTable, MESH_INSTANCE_SETS_SNIPPET, MESH_SETS,
+    MESH_SET_CASTS_SHADOW, MESH_SET_CELLS, MESH_SET_DRAWS, MESH_SET_ENABLED, MESH_SET_MAX_SECTIONS,
+    MESH_SET_MOVING, MESH_SET_NO_DECALS, MESH_SET_PROXIES, MESH_SET_PROXY_INDICES,
+    MESH_SET_RECORDS, MESH_SET_REVERSED_FACES, MESH_SET_VIRTUAL_GEOMETRY,
 };
 pub use instance_sets::{
     sort_into_cells, write_mesh_instances, MeshInstanceCell, MeshInstanceIndex,

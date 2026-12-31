@@ -2251,4 +2251,49 @@ mod tests {
         assert_eq!(at(100.0, 4 + TOLD_EVERY.end), (true, 2));
         assert_eq!(at(1.0, 5 + TOLD_EVERY.end), (true, 0));
     }
+
+    /// A skinned mesh under a scaled parent 100 km out is where the hierarchy
+    /// puts it, to the millimetre, and is seen by an eye beside it.
+    #[test]
+    fn a_skinned_mesh_far_out_under_a_scaled_parent_is_placed_and_seen() {
+        let mut world = World::new();
+        let (parent, owner, entity) = (world.spawn(), world.spawn(), world.spawn());
+        let at = |position: [f64; 3], scale: f32| {
+            Transform::new(TransformValue {
+                position,
+                scale: [scale; 3],
+                ..Default::default()
+            })
+        };
+        world.insert(parent, at([100_000.0, 0.0, 0.0], 3.0));
+        world.insert(owner, at([1.001, 0.0, 0.0], 1.0));
+        world.insert(owner, pulsar_scene_model::Parent(parent));
+        let mut mesh = mesh_of_levels(&[1.0]);
+        mesh.bounds_local = [0.0, 1.0, 0.0, 1.0];
+        world.insert(entity, ComponentOwner::new(owner, true));
+        world.insert(entity, mesh);
+
+        let mut places = MeshPlaces::default();
+        places.update(&world);
+        places.hold(&world, entity);
+        let seen_from = |eye: glam::DVec3| {
+            let sight = Sight::of(&SkinView {
+                eye,
+                view_proj: glam::Mat4::perspective_rh(1.0, 1.0, 0.1, 1000.0),
+                rays: Default::default(),
+            });
+            let mut known = Known {
+                changed: true,
+                ..Default::default()
+            };
+            known.look(&world, &places, Some(&sight), entity, 1);
+            (known.center, known.radius, known.seen)
+        };
+        let want = glam::DVec3::new(100_003.003, 3.0, 0.0);
+        let (center, radius, seen) = seen_from(want + glam::DVec3::Z * 20.0);
+        assert!(center.distance(want) < 1e-3, "{center}");
+        assert!((radius - 3.0).abs() < 1e-6, "{radius}");
+        assert!(seen);
+        assert!(!seen_from(glam::DVec3::ZERO).2, "not from the origin");
+    }
 }

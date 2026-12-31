@@ -100,7 +100,7 @@ pub(crate) fn shader_texts() -> &'static ShaderTexts {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn shader_text(rel: &str, embedded: &'static str) -> Cow<'static, str> {
-    helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
+    helio_core::shader::hot::source_text(helio_core::source_dir!(), rel, embedded)
 }
 
 /// No files to read.
