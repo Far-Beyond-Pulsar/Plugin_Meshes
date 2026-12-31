@@ -1,11 +1,14 @@
-//! A normal map on an object with a negative scale. Two boxes stand side by side under a light
-//! from above, one the mirror image of the other by its scale alone: the picture is its own mirror
-//! image, whichever program draws them.
+//! Two boxes side by side under a light from above, one the mirror image of the other by its scale
+//! alone, drawn by each of the programs that draw meshes:
+//!
+//! - the picture is its own mirror image, normal maps too;
+//! - in the editor, a selected one has its outline, the same whether its triangles or its clusters
+//!   are drawn.
 mod common;
 
 use std::sync::{Arc, RwLock};
 
-use common::Virtualised;
+use common::{Selection, Virtualised};
 use glam::{Mat4, Vec3};
 use helio::{Camera, RendererBuilder, RendererConfig};
 use helio_light_host::LightComponent;
@@ -97,12 +100,14 @@ fn cooked(corners: &[Corner], indices: &[u32]) -> Vec<u8> {
     .unwrap()
 }
 
-/// The mean colour in the middle of either box's front, whose normal map is `texel` all over.
-fn colours(
+/// The settled picture of the boxes, whose normal map is `texel` all over, in the editor with the
+/// left one selected or not.
+fn picture(
     (device, queue): &(Arc<wgpu::Device>, Arc<wgpu::Queue>),
     by: By,
     texel: [u8; 4],
-) -> [[f32; 3]; 2] {
+    selected: bool,
+) -> Vec<u8> {
     let mut scene = pulsar_scenedb::SceneDb::new();
     let store = SceneGpuStore::new(
         &EngineGpuContext::new(device.clone(), queue.clone()),
@@ -221,14 +226,25 @@ fn colours(
         config = helio_pass_vg::with_virtual_geometry(config, runtime);
     }
     let mut builder = RendererBuilder::new(config.clone(), mirror);
+    let init = |label, contents: &[u8]| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        })
+    };
+    if selected {
+        let mut rows = [0u32; ROWS as usize];
+        rows[objects[0] as usize] = 1;
+        builder = builder.with_scene_derivation(Box::new(Selection {
+            owners: init(
+                "test owners",
+                bytemuck::cast_slice(&(1..=ROWS).collect::<Vec<_>>()),
+            ),
+            selected: init("test selection", bytemuck::cast_slice(&rows)),
+        }));
+    }
     if runtime.is_some() {
-        let init = |label, contents: &[u8]| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents,
-                usage: wgpu::BufferUsages::STORAGE,
-            })
-        };
         let instances = objects.map(|object_row| GpuVgInstance {
             asset_slot: 0,
             flags: INST_ENABLED | INST_CONE_CULL,
@@ -261,6 +277,8 @@ fn colours(
             config.surface_format,
         );
 
+    renderer.set_editor_mode(true);
+
     let camera = Camera::perspective_look_at(
         Vec3::new(0.0, 0.0, 6.0),
         Vec3::ZERO,
@@ -279,12 +297,13 @@ fn colours(
     loop {
         renderer.render(&camera, &view).expect("frame");
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let fronts = fronts(&common::read_image(device, queue, &texture));
+        let image = common::read_image(device, queue, &texture);
+        let fronts = fronts(&image);
         if fronts.iter().flatten().all(|value| *value > 1.0) {
             settled += 1;
         }
         if settled == 8 {
-            return fronts;
+            return image;
         }
         assert!(
             start.elapsed().as_secs() < 60,
@@ -325,8 +344,8 @@ fn a_mirrored_object_has_the_same_bumps() {
             continue;
         }
         // Everything leans up the picture, toward the light, or down.
-        let [up, up_mirrored] = colours(&gpu, by, [128, 210, 225, 255]);
-        let [down, down_mirrored] = colours(&gpu, by, [128, 46, 225, 255]);
+        let [up, up_mirrored] = fronts(&picture(&gpu, by, [128, 210, 225, 255], false));
+        let [down, down_mirrored] = fronts(&picture(&gpu, by, [128, 46, 225, 255], false));
         eprintln!("{by:?}: up {up:?} {up_mirrored:?}, down {down:?} {down_mirrored:?}");
         assert!(apart(up, down) > 20.0, "{by:?} shows its normal map");
         if apart(up, up_mirrored) > 3.0 || apart(down, down_mirrored) > 3.0 {
@@ -334,4 +353,36 @@ fn a_mirrored_object_has_the_same_bumps() {
         }
     }
     assert!(wrong.is_empty(), "lit from the wrong side by {wrong:?}");
+}
+
+/// The pixels of the outline: yellow, which nothing else here is.
+fn outline(image: &[u8]) -> Vec<bool> {
+    let yellow = |pixel: &[u8; 4]| pixel[0] > 90 && pixel[1] > 70 && pixel[2] < pixel[1] / 2;
+    image.as_chunks::<4>().0.iter().map(yellow).collect()
+}
+
+#[test]
+fn a_selected_object_drawn_as_clusters_has_its_outline() {
+    let Some(gpu) = common::device() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: selection outline");
+        return;
+    };
+    if !helio_pass_vg::virtual_geometry_supported(&gpu.0) {
+        return;
+    }
+    let [classic, clusters] = [By::Classic, By::Clusters]
+        .map(|by| outline(&picture(&gpu, by, [128, 128, 255, 255], true)));
+    let count = |outline: &[bool]| outline.iter().filter(|pixel| **pixel).count();
+    let differ = classic
+        .iter()
+        .zip(&clusters)
+        .filter(|(a, b)| a != b)
+        .count();
+    eprintln!(
+        "{} pixels of outline, {} of clusters', {differ} differ",
+        count(&classic),
+        count(&clusters)
+    );
+    assert!(count(&classic) > 300, "the box of triangles has an outline");
+    assert!(differ * 50 < count(&classic), "{differ} pixels differ");
 }
