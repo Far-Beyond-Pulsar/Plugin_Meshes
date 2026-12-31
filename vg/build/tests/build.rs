@@ -305,7 +305,8 @@ fn check_dag(mesh: &TestMesh) {
         assert!(v.len() <= CLUSTER_MAX_VERTS as usize, "{} verts", v.len());
     }
 
-    // Every source triangle appears exactly once at the leaf level.
+    // Every source triangle that covers something appears exactly once at the
+    // leaf level, with its own material.
     let key = |v: u32| pos_bits(vs.pos[v as usize]);
     let leaves: Vec<_> = dag
         .clusters
@@ -314,13 +315,16 @@ fn check_dag(mesh: &TestMesh) {
         .flat_map(|c| {
             c.tris
                 .iter()
-                .map(|t| canon([key(t[0]), key(t[1]), key(t[2])]))
+                .map(|t| (canon([key(t[0]), key(t[1]), key(t[2])]), c.mat))
         })
         .collect();
     let src: Vec<_> = mesh
         .indices
         .chunks(3)
         .map(|t| canon(tri3(t).map(|i| pos_bits(mesh.positions[i as usize]))))
+        .zip(mesh.mats.iter().copied())
+        // One whose corners are not three places is dropped.
+        .filter(|([a, b, c], _)| a != b && b != c && a != c)
         .collect();
     assert_eq!(multiset(leaves), multiset(src));
 
@@ -432,6 +436,90 @@ fn dag_invariants_sphere() {
 #[test]
 fn dag_invariants_torus_seams_and_materials() {
     check_dag(&torus(64, 32));
+}
+
+/// Three rings that touch nothing, each with its three bands of material, and
+/// triangles without area strewn between theirs: a corner named twice, two
+/// corners at one place, a whole triangle at one place, and three corners in a
+/// line.
+fn torn_rings() -> TestMesh {
+    let ring = torus(48, 24);
+    let mut mesh = TestMesh {
+        positions: Vec::new(),
+        attributes: Vec::new(),
+        stride: ring.stride,
+        indices: Vec::new(),
+        mats: Vec::new(),
+    };
+    for part in 0..3 {
+        let base = mesh.positions.len() as u32;
+        let moved = |p: &[f32; 3]| [p[0] + 4.0 * part as f32, p[1], p[2]];
+        mesh.positions.extend(ring.positions.iter().map(moved));
+        mesh.attributes.extend(&ring.attributes);
+        for (n, (t, &mat)) in ring.indices.chunks(3).zip(&ring.mats).enumerate() {
+            let mat = mat + 3 * part;
+            let t = tri3(t).map(|i| base + i);
+            mesh.indices.extend(t);
+            mesh.mats.push(mat);
+            if n % 5 != 0 {
+                continue;
+            }
+            // Vertices of their own at the places of this triangle's.
+            let next = mesh.positions.len() as u32;
+            let [a, b] = [t[0], t[1]].map(|i| mesh.positions[i as usize]);
+            let middle = std::array::from_fn(|k| (a[k] + b[k]) * 0.5);
+            mesh.positions.extend([a, a, b, middle]);
+            for _ in 0..4 {
+                let own = ring.attributes[..ring.stride].to_vec();
+                mesh.attributes.extend(own);
+            }
+            for flat in [
+                [t[0], t[0], t[1]],
+                [t[0], next, t[1]],
+                [t[0], next, next + 1],
+                [next, next + 3, next + 2],
+            ] {
+                mesh.indices.extend(flat);
+                mesh.mats.push(mat);
+            }
+        }
+    }
+    mesh
+}
+
+/// Triangles without area neither break the build nor stop the levels above
+/// them, and each separate ring keeps every one of its materials to the
+/// coarsest level.
+#[test]
+fn dag_invariants_degenerate_triangles_in_separate_parts() {
+    let mesh = torn_rings();
+    let dag = build_dag(&mesh.input()).expect("the mesh builds");
+    let materials = |level: fn(&Group) -> bool| -> HashSet<u32> {
+        dag.groups
+            .iter()
+            .filter(|group| level(group))
+            .flat_map(|group| &group.clusters)
+            .map(|&c| dag.clusters[c as usize].mat)
+            .collect()
+    };
+    assert_eq!(materials(|group| group.is_root), (0..9).collect());
+    check_dag(&mesh);
+
+    // And as a file: every cut has triangles of all three rings.
+    let bytes = build_vgeo(&mesh.input(), &opts()).expect("the mesh is written");
+    let reader = VgeoReader::parse(&bytes).expect("the file reads");
+    for tau in [0.0, 1.0, 1.0e9] {
+        let eye = [0.0, 0.0, 30.0];
+        let cut = reader
+            .select_clusters(tau, &Projection { eye, scale: 1000.0 })
+            .expect("a cut");
+        let rings: HashSet<i32> = cut
+            .iter()
+            .flat_map(|c| reader.decode(c).expect("a cluster decodes").positions)
+            .map(|p| (p[0] / 4.0).round() as i32)
+            .collect();
+        assert_eq!(rings, HashSet::from([0, 1, 2]), "tau {tau}");
+    }
 }
 
 #[test]
