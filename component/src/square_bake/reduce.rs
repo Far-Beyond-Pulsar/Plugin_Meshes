@@ -32,15 +32,15 @@ pub(super) fn within(mesh: &MeshUpload, error: f32, uv_metres: f32) -> (MeshUplo
     (mesh.clone(), 0.0)
 }
 
-/// `current`, made from `original`, down to `limit` triangles whatever that
-/// costs, and how far it then is from `original`.
+/// `current`, made from `original`, down to `limit` triangles, and how far it
+/// then is from `original`. `None` when that would lose one of its parts.
 pub(super) fn to_limit(
     original: &MeshUpload,
     current: MeshUpload,
     limit: usize,
     error: f32,
     uv_metres: f32,
-) -> (MeshUpload, f32) {
+) -> Option<(MeshUpload, f32)> {
     let parts = Parts::of(original);
     let vertices = current.vertices.clone();
     let mut mesh = MeshUpload {
@@ -53,10 +53,13 @@ pub(super) fn to_limit(
         mesh.indices = coarser(&mesh, &smooth, limit, error, &parts, uv_metres);
     }
     if mesh.indices.len() / 3 > limit {
-        mesh.indices = parts.largest(&mesh, &mesh.indices, limit);
+        if parts.pieces(&mesh) > 1 {
+            return None;
+        }
+        mesh.indices = parts.clustered(&mesh, &mesh.indices, limit);
     }
     let reached = parts.distance(original, &mesh.indices);
-    (mesh, reached)
+    Some((mesh, reached))
 }
 
 /// Ever larger errors, until `limit` is met or nothing more can go. No part
