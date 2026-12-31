@@ -246,7 +246,7 @@ fn generate_tangents(
 ///
 /// DEPRECATED: This merges all primitives together and loses per-primitive material info.
 /// Use convert_primitive instead.
-#[allow(dead_code)]
+#[expect(dead_code)]
 pub fn convert_mesh(mesh: &Mesh) -> Result<(Vec<PackedVertex>, Vec<u32>)> {
     // Check UV coverage for debugging
     let has_uvs = mesh.vertices.iter().any(|v| v.uvs[0].is_some());

@@ -127,7 +127,7 @@ pub(crate) fn generate<V>(
     key: impl Fn(&V) -> (u32, u32),
 ) {
     let count = vertices.len();
-    if indices.len() % 3 != 0 || indices.iter().any(|&index| index as usize >= count) {
+    if !indices.len().is_multiple_of(3) || indices.iter().any(|&index| index as usize >= count) {
         log::warn!("Tangents not generated: the primitive is not a valid triangle list");
         return;
     }

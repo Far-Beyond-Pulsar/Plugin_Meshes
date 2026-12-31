@@ -74,7 +74,7 @@ fn fallback_texture(semantic: TextureSemantic) -> helio_mats::TextureUpload {
         for x in 0..SIZE {
             let tx = x % TILE;
             let ty = y % TILE;
-            let checker = ((x / TILE) + (y / TILE)) % 2 == 0;
+            let checker = ((x / TILE) + (y / TILE)).is_multiple_of(2);
 
             let edge_x = tx.min(TILE - 1 - tx);
             let edge_y = ty.min(TILE - 1 - ty);

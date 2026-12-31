@@ -192,8 +192,9 @@ fn make_staging(device: &wgpu::Device, bytes: u64) -> wgpu::Buffer {
 impl VgAssetStore {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, cfg: VgStreamConfig) -> Self {
         let limits = device.limits();
-        let device_bytes =
-            u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        let device_bytes = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
         let device_slots = (device_bytes / u64::from(PAGE_BYTES)).min(u64::from(u32::MAX)) as u32;
         let budget_slots =
             (u64::from(cfg.budget_mb) * 1024 * 1024 / u64::from(PAGE_BYTES)).max(1) as u32;
@@ -491,7 +492,7 @@ impl VgAssetStore {
                 false
             }
             Ok(Ok(())) => {
-                let layout = p.layout;
+                let _layout = p.layout;
                 let words: Vec<u32> = {
                     let Ok(view) = self.staging.slice(..).get_mapped_range() else {
                         self.pending = None;

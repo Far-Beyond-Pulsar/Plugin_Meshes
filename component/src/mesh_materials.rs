@@ -64,9 +64,8 @@ pub fn slot_source(slot: &StaticMeshMaterialSlot) -> MaterialSource {
         return MaterialSource::surface(surface);
     }
     let asset = helio_component::asset_component::asset_source(slot.effective_material_asset())
-        .map(|source| {
-            helio_component::asset_component::declared_asset_id(MATERIAL_ASSET_KIND, &source);
-            source
+        .inspect(|source| {
+            helio_component::asset_component::declared_asset_id(MATERIAL_ASSET_KIND, source);
         })
         .unwrap_or_default();
     MaterialSource {

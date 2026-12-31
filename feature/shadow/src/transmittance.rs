@@ -213,7 +213,7 @@ impl TransmittanceDrawer {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn render_face(
         &mut self,
         device: &wgpu::Device,

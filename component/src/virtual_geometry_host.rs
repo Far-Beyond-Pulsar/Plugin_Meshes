@@ -560,13 +560,12 @@ impl VirtualGeometryHost {
                     if let Some(FallbackCut {
                         geometry: fallback, ..
                     }) = content.and_then(|content| content.fallback.current.as_ref())
+                        && instance.shows != fallback.key.0
                     {
-                        if instance.shows != fallback.key.0 {
-                            self.swaps.push_back((
-                                entity,
-                                Swap::Fallback(instance.content, fallback.clone()),
-                            ));
-                        }
+                        self.swaps.push_back((
+                            entity,
+                            Swap::Fallback(instance.content, fallback.clone()),
+                        ));
                     }
                 }
                 Some(false) if instance.showing_fallback => {

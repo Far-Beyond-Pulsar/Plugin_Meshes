@@ -259,7 +259,7 @@ impl<'a> PageView<'a> {
         let bits = [packed & 0xff, (packed >> 8) & 0xff, (packed >> 16) & 0xff];
         let attr_off = w(4)? as usize;
         let per_vert = (bits[0] + bits[1] + bits[2]) as usize;
-        let total_words = (per_vert * nv + 31) / 32;
+        let total_words = (per_vert * nv).div_ceil(32);
         let stream: Vec<u32> = read_vec(self.bytes, po + POS_BLOCK_HEADER_WORDS * 4, total_words)?;
         let get = |bitpos: usize, n: u32| -> u32 {
             if n == 0 {
