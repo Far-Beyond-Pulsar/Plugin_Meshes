@@ -239,12 +239,11 @@ impl Checkpoint {
     /// The atlas is saved: nothing is left to carry on with.
     pub fn remove(mut self) {
         self.since = None;
-        if let Some(folder) = self.folder.take() {
-            if engine_fs::virtual_fs::exists(&folder).unwrap_or(false) {
-                if let Err(error) = engine_fs::virtual_fs::delete_path(&folder) {
-                    tracing::warn!("impostor: {} is not removed ({error})", folder.display());
-                }
-            }
+        if let Some(folder) = self.folder.take()
+            && engine_fs::virtual_fs::exists(&folder).unwrap_or(false)
+            && let Err(error) = engine_fs::virtual_fs::delete_path(&folder)
+        {
+            tracing::warn!("impostor: {} is not removed ({error})", folder.display());
         }
     }
 }

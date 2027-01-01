@@ -347,7 +347,7 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
             // A stored plant keeps the report it was cooked with: it is not rewritten from a cook that did not run.
             Some(plant) => (plant, None, None),
             None => {
-                task.set_phase(&format!("Applying the edit layer ({} placement edits, {} material overrides)", layer.edits.len(), layer.materials.len()));
+                task.set_phase(format!("Applying the edit layer ({} placement edits, {} material overrides)", layer.edits.len(), layer.materials.len()));
                 task.set_phase("Cooking levels");
                 let (plant, report, notes) = cook_layered(&source, wanted.source_hash, &layer, &CookOptions::DEFAULT);
                 job.orphans = notes.orphans.iter().map(|e| format!("{e:?}")).collect();
@@ -356,7 +356,7 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
                     tracing::warn!("clade: {} edit layer: {} edits found no placement, {} material overrides name no material", path.display(), notes.orphans.len(), notes.unknown_materials.len());
                 }
                 if plant.tuning.twig_px > 0.0 {
-                    task.info(&format!("twigs are thinned under {} times the twig width setting", plant.tuning.twig_px));
+                    task.info(format!("twigs are thinned under {} times the twig width setting", plant.tuning.twig_px));
                 }
                 if task.is_cancelled() {
                     return Err("cancelled".into());
@@ -404,7 +404,7 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
         let mut findings = gate_findings(&name, &path, &failures);
         // Over the budget is reported, not a gate failure.
         let triangles = hand_over_of(&plant);
-        task.info(&format!("{triangles:.0} triangles at the hand-over (budget {BUDGET:.0})"));
+        task.info(format!("{triangles:.0} triangles at the hand-over (budget {BUDGET:.0})"));
         findings.extend(budget_finding(&name, &path, triangles));
         composed.hand_over = Some(triangles);
         pulsar_findings::publish(&gate_source(&path), findings);

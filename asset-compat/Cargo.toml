@@ -8,21 +8,15 @@ description = "SolidRS integration layer for Helio renderer - asset loading and 
 helio-light-api = { workspace = true }
 helio-mesh-api = { workspace = true }
 # Helio renderer facade
-helio = { workspace = true }
 helio-mats = { workspace = true }
-helio-pass-forward-lit = { workspace = true }
-
-# SceneDB: material rows spawned by `upload_scene_materials` are plain
-# `helio_pass_gbuffer::MaterialComponent` rows now, same as everywhere else.
-pulsar_scenedb = { workspace = true }
 
 # SolidRS - 3D asset loading
-solid-rs = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a74095f368e67d01afaba0a92471c686e3244b85", features = ["configurator"] }
-solid-gltf = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a74095f368e67d01afaba0a92471c686e3244b85", features = ["configurator"] }
-solid-fbx = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a74095f368e67d01afaba0a92471c686e3244b85", features = ["configurator"] }
-solid-obj = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a74095f368e67d01afaba0a92471c686e3244b85", features = ["configurator"] }
-solid-usd = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a74095f368e67d01afaba0a92471c686e3244b85", features = ["configurator"] }
-solid-unreal = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a74095f368e67d01afaba0a92471c686e3244b85" }
+solid-rs = { workspace = true, features = ["configurator"] }
+solid-gltf = { workspace = true, features = ["configurator"] }
+solid-fbx = { workspace = true, features = ["configurator"] }
+solid-obj = { workspace = true, features = ["configurator"] }
+solid-usd = { workspace = true, features = ["configurator"] }
+solid-unreal = { workspace = true }
 
 # MikkTSpace tangents for sources that carry none
 bevy_mikktspace = { workspace = true }
@@ -36,7 +30,6 @@ serde_json = { workspace = true }
 
 # GPU
 wgpu = { workspace = true }
-bytemuck = { workspace = true, features = ["derive"] }
 
 # Image decoding
 image = { workspace = true, features = ["png", "jpeg"] }

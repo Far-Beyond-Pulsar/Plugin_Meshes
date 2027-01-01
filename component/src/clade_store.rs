@@ -714,7 +714,7 @@ mod deriving {
                 data.slots.get(slot),
                 surfaces.get(slot).cloned().unwrap_or_default(),
             );
-            let surface = slot.map(|s| s.surface.clone()).unwrap_or_default();
+            let surface = slot.map(|s| s.surface).unwrap_or_default();
             let alpha_cutoff = drawn.alpha_cutoff.or(surface.alpha_cutoff);
             let foliage = is_foliage(alpha_cutoff, surface.double_sided);
             SourceMaterial {
@@ -1186,10 +1186,10 @@ mod deriving {
             store.composed().beside,
             store.report().beside,
         ] {
-            if engine_fs::virtual_fs::exists(&path).unwrap_or(false) {
-                if let Err(error) = engine_fs::virtual_fs::delete_path(&path) {
-                    tracing::warn!("clade: {} is not removed ({error})", path.display());
-                }
+            if engine_fs::virtual_fs::exists(&path).unwrap_or(false)
+                && let Err(error) = engine_fs::virtual_fs::delete_path(&path)
+            {
+                tracing::warn!("clade: {} is not removed ({error})", path.display());
             }
         }
     }
@@ -1422,34 +1422,32 @@ mod deriving {
         // The same mesh bytes under a new modification time: the stamp is brought up to date, nothing is made again.
         if let (Some(stamp), Some((mesh_bytes, mesh_modified))) =
             (read_stamp(&derived), mesh_stat(mesh))
+            && stamp.of_this_build()
+            && stamp.mesh_hash == mesh_hash
+            && stamp.read.iter().all(ReadFile::is_unchanged)
+            && (stamp.failure.is_some()
+                || stamp.leafless
+                || engine_fs::virtual_fs::exists(&derived).unwrap_or(false))
         {
-            if stamp.of_this_build()
-                && stamp.mesh_hash == mesh_hash
-                && stamp.read.iter().all(ReadFile::is_unchanged)
-                && (stamp.failure.is_some()
-                    || stamp.leafless
-                    || engine_fs::virtual_fs::exists(&derived).unwrap_or(false))
-            {
-                let stamp = DerivedStamp {
-                    mesh_bytes,
-                    mesh_modified,
-                    ..stamp
-                };
-                write_stamp(&derived, &stamp)?;
-                return match stamp.failure {
-                    Some(reason) => {
-                        report_derivation(
-                            name,
-                            Derivation {
-                                failure: Some(&reason),
-                                ..Derivation::default()
-                            },
-                        );
-                        Err(reason)
-                    }
-                    None => Ok(()),
-                };
-            }
+            let stamp = DerivedStamp {
+                mesh_bytes,
+                mesh_modified,
+                ..stamp
+            };
+            write_stamp(&derived, &stamp)?;
+            return match stamp.failure {
+                Some(reason) => {
+                    report_derivation(
+                        name,
+                        Derivation {
+                            failure: Some(&reason),
+                            ..Derivation::default()
+                        },
+                    );
+                    Err(reason)
+                }
+                None => Ok(()),
+            };
         }
         // As the mesh is drawn, decoded from the bytes just hashed.
         let asset = drawn_mesh(mesh, &bytes);

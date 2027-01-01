@@ -19,9 +19,10 @@ use engine_backend::scene::level_streaming::squares::bake::{
 };
 use engine_fs::virtual_fs;
 use glam::DMat4;
-use helio_component::{image_files, subsystems::resolve_asset_path};
+use helio_component::subsystems::resolve_asset_path;
 use helio_mats::TextureTransform;
 use helio_mats::asset::SHADER_GRAPH_FILE;
+use helio_textures::image_files;
 use image::RgbaImage;
 use image::imageops::{FilterType, resize};
 use meshes_component::components::{StaticMeshComponent, StaticMeshMaterialSlot};

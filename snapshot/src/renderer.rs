@@ -122,7 +122,7 @@ pub fn render_preview<P: AsRef<Path>>(
 /// no color texture at all.
 // Helio-layer tool crate (below Pulsar, so no `engine_fs`): the caller passes a
 // real model path, which `helio_asset_compat` opens by real path too.
-#[allow(clippy::disallowed_methods)]
+#[expect(clippy::disallowed_methods)]
 fn attach_sidecar_base_color(model_path: &Path, scene: &mut helio_asset_compat::ConvertedScene) {
     if scene.materials.is_empty()
         || scene
@@ -655,11 +655,11 @@ fn new_scene_db(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) -> SceneDb
         tombstone_headroom: 0,
         max_cells_metadata: 0,
     };
-    let mut store = SceneGpuStore::new(&ctx, config);
-    MeshComponent::register_gpu_columns_growable(&mut store, 4096, device);
-    MaterialComponent::register_gpu_columns_growable(&mut store, 4096, device);
-    StaticObjectComponent::register_gpu_columns_growable(&mut store, 4096, device);
-    LightComponent::register_gpu_columns_growable(&mut store, 256, device);
+    let store = SceneGpuStore::new(&ctx, config);
+    MeshComponent::register_gpu_columns_growable(&store, 4096, device);
+    MaterialComponent::register_gpu_columns_growable(&store, 4096, device);
+    StaticObjectComponent::register_gpu_columns_growable(&store, 4096, device);
+    LightComponent::register_gpu_columns_growable(&store, 256, device);
     let mirror = GpuMirrorHandle::new(Arc::new(store), queue.clone());
     scene_db.world.attach_gpu_mirror(mirror);
     scene_db

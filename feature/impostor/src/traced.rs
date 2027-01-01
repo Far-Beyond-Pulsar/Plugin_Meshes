@@ -1162,8 +1162,6 @@ impl Images {
     }
 }
 
-/// The debug images [`TraceDebugPass`] draws.
-
 /// The tracer's layouts, pipelines and fixed resources.
 struct TraceKit {
     core_layout: wgpu::BindGroupLayout,

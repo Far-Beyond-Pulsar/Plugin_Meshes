@@ -12,12 +12,10 @@ gpu = []
 
 [dependencies]
 helio-light-host = { workspace = true }
-helio-light-api = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
 glam = { workspace = true }
 helio = { workspace = true }
 helio-asset-compat = { workspace = true }
-helio-components = { workspace = true }
 helio-core = { workspace = true }
 helio-feature-api = { workspace = true }
 helio-presets = { workspace = true }
@@ -35,9 +33,9 @@ helio-pass-transparent = { workspace = true }
 helio-pass-vg = { workspace = true }
 helio-vg-stream = { workspace = true }
 log = { workspace = true }
-pulsar_reflection = { workspace = true }
 pulsar_scenedb = { workspace = true }
-pulsar_scenedb_derive = { workspace = true }
-serde_json = { workspace = true }
 twox-hash = { workspace = true, features = ["xxhash3_64"] }
 wgpu = { workspace = true }
+
+[lints]
+workspace = true

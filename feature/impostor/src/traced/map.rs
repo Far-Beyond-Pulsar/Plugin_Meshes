@@ -179,7 +179,7 @@ impl CoarseSunBuilder {
 
     /// Records this frame's decision and, when the key changed, the build into
     /// `map`; `frame` is written every time.
-    #[allow(clippy::too_many_arguments)] // The frame's inputs, its writer and the two outputs.
+    #[expect(clippy::too_many_arguments)] // The frame's inputs, its writer and the two outputs.
     pub fn record(
         &mut self,
         device: &wgpu::Device,

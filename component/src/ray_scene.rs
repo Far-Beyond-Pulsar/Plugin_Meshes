@@ -174,14 +174,14 @@ use crate::skin_cache::{SkinCache, SkinCacheFrame, SkinnedInstance};
 /// The finest level of each texture `handles` names, once each.
 fn alpha_demand(
     handles: impl Iterator<Item = u32>,
-) -> Vec<helio_component::texture_demand::DemandEntry> {
+) -> Vec<helio_textures::texture_demand::DemandEntry> {
     let mut ids: Vec<u32> = handles
         .map(pulsar_scenedb::gpu::texture_entry::handle_id)
         .collect();
     ids.sort_unstable();
     ids.dedup();
     ids.into_iter()
-        .map(|id| helio_component::texture_demand::DemandEntry { id, needed_mip: 0 })
+        .map(|id| helio_textures::texture_demand::DemandEntry { id, needed_mip: 0 })
         .collect()
 }
 
@@ -717,7 +717,7 @@ pub struct WorldRayScene {
     /// Material instances' surfaces, until they change.
     surfaces: HashMap<Entity, Option<Surface>>,
     /// What [`Self::stream`] asks for, rebuilt when a surface changes.
-    alpha_demand: Vec<helio_component::texture_demand::DemandEntry>,
+    alpha_demand: Vec<helio_textures::texture_demand::DemandEntry>,
     alpha_stale: bool,
     /// The programs rows name (`RAY_PROGRAMS`): those of the traced meshes'
     /// materials, published with the TLAS.
@@ -886,7 +886,7 @@ impl WorldRayScene {
     /// which did `skin_frame` this frame). Call after the world's GPU mirror is
     /// flushed (the BLASes read the mirrored geometry), then let go of the
     /// world and [`Self::record`].
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         world: &World,
@@ -1189,12 +1189,11 @@ impl WorldRayScene {
         let rest = self.sweep.len().saturating_sub(CULLING_SWEEP);
         for at in rest..self.sweep.len() {
             let entity = self.sweep[at];
-            if let Some(Ok(traced)) = self.entries.get(&entity).map(|e| &e.state) {
-                if self.culls(traced) != traced.culled
-                    || self.wants_structure(traced) != traced.near
-                {
-                    self.flips.push(entity);
-                }
+            if let Some(Ok(traced)) = self.entries.get(&entity).map(|e| &e.state)
+                && (self.culls(traced) != traced.culled
+                    || self.wants_structure(traced) != traced.near)
+            {
+                self.flips.push(entity);
             }
         }
         self.sweep.truncate(rest);
@@ -1275,13 +1274,13 @@ impl WorldRayScene {
             }
             if blas.users == 0 {
                 self.remove_structure(&key);
-            } else if blas.state != BlasState::Failed {
-                if let Some(shared) = key.shared() {
-                    blas.state = BlasState::Dropped;
-                    blas.idle_since = None;
-                    self.dropped += 1;
-                    self.shared.lock().release(&shared);
-                }
+            } else if blas.state != BlasState::Failed
+                && let Some(shared) = key.shared()
+            {
+                blas.state = BlasState::Dropped;
+                blas.idle_since = None;
+                self.dropped += 1;
+                self.shared.lock().release(&shared);
             }
         }
     }
@@ -1484,10 +1483,10 @@ impl WorldRayScene {
                             revise(&mut self.material_revisions, world, *entity);
                         }
                         for (mesh, entry) in self.entries.iter() {
-                            if let Ok(traced) = &entry.state {
-                                if traced.materials.iter().any(|m| changed.contains(m)) {
-                                    dirty.insert(*mesh);
-                                }
+                            if let Ok(traced) = &entry.state
+                                && traced.materials.iter().any(|m| changed.contains(m))
+                            {
+                                dirty.insert(*mesh);
                             }
                         }
                     }
@@ -2154,11 +2153,9 @@ impl WorldRayScene {
             }
             self.awaiting_blas.remove(&entity);
             self.skinned.remove(&entity);
-            if skinned {
-                if let Some(blas) = self.blases.get_mut(&key) {
-                    self.blas.remove_blas(blas.id);
-                    blas.state = BlasState::Queued;
-                }
+            if skinned && let Some(blas) = self.blases.get_mut(&key) {
+                self.blas.remove_blas(blas.id);
+                blas.state = BlasState::Queued;
             }
         } else {
             self.culled -= 1;
@@ -2261,7 +2258,7 @@ impl WorldRayScene {
 
     /// What the skinned mesh `entity` traces now: its traced sections, from
     /// the skin cache.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn trace_skinned(
         &mut self,
         world: &World,
@@ -2363,7 +2360,6 @@ impl WorldRayScene {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn trace(
         &mut self,
         world: &World,
@@ -2801,7 +2797,7 @@ impl WorldRayScene {
     ) {
         // A texture's image changed (its full size loaded, its file was
         // edited), perhaps one of these.
-        let bound = helio_component::texture_assets::images_bound();
+        let bound = helio_textures::texture_assets::images_bound();
         if std::mem::replace(&mut self.images_bound, bound) != bound {
             self.micromaps_due = self
                 .blases
@@ -3679,7 +3675,7 @@ impl WorldRayScene {
                 alpha_demand(self.surfaces.values().flatten().filter_map(|s| s.alpha));
         }
         if !self.alpha_demand.is_empty() {
-            helio_component::texture_demand::submit(mirror, &self.alpha_demand);
+            helio_textures::texture_demand::submit(mirror, &self.alpha_demand);
         }
     }
 

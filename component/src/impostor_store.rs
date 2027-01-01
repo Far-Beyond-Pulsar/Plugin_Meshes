@@ -86,8 +86,11 @@ fn variant(slots: &[StaticMeshMaterialSlot]) -> u64 {
         .filter_map(|(index, slot)| {
             let own = portable(&slot.material_asset);
             let differs = !own.is_empty() && own != portable(&slot.mesh_default_material);
-            (differs || slot.surface_override.is_some())
-                .then(|| (index, own, slot.surface_override))
+            (differs || slot.surface_override.is_some()).then_some((
+                index,
+                own,
+                slot.surface_override,
+            ))
         })
         .collect();
     if assigned.is_empty() {
@@ -201,10 +204,10 @@ impl Store {
             return Some(impostor);
         }
         let impostor = self.cache.as_ref().and_then(read)?;
-        if let Some(path) = &self.beside {
-            if let Err(error) = write(path, &encode(&impostor, identity)) {
-                tracing::warn!("impostor: {} is not written ({error})", path.display());
-            }
+        if let Some(path) = &self.beside
+            && let Err(error) = write(path, &encode(&impostor, identity))
+        {
+            tracing::warn!("impostor: {} is not written ({error})", path.display());
         }
         Some(impostor)
     }

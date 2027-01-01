@@ -17,6 +17,9 @@ wgpu = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
-naga = { version = "31", features = ["wgsl-in", "hlsl-out"] }
-pollster = { version = "0.4" }
+naga = { workspace = true, features = ["wgsl-in", "hlsl-out"] }
+pollster = { workspace = true }
 glam = { workspace = true }
+
+[lints]
+workspace = true

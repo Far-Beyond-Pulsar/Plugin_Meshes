@@ -126,10 +126,10 @@ fn is_native(path: &Path) -> bool {
 /// be hashed, is rewritten as the current version, which stores it. That is an
 /// optimization: a failure (a read-only project) changes nothing for the load.
 fn note_native(path: &Path, id: u128, version: u32) {
-    if version == 1 {
-        if let Err(error) = crate::mesh_cache::upgrade_asset(path) {
-            tracing::debug!("[meshes] {}: not upgraded: {error}", path.display());
-        }
+    if version == 1
+        && let Err(error) = crate::mesh_cache::upgrade_asset(path)
+    {
+        tracing::debug!("[meshes] {}: not upgraded: {error}", path.display());
     }
     crate::mesh_cache::prime_content_id_cache(path, id);
 }

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 /// How long a level a view sampled counts as wanted: the texture streaming's
 /// shrink delay.
-pub(crate) const HOLD: Duration = helio_component::texture_demand::SHRINK_DELAY;
+pub(crate) const HOLD: Duration = helio_textures::texture_demand::SHRINK_DELAY;
 
 /// Levels finer than sampled that are asked for, so that a camera moving
 /// closer finds them there.
