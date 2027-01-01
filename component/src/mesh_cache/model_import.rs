@@ -588,30 +588,57 @@ pub struct WrittenPart {
     pub source_materials: Vec<Option<usize>>,
 }
 
-/// Write each mesh of a converted scene as its own native `.mesh`, named
-/// `<stem>_<mesh name>.mesh` in `dir`. Node transforms are baked in, so the
-/// parts placed together at the origin rebuild the source model.
+/// Write each mesh of a converted scene as its own native `.mesh`. Node
+/// transforms are baked in, so the parts placed together at the origin
+/// rebuild the source model.
+///
+/// `earlier` is where the meshes of the last import of the source are now, as
+/// (the mesh's name in the source, its file): a mesh of the same name is
+/// written there again, so a renamed or moved file is updated in place. Meshes
+/// that share a name are paired in the source's order. Any other mesh is
+/// named `<stem>_<mesh name>.mesh` in `dir`. No file in `others` (what other
+/// sources made) is written.
 pub fn write_mesh_parts(
     scene: &helio_asset_compat::ConvertedScene,
     dir: &Path,
     stem: &str,
+    earlier: &[(String, PathBuf)],
+    others: &std::collections::HashSet<PathBuf>,
 ) -> Result<Vec<WrittenPart>, String> {
     let mut written: Vec<WrittenPart> = Vec::new();
     // A scene with instances baked has a part per placement, so thousands.
+    let mut kept: std::collections::HashMap<&str, std::collections::VecDeque<&PathBuf>> =
+        Default::default();
+    // Reserved before any new name is chosen, so a new mesh cannot take one.
     let mut taken = std::collections::HashSet::new();
+    for (name, path) in earlier {
+        if !others.contains(path) && taken.insert(path.clone()) {
+            kept.entry(name.as_str()).or_default().push_back(path);
+        }
+    }
     for (index, part) in scene.parts.iter().enumerate() {
         let Some((mut upload, source_materials)) = mesh_asset_from_part(scene, part) else {
             continue;
         };
         weld_vertices(&mut upload.geometry);
-        let mut file = format!("{stem}_{}", sanitize_file_name(&part.name));
-        // Distinct meshes can share a name; the file must not.
-        let mut suffix = 1;
-        while !taken.insert(file.clone()) {
-            suffix += 1;
-            file = format!("{stem}_{}_{suffix}", sanitize_file_name(&part.name));
-        }
-        let path = write_mesh_asset(upload, &dir.join(format!("{file}.mesh")))?;
+        let earlier_file = kept
+            .get_mut(part.name.as_str())
+            .and_then(std::collections::VecDeque::pop_front);
+        let target = match earlier_file {
+            Some(path) => path.clone(),
+            None => {
+                let name = sanitize_file_name(&part.name);
+                let mut target = dir.join(format!("{stem}_{name}.mesh"));
+                // Distinct meshes can share a name; the file must not.
+                let mut suffix = 1;
+                while others.contains(&target) || !taken.insert(target.clone()) {
+                    suffix += 1;
+                    target = dir.join(format!("{stem}_{name}_{suffix}.mesh"));
+                }
+                target
+            }
+        };
+        let path = write_mesh_asset(upload, &target)?;
         written.push(WrittenPart {
             part: index,
             name: part.name.clone(),
