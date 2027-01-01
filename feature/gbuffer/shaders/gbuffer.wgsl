@@ -349,8 +349,7 @@ fn mesh_vertex(
 
 fn compute_velocity(input: VertexOutput) -> vec4<f32> {
     return gbuffer_motion(
-        cameras[0].proj, cameras[0].view, input.clip_position.xy, input.clip_position.z, input.world_position,
-        input.prev_clip_position, vec2<f32>(globals.screen_width, globals.screen_height),
+        cameras[0].proj, input.clip_position.xy, input.clip_position.z, input.prev_clip_position, vec2<f32>(globals.screen_width, globals.screen_height),
         input.marks & MESH_MARK_MOVING);
 }
 
