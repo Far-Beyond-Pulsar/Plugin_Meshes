@@ -13,11 +13,13 @@
 //!   save     beside the mesh ([`crate::impostor_store`])
 //! ```
 //!
+//! The bake is the `mesh.impostor` builder ([`crate::impostor_build`]), a job
+//! of Nebula's GPU lane that may run on a cluster.
+//!
 //! No renderer's frames are involved. Each accepted batch is kept until the
 //! atlas is saved ([`crate::impostor_progress`]), so an interrupted bake
 //! carries on where it stopped.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,10 +69,11 @@ pub(crate) fn job(
         format!("impostor:{content:032x}:{materials:032x}"),
         format!("Prepare impostor: {}", name(&mesh)),
         move |task| {
-            let _turn = gpu_turn(task)?;
-            let mut stage = Stage::new(mesh)?;
-            let ready = stage.load(task, &settings)?;
-            bake(task, &mut stage, &ready)
+            let turn = gpu_turn(task)?;
+            let mut stage = Stage::of_renderers(mesh)?;
+            let ready = stage.load(&Watch::Task(task), &settings)?;
+            drop(turn);
+            bake(task, stage, ready)
         },
     )
     .exclusive(GPU_GROUP)
@@ -85,12 +88,19 @@ const GPU_GROUP: &str = "gpu";
 /// so that it is not started just to wait here; this covers what a preparer
 /// loads to see what is needed.
 fn gpu_turn(task: &TaskContext) -> Result<parking_lot::MutexGuard<'static, ()>, String> {
+    turn(|| task.is_cancelled())
+}
+
+/// [`gpu_turn`] for the bake builder too.
+pub(crate) fn turn(
+    cancelled: impl Fn() -> bool,
+) -> Result<parking_lot::MutexGuard<'static, ()>, String> {
     static DEVICE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     loop {
         if let Some(turn) = DEVICE.try_lock_for(Duration::from_millis(100)) {
             return Ok(turn);
         }
-        if task.is_cancelled() {
+        if cancelled() {
             return Err("cancelled".into());
         }
     }
@@ -133,8 +143,8 @@ pub fn placed_jobs(
 fn mesh_jobs(task: &TaskContext, mesh: StaticMeshComponent) -> Result<Vec<Job>, String> {
     let file = PathBuf::from(mesh.mesh_asset.as_str());
     let turn = gpu_turn(task)?;
-    let mut stage = Stage::new(mesh)?;
-    let ready = stage.load(task, &settings())?;
+    let mut stage = Stage::of_renderers(mesh)?;
+    let ready = stage.load(&Watch::Task(task), &settings())?;
     drop(turn);
     let Some(identity) = ready.identity else {
         // Not eligible (blended, deforming, no geometry): it draws itself.
@@ -150,17 +160,14 @@ fn mesh_jobs(task: &TaskContext, mesh: StaticMeshComponent) -> Result<Vec<Job>, 
                 identity.content, identity.materials
             ),
             format!("Prepare impostor: {}", stage.name),
-            move |task| {
-                let _turn = gpu_turn(task)?;
-                bake(task, &mut stage, &ready)
-            },
+            move |task| bake(task, stage, ready),
         )
         .exclusive(GPU_GROUP)
         .touches(&file),
     ])
 }
 
-fn settings() -> ImpostorBakeSettings {
+pub(crate) fn settings() -> ImpostorBakeSettings {
     use engine_backend::subsystems::render::helio_renderer::project_settings;
     helio_pass_impostor::ImpostorSettings::from_settings(&project_settings::resolved(
         &helio_pass_impostor::IMPOSTORS,
@@ -168,16 +175,53 @@ fn settings() -> ImpostorBakeSettings {
     .bake
 }
 
-fn name(mesh: &StaticMeshComponent) -> String {
+pub(crate) fn name(mesh: &StaticMeshComponent) -> String {
     Path::new(mesh.mesh_asset.as_str()).file_name().map_or_else(
         || "generated mesh".into(),
         |name| name.to_string_lossy().into_owned(),
     )
 }
 
+/// Where a bake says what it is doing, and hears that it is not wanted: the
+/// preparation task on this machine, or a builder job elsewhere.
+pub(crate) enum Watch<'a> {
+    Task(&'a TaskContext),
+    Job(&'a pulsar_nebula::JobContext<'a>),
+}
+
+impl Watch<'_> {
+    pub(crate) fn set_phase(&self, phase: String) {
+        match self {
+            Self::Task(task) => task.set_phase(phase),
+            Self::Job(job) => job.log(phase),
+        }
+    }
+
+    pub(crate) fn info(&self, line: String) {
+        match self {
+            Self::Task(task) => task.info(line),
+            Self::Job(job) => job.log(line),
+        }
+    }
+
+    pub(crate) fn progress(&self, done: f32, detail: String) {
+        if let Self::Task(task) = self {
+            task.report_progress(done, detail);
+        }
+    }
+
+    /// A job elsewhere is stopped by whoever runs it.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Task(task) if task.is_cancelled())
+    }
+}
+
 /// A scene holding one mesh, advanced as a renderer advances a level's.
-struct Stage {
-    name: String,
+pub(crate) struct Stage {
+    pub(crate) name: String,
+    /// The component as it was put on the stage. Loading fills the one in
+    /// the scene in, and that one does not load a second time.
+    asked: StaticMeshComponent,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     scene: engine_backend::scene::SharedScene,
@@ -187,21 +231,35 @@ struct Stage {
 }
 
 /// A stage whose mesh and materials have loaded.
-struct Ready {
+pub(crate) struct Ready {
     /// `None` when the mesh gets no impostor.
     identity: Option<Identity>,
     store: Store,
-    source: Source,
     /// What the project's settings are for this mesh.
     options: BakeOptions,
 }
 
+impl Ready {
+    /// `None` when the mesh gets no impostor.
+    pub(crate) fn identity(&self) -> Option<Identity> {
+        self.identity
+    }
+}
+
 impl Stage {
-    fn new(mesh: StaticMeshComponent) -> Result<Self, String> {
+    /// A stage on the renderers' device.
+    fn of_renderers(mesh: StaticMeshComponent) -> Result<Self, String> {
         let (device, queue) = engine_backend::services::render_runtimes::global()
             .device()
             .ok_or("there is no GPU device to bake on")?;
-        let (device, queue) = (Arc::new(device), Arc::new(queue));
+        Self::new(mesh, Arc::new(device), Arc::new(queue))
+    }
+
+    pub(crate) fn new(
+        mesh: StaticMeshComponent,
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+    ) -> Result<Self, String> {
         let _owner = helio_core::vram::root_scope("meshes.impostor.prepare");
         let mut db = engine_backend::scene::new_scene();
         pulsar_world_registry::install_scene_subsystems(&mut db);
@@ -209,6 +267,7 @@ impl Stage {
             engine_backend::scene::ensure_gpu_mirror(&mut db, device.clone(), queue.clone());
         let entity = db.world.spawn();
         let name = name(&mesh);
+        let asked = mesh.clone();
         db.world.insert(entity, mesh);
         // Materials are read through the sampler the renderers draw them with:
         // without it the table clamps UVs to the edge and point-samples.
@@ -219,6 +278,7 @@ impl Stage {
         let textures = MaterialTextureTable::new(&device, &queue, sampler, None);
         Ok(Self {
             name,
+            asked,
             device,
             queue,
             scene: Arc::new(parking_lot::RwLock::new(db)),
@@ -254,12 +314,11 @@ impl Stage {
         Ok(())
     }
 
-    /// Loads the mesh and its materials.
-    fn load(
+    /// Loads the mesh and its materials: what they are made of.
+    pub(crate) fn wait_loaded(
         &mut self,
-        task: &TaskContext,
-        settings: &ImpostorBakeSettings,
-    ) -> Result<Ready, String> {
+        task: &Watch<'_>,
+    ) -> Result<Vec<helio_mats::asset::MaterialInputs>, String> {
         task.set_phase(format!("{}: loading the mesh and its materials", self.name));
         let started = Instant::now();
         let materials = loop {
@@ -299,6 +358,16 @@ impl Stage {
             materials.len(),
             started.elapsed().as_secs_f32()
         ));
+        Ok(materials)
+    }
+
+    /// [`Self::wait_loaded`], and what the mesh is to get.
+    pub(crate) fn load(
+        &mut self,
+        task: &Watch<'_>,
+        settings: &ImpostorBakeSettings,
+    ) -> Result<Ready, String> {
+        let materials = self.wait_loaded(task)?;
         let scene = self.scene.read();
         let mesh = scene
             .world
@@ -329,30 +398,98 @@ impl Stage {
                     materials: 0,
                 }),
             ),
-            source: Source::of(mesh),
             options,
         })
     }
+
+    /// The geometry a bake traces.
+    pub(crate) fn source(&self) -> Result<Source, String> {
+        let scene = self.scene.read();
+        scene
+            .world
+            .get::<StaticMeshComponent>(self.entity)
+            .map(Source::of)
+            .ok_or_else(|| "the mesh left its stage".to_owned())
+    }
+
+    /// The component the stage was made of, its material assets' sources and the image
+    /// files those sample.
+    pub(crate) fn assets(
+        &self,
+    ) -> Result<(StaticMeshComponent, Vec<String>, Vec<PathBuf>), String> {
+        let scene = self.scene.read();
+        let textures = inputs(&scene.world, self.entity)?
+            .into_iter()
+            .flat_map(|material| material.files)
+            .collect();
+        Ok((
+            self.asked.clone(),
+            crate::impostor_materials::sources(&scene.world, self.entity),
+            textures,
+        ))
+    }
 }
 
-thread_local! {
-    /// The preparation thread's: its compiled material programs serve every
-    /// later bake.
-    static BAKER: RefCell<Option<(wgpu::Device, Baker)>> = const { RefCell::new(None) };
-}
+/// Kept between bakes, which run one at a time ([`turn`]): its compiled
+/// material programs serve every later bake.
+static BAKER: parking_lot::Mutex<Option<(wgpu::Device, Baker)>> = parking_lot::Mutex::new(None);
 
 /// Bakes the atlas of the loaded `stage` and saves it, unless the stored one
-/// is current.
-fn bake(task: &TaskContext, stage: &mut Stage, ready: &Ready) -> Result<(), String> {
+/// is current. The bake is the `mesh.impostor` builder's
+/// ([`crate::impostor_build`]), here or on a cluster.
+fn bake(task: &TaskContext, stage: Stage, ready: Ready) -> Result<(), String> {
     let identity = ready.identity.ok_or("this mesh gets no impostor")?;
     if ready.store.is_current(identity) {
         task.info("the stored atlas is current");
         return Ok(());
     }
     let started = Instant::now();
+    let name = stage.name.clone();
+    task.set_phase(format!("{name}: gathering what the bake reads"));
+    let turn = gpu_turn(task)?;
+    let input = crate::impostor_build::gather(&stage, &ready.options, identity)?;
+    let device = (stage.device.clone(), stage.queue.clone());
+    // The builder stages its own copy.
+    drop(stage);
+    drop(turn);
+    let progress = ready.store.progress();
+    let impostor = crate::impostor_build::run(
+        format!("Impostor: {name}"),
+        &input,
+        crate::impostor_build::Local {
+            task: task.clone(),
+            progress,
+            device: device.0,
+            queue: device.1,
+        },
+    )?;
+    task.set_phase(format!("{name}: saving the atlas"));
+    ready
+        .store
+        .save_atlas(&impostor, identity, settings().compress);
+    ready.store.trim();
+    task.info(format!(
+        "{name}: atlas of {} KiB prepared in {:.1} s",
+        impostor.bytes() / 1024,
+        started.elapsed().as_secs_f32()
+    ));
+    Ok(())
+}
+
+/// Traces the atlas of the loaded `stage`, carrying on what is kept in
+/// `progress` and keeping each batch there. The caller has the device's
+/// [`turn`].
+pub(crate) fn bake_atlas(
+    task: &Watch<'_>,
+    stage: &mut Stage,
+    options: &BakeOptions,
+    identity: Identity,
+    batches_per_submission: u32,
+    progress: Option<PathBuf>,
+) -> Result<helio_impostor_format::Impostor, String> {
     task.set_phase(format!("{}: laying the atlas out", stage.name));
-    let source = &ready.source;
-    let job = Arc::new(BakeJob::new(&source.mesh(), &ready.options)?);
+    let source = stage.source()?;
+    let job = Arc::new(BakeJob::new(&source.mesh(), options)?);
     let texels = job.plan.texels();
     task.info(format!(
         "{} triangles into {} texels, batches of {}",
@@ -360,12 +497,7 @@ fn bake(task: &TaskContext, stage: &mut Stage, ready: &Ready) -> Result<(), Stri
         texels,
         job.batch_texels()
     ));
-    let mut checkpoint = Checkpoint::new(
-        ready.store.progress(),
-        identity,
-        texels as u32,
-        job.batch_texels(),
-    );
+    let mut checkpoint = Checkpoint::new(progress, identity, texels as u32, job.batch_texels());
     let mut sheet = job.plan.sheet();
     let traced = checkpoint.restore(&job.plan, &mut sheet);
     let held = held_texels(&job, &traced);
@@ -376,7 +508,7 @@ fn bake(task: &TaskContext, stage: &mut Stage, ready: &Ready) -> Result<(), Stri
     }
     if held < texels {
         let mut tracing = Tracing::new(job.clone(), sheet, traced, held);
-        tracing.run(task, stage, &mut checkpoint)?;
+        tracing.run(task, stage, batches_per_submission, &mut checkpoint)?;
         task.info(format!(
             "{} texels traced in {} batches, {} of them again, rays through at most {} layers, \
              {:.1} s on the GPU and its read back",
@@ -389,20 +521,10 @@ fn bake(task: &TaskContext, stage: &mut Stage, ready: &Ready) -> Result<(), Stri
         sheet = tracing.sheet;
     }
     task.set_phase(format!("{}: building the atlas's mips", stage.name));
-    let impostor = job.plan.finish(sheet);
-    task.set_phase(format!("{}: saving the atlas", stage.name));
-    ready
-        .store
-        .save_atlas(&impostor, identity, settings().compress);
+    let atlas = job.plan.finish(sheet);
+    // Traced whole: nothing is left to carry on with.
     checkpoint.remove();
-    ready.store.trim();
-    task.info(format!(
-        "{}: atlas of {} KiB prepared in {:.1} s",
-        stage.name,
-        impostor.bytes() / 1024,
-        started.elapsed().as_secs_f32()
-    ));
-    Ok(())
+    Ok(atlas)
 }
 
 /// The level of a texture a bake reads, `ANY` while it only knows the texture
@@ -548,16 +670,18 @@ impl Tracing {
     /// Traces every texel left, a submission at a time.
     fn run(
         &mut self,
-        task: &TaskContext,
+        task: &Watch<'_>,
         stage: &mut Stage,
+        batches_per_submission: u32,
         checkpoint: &mut Checkpoint,
     ) -> Result<(), String> {
         let (device, queue) = (stage.device.clone(), stage.queue.clone());
         let _owner = helio_core::vram::root_scope("meshes.impostor.prepare");
         let runtime = ImpostorRuntime::default();
         let _session = runtime.bake_session();
-        runtime.set_bake_batches(settings().batches_per_submission);
+        runtime.set_bake_batches(batches_per_submission);
         let mut baker = BAKER
+            .lock()
             .take()
             .filter(|(held, _)| *held == *device)
             .map_or_else(|| Baker::new(None), |(_, baker)| baker);
@@ -640,7 +764,7 @@ impl Tracing {
                 Ok(false) => std::thread::sleep(LOADING),
             }
             checkpoint.tick();
-            task.report_progress(
+            task.progress(
                 self.done as f32 / total.max(1) as f32,
                 format!("{} of {total} texels", self.done),
             );
@@ -659,7 +783,7 @@ impl Tracing {
                 break Err(self.why(stage));
             }
         };
-        BAKER.set(Some(((*device).clone(), baker)));
+        *BAKER.lock() = Some(((*device).clone(), baker));
         result
     }
 

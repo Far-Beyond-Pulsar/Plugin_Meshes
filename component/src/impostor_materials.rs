@@ -31,6 +31,17 @@ fn instances(
         .map(move |&instance| world.get::<MaterialInstanceComponent>(instance))
 }
 
+/// The material assets `entity`'s slots name.
+#[cfg(feature = "prepare")]
+pub(crate) fn sources(world: &World, entity: Entity) -> Vec<String> {
+    instances(world, entity)
+        .flatten()
+        .map(MaterialInstanceComponent::source)
+        .filter(|source| !source.asset_id().is_zero())
+        .map(|source| source.asset.clone())
+        .collect()
+}
+
 /// What the materials `entity`'s slots name are made of, or which has not
 /// loaded. A slot with a surface of its own names none.
 pub(crate) fn inputs(world: &World, entity: Entity) -> Result<Vec<MaterialInputs>, String> {

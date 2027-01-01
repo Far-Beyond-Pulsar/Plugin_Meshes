@@ -174,7 +174,7 @@ pub const GBUFFER_PROGRAM_SNIPPETS: [helio_core::shader::ShaderSnippet; 11] = [
     helio_mesh_api::SKINNING_SNIPPET,
     helio_frame_api::rays::stream::SNIPPET,
     helio_frame_api::gbuffer::OUTPUT_SNIPPET,
-    helio_bake_api::LIGHTMAP_REGIONS_SNIPPET,
+    helio_mesh_api::LIGHTMAP_REGIONS_SNIPPET,
     helio_portal_api::PORTAL_CHAIN_SNIPPET,
 ];
 
@@ -1183,7 +1183,7 @@ impl RenderPass for GBufferPass {
 
 impl GBufferPass {
     /// Write baked lighting's lightmap UV into the G-buffer's surface payload
-    /// (the graph requested `helio_bake_api::LIGHTMAP_UV`).
+    /// (the graph requested `helio_mesh_api::LIGHTMAP_UV`).
     pub fn with_lightmap_payload(mut self, on: bool) -> Self {
         self.lightmap_payload = on;
         self

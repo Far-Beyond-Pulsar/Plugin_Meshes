@@ -121,6 +121,8 @@ use crate::copy_budget::{
     Copy, CopyCuts, CopyMemory, CopySettings, choose, floor_error, ladder, level_of, scale_step,
 };
 use crate::mesh_cache::MeshSection;
+#[cfg(feature = "prepare")]
+use crate::virtual_geometry_build;
 use crate::virtual_geometry_instances::{
     Output, VG_ASSET_READY_KEY, VG_ASSET_READY_ROW_BYTES, VgInstanceControl, VgInstanceKeys,
     VirtualGeometryInstances,
@@ -2031,8 +2033,6 @@ impl Build {
         }
         task.set_phase("Building the cluster hierarchy");
         let started = std::time::Instant::now();
-        let positions: Vec<[f32; 3]> = vertices.iter().map(|v| v.position).collect();
-        let attributes = attribute_bytes(vertices);
         // One material section per `mesh_sections` entry: the scene join emits one
         // `static_objects` row per section in this order.
         let mut tri_material = Vec::new();
@@ -2046,30 +2046,29 @@ impl Build {
                 }
             }
         }
-        let input = helio_vg_build::MeshInput {
-            positions: &positions,
-            attributes: &attributes,
-            attribute_stride: helio_vg_format::ATTR_STRIDE as usize,
-            indices: &indices[..indices.len() / 3 * 3],
-            tri_material: &tri_material,
-        };
-        let skin = skin.as_ref().map(|joints| helio_vg_build::Skin {
-            influences: &joints.influences,
-            parents: &joints.parents,
-            pivots: &joints.pivots,
-        });
-        let options = helio_vg_build::BuildOptions {
+        let mesh = virtual_geometry_build::Mesh {
+            positions: vertices.iter().map(|v| v.position).collect(),
+            attributes: attribute_bytes(vertices),
+            indices: indices[..indices.len() / 3 * 3].to_vec(),
+            tri_material,
+            skin: skin.as_ref().map(|joints| virtual_geometry_build::Joints {
+                influences: joints
+                    .influences
+                    .iter()
+                    .map(|v| (v.joints, v.weights))
+                    .collect(),
+                parents: joints.parents.clone(),
+                pivots: joints.pivots.clone(),
+            }),
             content_id: content_words(content),
-            resident_levels: 2,
+            keep_cover: keep_thin_shapes(),
         };
-        let bytes = helio_vg_build::build_vgeo_observed(
-            &input,
-            skin.as_ref(),
-            &options,
-            keep_thin_shapes(),
-            &mut |_| {},
-        )
-        .map_err(|e| helio_vg_build::explain(&e, &input))?;
+        let bytes = virtual_geometry_build::build(
+            format!("Virtual geometry: {}", source.name),
+            &mesh,
+            &|| task.is_cancelled(),
+        )?;
+        drop(mesh);
         tracing::info!(
             "virtual geometry: built {} triangles into {} KiB in {:.1} s",
             indices.len() / 3,
