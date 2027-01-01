@@ -65,7 +65,7 @@ impl Feature for GBufferDrawers {
                     // Baked lighting asked for each object's lightmap UV as the
                     // G-buffer's surface payload.
                     let lightmap = helio_frame_api::gbuffer::payload(build.env)
-                        == Some(helio_bake_api::LIGHTMAP_UV);
+                        == Some(helio_mesh_api::LIGHTMAP_UV);
                     let mut pass = GBufferPass::new(build.env.device)
                         .with_specular_aa(specular_aa(build.env))
                         .with_lightmap_payload(lightmap)

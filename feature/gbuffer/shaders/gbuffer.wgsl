@@ -99,7 +99,7 @@ override MESH_CUT_AWAY: bool = false;
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(1) var<uniform>          globals:                Globals;
 @group(0) @binding(2) var<storage, read>    instance_data:          array<GpuInstanceData>;
-// Baked lighting's per-object regions (`helio_bake_api::LIGHTMAP_REGIONS`),
+// Baked lighting's per-object regions (`helio_mesh_api::LIGHTMAP_REGIONS`),
 // by `static_objects` row; a one-region stand-in without a bake.
 @group(0) @binding(3) var<storage, read>    lightmap_regions:       array<LightmapRegion>;
 // Per-draw-call-group compacted original instance slots, surviving both

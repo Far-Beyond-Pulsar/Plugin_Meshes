@@ -30,6 +30,7 @@ gpu = [
     "dep:helio-pass-instance-sets",
     "dep:helio-pass-object-batch",
     "dep:helio-pass-occlusion-cull",
+    "dep:helio-pass-baked-visibility",
     "dep:helio-pass-mesh-rays",
     "dep:helio-pass-shadow",
     "dep:helio-pass-transparent",
@@ -95,6 +96,7 @@ helio-pass-impostor = { workspace = true, optional = true }
 helio-pass-instance-sets = { workspace = true, optional = true }
 helio-pass-object-batch = { workspace = true, optional = true }
 helio-pass-occlusion-cull = { workspace = true, optional = true }
+helio-pass-baked-visibility = { workspace = true, optional = true }
 helio-pass-mesh-rays = { workspace = true, optional = true }
 helio-pass-shadow = { workspace = true, optional = true }
 helio-pass-transparent = { workspace = true, optional = true }

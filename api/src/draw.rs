@@ -243,7 +243,7 @@ pub struct GpuInstanceData {
     pub flags: u32,
     /// The object's `static_objects` row (its entity's index): what per-object
     /// data other kinds publish is indexed by (baked lighting's lightmap
-    /// regions, `helio_bake_api::LIGHTMAP_REGIONS`).
+    /// regions, `helio_mesh_api::LIGHTMAP_REGIONS`).
     pub object_row: u32,
 }
 

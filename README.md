@@ -60,7 +60,7 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
   `Pulsar.toml` (`[plugins]`); disabled, the kind is absent and the frame
   draws without it.
 - **Works with, when they are enabled**: lights, materials, animation, bake, portals, foliage and GI, through
-  `helio-light-api`, `helio-mats`, `skeletal_assets`, `helio-bake-api`, `helio-portal-api`, `helio-foliage-api` and `helio-gi-api`. All optional.
+  `helio-light-api`, `helio-mats`, `skeletal_assets`, `helio-portal-api`, `helio-foliage-api` and `helio-gi-api`. All optional.
 - **Its examples and GPU tests** draw whole scenes, so they also use the plugins for lights, materials, bake, view icons, GI and sky.
   The plugin itself does not need them.
 
