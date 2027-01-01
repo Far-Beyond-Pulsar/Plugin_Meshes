@@ -686,15 +686,13 @@ impl AppState {
             );
         }
 
-        if alive <= 1 {
-            if self.round_active {
-                self.round_active = false;
-                self.round_end_instant = Some(Instant::now());
-                if let Some(i) = last_alive_i {
-                    log::info!("Round ended, winner: shape {}", i);
-                } else {
-                    log::info!("Round ended with no winner");
-                }
+        if alive <= 1 && self.round_active {
+            self.round_active = false;
+            self.round_end_instant = Some(Instant::now());
+            if let Some(i) = last_alive_i {
+                log::info!("Round ended, winner: shape {}", i);
+            } else {
+                log::info!("Round ended with no winner");
             }
         }
 
@@ -781,7 +779,7 @@ impl AppState {
         self.time_render_end = Some(Instant::now());
         self.frame_count += 1;
 
-        if self.frame_count % 60 == 0 {
+        if self.frame_count.is_multiple_of(60) {
             let live = self.battle_shapes.iter().filter(|b| !b.eliminated).count();
             eprintln!(
                 "Frame {}: live={} particles={} shapes={}, active={}",

@@ -17,6 +17,10 @@
 //!   ([`helio_mesh_api::RAY_GROUND_ROWS`], read each frame). Without them,
 //!   and on a device without ray queries (never offered), placement grows
 //!   on its built-in ground.
+//! - **When it changes**: the traced scene lists where ground meshes came,
+//!   went, moved or were reshaped ([`helio_mesh_api::RAY_GROUND_CHANGES`]),
+//!   and placement places the tiles under those boxes again
+//!   ([`GroundLink::push_changes`]).
 //! - **Cost**: one dispatch over placement's queries of the frame (tiles
 //!   streaming in; none at rest), one ray each over a few metres; nothing
 //!   when no batch is asked.
@@ -32,6 +36,7 @@ use helio_core::{
     PassContext, PortReads, PrepareContext, RenderEnvironment, RenderPass, Result as HelioResult,
 };
 use helio_foliage_api::{GroundChart, GroundGeometry, GroundLink, TileFrame};
+use helio_mesh_api::RayGroundChanges;
 
 use crate::{storage, MeshRayScene};
 
@@ -78,6 +83,20 @@ impl GroundGeometry for MeshGround {
     }
 }
 
+/// Hands the traced scene's ground changes to placement. What placement has
+/// not taken (it grows on another ground) stays as bounded as `changes` is.
+fn forward_changes(changes: &RayGroundChanges, link: &GroundLink) {
+    let new = changes.take();
+    if new.is_empty() {
+        return;
+    }
+    let bounded = RayGroundChanges::default();
+    for change in link.take_changes().into_iter().chain(new) {
+        bounded.push(change);
+    }
+    link.push_changes(bounded.take());
+}
+
 /// `mesh_ground.wgsl`.
 pub fn ground_shader_source() -> &'static str {
     include_str!("../shaders/mesh_ground.wgsl")
@@ -102,6 +121,7 @@ pub struct MeshGroundPorts {
     args: Port<Buffer>,
     environment: Opt<Value<RenderEnvironment>>,
     ground_rows: Opt<Value<u32>>,
+    ground_changes: Opt<Value<RayGroundChanges>>,
     instances: Opt<Buffer>,
     proxy_vertices: Opt<Buffer>,
     proxy_indices: Opt<Buffer>,
@@ -122,6 +142,7 @@ impl Ports for MeshGroundPorts {
             args: io.read("ground_args", helio_foliage_api::GROUND_ARGS),
             environment: io.host_maybe("environment", ENVIRONMENT),
             ground_rows: io.payload(helio_mesh_api::RAY_GROUND_ROWS),
+            ground_changes: io.payload(helio_mesh_api::RAY_GROUND_CHANGES),
             instances: io.host_maybe("ray_instances", helio_mesh_api::RAY_INSTANCES),
             proxy_vertices: io.host_maybe("ray_proxy_vertices", helio_mesh_api::RAY_PROXY_VERTICES),
             proxy_indices: io.host_maybe("ray_proxy_indices", helio_mesh_api::RAY_PROXY_INDICES),
@@ -291,6 +312,12 @@ impl RenderPass for MeshGroundPass {
         "MeshGround"
     }
 
+    /// A member while the scene has foliage types: only their placement asks for a ground, and
+    /// without them its queries are not published.
+    fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
+        scene.holds_rows(helio_foliage_api::FOLIAGE_TYPES.name())
+    }
+
     fn ports(&self) -> &[PortDecl] {
         &self.decls
     }
@@ -303,6 +330,9 @@ impl RenderPass for MeshGroundPass {
         let rows = ctx.ports.try_value(self.ports.ground_rows);
         let rows = rows.map_or(0, |rows| *rows);
         self.ground.set_present(rows > 0);
+        if let Some(changes) = ctx.ports.try_value(self.ports.ground_changes) {
+            forward_changes(&changes, &self.link);
+        }
         if let Some(stats) = &self.stats {
             stats.add_named(helio_mesh_api::stats::GROUND_ROWS, u64::from(rows));
         }
@@ -410,6 +440,27 @@ mod tests {
             ground.locate(0, DVec3::new(1.0, 2.0, 3.0)),
             Some([1.0, 3.0])
         );
+    }
+
+    #[test]
+    fn ground_changes_reach_placement_and_stay_bounded() {
+        let changes = RayGroundChanges::default();
+        let link = GroundLink::answered_elsewhere(Box::new(MeshGround::default()));
+        let at = |x: f64| [DVec3::splat(x), DVec3::splat(x + 1.0)];
+        changes.push(at(3.0));
+        forward_changes(&changes, &link);
+        assert_eq!(link.take_changes(), [at(3.0)]);
+        assert!(changes.take().is_empty(), "taken once");
+
+        // Placement not taking them (it grows on another ground).
+        for x in 0..1000 {
+            changes.push(at(f64::from(x)));
+            forward_changes(&changes, &link);
+        }
+        let held = link.take_changes();
+        assert!(held.len() <= helio_mesh_api::RAY_GROUND_CHANGE_BOXES);
+        let covered = |p: f64| held.iter().any(|[lo, hi]| lo.x <= p && p <= hi.x);
+        assert!(covered(0.5) && covered(999.5), "nothing is lost: {held:?}");
     }
 
     /// The shader's normal packing is the api's (`pack_octahedral`), checked

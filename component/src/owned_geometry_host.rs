@@ -435,7 +435,7 @@ impl OwnedGeometryHost {
     }
 
     /// The meshes owners want now, by key: the wants of each.
-    fn wanted(world: &World) -> HashMap<u128, (String, String, Vec<OwnedGeometryWant>)> {
+    pub(crate) fn wanted(world: &World) -> HashMap<u128, (String, String, Vec<OwnedGeometryWant>)> {
         let mut wanted: HashMap<u128, (String, String, Vec<OwnedGeometryWant>)> = HashMap::new();
         for (_, owner) in world.query::<&OwnedGeometryWants>() {
             for want in &owner.0 {
@@ -491,6 +491,17 @@ impl OwnedGeometryHost {
                 holder.wants.len() != wants.len()
                     || !wants.iter().all(|w| holder.wants.iter().any(|h| h.is(w)))
             })
+        })
+    }
+
+    /// Whether a plant is still being derived, prepared or loaded: only the
+    /// next frame's [`Self::sync`] takes it in.
+    pub(crate) fn pending(&self) -> bool {
+        self.holders.values().any(|holder| {
+            holder
+                .composed
+                .as_ref()
+                .is_some_and(ComposedHolder::is_loading)
         })
     }
 

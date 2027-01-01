@@ -9,3 +9,6 @@ license = "MIT OR Apache-2.0"
 helio-vg-format = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
 zstd = { version = "0.13", default-features = false }
+
+[lints]
+workspace = true

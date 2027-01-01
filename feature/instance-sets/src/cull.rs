@@ -26,21 +26,24 @@ use crate::stages::{
 pub const SOURCE: &str = include_str!("../shaders/sets_cull.wgsl");
 
 /// The snippets [`SOURCE`] is compiled with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 8] = [
     helio_mesh_api::VG_FORMAT_SNIPPET,
     helio_pass_vg_cull::BOUNDS_SNIPPET,
     helio_mesh_api::OBJECT_ROW_SNIPPET,
     helio_mesh_api::DRAW_ROWS_SNIPPET,
     helio_mesh_api::REPRESENTATION_SNIPPET,
     helio_mesh_api::MESH_INSTANCE_RECORD_SNIPPET,
+    helio_scene_join::SCENE_JOIN_COMMON_SNIPPET,
     helio_mesh_api::MESH_INSTANCE_SETS_SNIPPET,
 ];
 
-/// `Params` of the shader. 144 bytes.
+/// `Params` of the shader. 160 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Params {
-    pub origin: [f32; 3],
+    /// The frame's world origin (`helio_scene_join::origin_pair`).
+    pub origin_hi: [f32; 4],
+    pub origin_lo: [f32; 3],
     pub cells: u32,
     pub planes: [[f32; 4]; 5],
     pub height: f32,
@@ -57,7 +60,7 @@ pub struct Params {
     pub pad: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<Params>() == 144);
+const _: () = assert!(std::mem::size_of::<Params>() == 160);
 
 pub const FLAG_LAST_DEPTH: u32 = 1;
 pub const FLAG_RUN: u32 = 2;
@@ -427,10 +430,12 @@ impl SetCull {
         height: u32,
         flags: u32,
     ) -> Params {
+        let (origin_hi, [x, y, z, _]) = helio_scene_join::origin_pair(origin);
         let planes = helio_core::depth::frustum_planes(view_proj);
         let capacity = self.buffers.capacity;
         Params {
-            origin: origin.as_vec3().to_array(),
+            origin_hi,
+            origin_lo: [x, y, z],
             cells: table.cells,
             planes: [planes[0], planes[1], planes[2], planes[3], planes[4]],
             height: height as f32,
@@ -567,7 +572,6 @@ impl SetCull {
 
     /// Records the late half: `now` is the pyramid of the frame's depth
     /// with the run's first half over it.
-    #[allow(clippy::too_many_arguments)] // The run's own resources, bound once.
     pub fn record_late(
         &self,
         device: &wgpu::Device,

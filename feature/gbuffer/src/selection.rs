@@ -246,6 +246,13 @@ impl RenderPass for SelectionSelectPass {
         self.editor = enabled;
     }
 
+    /// A member only in the editor: outside it the selection mask phase
+    /// (the clear, every kind's mask drawer and the outline) records nothing,
+    /// and all of them leave together, so the mask has no reader left.
+    fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
+        self.editor
+    }
+
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let capacity = ctx.ports.value(self.ports.batch).group_capacity;
         if self
@@ -450,6 +457,13 @@ impl RenderPass for SelectionMaskPass {
         self.editor = enabled;
     }
 
+    /// A member only in the editor: outside it the selection mask phase
+    /// (the clear, every kind's mask drawer and the outline) records nothing,
+    /// and all of them leave together, so the mask has no reader left.
+    fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
+        self.editor
+    }
+
     fn render_pass_descriptor<'a>(
         &'a self,
         ctx: &DescriptorContext<'a>,
@@ -540,7 +554,7 @@ impl RenderPass for SelectionMaskPass {
             self.bind = Some((bound, group));
         }
         // The slot indexes the selected rows.
-        let slots = self.draw_slots.buffer(&ctx.device, capacity).clone();
+        let slots = self.draw_slots.buffer(ctx.device, capacity).clone();
         let pool_vertices = ctx
             .rows(self.ports.pool_vertices)
             .map(|handle| handle.buffer);

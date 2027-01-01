@@ -32,8 +32,8 @@ dll = ["editor", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 # root without it, so it takes no editor dependency.
 # Preparing meshes (impostor atlases): the editor and packaging. A game is
 # built without it.
-prepare = ["gpu", "meshes_component/prepare", "dep:asset_preparation"]
-editor = ["prepare", "dep:meshes_editor", "dep:clade_editor", "dep:pulsar_mcp", "dep:engine_state", "dep:helio-clade-format", "dep:plugin_manager", "dep:ui_level_editor", "dep:pulsar_content", "dep:ui_common", "dep:ui", "dep:pulsar_scene_model", "meshes_component/editor", "plugin_editor_api/editor", "dep:rust-i18n"]
+prepare = ["gpu", "meshes_component/prepare", "dep:asset_preparation", "dep:pulsar_scene_model", "dep:glam"]
+editor = ["prepare", "dep:meshes_editor", "dep:clade_editor", "dep:pulsar_mcp", "dep:engine_state", "dep:helio-clade-format", "dep:plugin_manager", "dep:ui_level_editor", "dep:pulsar_content", "dep:ui_common", "dep:ui", "meshes_component/editor", "plugin_editor_api/editor", "dep:rust-i18n"]
 
 [dependencies]
 rust-i18n = { workspace = true, optional = true }
@@ -63,6 +63,7 @@ helio-clade-format = { workspace = true, optional = true }
 asset_preparation = { workspace = true, optional = true }
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false }
 helio_component = { workspace = true }
+helio_textures = { workspace = true }
 helio-mats = { path = "../materials/api", default-features = false }
 plugin_editor_api = { workspace = true }
 pulsar_scenedb = { workspace = true }
@@ -83,18 +84,19 @@ pulsar_content = { workspace = true, optional = true }
 ui_level_editor = { workspace = true, optional = true }
 ui_common = { workspace = true, optional = true }
 ui = { workspace = true, optional = true }
+# The objects of a level's far squares and where they are (`src/far_squares.rs`).
 pulsar_scene_model = { workspace = true, optional = true }
+glam = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The render graph node test: the lights plugin opens the shadow caster phase
 # the meshes' shadow nodes are placed in.
 lights_plugin = { workspace = true }
 # The plugin's integration tests (`tests/`): the plugin as a game links it.
-pollster = "=0.4.0"
+pollster = { workspace = true }
 editor_task_queue = { workspace = true }
 parking_lot = { workspace = true }
-pulsar_game = { path = "../../../crates/core/pulsar_game" }
-naga = { version = "31", features = ["wgsl-in"] }
+naga = { workspace = true, features = ["wgsl-in"] }
 tempfile = { workspace = true }
 glam = { workspace = true, features = ["serde"] }
 serde_json = { workspace = true }
@@ -107,7 +109,6 @@ helio-core = { workspace = true }
 helio-frame-api = { workspace = true }
 helio-asset-compat = { workspace = true }
 helio-vg-format = { workspace = true }
-helio-vg-build = { workspace = true }
 helio-vg-stream = { workspace = true }
 helio-pass-object-batch = { workspace = true }
 # The virtual-geometry debug pass's shader (`tests/clade_highlight.rs`).
@@ -122,7 +123,6 @@ pulsar_reflection = { workspace = true, features = ["prims-gpui"] }
 # The render graph node test (`tests/graph_node.rs`).
 helio-graph-asset = { workspace = true }
 helio-presets = { workspace = true }
-helio-feature-api = { workspace = true }
 pulsar_scenedb = { workspace = true }
 
 [lints]

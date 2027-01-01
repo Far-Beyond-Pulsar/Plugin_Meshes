@@ -136,6 +136,12 @@ impl RenderPass for VgStreamBeginPass {
         "VgStream"
     }
 
+    /// Pages stream, and the host takes in its loads, only while frames are
+    /// drawn.
+    fn needs_frame(&self) -> bool {
+        self.runtime.busy()
+    }
+
     fn ports(&self) -> &[PortDecl] {
         &self.decls
     }
@@ -810,7 +816,7 @@ pub fn add_portal_virtual_geometry_passes(
 /// Adds the run of the mesh instance sets ([`VgRun::SETS`]) for the producer that offered `sets`: its
 /// `late` pass, which lists what the last frame's depth hid, goes between the run's halves. `fades`: some
 /// set dissolves over a distance. Returns whether it was added (as [`add_virtual_geometry_passes`]).
-#[allow(clippy::too_many_arguments)] // As `add_run`.
+#[expect(clippy::too_many_arguments)] // As `add_run`.
 pub fn add_mesh_set_virtual_geometry_passes(
     build: &mut NodeBuild<'_, '_>,
     device: &Arc<wgpu::Device>,
@@ -896,7 +902,7 @@ struct Between<'a> {
 /// open; one drawn through portal chains ([`VgRun::chained`]) culls one exact
 /// phase and clips every pixel to its chain, any other culls against itself
 /// too. `owners` are told when the run's pipelines landed.
-#[allow(clippy::too_many_arguments)] // One caller a run; each argument is the run's.
+#[expect(clippy::too_many_arguments)] // One caller a run; each argument is the run's.
 fn add_run(
     graph: &mut dyn PassSink,
     device: &Arc<wgpu::Device>,

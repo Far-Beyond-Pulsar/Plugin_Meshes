@@ -236,8 +236,7 @@ impl FullGeometry {
 
     /// Bytes its vertices and indices take on the GPU while shown.
     pub fn gpu_bytes(&self) -> u64 {
-        (self.vertices().len() * std::mem::size_of::<PackedVertex>() + self.indices().len() * 4)
-            as u64
+        (std::mem::size_of_val(self.vertices()) + self.indices().len() * 4) as u64
     }
 }
 
@@ -434,10 +433,11 @@ pub fn mesh_asset_residency(asset: AssetId) -> Option<Residency<LoadedMesh>> {
     cache.retain(|(cached_asset, cached_content), _| {
         *cached_asset != asset || *cached_content == content_id
     });
-    if cache.len() >= MAX_MESH_RESIDENCIES && !cache.contains_key(&(asset, content_id)) {
-        if let Some(victim) = cache.keys().next().copied() {
-            cache.remove(&victim);
-        }
+    if cache.len() >= MAX_MESH_RESIDENCIES
+        && !cache.contains_key(&(asset, content_id))
+        && let Some(victim) = cache.keys().next().copied()
+    {
+        cache.remove(&victim);
     }
     Some(
         cache
@@ -515,7 +515,7 @@ pub fn mesh_source(project_root: &str, path: &str) -> String {
     }
     let file = resolve_asset_path(root, path);
     let Ok(canonical) = engine_fs::virtual_fs::canonicalize(&file) else {
-        return file.to_string_lossy().into_owned();
+        return missing_source(&file);
     };
     let source = canonical.to_string_lossy().into_owned();
     let of_project = root.join(path.replace('\\', "/"));
@@ -532,6 +532,22 @@ pub fn mesh_source(project_root: &str, path: &str) -> String {
         .unwrap_or_else(PoisonError::into_inner)
         .insert(project_root, path, found);
     source
+}
+
+/// The source of a mesh whose `file` is not there: the one it has once it is, so
+/// that a file which arrives later (from a shared session, say) is loaded for
+/// the objects that already name it. Its folder may be missing too.
+fn missing_source(file: &std::path::Path) -> String {
+    let known = file.ancestors().skip(1).find_map(|folder| {
+        let mut source = engine_fs::virtual_fs::canonicalize(folder).ok()?;
+        source.extend(file.strip_prefix(folder).ok()?.components());
+        Some(source)
+    });
+    known
+        .as_deref()
+        .unwrap_or(file)
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// The mesh files [`mesh_source`] found, for the project asked about last: one
@@ -773,6 +789,8 @@ fn bind_loaded_mesh(
         // No content id from the file: this load of this asset.
         (id.0 ^ u128::from(version).rotate_left(64)).max(1)
     });
+    crate::geometry_memory::name(component.geometry_key.0, component.mesh_asset.as_str());
+    crate::geometry_memory::name(mesh.content_id, component.mesh_asset.as_str());
     #[cfg(feature = "gpu")]
     show_loaded_fallback(component, &mesh);
 }
@@ -1108,7 +1126,6 @@ fn mesh_asset_editor(
     serialize_json_with = serialize_mesh_asset_path_json,
     deserialize_json_with = deserialize_mesh_asset_path_json
 ))]
-#[allow(dead_code)]
 type RegisteredMeshAssetPath = MeshAssetPath;
 
 fn serialize_material_slots_json(
@@ -1445,7 +1462,6 @@ fn material_slots_editor(
     serialize_json_with = serialize_material_slots_json,
     deserialize_json_with = deserialize_material_slots_json
 ))]
-#[allow(dead_code)]
 type RegisteredStaticMeshMaterialSlots = StaticMeshMaterialSlots;
 
 // ── StaticMeshComponent ───────────────────────────────────────────────────────
@@ -1887,6 +1903,19 @@ fn apply_legacy_material_override(component: &mut StaticMeshComponent) {
 }
 
 impl StaticMeshComponent {
+    /// What this component shows on each slot of its mesh, whose slots are
+    /// `mesh`: for a reader that binds no mesh.
+    pub fn slots_over(&self, mesh: &[MeshMaterialSlot]) -> Vec<StaticMeshMaterialSlot> {
+        let mut slots = reconcile_material_slots(&self.material_slots, mesh).slots;
+        if let Some(legacy) = self.legacy_material_override.clone() {
+            let surface = legacy.into_surface();
+            for slot in &mut slots {
+                slot.surface_override = Some(surface);
+            }
+        }
+        slots
+    }
+
     /// The material slots that binding the mesh `loaded` shows gives this one.
     /// Nothing changes while `loaded` has no mesh yet.
     pub(crate) fn take_slots_as_loaded(&mut self, loaded: &Self) {
@@ -2037,7 +2066,7 @@ fn static_mesh_property_written(component: &mut StaticMeshComponent, property: O
 /// Derive the legacy GPU sphere from the mesh asset's authoritative AABB.
 /// PMSH v5 stores this metadata; older formats have the same AABB derived
 /// once by `decode_asset`, so hydration never rescans the vertex payload.
-fn local_bounding_sphere_from_bounds(bounds: crate::mesh_cache::MeshLocalBounds) -> [f32; 4] {
+pub(crate) fn local_bounding_sphere_from_bounds(bounds: crate::mesh_cache::MeshLocalBounds) -> [f32; 4] {
     if bounds.is_empty || !bounds.is_valid() {
         return [0.0, 0.0, 0.0, 0.5];
     }
@@ -2103,6 +2132,20 @@ mod tests {
         assert!(!same(&level, &loaded), "play gave it a material");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_mesh_of_a_linked_project_is_named_as_it_will_be() {
+        let real = tempfile::tempdir().unwrap();
+        let links = tempfile::tempdir().unwrap();
+        let project = links.path().join("project");
+        std::os::unix::fs::symlink(real.path(), &project).unwrap();
+        let missing = mesh_source(project.to_str().unwrap(), "meshes/late.mesh");
+        let file = real.path().join("meshes/late.mesh");
+        engine_fs::virtual_fs::create_dir_all(file.parent().unwrap()).unwrap();
+        engine_fs::virtual_fs::write_file(&file, b"mesh").unwrap();
+        assert_eq!(missing, mesh_source_for_file(&file));
+    }
+
     #[test]
     fn a_mesh_file_is_found_again_and_a_file_of_the_project_goes_first() {
         let project = tempfile::tempdir().unwrap();
@@ -2114,9 +2157,11 @@ mod tests {
             mesh_source_for_file(&file)
         };
 
-        // Not there yet: nothing is remembered.
-        assert!(mesh_source(root, "meshes/a.mesh").ends_with("a.mesh"));
+        // Not there yet, nor its folder: nothing is remembered, and it is named
+        // as it will be, which is how what waits for it hears of it.
+        let missing = mesh_source(root, "meshes/a.mesh");
         let a = own("meshes/a.mesh");
+        assert_eq!(missing, a);
         for _ in 0..2 {
             assert_eq!(mesh_source(root, "meshes/a.mesh"), a);
         }

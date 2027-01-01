@@ -8,3 +8,6 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 glam = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
+
+[lints]
+workspace = true

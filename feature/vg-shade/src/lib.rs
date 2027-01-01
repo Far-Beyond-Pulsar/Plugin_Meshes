@@ -100,7 +100,7 @@ pub(crate) fn shader_texts() -> &'static ShaderTexts {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn shader_text(rel: &str, embedded: &'static str) -> Cow<'static, str> {
-    helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
+    helio_core::shader::hot::source_text(helio_core::source_dir!(), rel, embedded)
 }
 
 /// No files to read.
@@ -481,6 +481,14 @@ impl VgShadeKernels {
     pub fn probe(&self) -> impl Fn() -> bool + Send + Sync + 'static {
         let built = Arc::clone(&self.0.built);
         move || !built.get().is_some_and(Compiling::is_pending)
+    }
+
+    /// Whether the kernels or a material program are being built now.
+    pub fn compiling(&self) -> bool {
+        self.0.built.get().is_some_and(Compiling::is_pending)
+            || self
+                .ready()
+                .is_some_and(|kernels| kernels.compile_states().0 > 0)
     }
 
     /// Starts the build if it is not and waits for it: for a run nothing
@@ -1260,7 +1268,7 @@ impl VgShade {
                 },
                 wgpu::BindGroupEntry {
                     binding: 13,
-                    resource: buf(self.published_words(&inputs)),
+                    resource: buf(self.published_words(inputs)),
                 },
                 wgpu::BindGroupEntry {
                     binding: 15,

@@ -184,7 +184,7 @@ fn level_triangles(
     who: u32,
 ) -> Result<BTreeMap<u32, Vec<[u32; 3]>>, BuildError> {
     let n = owner.len();
-    if level.indices.len() % 3 != 0 {
+    if !level.indices.len().is_multiple_of(3) {
         return Err(BuildError::BadIndexCount);
     }
     let count = level.indices.len() / 3;

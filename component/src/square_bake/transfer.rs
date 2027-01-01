@@ -140,6 +140,11 @@ fn read(image: &Image, uv: [f32; 2]) -> [u8; 4] {
     out
 }
 
+/// The surface is closed also where the source had holes.
+fn solid([r, g, b, _]: [u8; 4]) -> [u8; 4] {
+    [r, g, b, 255]
+}
+
 /// The normal the sources shade with at `hit`, in the tangent space of
 /// `frame`.
 fn normal(hit: Hit, sources: &Atlas, frame: &PackedVertex) -> [u8; 4] {
@@ -209,7 +214,7 @@ fn chart(
         };
         let [x, y] = [i as u32 % inner[0], i as u32 / inner[0]];
         texels[((y + GUTTER) * width + x + GUTTER) as usize] = Some([
-            read(&sources.base_color, hit.uv),
+            solid(read(&sources.base_color, hit.uv)),
             normal(hit, sources, &frame),
             read(&sources.orm, hit.uv),
             at(&sources.emissive, [0, 0, 0, 255]),
@@ -242,14 +247,14 @@ fn set_uvs(unwrapped: &mut Unwrapped, inner: &[[u32; 2]], packed: &Packed) {
     }
 }
 
-/// The unwrapped mesh with its UVs, and its atlas read from `source`, whose
-/// UVs are those of `sources`.
+/// The unwrapped mesh with its UVs, its atlas read from `source`, whose UVs are
+/// those of `sources`, and for each triangle the one of `source` nearest to it.
 pub(super) fn bake(
     mut unwrapped: Unwrapped,
     source: &MeshUpload,
     sources: &Atlas,
     settings: &BakeSettings,
-) -> Result<(MeshUpload, Atlas), BakeError> {
+) -> Result<(MeshUpload, Atlas, Vec<u32>), BakeError> {
     let (inner, packed) = layout(&unwrapped.charts, settings)?;
     let corners = source.indices.as_chunks::<3>().0.iter();
     let set = TriSet::new(
@@ -264,7 +269,17 @@ pub(super) fn bake(
         .map(|(island, &inner)| chart(island, inner, &unwrapped.mesh, source, &set, sources))
         .collect();
     set_uvs(&mut unwrapped, &inner, &packed);
+    let triangles = unwrapped.mesh.indices.as_chunks::<3>().0;
+    let nearest = triangles
+        .par_iter()
+        .map_init(Stack::default, |stack, triangle| {
+            let corners =
+                triangle.map(|i| Vec3::from(unwrapped.mesh.vertices[i as usize].position));
+            let middle = corners.into_iter().sum::<Vec3>() / 3.0;
+            set.nearest(middle.to_array(), u32::MAX, stack).tri
+        })
+        .collect();
     let glows = sources.emissive.is_some();
     let atlas = images(&charts, &packed, true, glows);
-    Ok((unwrapped.mesh, atlas))
+    Ok((unwrapped.mesh, atlas, nearest))
 }

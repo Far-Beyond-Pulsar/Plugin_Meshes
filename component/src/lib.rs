@@ -61,6 +61,7 @@ mod detail_memory;
 mod entity_map;
 #[cfg(feature = "gpu")]
 mod expected_geometry;
+pub mod geometry_memory;
 #[cfg(feature = "gpu")]
 pub mod host_part;
 #[cfg(feature = "gpu")]
@@ -127,6 +128,8 @@ mod plant_scene;
 mod pose_table;
 #[cfg(feature = "gpu")]
 mod proxy_pool;
+#[cfg(feature = "gpu")]
+mod ray_budget;
 #[cfg(feature = "gpu")]
 pub mod ray_scene;
 #[cfg(feature = "gpu")]

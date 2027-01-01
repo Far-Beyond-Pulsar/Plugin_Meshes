@@ -32,18 +32,32 @@ const REDUCTION: usize = 8;
 /// The fewest triangles a closed piece is reduced to.
 const PIECE: usize = 4;
 
-/// The merged surface of `source`, whose UVs read `read`, with its atlas and
-/// how far it is from `source`.
+/// A merged surface.
+pub(super) struct Made {
+    pub mesh: MeshUpload,
+    pub atlas: Atlas,
+    /// How far it is from its source.
+    pub error: f32,
+    /// For each of its triangles, the one of the source nearest to its middle.
+    pub nearest: Vec<u32>,
+}
+
+/// The merged surface of `source`, whose UVs read `read`.
 pub(super) fn merged(
     source: &MeshUpload,
     read: &Atlas,
     settings: &BakeSettings,
-) -> Result<(MeshUpload, Atlas, f32), BakeError> {
+) -> Result<Made, BakeError> {
     profiling::profile_scope!("Meshes::SquareBake::Remesh");
     let unwrapped = fitting(source, settings);
     let error = apart(source, &unwrapped.mesh);
-    let (mesh, atlas) = transfer::bake(unwrapped, source, read, settings)?;
-    Ok((mesh, atlas, error))
+    let (mesh, atlas, nearest) = transfer::bake(unwrapped, source, read, settings)?;
+    Ok(Made {
+        mesh,
+        atlas,
+        error,
+        nearest,
+    })
 }
 
 /// The surface at the finest cell size that fits the limits, unwrapped.

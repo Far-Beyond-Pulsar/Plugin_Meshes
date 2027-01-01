@@ -1212,7 +1212,7 @@ impl VgCullCore {
         let history_words = (config.history_bits.next_power_of_two().max(1024)) / 32;
         let buffers = Arc::new(VgCullBuffers::new(
             device,
-            config.initial_bin_capacity.min(MAX_BIN_CAPACITY).max(16),
+            config.initial_bin_capacity.clamp(16, MAX_BIN_CAPACITY),
             config.initial_queue_capacity.max(256),
             history_words,
             1,
@@ -1341,6 +1341,12 @@ impl VgCullCore {
             return Some(&self.kernels.pipelines.traverse);
         }
         self.narrower(device, traversal).ready()
+    }
+
+    /// Whether a narrower traversal is being compiled now.
+    pub fn compiling(&self) -> bool {
+        let mut narrower = self.kernels.narrower.iter().filter_map(OnceLock::get);
+        narrower.any(Compiling::is_pending)
     }
 
     /// The pipeline of a narrower `traversal`, its compile started on the first call.
@@ -1676,7 +1682,7 @@ impl VgCullCore {
     /// depth the drawers before it left (phase 0) and that depth with its own phase 0 over it
     /// (phase 1); `aux` is last frame's pyramid, read in phase 0. `aux` is ignored by any other
     /// run.
-    #[allow(clippy::too_many_arguments)] // One more than `record_phase`, which the tests call.
+    #[expect(clippy::too_many_arguments)] // One more than `record_phase`, which the tests call.
     pub fn record_phase_over(
         &mut self,
         rec: &mut CommandRecorder<'_>,
@@ -1821,7 +1827,7 @@ impl VgCullCore {
         group
     }
 
-    #[allow(clippy::too_many_arguments)] // The phase's inputs, each a distinct binding source.
+    #[expect(clippy::too_many_arguments)] // The phase's inputs, each a distinct binding source.
     fn bind_group0(
         &mut self,
         device: &wgpu::Device,

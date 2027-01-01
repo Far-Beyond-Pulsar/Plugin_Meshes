@@ -304,7 +304,7 @@ pub fn populate(world: &mut World) {
             {
                 // Short color runs and stone petal tracery avoid broad flat
                 // sectors while preserving per-material RGB RT transmission.
-                let colour = ((i / 2 + j * 3 + (i / 12) * 2) % 6) as usize;
+                let colour = (i / 2 + j * 3 + (i / 12) * 2) % 6;
                 if r0 == 0. {
                     panes[colour].triangle(center, center + u * r1, center + v * r1);
                 } else {

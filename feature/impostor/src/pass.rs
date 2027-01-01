@@ -620,6 +620,22 @@ impl RenderPass for ImpostorCullPass {
         "ImpostorCull"
     }
 
+    /// Atlases go up in slices, one budget a frame, and the host takes its
+    /// loads in only while frames are drawn.
+    fn needs_frame(&self) -> bool {
+        lock(&self.shared).uploading > 0 || self.runtime.host_pending()
+    }
+
+    /// What a view drew is read back a few frames later, and the host plans
+    /// the atlases' resolutions from it.
+    fn settling_frames(&self) -> u32 {
+        if self.runtime.demand_wanted() {
+            crate::demand::SETTLING_FRAMES
+        } else {
+            0
+        }
+    }
+
     fn ports(&self) -> &[PortDecl] {
         &self.decls
     }
@@ -811,7 +827,6 @@ pub struct ImpostorGBufferPass {
 
 impl ImpostorGBufferPass {
     // What a graph sets this drawer up with, each from its own setting.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
         runtime: ImpostorRuntime,
@@ -1068,6 +1083,11 @@ impl RenderPass for ImpostorGBufferPass {
         helio_mesh_api::IMPOSTOR_DEBUG_CATEGORY
     }
 
+    /// The debug and compute programs are made off the frame.
+    fn needs_frame(&self) -> bool {
+        self.debug.compiling() || self.compute.as_ref().is_some_and(|c| c.compiling())
+    }
+
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let globals = Globals::new(ctx, &self.runtime, self.switch);
         ctx.queue
@@ -1261,8 +1281,8 @@ impl RenderPass for ImpostorGBufferPass {
                 pass.set_pipeline(match (far, kit) {
                     (true, Some(kit)) if hexagon => &kit.hexagon_pipeline,
                     (true, Some(kit)) => &kit.far_pipeline,
-                    (true, None) if hexagon => &*self.hexagon_pipeline,
-                    (true, None) => &*self.far_pipeline,
+                    (true, None) if hexagon => &self.hexagon_pipeline,
+                    (true, None) => &self.far_pipeline,
                     (false, _) => pipeline,
                 });
                 for slot in 0..offer.slots.min(draws.slots) {

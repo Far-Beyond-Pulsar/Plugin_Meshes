@@ -92,6 +92,8 @@ pub struct MeshesHostPart {
     render_scale: f32,
     /// Where the camera was at the last published frame (world space).
     eye: glam::DVec3,
+    /// Pixels across that a sphere of 1 m radius is 1 m from that camera.
+    pixels: Option<f32>,
     /// What the Problems panel says about the settings.
     findings: crate::settings_findings::SettingsFindings,
     /// Virtual geometry's loaded detail beside its limit.
@@ -151,6 +153,7 @@ impl MeshesHostPart {
             settings_override: None,
             render_scale: 1.0,
             eye: glam::DVec3::ZERO,
+            pixels: None,
             findings: Default::default(),
             detail: Default::default(),
             lod_findings: Default::default(),
@@ -188,6 +191,12 @@ impl MeshesHostPart {
     /// ones (`None` restores them); takes effect next frame.
     pub fn set_virtual_geometry_settings(&mut self, settings: Option<VirtualGeometrySettings>) {
         self.settings_override = settings;
+    }
+}
+
+impl Default for MeshesHostPart {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -312,6 +321,7 @@ impl RenderHostPart for MeshesHostPart {
         device: &Arc<wgpu::Device>,
         mirror: &GpuMirrorHandle,
     ) -> Vec<Box<dyn SceneDerivation>> {
+        crate::geometry_memory::track(mirror);
         let skins = crate::skin_cache::SkinCache::new(device.clone());
         let skin_buffers = skins.derivation();
         self.skin_cache = Some(skins);
@@ -352,6 +362,9 @@ impl RenderHostPart for MeshesHostPart {
             .unwrap_or_else(vg_settings)
             .sanitized();
         let clade = clade_settings().at_scale(self.render_scale);
+        self.owned_geometry
+            .link()
+            .set_clade_geometry_shadows(clade.geometry_shadows);
         let mirror = {
             let scene = {
                 profiling::profile_scope!("meshes: scene read lock");
@@ -434,8 +447,12 @@ impl RenderHostPart for MeshesHostPart {
         }
         {
             profiling::profile_scope!("instanced_meshes.sync");
-            self.instanced
-                .sync(scene, &self.owned_geometry, self.virtual_geometry.runtime());
+            self.instanced.sync(
+                scene,
+                &self.owned_geometry,
+                self.virtual_geometry.runtime(),
+                self.pixels,
+            );
         }
         if let Some(mut rays) = self.ray_scene.get() {
             profiling::profile_scope!("ray_scene.stream");
@@ -485,6 +502,12 @@ impl RenderHostPart for MeshesHostPart {
         self.render_scale = renderer.render_scale();
         if let Some(camera) = camera {
             self.eye = camera.eye;
+            // An orthographic view shows a piece as wide at any distance.
+            self.pixels = Some(if camera.proj.w_axis.w != 0.0 {
+                f32::INFINITY
+            } else {
+                camera.proj.y_axis.y.abs() * renderer.output_height() as f32
+            });
         }
         if self.instanced.takes_rebuild() | self.plants.takes_rebuild() {
             renderer.request_graph_rebuild();
@@ -559,6 +582,16 @@ impl RenderHostPart for MeshesHostPart {
         }
         self.impostors.report(&stats);
         self.instanced.report(&stats);
+        // Loads finish on their own threads: a still viewport draws until
+        // they are taken in.
+        self.impostors
+            .runtime()
+            .set_host_pending(self.impostors.pending());
+        self.virtual_geometry.runtime().set_host_pending(
+            self.virtual_geometry.pending()
+                || self.owned_geometry.pending()
+                || self.instanced.pending(),
+        );
         #[cfg(feature = "prepare")]
         self.loading.follow(
             self.virtual_geometry.loading_meshes(),
@@ -609,6 +642,8 @@ impl RenderHostPart for MeshesHostPart {
                     &helio_mesh_api::RAY_GROUND_ROWS,
                     Arc::new(rays.ground_rows()),
                 );
+                renderer
+                    .set_scene_payload(&helio_mesh_api::RAY_GROUND_CHANGES, rays.ground_changes());
                 // In display pixels: never fewer than the rendered ones a ray's footprint counts in.
                 renderer.set_scene_payload(
                     &helio_mesh_api::RAY_DRAWN_ERROR,

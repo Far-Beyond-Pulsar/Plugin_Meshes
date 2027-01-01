@@ -24,10 +24,25 @@ primitives!(
     "SM_Torus"
 );
 
-fn embedded_primitive(path: &Path) -> Option<crate::mesh_cache::MeshAssetUpload> {
+fn primitive_bytes(path: &Path) -> Option<&'static [u8]> {
     let stem = path.file_stem()?.to_str()?;
     let (_, bytes) = PRIMITIVES.iter().find(|(name, _)| *name == stem)?;
-    crate::mesh_cache::decode_asset(bytes).map(|(asset, _)| asset)
+    Some(bytes)
+}
+
+fn embedded_primitive(path: &Path) -> Option<crate::mesh_cache::MeshAssetUpload> {
+    crate::mesh_cache::decode_asset(primitive_bytes(path)?).map(|(asset, _)| asset)
+}
+
+/// The local bounds of the primitive that `path` names, measured on what is
+/// drawn for it: a project may have a model of its own there. Primitives are
+/// small, so one that is a source model is converted for it.
+pub(crate) fn primitive_bounds(path: &Path) -> Option<crate::mesh_cache::MeshLocalBounds> {
+    if is_native(path) {
+        return None;
+    }
+    primitive_bytes(path)?;
+    crate::mesh_cache::MeshLocalBounds::from_geometry(&load_source(path)?.geometry)
 }
 
 /// Load a mesh file from disk (or an embedded primitive) into a
@@ -111,10 +126,10 @@ fn is_native(path: &Path) -> bool {
 /// be hashed, is rewritten as the current version, which stores it. That is an
 /// optimization: a failure (a read-only project) changes nothing for the load.
 fn note_native(path: &Path, id: u128, version: u32) {
-    if version == 1 {
-        if let Err(error) = crate::mesh_cache::upgrade_asset(path) {
-            tracing::debug!("[meshes] {}: not upgraded: {error}", path.display());
-        }
+    if version == 1
+        && let Err(error) = crate::mesh_cache::upgrade_asset(path)
+    {
+        tracing::debug!("[meshes] {}: not upgraded: {error}", path.display());
     }
     crate::mesh_cache::prime_content_id_cache(path, id);
 }

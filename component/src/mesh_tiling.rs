@@ -200,7 +200,10 @@ pub fn tile(
     settings: &TileSettings,
 ) -> Option<Tiled> {
     let triangles = indices.len() / 3;
-    if !settings.enabled || indices.len() % 3 != 0 || (triangles as u64) < settings.min_triangles {
+    if !settings.enabled
+        || !indices.len().is_multiple_of(3)
+        || (triangles as u64) < settings.min_triangles
+    {
         return None;
     }
     let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
