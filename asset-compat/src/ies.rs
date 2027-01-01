@@ -101,6 +101,13 @@ impl IesProfile {
             return Err(IesError::Parse("Zero angle count".into()));
         }
 
+        // Each value takes bytes of the file, so a count over its length is a
+        // wrong one. Checked before room is made for the values.
+        let expected = n_h_angles
+            .checked_mul(n_v_angles)
+            .filter(|expected| *expected <= bytes.len())
+            .ok_or_else(|| IesError::Parse("More angles than the file holds".into()))?;
+
         // Read vertical angles
         let mut v_angles = Vec::with_capacity(n_v_angles);
         while v_angles.len() < n_v_angles && line_idx < lines.len() {
@@ -140,7 +147,6 @@ impl IesProfile {
         }
 
         // Read candela values (n_h_angles × n_v_angles)
-        let expected = n_h_angles * n_v_angles;
         let mut candela = Vec::with_capacity(expected);
         while candela.len() < expected && line_idx < lines.len() {
             for token in lines[line_idx].split_whitespace() {
@@ -298,6 +304,12 @@ mod tests {
         assert_eq!(profile.height, 256);
         assert!((profile.lumens - 1000.0).abs() < 0.1);
         assert_eq!(profile.texture_data.len(), 256 * 256);
+    }
+
+    #[test]
+    fn angle_counts_over_the_file_are_refused() {
+        let file = b"IESNA:LM-63-2002\nTILT=NONE\n1 1000 1 4000000000 4000000000 1 2 0 0 0\n1 1 100\n0 0 0 0 0 0 0 0\n";
+        assert!(IesProfile::parse(file).is_err());
     }
 
     #[test]
