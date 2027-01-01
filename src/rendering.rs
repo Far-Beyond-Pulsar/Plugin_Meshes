@@ -24,12 +24,10 @@ fn configure_renderer(config: helio::RendererConfig) -> helio::RendererConfig {
     )
 }
 
-// The visibility bake, as Nebula runs it.
-pulsar_nebula::inventory::submit! {
-    helio_pass_baked_visibility::visibility_builder(pulsar_plugins::origin!())
-}
-
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
+    // The visibility bake, as Nebula runs it.
+    p.add(helio_pass_baked_visibility::visibility_builder(p.origin()));
+
     // The object batch (first in the frame's prepare slot), its culling, the
     // G-buffer, shadow, forward and transparent drawers and virtual geometry.
     p.add(RenderFeatureRegistration {

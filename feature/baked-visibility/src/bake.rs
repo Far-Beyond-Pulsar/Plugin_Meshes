@@ -92,7 +92,7 @@ pub fn run_bake_blocking(
             BuilderJob {
                 title: format!("Visibility: {scene_name}"),
                 builder: &VISIBILITY,
-                input: baking::encode(&(scene, config)).map_err(BakeError)?,
+                input: baking::encode(&(scene, config)).map_err(BakeError)?.into(),
                 store: store.as_ref().map(|store| store as &dyn ResultStore),
                 resources: baking::resources(device, queue),
                 output: &mut output,
