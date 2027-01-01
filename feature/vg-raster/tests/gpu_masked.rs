@@ -648,8 +648,6 @@ fn depth_map(
             contexts: &contexts,
             poses: None,
             spaces: &spaces,
-            published_objects: None,
-            composed_parts: None,
             materials: &alpha.materials,
             textures: MaterialTextureBindings {
                 material_textures: &alpha.material_textures,

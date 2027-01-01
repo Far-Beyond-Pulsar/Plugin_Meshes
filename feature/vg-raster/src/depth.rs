@@ -39,9 +39,6 @@ pub struct VgDepthInputs<'a> {
     pub poses: Option<&'a wgpu::Buffer>,
     /// The frame's coordinate spaces.
     pub spaces: &'a wgpu::Buffer,
-    /// The object rows and part rows of the run's published instances; `None`: it has none.
-    pub published_objects: Option<&'a wgpu::Buffer>,
-    pub composed_parts: Option<&'a wgpu::Buffer>,
     pub materials: &'a wgpu::Buffer,
     pub textures: helio_mats::MaterialTextureBindings<'a>,
 }
