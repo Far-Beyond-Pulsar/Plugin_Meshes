@@ -194,6 +194,12 @@ impl MeshesHostPart {
     }
 }
 
+impl Default for MeshesHostPart {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Use `settings` instead of the project's virtual-geometry settings on
 /// `renderer`'s scene renderers, now and when it builds one (`None`
 /// restores them). Tests and tools.

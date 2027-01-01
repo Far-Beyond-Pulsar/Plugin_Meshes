@@ -546,7 +546,7 @@ fn move_one(world: &mut World, scene: &BenchScene, frame: usize) {
         transform.w_axis.z,
         object.bounds[3],
     ];
-    *object = object.with_transform(transform, bounds).into();
+    *object = object.with_transform(transform, bounds);
 }
 
 /// Every light bobs vertically each frame, written through `World::get_mut`.

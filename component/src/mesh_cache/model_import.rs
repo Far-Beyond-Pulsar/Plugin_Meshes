@@ -256,10 +256,10 @@ pub fn resolve_options(native: &Path, ext: &str) -> HashMap<String, Box<dyn Any 
     if let Some(root) = engine_state::get_project_path() {
         let root = Path::new(&root);
         let key = engine_fs::import_options::asset_key(root, native);
-        if let Some(json) = engine_fs::import_options::get(root, &key) {
-            if let Ok(values) = serde_json::from_value::<helio_asset_compat::OptionValues>(json) {
-                return hashmap_from_option_values(&values);
-            }
+        if let Some(json) = engine_fs::import_options::get(root, &key)
+            && let Ok(values) = serde_json::from_value::<helio_asset_compat::OptionValues>(json)
+        {
+            return hashmap_from_option_values(&values);
         }
     }
     let defaults = options_schema(ext)

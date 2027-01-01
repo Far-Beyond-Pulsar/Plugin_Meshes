@@ -639,9 +639,10 @@ pub(crate) fn link_diagnostics(
             .repair("Bind the mesh to a skeleton in the Skeletal Mesh editor"),
         );
     }
-    if let Some(legacy) = legacy_skeleton {
-        if mesh_skeleton.is_some_and(|m| m != legacy) {
-            out.push(
+    if let Some(legacy) = legacy_skeleton
+        && mesh_skeleton.is_some_and(|m| m != legacy)
+    {
+        out.push(
                 Diagnostic::warning(
                     "component.legacy_skeleton_disagrees",
                     "This component was saved with a skeleton that differs from its mesh's; the mesh's skeleton is used and the old value is dropped on the next save",
@@ -649,7 +650,6 @@ pub(crate) fn link_diagnostics(
                 .at("skeleton")
                 .repair("Check that the mesh is the one you meant, then save the scene"),
             );
-        }
     }
     out
 }

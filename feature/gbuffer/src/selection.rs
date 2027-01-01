@@ -540,7 +540,7 @@ impl RenderPass for SelectionMaskPass {
             self.bind = Some((bound, group));
         }
         // The slot indexes the selected rows.
-        let slots = self.draw_slots.buffer(&ctx.device, capacity).clone();
+        let slots = self.draw_slots.buffer(ctx.device, capacity).clone();
         let pool_vertices = ctx
             .rows(self.ports.pool_vertices)
             .map(|handle| handle.buffer);

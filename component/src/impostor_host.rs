@@ -667,8 +667,8 @@ pub(crate) fn baked_with(identity: Identity, options: &BakeOptions) -> Identity 
 /// (colour and material BC7, depth with coverage and the normal BC5) and the
 /// material map starts a level down: 3.25 bytes a texel against 16.
 pub fn gpu_texels(impostor: &Impostor, compress: bool) -> AtlasTexels {
-    use helio_component::cooked_texture::{CookFormat, compress_level};
     use helio_impostor_format::{MAP_COLOUR, MAP_DEPTH, MAP_NORMAL, MAP_SURFACE, MAPS};
+    use helio_textures::cooked_texture::{CookFormat, compress_level};
     use rayon::prelude::*;
     let desc = impostor.desc;
     let levels = (impostor.levels.len() as u32).min(desc.mips);
@@ -1537,12 +1537,12 @@ impl ImpostorHost {
         if self.instances.get(&entity).copied() == key {
             return false;
         }
-        if let Some(old) = self.instances.remove(&entity) {
-            if let Some(set) = self.by_key.get_mut(&old) {
-                set.remove(&entity);
-                if set.is_empty() {
-                    self.by_key.remove(&old);
-                }
+        if let Some(old) = self.instances.remove(&entity)
+            && let Some(set) = self.by_key.get_mut(&old)
+        {
+            set.remove(&entity);
+            if set.is_empty() {
+                self.by_key.remove(&old);
             }
         }
         if let Some(key) = key {

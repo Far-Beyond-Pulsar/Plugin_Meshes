@@ -8,5 +8,8 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 helio-impostor-format = { workspace = true }
 glam = { workspace = true }
-rayon = "1"
+rayon = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
+
+[lints]
+workspace = true

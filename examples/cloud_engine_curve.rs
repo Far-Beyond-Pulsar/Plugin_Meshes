@@ -1,6 +1,7 @@
 // Cloud Engine's autonomous Bézier brush variant.
 // Keep the rendering implementation shared with the base example.
 #[path = "cloud_engine.rs"]
+#[expect(dead_code, reason = "its own `main`")]
 mod cloud_engine;
 
 fn main() {
