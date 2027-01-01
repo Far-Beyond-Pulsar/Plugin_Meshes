@@ -88,7 +88,8 @@ pub fn march_source(length: u32) -> String {
 /// The resolve's shader as given to the shader loader.
 pub fn resolve_source(length: u32) -> String {
     format!(
-        "enable wgpu_binding_array;\n{}\n{}\n{}",
+        "enable wgpu_binding_array;\n{}\n{}\n{}\n{}",
+        include_str!("../shaders/impostor_draw.wgsl"),
         include_str!("../shaders/impostor_gbuffer.wgsl"),
         include_str!("../shaders/impostor_resolve.wgsl"),
         march_stack(length)

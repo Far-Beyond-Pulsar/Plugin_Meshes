@@ -15,8 +15,22 @@ bytemuck = { workspace = true, features = ["derive"] }
 log = { workspace = true }
 
 [dev-dependencies]
+# A frame of each pipeline, compared (`like_deferred_gpu`): the lights' host and
+# the sky's rows light it.
+helio = { workspace = true }
+helio-light-host = { workspace = true }
+helio-mesh-host = { workspace = true }
+helio-gi-api = { workspace = true }
+# Deferred's reading of the probes, which forward's is compared with.
+helio-pass-gi = { workspace = true }
+helio-pass-sky = { workspace = true, features = ["host-rows"] }
+helio-presets = { workspace = true }
+pulsar_scenedb = { workspace = true }
+helio-mats = { workspace = true, features = ["host-rows"] }
+glam = { workspace = true }
 naga = { workspace = true, features = ["wgsl-in"] }
 pollster = { workspace = true }
+half = { workspace = true }
 
 [lints]
 workspace = true

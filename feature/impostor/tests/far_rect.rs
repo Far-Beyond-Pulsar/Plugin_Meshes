@@ -1,4 +1,4 @@
-//! The far proxy's geometry (`vs_far` in `impostor_gbuffer.wgsl`), checked on the CPU: the
+//! The far proxy's geometry (`vs_far` in `impostor_draw.wgsl`), checked on the CPU: the
 //! rectangle must cover the silhouette of the box seen from the eye and lie nearer the eye than any
 //! point of the box, so that a ray through any pixel of the box meets the rectangle first.
 
