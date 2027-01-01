@@ -52,8 +52,40 @@ impl Importer for ModelImporter {
         source: &Path,
         options: &OptionValues,
     ) -> Result<Vec<(String, String)>, String> {
-        let scene = mesh_cache::load_import_scene(source, options, false)?;
+        // The window previews a new import with `auto`: show it as it will be.
+        let mut values = mesh_cache::hashmap_from_option_values(
+            &mesh_cache::option_values_from_hashmap(options),
+        );
+        let dir = source.parent().unwrap_or_else(|| Path::new(""));
+        self.settle_options(&mut values, &self.asset_path(dir, source), None);
+        let scene = mesh_cache::load_import_scene(source, &values, false)?;
         Ok(preview::lines(&scene, &Settings::read(options)))
+    }
+    fn settle_options(
+        &self,
+        options: &mut OptionValues,
+        asset: &Path,
+        earlier: Option<&asset_import::ImportRecord>,
+    ) {
+        if settings::units_of(options).as_deref() != Some(settings::FILE_UNITS_AUTO) {
+            return;
+        }
+        let earlier = match earlier {
+            Some(record) => Some(
+                record
+                    .options
+                    .as_ref()
+                    .and_then(mesh_cache::option_values_from_json)
+                    .and_then(|options| settings::units_of(&options)),
+            ),
+            // No record, and yet its files are there.
+            None => asset_import::replaced_file(self, asset).map(|_| None),
+        };
+        let units = settings::settled_units(earlier.as_ref().map(|units| units.as_deref()));
+        options.insert(
+            helio_asset_compat::FILE_UNITS.to_string(),
+            Box::new(units.to_string()),
+        );
     }
     fn remedy(&self, problem: &str) -> Option<String> {
         if problem.contains("no sectioned mesh geometry") || problem.contains("no geometry") {

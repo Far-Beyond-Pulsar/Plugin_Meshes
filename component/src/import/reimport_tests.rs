@@ -3,7 +3,7 @@
 
 use super::ModelImporter;
 use asset_import::db::ImportOutput;
-use asset_import::{Imported, Importer, OptionValues, Previous};
+use asset_import::{ImportRecord, Imported, Importer, OptionValues, Previous};
 use std::path::{Path, PathBuf};
 
 /// A USD file with one triangle mesh per `(name, width)`. Meshes that share a
@@ -182,4 +182,59 @@ fn an_import_that_fails_part_way_takes_its_new_files_away() {
         door,
         "what was there before is left"
     );
+}
+
+#[test]
+fn a_new_import_takes_the_files_unit_and_an_older_one_keeps_its_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("crate.usda");
+    let text =
+        source(&[("Box", 100.0)]).replacen("usda 1.0\n", "usda 1.0\n(metersPerUnit = 0.01)\n", 1);
+    std::fs::write(&file, text).unwrap();
+    let asset = root.join("crate.mesh");
+    // The options of the import window for a file, as the import service runs them.
+    let run = |earlier: Option<&ImportRecord>| {
+        let mut options = ModelImporter.stored_options(
+            &asset,
+            "usda",
+            Some(&serde_json::json!({ "file_units": "auto" })),
+        );
+        ModelImporter.settle_options(&mut options, &asset, earlier);
+        let previous = Previous {
+            project_root: root,
+            outputs: &[],
+        };
+        ModelImporter
+            .import(&file, &asset, &options, &previous)
+            .unwrap();
+        (
+            ModelImporter.serialize_options(&options),
+            width(root, "crate.mesh"),
+        )
+    };
+    let record = |options| ImportRecord {
+        source: "crate.usda".into(),
+        source_hash: String::new(),
+        source_size: 0,
+        asset: "crate.mesh".into(),
+        importer: "mesh".into(),
+        options: Some(options),
+        outputs: Vec::new(),
+        companions: Vec::new(),
+    };
+
+    let (kept, size) = run(None);
+    assert_eq!(kept["file_units"], "file");
+    assert_eq!(size, 1.0);
+
+    // A record made before the option existed, with the scale set by hand.
+    let (older, size) = run(Some(&record(serde_json::json!({ "import_scale": 0.01 }))));
+    assert_eq!(older["file_units"], "ignore");
+    assert_eq!(size, 100.0);
+    assert_eq!(run(Some(&record(older))).1, 100.0);
+    assert_eq!(run(Some(&record(kept))).1, 1.0);
+
+    // Its file is there and no record says how it was made.
+    assert_eq!(run(None).1, 100.0);
 }

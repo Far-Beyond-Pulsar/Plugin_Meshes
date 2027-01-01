@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use helio_mats::{MaterialGlass, MaterialRow, FLAG_ALPHA_BLEND, FLAG_TRANSPARENT_ONLY};
+use helio_mats::{FLAG_ALPHA_BLEND, FLAG_TRANSPARENT_ONLY, MaterialGlass, MaterialRow};
 use serde_json::Value;
 
 /// The material extensions of one glTF material a reader acts on, and the
