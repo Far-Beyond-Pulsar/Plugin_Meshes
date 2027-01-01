@@ -494,7 +494,7 @@ pub fn loadable(source: &Path, document: Option<&GltfDocument>) -> LoadablePath 
 
 fn write_glb(path: &Path, json: &[u8], bin: Option<&[u8]>) -> bool {
     let pad = |mut bytes: Vec<u8>, with: u8| {
-        while bytes.len() % 4 != 0 {
+        while !bytes.len().is_multiple_of(4) {
             bytes.push(with);
         }
         bytes

@@ -47,7 +47,7 @@ impl Default for Look {
     fn default() -> Self {
         // (-0.35, 0.8, 0.55), normalised.
         Self {
-            to_light: [-0.339_137_5, 0.775_171_4, 0.532_930_36],
+            to_light: [-0.339_137_5, 0.775_171_4, 0.532_930_4],
             ambient: 0.34,
             exposure: 1.35,
         }

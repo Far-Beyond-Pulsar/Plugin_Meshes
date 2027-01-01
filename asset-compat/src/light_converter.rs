@@ -45,11 +45,7 @@ impl LightPlace {
 
     /// Half the cone whose angle the source gives as `angle`.
     fn half_cone(&self, angle: f32) -> f32 {
-        if self.fbx {
-            0.5 * angle
-        } else {
-            angle
-        }
+        if self.fbx { 0.5 * angle } else { angle }
     }
 }
 

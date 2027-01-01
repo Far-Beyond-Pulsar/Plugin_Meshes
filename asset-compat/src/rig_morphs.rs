@@ -6,8 +6,8 @@
 use std::collections::{HashMap, HashSet};
 
 use glam::{Mat3, Mat4, Vec3};
-use solid_rs::scene::{Animation, AnimationTarget, Interpolation, Mesh, MorphTarget, NodeId};
 use solid_rs::Scene;
+use solid_rs::scene::{Animation, AnimationTarget, Interpolation, Mesh, MorphTarget, NodeId};
 
 use crate::rig_converter::Curve;
 
@@ -535,9 +535,11 @@ mod tests {
         let linear = Interpolation::Linear;
         b.push_animation(clip("Smile", vec![weight(node, 0, linear, &[0.0, 1.0])]));
         let scene = b.build();
-        assert!(crate::extract_rigs(&scene, &centimetres(false))
-            .unwrap()
-            .is_empty());
+        assert!(
+            crate::extract_rigs(&scene, &centimetres(false))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(crate::unrigged_animations(&scene, &[]), ["Smile"]);
 
         let rigs = crate::extract_rigs(&scene, &centimetres(true)).unwrap();

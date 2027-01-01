@@ -399,6 +399,11 @@ impl RenderPass for MeshHitSurfacePass {
         &self.decls
     }
 
+    /// A hit program compiles off the frame.
+    fn needs_frame(&self) -> bool {
+        self.surfaces.programs.compile_states().0 > 0
+    }
+
     fn diagnostics(&self) -> Option<String> {
         self.unevaluated.as_ref().map(Unevaluated::report)
     }

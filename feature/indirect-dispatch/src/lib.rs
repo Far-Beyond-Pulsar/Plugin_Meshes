@@ -233,7 +233,7 @@ impl IndirectDispatchPass {
             ("STAT_INSTANCES", INSTANCES),
         ]);
         let pipeline = helio_core::shader::create_compute_pipeline_deferred(
-            &device,
+            device,
             wgpu::ComputePipelineDescriptor {
                 label: Some("IndirectDispatch Pipeline"),
                 layout: Some(&pipeline_layout),

@@ -98,6 +98,8 @@ struct State {
     batches: VecDeque<Queued>,
     /// Bakes in progress ([`ImpostorRuntime::bake_session`]).
     sessions: u32,
+    /// The host has atlases being read or prepared.
+    host_pending: bool,
 }
 
 /// A batch's answer, or why it will never have one.
@@ -501,6 +503,16 @@ impl ImpostorRuntime {
             reply,
         });
         answer
+    }
+
+    /// The host says whether atlases are being read or prepared: it takes
+    /// them in only while frames are drawn.
+    pub fn set_host_pending(&self, pending: bool) {
+        self.state().host_pending = pending;
+    }
+
+    pub fn host_pending(&self) -> bool {
+        self.state().host_pending
     }
 
     /// Whether a bake is in progress or a batch waits.

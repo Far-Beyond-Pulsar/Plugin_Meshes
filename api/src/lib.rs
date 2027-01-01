@@ -17,11 +17,16 @@
 //!   ([`RAY_PROGRAMS`]) and the emitting sections as the frame's lights
 //!   ([`RAY_EMITTERS`]).
 //!
+//! What bakes give a frame (lightmap regions, the potentially visible set) is
+//! here too ([`LIGHTMAP_REGIONS`], [`BAKED_PVS`]): the meshes' passes read it.
+//!
 //! No passes: a kind that reads meshes depends on this crate, never on the
 //! meshes' feature crates. With `host-rows`, the rows as SceneDB components
 //! for standalone hosts ([`host_rows`]).
 
 mod asset_types;
+#[cfg(feature = "gpu")]
+mod baked;
 #[cfg(feature = "gpu")]
 mod canopy_volumes;
 #[cfg(feature = "gpu")]
@@ -91,6 +96,11 @@ pub use vg_columns::{
 };
 
 pub use asset_types::{MeshUpload, PackedVertex, SectionedMeshUpload, SkinVertex};
+#[cfg(feature = "gpu")]
+pub use baked::{
+    bake_mesh_id, baked_object_row, BakedPvsData, LightmapRegion, BAKED_PVS, LIGHTMAP_REGIONS,
+    LIGHTMAP_REGIONS_MARKER, LIGHTMAP_REGIONS_SNIPPET, LIGHTMAP_UV,
+};
 #[cfg(feature = "gpu")]
 pub(crate) use canopy_volumes::box_distance_squared;
 #[cfg(feature = "gpu")]
@@ -204,12 +214,12 @@ pub use rows::{
 };
 #[cfg(feature = "gpu")]
 pub use shadow_proxies::{
-    ClusterCasterDrawer, ClusterCasterFace, ClusterCasterFrame, ShadowCasterSource, ShadowProxies,
-    ShadowProxyBuffers, ShadowProxyDrawer, ShadowProxyFace, ShadowProxyState, ShadowSourceFrame,
-    ShadowSourceJob, ShadowSourceLists, TracedCasterSource, TracedGather, TracedTree,
-    MAX_SOURCE_FACES, SHADOW_PAGES_SNIPPET, SHADOW_PROXY_RULE_SNIPPET, TRACED_COUNT_TREES,
-    TRACED_DISPATCH_WORDS, TRACED_GRID_SPAN, TRACED_MAX_RADIUS, TRACED_PLACED,
-    TRACED_SHADOWS_SNIPPET, TRACED_SLOTS, TRACED_TREE_BYTES,
+    ClusterCasterDrawer, ClusterCasterFace, ClusterCasterFrame, ClusterCasterSource,
+    PublishedCasters, ShadowCasterSource, ShadowProxies, ShadowProxyBuffers, ShadowProxyDrawer,
+    ShadowProxyFace, ShadowProxyState, ShadowSourceFrame, ShadowSourceJob, ShadowSourceLists,
+    TracedCasterSource, TracedGather, TracedTree, MAX_SOURCE_FACES, SHADOW_PAGES_SNIPPET,
+    SHADOW_PROXY_RULE_SNIPPET, TRACED_COUNT_TREES, TRACED_DISPATCH_WORDS, TRACED_GRID_SPAN,
+    TRACED_MAX_RADIUS, TRACED_PLACED, TRACED_SHADOWS_SNIPPET, TRACED_SLOTS, TRACED_TREE_BYTES,
 };
 
 #[cfg(feature = "gpu")]

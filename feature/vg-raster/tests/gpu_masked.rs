@@ -644,6 +644,7 @@ fn depth_map(
             visible: &visible,
             vg_instances: &instances,
             objects: &objects,
+            published: None,
             contexts: &contexts,
             poses: None,
             spaces: &spaces,

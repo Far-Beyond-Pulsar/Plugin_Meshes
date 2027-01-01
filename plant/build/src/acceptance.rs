@@ -101,7 +101,7 @@ pub(crate) fn basis(d: V3) -> (V3, V3) {
 
 /// Fractional coverage of triangles projected on (u, v): a grid of `nx x ny` pixels of `px`
 /// units from (`u0`, `v0`), each sampled at `k x k` points, offset by (`du`, `dv`) units.
-#[allow(clippy::too_many_arguments)] // one raster's frame: origin, grid, samples, offset
+#[expect(clippy::too_many_arguments)] // one raster's frame: origin, grid, samples, offset
 fn coverage(
     tris: &[[[f32; 2]; 3]],
     u0: f32,

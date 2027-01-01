@@ -12,12 +12,18 @@
 //! - [`features`]: the meshes' Helio features, for a host's preset
 //!   (`helio_presets::Preset::with_features`).
 //! - Imported scenes' materials ([`upload_scene_materials`]).
+//! - Bakes: what they read of a world ([`bake_scene_from_world`]) and the
+//!   visibility bake ([`bake_visibility`]). The light's are
+//!   `helio_light_host::bake_lighting`.
 
+mod bake;
 pub mod ray_proxies;
 pub mod ray_tracing;
+pub use bake::{bake_scene_from_world, bake_visibility, mesh_upload_to_bake};
 /// The meshes' row components (helio-mesh-api's `host_rows`, where
 /// their rows are defined).
 pub use helio_mesh_api::host_rows::{MeshComponent, RenderGroupComponent, StaticObjectComponent};
+pub use helio_pass_baked_visibility::{BakedVisibility, PvsConfig};
 
 /// The meshes' Helio features: the object batch, its culling, the drawers
 /// (G-buffer, shadow casters, forward, transparent), virtual geometry and
@@ -26,6 +32,7 @@ pub fn features() -> helio_feature_api::FeatureSet {
     helio_feature_api::FeatureSet::new()
         .with(helio_pass_object_batch::ObjectBatchFeature)
         .with(helio_pass_occlusion_cull::MeshCulling)
+        .with(helio_pass_baked_visibility::BakedVisibilityFeature)
         .with(helio_pass_gbuffer::GBufferDrawers)
         .with(helio_pass_gbuffer::SelectionDrawers)
         .with(helio_pass_shadow::ShadowDrawers)

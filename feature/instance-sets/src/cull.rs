@@ -572,7 +572,6 @@ impl SetCull {
 
     /// Records the late half: `now` is the pyramid of the frame's depth
     /// with the run's first half over it.
-    #[allow(clippy::too_many_arguments)] // The run's own resources, bound once.
     pub fn record_late(
         &self,
         device: &wgpu::Device,
