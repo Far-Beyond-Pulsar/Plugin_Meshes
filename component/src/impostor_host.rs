@@ -63,7 +63,7 @@ use crate::impostor_store::{Store, place};
 use crate::virtual_geometry_instances::{IMPOSTOR_READY_KEY, IMPOSTOR_READY_ROW_BYTES, Output};
 
 /// Bumps whenever the same mesh and surfaces would bake differently.
-const BAKE_REVISION: u32 = 6;
+pub(crate) const BAKE_REVISION: u32 = 6;
 
 /// What the identity of a mesh that glows is made of besides: an atlas of one
 /// holds its emission. Meshes that do not glow keep the identity they had.

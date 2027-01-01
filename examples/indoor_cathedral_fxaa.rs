@@ -25,7 +25,7 @@
 use meshes_examples::v3_demo_common;
 
 use helio::{Camera, HelioAction, HelioCommandBridge, Renderer, RendererBuilder, RendererConfig};
-use helio_bake::BakeConfig;
+use helio_light_host::LightBakeConfig;
 use pulsar_scenedb::{Entity, SceneDb};
 use v3_demo_common::{
     box_mesh, make_material, new_scene_db_with_gpu_mirror, plane_mesh, point_light,
@@ -199,10 +199,8 @@ impl ApplicationHandler for App {
         let mut scene_db = new_scene_db_with_gpu_mirror(&device, &queue);
         let mut renderer = RendererBuilder::new(config, scene_db_handle(&scene_db))
             .with_editor_mode(true)
-            .with_graph(helio_mesh_host::presets::with(
+            .with_graph(helio_mesh_host::presets::preset(
                 helio_presets::Preset::DeferredFxaa,
-                // Baked lighting: adds its nodes once the cathedral is baked.
-                &helio_bake_host::features(),
             ))
             .build_with_graphics_context(&mut graphics)
             .expect("Helio renderer");
@@ -528,11 +526,12 @@ impl ApplicationHandler for App {
         // install it: the graph rebuilds with the bake's nodes. The renderer
         // never walks the scene: the bake reads SceneDB's projection
         // (Helio#256).
-        helio_bake_host::bake(
+        helio_light_host::bake_lighting(
             &mut renderer,
-            helio_bake_host::bake_scene_from_world(&scene_db.world),
-            BakeConfig::fast("indoor_cathedral")
-                .with_store(helio_bake_host::disk_store("bake_cache")),
+            &helio_mesh_host::bake_scene_from_world(&scene_db.world),
+            &LightBakeConfig::fast("indoor_cathedral").with_store(std::sync::Arc::new(
+                helio_light_host::DirStore::new("bake_cache"),
+            )),
         )
         .expect("bake the cathedral");
 

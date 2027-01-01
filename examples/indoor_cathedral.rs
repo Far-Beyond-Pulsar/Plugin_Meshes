@@ -29,7 +29,7 @@ use helio::{
     Camera, HelioAction, HelioCommandBridge, HelioGraphicsConfig, HelioGraphicsContext, Renderer,
     RendererBuilder, RendererConfig,
 };
-use helio_bake::BakeConfig;
+use helio_light_host::LightBakeConfig;
 use helio_pass_perf_overlay::PerfOverlayMode;
 use pulsar_scenedb::{Entity, SceneDb};
 use v3_demo_common::{
@@ -215,10 +215,8 @@ impl ApplicationHandler for App {
         let graph_scene_db = scene_db_handle(&scene_db);
         let mut renderer = RendererBuilder::new(config, graph_scene_db.clone())
             .with_editor_mode(true)
-            .with_graph(helio_mesh_host::presets::with(
+            .with_graph(helio_mesh_host::presets::preset(
                 helio_presets::Preset::Deferred,
-                // Baked lighting: adds its nodes once the cathedral is baked.
-                &helio_bake_host::features(),
             ))
             .build_with_graphics_context(&mut graphics)
             .expect("Helio renderer");
@@ -564,14 +562,22 @@ impl ApplicationHandler for App {
         // install it: the graph rebuilds with the bake's nodes. The renderer
         // never walks the scene: the bake reads SceneDB's projection
         // (Helio#256).
-        helio_bake_host::bake(
+        let bake_scene = helio_mesh_host::bake_scene_from_world(&scene_db.world);
+        let bake_store = std::sync::Arc::new(helio_light_host::DirStore::new("bake_cache"));
+        helio_light_host::bake_lighting(
             &mut renderer,
-            helio_bake_host::bake_scene_from_world(&scene_db.world),
-            BakeConfig::fast("indoor_cathedral")
-                .with_store(helio_bake_host::disk_store("bake_cache"))
-                .with_pvs(),
+            &bake_scene,
+            &LightBakeConfig::fast("indoor_cathedral").with_store(bake_store.clone()),
         )
-        .expect("bake the cathedral");
+        .expect("bake the cathedral's light");
+        helio_mesh_host::bake_visibility(
+            &mut renderer,
+            &bake_scene,
+            &helio_mesh_host::PvsConfig::default(),
+            "indoor_cathedral",
+            Some(bake_store.as_ref()),
+        )
+        .expect("bake the cathedral's visibility");
 
         let renderer = Arc::new(Mutex::new(renderer));
         let (bridge, action_rx) = HelioCommandBridge::new();

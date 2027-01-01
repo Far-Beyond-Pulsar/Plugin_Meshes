@@ -30,10 +30,16 @@ mod drawing;
 #[cfg(feature = "gpu")]
 pub use drawing::*;
 
+/// The virtual-geometry build as a Nebula builder.
+#[cfg(feature = "prepare")]
+pub mod virtual_geometry_build;
+
 #[cfg(feature = "gpu")]
 pub mod authored_lod;
 #[cfg(feature = "gpu")]
 mod canopy_cover;
+#[cfg(feature = "prepare")]
+pub mod clade_build;
 #[cfg(feature = "prepare")]
 pub mod clade_job;
 #[cfg(feature = "prepare")]
@@ -68,6 +74,8 @@ pub mod host_part;
 pub mod import;
 #[cfg(feature = "gpu")]
 mod impostor_blocks;
+#[cfg(feature = "prepare")]
+pub mod impostor_build;
 #[cfg(feature = "gpu")]
 mod impostor_findings;
 #[cfg(feature = "gpu")]
@@ -128,6 +136,8 @@ mod plant_scene;
 mod pose_table;
 #[cfg(feature = "gpu")]
 mod proxy_pool;
+#[cfg(feature = "gpu")]
+mod ray_budget;
 #[cfg(feature = "gpu")]
 pub mod ray_scene;
 #[cfg(feature = "gpu")]

@@ -82,7 +82,7 @@ pub struct OcclusionPorts {
     hiz: Port<Texture>,
     hiz_sampler: Port<Value<wgpu::Sampler>>,
     /// The baked potentially-visible set, when a bake published one.
-    pvs: Opt<Value<Arc<helio_bake_api::BakedPvsData>>>,
+    pvs: Opt<Value<Arc<helio_mesh_api::BakedPvsData>>>,
     culled: Port<Value<CulledBatchFrameData>>,
     signature: Port<Value<u64>>,
 }
@@ -95,7 +95,7 @@ impl Ports for OcclusionPorts {
             spaces: io.host(COORDINATE_SPACES.name, COORDINATE_SPACES),
             hiz: io.read("hiz", HIZ),
             hiz_sampler: io.read("hiz_sampler", HIZ_SAMPLER),
-            pvs: io.maybe("baked_pvs", helio_bake_api::BAKED_PVS),
+            pvs: io.maybe("baked_pvs", helio_mesh_api::BAKED_PVS),
             culled: io.publish("culled_batch", helio_mesh_api::CULLED_BATCH),
             signature: io.contribute("depth_draw_signature", DEPTH_DRAW_SIGNATURE, Access::Cpu),
         }
@@ -974,7 +974,7 @@ impl RenderPass for OcclusionCullPass {
         // the live counts only exist on the GPU.
         self.ensure_capacity(ctx.device, draw_capacity);
 
-        // The PVS is optional: published by helio-bake's BakeInjectPass
+        // The PVS is optional: published by the BakedVisibilityPass
         // only after a bake that included a PVS (`BakeConfig::with_pvs`).
         self.sync_pvs(ctx);
         let pvs = self.pvs_grid;
