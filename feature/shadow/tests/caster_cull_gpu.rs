@@ -414,7 +414,10 @@ fn idle(side: &Side) -> Option<Vec<(u32, u32, u32, [helio_light_api::ShadowTile;
     let atlas = side
         .renderer
         .offered(helio_light_api::SHADOW_ATLAS_TARGET)?;
-    if atlas.spread.is_some() || !atlas.selected.is_empty() {
+    let redrawn = |face: &helio_light_api::ShadowFaceService| {
+        face.mode == helio_light_api::ShadowFaceMode::InPlace
+    };
+    if atlas.spread.is_some() || atlas.selected.iter().any(redrawn) {
         return None;
     }
     let residency = side
