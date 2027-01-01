@@ -226,16 +226,6 @@ impl ForwardLitPass {
         }
     }
 
-    /// The default material's key in this pass: what draws while no material
-    /// key is read back yet.
-    fn default_key(&self) -> RadiantShaderKey {
-        RadiantShaderKey {
-            template_id: 0,
-            graph_hash: 0,
-            feature_flags: if self.render_all_opaque { 1 << 31 } else { 0 },
-        }
-    }
-
     /// The pipeline to draw `key`'s segment with: its own once compiled, else
     /// the default material's of the same raster state, else none (the
     /// segment is skipped until one is ready; the frame never waits for a
@@ -526,11 +516,6 @@ impl RenderPass for ForwardLitPass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        // The default material's pipeline stands in for every variant still
-        // compiling, so it is asked for as soon as the graph runs and not on
-        // the first frame that falls back to it, which may be long after.
-        self.request_pipeline(ctx.device, self.default_key(), self.render_all_opaque);
-
         // The feedback pass evaluates the material only: no lighting inputs.
         let (ambient_color, ambient_intensity, light_count) = match &self.io.lit {
             Some(lit) => {
@@ -807,7 +792,11 @@ impl RenderPass for ForwardLitPass {
         if segments.is_empty() {
             // No material key read back yet (the first frames): draw every
             // group with the default pipeline.
-            let key = self.default_key();
+            let key = RadiantShaderKey {
+                template_id: 0,
+                graph_hash: 0,
+                feature_flags: if self.render_all_opaque { 1 << 31 } else { 0 },
+            };
             if let Some(pipeline) = self.drawable_pipeline(ctx.device, key, self.render_all_opaque)
             {
                 pass.set_pipeline(pipeline);
