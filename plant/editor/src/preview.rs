@@ -766,14 +766,14 @@ impl Viewport {
                 return self.release(); // The release was missed.
             }
             // With the OS capture the cursor stays put and the raw motion comes through the tick.
-            if self.pointer.is_none() {
-                if let Some(last) = self.last_pointer.replace(event.position) {
-                    self.drive(
-                        f32::from(event.position.x - last.x),
-                        f32::from(event.position.y - last.y),
-                        cx,
-                    );
-                }
+            if self.pointer.is_none()
+                && let Some(last) = self.last_pointer.replace(event.position)
+            {
+                self.drive(
+                    f32::from(event.position.x - last.x),
+                    f32::from(event.position.y - last.y),
+                    cx,
+                );
             }
             return;
         }

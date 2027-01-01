@@ -355,7 +355,7 @@ fn physics_thread(shared_state: Arc<PhysicsSharedState>, particle_radius: f32) {
         let step_duration = step_start.elapsed();
 
         // Debug: Log physics steps with timing (less frequently)
-        if steps_this_frame > 0 && total_steps % 120 == 0 {
+        if steps_this_frame > 0 && total_steps.is_multiple_of(120) {
             let particle_count = liquid_world
                 .fluids()
                 .iter()
@@ -378,7 +378,7 @@ fn physics_thread(shared_state: Arc<PhysicsSharedState>, particle_radius: f32) {
         let write_duration = write_start.elapsed();
 
         // Log write timing periodically
-        if loop_count % 60 == 0 && particle_count > 0 {
+        if loop_count.is_multiple_of(60) && particle_count > 0 {
             eprintln!(
                 "[Physics] Wrote {} positions in {:?} | Loop: {}",
                 particle_count, write_duration, loop_count
@@ -877,7 +877,7 @@ impl AppState {
         let read_duration = read_start.elapsed();
 
         // Log every 60 frames
-        if self.frame_count % 60 == 0 {
+        if self.frame_count.is_multiple_of(60) {
             eprintln!(
                 "[Render] Latency: {:?} | Read {} positions in {:?} | Visual: {} | First pos: {:?}",
                 physics_latency,
@@ -938,7 +938,7 @@ impl AppState {
             );
         }
 
-        if self.frame_count % 60 == 0 {
+        if self.frame_count.is_multiple_of(60) {
             eprintln!(
                 "[Render] Updated {} transforms in {:?}",
                 positions.len().min(self.fluid_particles.len()),
@@ -1036,7 +1036,7 @@ impl AppState {
         }
         self.frame_count += 1;
 
-        if self.frame_count % 120 == 0 {
+        if self.frame_count.is_multiple_of(120) {
             let fps = 120.0
                 / (std::time::Instant::now() - self.last_frame
                     + std::time::Duration::from_secs_f32(dt * 119.0))

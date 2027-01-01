@@ -200,6 +200,17 @@ pub static CLADE: Group = Group {
             800.0,
             "Crown Shading Blend and Crown Light Through start when a tree is narrower than this on the display and are full at a quarter of it",
         )))),
+        advanced(live(pick(
+            "shadow_source",
+            "Near Tree Shadows",
+            DETAIL,
+            &[
+                choice("impostor", "Simplified Shape"),
+                choice("geometry", "Twigs And Leaves"),
+            ],
+            "impostor",
+            "What near trees of stored foliage cast into the sun's shadow maps. Twigs And Leaves draws their real shape there, which costs more when the camera moves. It applies where the plants are in the sun's maps: turn Traced Plant Shadows off (Foliage) for the maps to shadow surfaces",
+        ))),
         advanced(live(number(
             "force_level",
             "Force Level",
@@ -249,6 +260,9 @@ pub struct CladeSettings {
     pub force_level: u32,
     /// What the cull tests of composed plants and their pieces.
     pub cull: VgCullScope,
+    /// Near stored plants cast into the sun's maps from their clusters, not as their impostors
+    /// (`clade.shadow_source`).
+    pub geometry_shadows: bool,
 }
 
 impl Default for CladeSettings {
@@ -288,6 +302,7 @@ impl CladeSettings {
                 "plant" => VgCullScope::Plant,
                 _ => VgCullScope::Full,
             },
+            geometry_shadows: settings.text("shadow_source") == "geometry",
         }
     }
 
@@ -331,6 +346,7 @@ mod tests {
         assert!(now.enabled && !now.temporal && now.dither == 1.0 && now.force_level == 0);
         assert_eq!(now.cull, VgCullScope::Full);
         assert!(!now.mesh_objects, "mesh objects draw their mesh by default");
+        assert!(!now.geometry_shadows, "today's shadows unless asked");
         assert_eq!(now.crown.flags(), 0, "crown shading is off by default");
         assert_eq!(
             now.shade_lift, 0.0,
@@ -349,6 +365,7 @@ mod tests {
             assert_eq!(s.applies, Applies::Live, "{}", s.key);
             let other = match s.default {
                 Value::Bool(on) => Value::Bool(!on),
+                Value::Text(_) if s.key == "shadow_source" => Value::Text("geometry".into()),
                 Value::Text(_) => Value::Text("plant".into()),
                 _ => Value::Number(6.0),
             };

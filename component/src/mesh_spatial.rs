@@ -71,13 +71,11 @@ impl MeshBvh {
                 vertices.get(ia as usize),
                 vertices.get(ib as usize),
                 vertices.get(ic as usize),
-            ) {
-                if [a, b, c]
-                    .iter()
-                    .all(|v| v.position.iter().all(|x| x.is_finite()))
-                {
-                    triangles.push(Triangle([ia, ib, ic]));
-                }
+            ) && [a, b, c]
+                .iter()
+                .all(|v| v.position.iter().all(|x| x.is_finite()))
+            {
+                triangles.push(Triangle([ia, ib, ic]));
             }
         };
         if indices.is_empty() {

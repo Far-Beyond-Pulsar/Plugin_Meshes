@@ -63,7 +63,7 @@ use crate::impostor_store::{Store, place};
 use crate::virtual_geometry_instances::{IMPOSTOR_READY_KEY, IMPOSTOR_READY_ROW_BYTES, Output};
 
 /// Bumps whenever the same mesh and surfaces would bake differently.
-const BAKE_REVISION: u32 = 6;
+pub(crate) const BAKE_REVISION: u32 = 6;
 
 /// What the identity of a mesh that glows is made of besides: an atlas of one
 /// holds its emission. Meshes that do not glow keep the identity they had.
@@ -617,6 +617,14 @@ pub(crate) fn fingerprint(inputs: &[MaterialInputs]) -> Result<u128, String> {
     Ok(twox_hash::XxHash3_128::oneshot(&bytes))
 }
 
+/// The options `mesh` is baked with under the project's `settings`.
+pub(crate) fn options_for(
+    mesh: &StaticMeshComponent,
+    settings: &ImpostorBakeSettings,
+) -> BakeOptions {
+    settings.options_for(mesh.bounds_local[3])
+}
+
 /// `identity` for an atlas baked with `options`: the same as before for the
 /// built-in options, so the atlases stored with them stay current; other
 /// options are part of the shape (and so of everything stored).
@@ -659,8 +667,8 @@ pub(crate) fn baked_with(identity: Identity, options: &BakeOptions) -> Identity 
 /// (colour and material BC7, depth with coverage and the normal BC5) and the
 /// material map starts a level down: 3.25 bytes a texel against 16.
 pub fn gpu_texels(impostor: &Impostor, compress: bool) -> AtlasTexels {
-    use helio_component::cooked_texture::{CookFormat, compress_level};
     use helio_impostor_format::{MAP_COLOUR, MAP_DEPTH, MAP_NORMAL, MAP_SURFACE, MAPS};
+    use helio_textures::cooked_texture::{CookFormat, compress_level};
     use rayon::prelude::*;
     let desc = impostor.desc;
     let levels = (impostor.levels.len() as u32).min(desc.mips);
@@ -943,6 +951,9 @@ pub struct ImpostorHost {
     mip_bias: f32,
     /// When the atlases' resolutions were last planned.
     planned: Option<Instant>,
+    /// A level asked for changed since that plan: frames keep coming until the
+    /// next, which [`PLAN_INTERVAL`] may put off.
+    replan: bool,
     /// The atlases held softer than the views ask.
     softened: HashSet<u128>,
 }
@@ -969,7 +980,9 @@ impl ImpostorHost {
         if bake == self.bake {
             return;
         }
-        let rebake = bake.options != self.bake.options || bake.compress != self.bake.compress;
+        let rebake = bake.options != self.bake.options
+            || bake.min_resolution != self.bake.min_resolution
+            || bake.compress != self.bake.compress;
         let budget_changed = bake.budget_bytes != self.bake.budget_bytes;
         self.bake = bake;
         if rebake {
@@ -1033,7 +1046,9 @@ impl ImpostorHost {
                 continue;
             };
             let level = residency::sampled_level(square, pixels, self.mip_bias);
+            let held = wanted.need.map(|(level, _)| level);
             residency::observe(&mut wanted.need, level, now);
+            self.replan |= budget != 0 && wanted.need.map(|(level, _)| level) != held;
         }
         if budget == 0 && self.wanted.values().all(|w| w.base == 0) && self.softened.is_empty() {
             return false;
@@ -1046,6 +1061,7 @@ impl ImpostorHost {
             return false;
         }
         self.planned = Some(now);
+        self.replan = false;
         let total = self.resident_bytes();
         let mut keys = Vec::new();
         let mut items = Vec::new();
@@ -1240,13 +1256,7 @@ impl ImpostorHost {
                     let mesh = entity
                         .and_then(|&e| world.get::<StaticMeshComponent>(e))
                         .or_else(|| self.owned.mesh(key));
-                    match prepare(
-                        wanted,
-                        mesh,
-                        self.bake.options,
-                        *materials,
-                        &mut self.prepared,
-                    ) {
+                    match prepare(wanted, mesh, self.bake, *materials, &mut self.prepared) {
                         Step::Waiting => {}
                         Step::Load => again.push(key),
                         Step::Failed(reason) => {
@@ -1315,7 +1325,7 @@ impl ImpostorHost {
                 key,
                 mesh,
                 Materials::Of(materials),
-                self.bake.options,
+                options_for(mesh, &self.bake),
                 self.block_compress && self.bake.compress,
             );
             let _ = atlas.materials.set(signature(world, entity));
@@ -1343,12 +1353,28 @@ impl ImpostorHost {
                 key,
                 mesh,
                 materials,
-                self.bake.options,
+                options_for(mesh, &self.bake),
                 self.block_compress && self.bake.compress,
             );
             loading += 1;
             self.wanted.insert(key, Wanted::new(atlas));
         }
+    }
+
+    /// Whether atlases are still being read or prepared, or wait for their
+    /// materials: only [`Self::sync`] takes them in.
+    pub(crate) fn pending(&self) -> bool {
+        (self.replan && self.bake.budget_bytes != 0)
+            || self
+                .wanted
+                .values()
+                .any(|wanted| !wanted.settled || wanted.loading.is_some())
+            || self
+                .loading_materials
+                .keys()
+                // One wanted meanwhile (an owner asked for the same atlas)
+                // no longer waits here: its entry is never taken out.
+                .any(|key| self.by_key.contains_key(key) && !self.wanted.contains_key(key))
     }
 
     /// The keys some mesh object or owner wants an atlas of.
@@ -1533,12 +1559,12 @@ impl ImpostorHost {
         if self.instances.get(&entity).copied() == key {
             return false;
         }
-        if let Some(old) = self.instances.remove(&entity) {
-            if let Some(set) = self.by_key.get_mut(&old) {
-                set.remove(&entity);
-                if set.is_empty() {
-                    self.by_key.remove(&old);
-                }
+        if let Some(old) = self.instances.remove(&entity)
+            && let Some(set) = self.by_key.get_mut(&old)
+        {
+            set.remove(&entity);
+            if set.is_empty() {
+                self.by_key.remove(&old);
             }
         }
         if let Some(key) = key {
@@ -1576,7 +1602,7 @@ enum Step {
 fn prepare(
     wanted: &mut Wanted,
     mesh: Option<&StaticMeshComponent>,
-    options: BakeOptions,
+    settings: ImpostorBakeSettings,
     materials: u128,
     prepared: &mut HashSet<u128>,
 ) -> Step {
@@ -1597,7 +1623,7 @@ fn prepare(
     let Some(mesh) = mesh else {
         return Step::Waiting;
     };
-    let job = crate::impostor_prepare::job(mesh.clone(), options, materials);
+    let job = crate::impostor_prepare::job(mesh.clone(), settings, materials);
     let _ = wanted.atlas.job.set(job.key.clone());
     wanted.preparing = Some(asset_preparation::request(job));
     Step::Waiting
@@ -1608,7 +1634,7 @@ fn prepare(
 fn prepare(
     _: &mut Wanted,
     _: Option<&StaticMeshComponent>,
-    _: BakeOptions,
+    _: ImpostorBakeSettings,
     _: u128,
     _: &mut HashSet<u128>,
 ) -> Step {
@@ -1913,6 +1939,27 @@ mod tests {
             assert_eq!(other.materials, identity.materials);
             assert!(seen.insert(other.content), "{o:?} collides");
         }
+    }
+
+    #[test]
+    fn a_plan_put_off_keeps_frames_coming_only_under_a_budget() {
+        let mut host = ImpostorHost::new();
+        host.replan = true;
+        assert!(!host.pending(), "no budget: nothing is planned");
+        host.bake.budget_bytes = 1;
+        assert!(host.pending());
+    }
+
+    #[test]
+    fn an_atlas_under_way_keeps_frames_coming_until_it_settles() {
+        let mut host = ImpostorHost::new();
+        assert!(!host.pending());
+        let mut wanted = Wanted::new(Arc::new(Atlas::new("tree".into(), 9)));
+        wanted.settled = false;
+        host.wanted.insert(9, wanted);
+        assert!(host.pending());
+        host.wanted.get_mut(&9).unwrap().settled = true;
+        assert!(!host.pending());
     }
 
     #[test]

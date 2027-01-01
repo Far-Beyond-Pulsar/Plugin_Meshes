@@ -206,11 +206,12 @@ pub fn assign_default_materials(path: &Path, assignments: &[(u32, String)]) -> R
         load_skmesh_asset(path).map_err(|e| format!("read {}: {e:#}", path.display()))?;
     let mut changed = false;
     for (slot, material) in assignments {
-        if let Some(slot) = mesh.material_slots.get_mut(*slot as usize) {
-            if slot.material.is_none() && slot.material_id.is_none() {
-                slot.material = Some(material.clone());
-                changed = true;
-            }
+        if let Some(slot) = mesh.material_slots.get_mut(*slot as usize)
+            && slot.material.is_none()
+            && slot.material_id.is_none()
+        {
+            slot.material = Some(material.clone());
+            changed = true;
         }
     }
     if changed {
@@ -379,18 +380,18 @@ fn import_rig(
         mesh.id = id;
     }
     // A re-import keeps the materials that were assigned to slots by name.
-    if mesh_at.exists {
-        if let Ok(old) = load_skmesh_asset(&mesh_at.path) {
-            for (index, lod) in mesh.lods.iter_mut().enumerate() {
-                if let Some(old_lod) = old.lods.get(index) {
-                    lod.screen_size_threshold = old_lod.screen_size_threshold;
-                }
+    if mesh_at.exists
+        && let Ok(old) = load_skmesh_asset(&mesh_at.path)
+    {
+        for (index, lod) in mesh.lods.iter_mut().enumerate() {
+            if let Some(old_lod) = old.lods.get(index) {
+                lod.screen_size_threshold = old_lod.screen_size_threshold;
             }
-            for slot in &mut mesh.material_slots {
-                if let Some(old_slot) = old.material_slots.iter().find(|s| s.name == slot.name) {
-                    slot.material = old_slot.material.clone();
-                    slot.material_id = old_slot.material_id.clone();
-                }
+        }
+        for slot in &mut mesh.material_slots {
+            if let Some(old_slot) = old.material_slots.iter().find(|s| s.name == slot.name) {
+                slot.material = old_slot.material.clone();
+                slot.material_id = old_slot.material_id.clone();
             }
         }
     }
@@ -400,10 +401,10 @@ fn import_rig(
 
     // The editors draw the mesh with the skeleton and its animations unless
     // told otherwise; a re-import keeps a choice made since.
-    if skeleton_at.exists {
-        if let Ok(old) = load_skeleton_asset(&skeleton_at.path) {
-            skeleton.preview_mesh = old.preview_mesh;
-        }
+    if skeleton_at.exists
+        && let Ok(old) = load_skeleton_asset(&skeleton_at.path)
+    {
+        skeleton.preview_mesh = old.preview_mesh;
     }
     skeleton.preview_mesh.get_or_insert_with(|| mesh.id.clone());
 
@@ -899,12 +900,11 @@ fn find_by_id(root: &Path, extension: &str, id: &str) -> Option<PathBuf> {
 }
 
 fn remember_asset_id(root: &Path, kind: &str, id: &str, path: &Path) {
-    if let Ok(Some(index)) = engine_fs::open_project_file_index(root) {
-        if let Err(error) = index
+    if let Ok(Some(index)) = engine_fs::open_project_file_index(root)
+        && let Err(error) = index
             .refresh_path(path)
             .and_then(|_| index.record_typed_asset_id(kind, id, path))
-        {
-            tracing::debug!("could not cache asset id for {}: {error:#}", path.display());
-        }
+    {
+        tracing::debug!("could not cache asset id for {}: {error:#}", path.display());
     }
 }

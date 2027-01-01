@@ -327,7 +327,7 @@ impl CladeEditor {
     }
 
     /// A block at one detail level. `list` names where it stands (the atlas or the inspector's strip).
-    #[allow(clippy::too_many_arguments)] // One call each from the atlas and the inspector.
+    #[expect(clippy::too_many_arguments)] // One call each from the atlas and the inspector.
     pub(crate) fn level_cell(
         &self,
         list: &'static str,

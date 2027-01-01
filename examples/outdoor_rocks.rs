@@ -331,7 +331,7 @@ impl ApplicationHandler for App {
                 // World-space bounding sphere used for instance-level culling.
                 let bounds_radius = base_scale * 1.2;
 
-                if _global_rock_idx % BILLBOARD_EVERY_N == 0 {
+                if _global_rock_idx.is_multiple_of(BILLBOARD_EVERY_N) {
                     billboards.push(helio_pass_billboard::BillboardInstance {
                         world_pos: [pos.x, pos.y + scale.y * 2.0, pos.z, 0.0],
                         scale_flags: [1.4, 1.4, 0.0, 0.0],

@@ -363,12 +363,12 @@ impl AppState {
         // Red warning beacon (1 Hz strobe)
         let beacon = (0.5 + 0.5 * (time * TAU).sin()).max(0.0_f32);
 
-        let _ = update_light(
+        update_light(
             &mut self.scene_db.world,
             self.hub_light_ids[0],
             point_light([0.0, 14.0, 0.0], [0.82, 0.90, 1.0], 8.0 * pulse, 28.0),
         );
-        let _ = update_light(
+        update_light(
             &mut self.scene_db.world,
             self.hub_light_ids[1],
             point_light([0.0, -9.0, 0.0], [0.70, 0.80, 1.0], 6.0 * pulse, 22.0),
@@ -381,7 +381,7 @@ impl AppState {
             [0.0, 6.0, -35.0],
         ];
         for (i, &id) in self.hab_ring_light_ids.iter().enumerate() {
-            let _ = update_light(
+            update_light(
                 &mut self.scene_db.world,
                 id,
                 point_light(hab_pos[i], [0.78, 0.88, 1.0], 5.5 * pulse, 20.0),
@@ -395,26 +395,26 @@ impl AppState {
             [-5.0, -5.0, 58.0],
         ];
         for (i, &id) in self.engine_light_ids.iter().enumerate() {
-            let _ = update_light(
+            update_light(
                 &mut self.scene_db.world,
                 id,
                 point_light(eng_pos[i], [1.0, 0.42, 0.06], 10.0 * flicker, 22.0),
             );
         }
 
-        let _ = update_light(
+        update_light(
             &mut self.scene_db.world,
             self.beacon_light_ids[0],
             point_light([0.0, 6.0, 65.0], [1.0, 0.04, 0.04], 6.0 * beacon, 14.0),
         );
-        let _ = update_light(
+        update_light(
             &mut self.scene_db.world,
             self.beacon_light_ids[1],
             point_light([0.0, 6.0, -65.0], [1.0, 0.04, 0.04], 6.0 * beacon, 14.0),
         );
 
         // docking light steady
-        let _ = update_light(
+        update_light(
             &mut self.scene_db.world,
             self.docking_light_id,
             point_light([0.0, 0.0, -54.0], [1.0, 1.0, 0.92], 7.5, 26.0),

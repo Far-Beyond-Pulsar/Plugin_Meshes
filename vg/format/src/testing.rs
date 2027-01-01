@@ -156,7 +156,7 @@ impl TestPage {
                 .map(|i| 32 - (mx[i] - mn[i]).leading_zeros())
                 .collect();
             let per = (bits[0] + bits[1] + bits[2]) as usize;
-            let mut words = vec![0u32; POS_BLOCK_HEADER_WORDS + (per * q.len() + 31) / 32];
+            let mut words = vec![0u32; POS_BLOCK_HEADER_WORDS + (per * q.len()).div_ceil(32)];
             words[0..3].copy_from_slice(&mn);
             words[3] = bits[0] | (bits[1] << 8) | (bits[2] << 16);
             let mut bp = 0;
@@ -174,13 +174,13 @@ impl TestPage {
             pos_blocks.push(words);
             decoded.push(q.iter().map(|&q| dequantize(q, &quant)).collect());
             let mut idx: Vec<u8> = c.tris.iter().flatten().copied().collect();
-            while idx.len() % 4 != 0 {
+            while !idx.len().is_multiple_of(4) {
                 idx.push(0);
             }
             if let Some((_, bytes)) = parts_of(ci) {
                 assert_eq!(bytes.len(), c.positions.len(), "one part byte a vertex");
                 idx.extend_from_slice(bytes);
-                while idx.len() % 4 != 0 {
+                while !idx.len().is_multiple_of(4) {
                     idx.push(0);
                 }
             }

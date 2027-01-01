@@ -236,8 +236,7 @@ impl FullGeometry {
 
     /// Bytes its vertices and indices take on the GPU while shown.
     pub fn gpu_bytes(&self) -> u64 {
-        (self.vertices().len() * std::mem::size_of::<PackedVertex>() + self.indices().len() * 4)
-            as u64
+        (std::mem::size_of_val(self.vertices()) + self.indices().len() * 4) as u64
     }
 }
 
@@ -425,10 +424,11 @@ pub fn mesh_asset_residency(asset: AssetId) -> Option<Residency<LoadedMesh>> {
     cache.retain(|(cached_asset, cached_content), _| {
         *cached_asset != asset || *cached_content == content_id
     });
-    if cache.len() >= MAX_MESH_RESIDENCIES && !cache.contains_key(&(asset, content_id)) {
-        if let Some(victim) = cache.keys().next().copied() {
-            cache.remove(&victim);
-        }
+    if cache.len() >= MAX_MESH_RESIDENCIES
+        && !cache.contains_key(&(asset, content_id))
+        && let Some(victim) = cache.keys().next().copied()
+    {
+        cache.remove(&victim);
     }
     Some(
         cache
@@ -779,6 +779,8 @@ fn bind_loaded_mesh(
         // No content id from the file: this load of this asset.
         (id.0 ^ u128::from(version).rotate_left(64)).max(1)
     });
+    crate::geometry_memory::name(component.geometry_key.0, component.mesh_asset.as_str());
+    crate::geometry_memory::name(mesh.content_id, component.mesh_asset.as_str());
     #[cfg(feature = "gpu")]
     show_loaded_fallback(component, &mesh);
 }
@@ -1113,7 +1115,6 @@ fn mesh_asset_editor(
     serialize_json_with = serialize_mesh_asset_path_json,
     deserialize_json_with = deserialize_mesh_asset_path_json
 ))]
-#[allow(dead_code)]
 type RegisteredMeshAssetPath = MeshAssetPath;
 
 fn serialize_material_slots_json(
@@ -1450,7 +1451,6 @@ fn material_slots_editor(
     serialize_json_with = serialize_material_slots_json,
     deserialize_json_with = deserialize_material_slots_json
 ))]
-#[allow(dead_code)]
 type RegisteredStaticMeshMaterialSlots = StaticMeshMaterialSlots;
 
 // ── StaticMeshComponent ───────────────────────────────────────────────────────
@@ -1963,7 +1963,9 @@ fn seed_from_asset_settings(component: &mut StaticMeshComponent) {
 /// D). The serialized form references its mesh by `mesh_asset`; decoding
 /// points the value at that mesh asset, which the world loads and binds
 /// (SceneDB#84). Nothing is read from disk here.
-fn decode_static_mesh_component(data: &serde_json::Value) -> Result<StaticMeshComponent, String> {
+pub(crate) fn decode_static_mesh_component(
+    data: &serde_json::Value,
+) -> Result<StaticMeshComponent, String> {
     let mut component: StaticMeshComponent = pulsar_world_registry::decode_json(data)?;
     attach_mesh_asset(&mut component);
     Ok(component)
