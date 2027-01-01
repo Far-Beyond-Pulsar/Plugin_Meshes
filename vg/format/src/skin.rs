@@ -235,7 +235,11 @@ pub fn block_bytes(block: &[u8], vertices: usize) -> Option<usize> {
 /// Where a cluster's skin block starts, from its attribute offset; `stride` is the asset's
 /// attribute stride, [`crate::ATTR_STRIDE`] in one the GPU draws.
 pub fn block_offset(attribute_offset: u32, stride: u32, cluster: &GpuCluster) -> u32 {
-    (attribute_offset + cluster.vert_count() * stride).next_multiple_of(4)
+    // Both come from a file: a damaged one gives an offset past any page.
+    attribute_offset
+        .saturating_add(cluster.vert_count().saturating_mul(stride))
+        .checked_next_multiple_of(4)
+        .unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
