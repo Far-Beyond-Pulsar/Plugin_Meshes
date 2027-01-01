@@ -16,3 +16,6 @@ using a weighted mesh is intentional: that instance must import as static conten
 (`Wall`), a point light that `Lamp A` and `Lamp B` share, a spot in a `Room` that is moved, turned 90 degrees
 round Y and twice as large, and a sun. A glTF lamp shines down its node's -Z and an FBX one down its -Y, so
 the spot's and the sun's nodes are turned differently in the two files. The plugins' import tests read them too.
+
+`blender_scene.usdc` is two meshes with two materials, exported by Blender 5.3.1 from a
+script. It is the sound file that `malformed_usd.rs` damages.
