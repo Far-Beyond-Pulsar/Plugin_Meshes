@@ -1,4 +1,4 @@
-//! Damaged USD files (`.usda`, and `.usdz` around one): loading one gives an
+//! Damaged USD files (`.usda`, `.usdc`, and `.usdz` around a layer): loading one gives an
 //! error or a scene that holds together, and never a crash.
 
 use helio_asset_compat::{Result, load_scene_bytes};
@@ -165,6 +165,21 @@ fn a_damaged_archive_never_crashes() {
     let mut refused = 0;
     for _ in 0..20_000 {
         let bytes = damage(&sound, &mut dice);
+        refused += usize::from(load(&bytes, "usd").is_err());
+    }
+    assert!(refused > 0);
+}
+
+#[test]
+fn a_damaged_binary_layer_never_crashes() {
+    // A `.usdc` that Blender 5.3 wrote: two meshes and two materials.
+    let sound = include_bytes!("fixtures/blender_scene.usdc");
+    load(sound, "usd").expect("the fixture loads");
+    let mut dice = Dice(0x6A09_E667_F3BC_C908);
+    let mut refused = 0;
+    // Fewer than for text: a damaged table can cost the reader seconds.
+    for _ in 0..2_000 {
+        let bytes = damage(sound, &mut dice);
         refused += usize::from(load(&bytes, "usd").is_err());
     }
     assert!(refused > 0);
