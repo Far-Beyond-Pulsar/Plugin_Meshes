@@ -81,8 +81,8 @@ fn vg_to_screen(clip: vec4<f32>, size: vec2<f32>) -> vec4<f32> {
     return v;
 }
 
-// The square of `reach` pixels each way around `at`, drawn whole (`VG_TRI_FLOAT`): every pixel
-// whose centre is in it, so that squares side by side share none.
+// The box of `reach` pixels each way around `at` (`VG_TRI_FLOAT`): every pixel whose centre is in
+// it, so that boxes side by side share none.
 fn vg_cell_setup(at: vec4<f32>, reach: vec2<f32>, size: vec2<i32>) -> VgTriSetup {
     var s = VgTriSetup();
     let lo = at.xy - reach;

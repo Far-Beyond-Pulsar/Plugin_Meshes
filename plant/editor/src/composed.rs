@@ -495,7 +495,7 @@ mod tests {
             uv0: [0.25, 0.75],
             uv1: [0.0; 2],
         };
-        let record = helio_vg_format::cell_record(&attr, cover);
+        let record = helio_vg_format::cell_record(&attr, cover, helio_vg_format::CellShape::FULL);
         let cells = [[0.0, 0.0, 0.0], [4.0, 2.0, 1.0]];
         let (verts, tris) = leaves_of(&row, cells.iter().map(|c| (c, &record[..])));
         assert_eq!(tris, [[0, 1, 2], [3, 4, 5]]);

@@ -10,7 +10,7 @@ mod triangle;
 use common::*;
 use glam::{Mat3, Mat4, Quat, Vec3};
 use helio_vg_format::testing::{TestCluster, TestPage};
-use helio_vg_format::{cell_record, GpuVgInstance, VertexAttr, INST_ENABLED};
+use helio_vg_format::{cell_record, CellShape, GpuVgInstance, VertexAttr, INST_ENABLED};
 use triangle::{shade, Triangle};
 
 /// The cell's edge, in the mesh.
@@ -58,7 +58,7 @@ fn a_cell_has_one_normal_and_the_motion_of_its_place() {
                 positions: &positions,
                 tris: &[[0, 0, 0]],
                 material: 0,
-                attrs: Some(&[cell_record(&attr, 0.4); 3]),
+                attrs: Some(&[cell_record(&attr, 0.4, CellShape::FULL); 3]),
             }],
         );
         page.make_cells(0, SIZE, 1.0);

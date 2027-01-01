@@ -26,9 +26,9 @@ struct MVsOut {
     @location(3) world: vec3<f32>,
     // The instance (a run drawn through another space clips per instance).
     @location(4) @interpolate(flat) instance: u32,
-    // The share of pixels a thinned part (`vg_part_keep`) or a volume cell (`vg_cell_keep`) keeps.
+    // The share of pixels a thinned part (`vg_part_keep`) or a volume cell (`vg_cell_drawn`) keeps.
     @location(5) @interpolate(flat) keep: u32,
-    // Where in a cell's square, from -1 to 1 each way; 0 on a triangle.
+    // Where in a cell's rectangle, from -1 to 1 each way; 0 on a triangle.
     @location(6) square: vec2<f32>,
     // The level fade word (`vg_level_fade`).
     @location(7) @interpolate(flat) fade: u32,
@@ -75,14 +75,15 @@ fn hw_masked_vertex(vi: u32, ii: u32) -> MVsOut {
         let h = vgd_pos_block(cs, cl, ctx.asset_slot);
         let v = vgd_tri(cs, cl, tri).x;
         let world = m * vec4<f32>(vgd_pos(h, v), 1.0);
-        // The least triangle with two sides along the square's, its front to the view.
+        // The least triangle with two sides along the rectangle's, its front to the view.
         let at = vi % 3u;
         out.square = vec2<f32>(select(-1.0, 3.0, at == 1u), select(-1.0, 3.0, at == 2u));
         out.pos = vg_placed_clip(world);
-        out.pos += vec4<f32>(out.square * vg_cell_reach(cl, m), 0.0, 0.0);
+        let cell = vg_cell_drawn(cs, cl, h, m, v, out.pos.xy / max(out.pos.w, 1.0e-30));
+        out.pos += vec4<f32>(vg_cell_corner(cell, out.square) * cell.unit, 0.0, 0.0);
         out.id = vg_vis_pack(ii, tri);
         out.instance = vis.instance;
-        out.keep = vg_cell_keep(cs, h, m, v);
+        out.keep = cell.keep;
         out.fade = vg_level_fade(ii);
         out.world = world.xyz;
         out.uv = vga_uv0(cs, h, v);

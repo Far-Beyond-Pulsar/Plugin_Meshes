@@ -3,14 +3,14 @@ mod common;
 
 use common::*;
 use helio_vg_build::*;
-use helio_vg_format::{cell_cover, GpuCluster, ATTR_STRIDE};
+use helio_vg_format::{GpuCluster, ATTR_STRIDE};
 
 fn cook(mesh: &TestMesh) -> Vec<u8> {
     build_vgeo(&mesh.input(), &BuildOptions::default()).unwrap()
 }
 
-/// A cut as triangles, and as cells: place, size, share covered.
-type Seen = (Vec<[[f32; 3]; 3]>, Vec<([f32; 3], f32, f32)>);
+/// A cut as triangles, and as cells.
+type Seen = (Vec<[[f32; 3]; 3]>, Vec<SeenCell>);
 
 /// The clusters whose error is within `error` while that of what replaces them is not.
 fn cut(r: &VgeoReader, error: f32) -> (Seen, usize) {
@@ -31,11 +31,11 @@ fn cut(r: &VgeoReader, error: f32) -> (Seen, usize) {
             for t in &d.tris {
                 assert!(t[0] == t[1] && t[1] == t[2], "a cell is one vertex");
                 let record = &d.attributes[t[0] as usize * ATTR_STRIDE as usize..];
-                seen.1.push((
-                    d.positions[t[0] as usize],
-                    c.cell_size(),
-                    cell_cover(record),
-                ));
+                seen.1.push(SeenCell {
+                    at: d.positions[t[0] as usize],
+                    size: c.cell_size(),
+                    record: *record.first_chunk().unwrap(),
+                });
             }
         }
     }

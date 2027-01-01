@@ -313,18 +313,25 @@ pub fn crown(leaves: usize, size: f32) -> TestMesh {
 }
 
 /// The share of a view along each axis that is hidden, over the square from -1.2 to 1.2:
-/// `triangles` hide all they cover, a square around each of `cells` (its size, its share) that
-/// share of it.
-pub fn hidden(triangles: &[[[f32; 3]; 3]], cells: &[([f32; 3], f32, f32)]) -> f32 {
+/// `triangles` hide all they cover, the rectangle each of `cells` is drawn as the share it keeps.
+pub fn hidden(triangles: &[[[f32; 3]; 3]], cells: &[SeenCell]) -> f32 {
     let all = pictures(triangles, cells);
     all.iter().flatten().sum::<f32>() / (3 * SIDE * SIDE) as f32
+}
+
+/// A volume cell: where it is, the size of its cube, and its record.
+#[derive(Clone, Copy)]
+pub struct SeenCell {
+    pub at: [f32; 3],
+    pub size: f32,
+    pub record: [u8; helio_vg_format::ATTR_STRIDE as usize],
 }
 
 /// Pixels along a side of [`pictures`].
 pub const SIDE: usize = 384;
 
 /// How much each pixel of the three views of [`hidden`] is hidden.
-pub fn pictures(triangles: &[[[f32; 3]; 3]], cells: &[([f32; 3], f32, f32)]) -> [Vec<f32>; 3] {
+pub fn pictures(triangles: &[[[f32; 3]; 3]], cells: &[SeenCell]) -> [Vec<f32>; 3] {
     let place = |x: f32| (x + 1.2) / 2.4 * SIDE as f32 - 0.5;
     let pixels = |lo: f32, hi: f32| {
         let end = (hi.floor() + 1.0).clamp(0.0, SIDE as f32) as usize;
@@ -352,11 +359,27 @@ pub fn pictures(triangles: &[[[f32; 3]; 3]], cells: &[([f32; 3], f32, f32)]) -> 
                 }
             }
         }
-        for &(at, size, cover) in cells {
-            let (at, half) = (flat(at), 0.5 * size / 2.4 * SIDE as f32);
-            for y in pixels(at[1] - half, at[1] + half) {
-                for x in pixels(at[0] - half, at[0] + half) {
-                    through[y * SIDE + x] *= 1.0 - cover;
+        for cell in cells {
+            let look = helio_vg_format::VertexAttr::decode(&cell.record).unwrap();
+            let drawn = helio_vg_format::cell_footprint(
+                [look.tangent[(axis + 1) % 3], look.tangent[(axis + 2) % 3]],
+                helio_vg_format::cell_shape(&cell.record),
+                helio_vg_format::cell_cover(&cell.record),
+            );
+            let (at, [c, s]) = (flat(cell.at), drawn.along);
+            let half = drawn.size.map(|x| 0.5 * x * cell.size / 2.4 * SIDE as f32);
+            let reach = [
+                (c * half[0]).abs() + (s * half[1]).abs(),
+                (s * half[0]).abs() + (c * half[1]).abs(),
+            ];
+            for y in pixels(at[1] - reach[1], at[1] + reach[1]) {
+                for x in pixels(at[0] - reach[0], at[0] + reach[0]) {
+                    let d = [x as f32 - at[0], y as f32 - at[1]];
+                    if (d[0] * c + d[1] * s).abs() <= half[0]
+                        && (d[1] * c - d[0] * s).abs() <= half[1]
+                    {
+                        through[y * SIDE + x] *= 1.0 - drawn.keep;
+                    }
                 }
             }
         }

@@ -795,19 +795,20 @@ fn software_masked_discards_checker_holes() {
 fn cell(x: f32, y: f32, cover: f32, normal_z: f32, uv: [f32; 2]) -> ([f32; 3], [u8; 16]) {
     (
         [(x - 32.0) / 16.0, (32.0 - y) / 16.0, -2.0],
-        cell_look(Vec3::Z * normal_z, cover, uv),
+        cell_look(Vec3::Z * normal_z, Vec3::X, cover, uv),
     )
 }
 
-fn cell_look(normal: Vec3, cover: f32, uv: [f32; 2]) -> [u8; 16] {
+/// A full cell whose sides are along `side`.
+fn cell_look(normal: Vec3, side: Vec3, cover: f32, uv: [f32; 2]) -> [u8; 16] {
     let look = helio_vg_format::VertexAttr {
         normal: normal.to_array(),
-        tangent: [1.0, 0.0, 0.0],
+        tangent: side.to_array(),
         bitangent_sign: 1.0,
         uv0: uv,
         uv1: [0.0; 2],
     };
-    helio_vg_format::cell_record(&look, cover)
+    helio_vg_format::cell_record(&look, cover, helio_vg_format::CellShape::FULL)
 }
 
 /// What each pixel shows of cells `pixels` large in both rasters, which must agree: the cell of
@@ -904,7 +905,9 @@ fn a_cell_keeps_the_share_its_leaf_shows() {
                 let to_eye = -Vec3::from(leaf.0).normalize();
                 let edge = to_eye.cross(Vec3::Y).normalize();
                 let normal = front * (cosine * to_eye + (1.0 - cosine * cosine).sqrt() * edge);
-                leaf.1 = cell_look(normal, cover, [0.0; 2]);
+                // Across the normal and the view, so the square stays on the grid of pixels.
+                let up = edge.cross(to_eye);
+                leaf.1 = cell_look(normal, up, cover, [0.0; 2]);
                 let kept = cells_drawn(&g, &material, &[leaf], 16.0)
                     .iter()
                     .flatten()
@@ -960,6 +963,89 @@ fn a_cell_has_no_back() {
         );
         let of = |i: u32| drawn.iter().filter(|d| **d == Some(i)).count();
         assert_eq!([of(0), of(1)], [16, 16], "two-sided {double_sided}");
+    }
+}
+
+/// A cell is drawn in the shape of what is in it: a twig as a strip along itself, shorter as it
+/// points at the eye, as wide as it is or as it takes to hide its cover. Both rasters draw the
+/// rectangle the format says ([`helio_vg_format::cell_footprint`]), and as many of its pixels.
+#[test]
+fn a_cell_has_the_shape_of_what_is_in_it() {
+    use helio_vg_format::{cell_cover, cell_footprint, cell_record, cell_shape, CellShape};
+    const EDGE: f32 = 20.0;
+    // The cell's pixel: no edge of a rectangle runs through a pixel's centre there. A graphics card
+    // places corners on a grid of 1/256 pixel, so whose a centre nearer to an edge is, it decides.
+    const AT: [f32; 2] = [37.0, 28.0];
+    const CLEAR: f32 = 2.0 / 256.0;
+    let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(g) = gpu() else { return };
+    let material = material_resources(&g, false, true);
+    let twig = CellShape {
+        long: 1.3,
+        wide: 0.29,
+    };
+    for axis in [
+        Vec3::X,
+        Vec3::Y,
+        Vec3::new(0.6, 0.7, 0.2),
+        Vec3::new(-0.3, 0.5, 0.8),
+        Vec3::new(0.1, 0.0, 1.0),
+    ] {
+        for cover in [0.1f32, 0.3, 0.8] {
+            let (mut leaf, axis) = (cell(AT[0], AT[1], cover, 1.0, [0.0; 2]), axis.normalize());
+            let look = helio_vg_format::VertexAttr {
+                normal: axis.any_orthonormal_vector().to_array(),
+                tangent: axis.to_array(),
+                bitangent_sign: -1.0,
+                uv0: [0.0; 2],
+                uv1: [0.0; 2],
+            };
+            leaf.1 = cell_record(&look, cover, twig);
+
+            let at = Vec3::from(leaf.0);
+            let stored = helio_vg_format::VertexAttr::decode(&leaf.1).unwrap();
+            let (axis, cover) = (Vec3::from(stored.tangent), cell_cover(&leaf.1));
+            let turned = Vec3::from(stored.normal)
+                .normalize()
+                .dot(at.normalize())
+                .abs();
+            let seen = cover + cover.min(1.0 - cover) * (2.0 * turned - 1.0);
+            // Something that goes away from the eye moves towards the picture's middle.
+            let on = [
+                axis.x + at.x * axis.z / -at.z,
+                axis.y + at.y * axis.z / -at.z,
+            ];
+            let shown = cell_footprint(on, cell_shape(&leaf.1), seen);
+            let half = shown.size.map(|s| 0.5 * EDGE * s);
+            let beyond = |i: usize| {
+                let (x, y) = ((i as u32 % W) as f32 + 0.5, (i as u32 / W) as f32 + 0.5);
+                let (x, y, [c, s]) = (x - AT[0], AT[1] - y, shown.along);
+                ((x * c + y * s).abs() - half[0]).max((y * c - x * s).abs() - half[1])
+            };
+
+            assert!(
+                (0..(W * H) as usize).all(|i| beyond(i).abs() > CLEAR),
+                "{axis}, {cover}: an edge runs through a pixel's centre"
+            );
+
+            let drawn = cells_drawn(&g, &material, &[leaf], EDGE);
+            for i in (0..drawn.len()).filter(|&i| drawn[i].is_some()) {
+                assert!(beyond(i) < 0.0, "{axis}, {cover}: {i} is out of {shown:?}");
+            }
+            let inside = (0..drawn.len()).filter(|&i| beyond(i) < 0.0).count() as f32;
+            let count = drawn.iter().flatten().count() as f32;
+            let area = 4.0 * half[0] * half[1];
+            assert!((inside / area - 1.0).abs() < 0.15, "{inside} for {area}");
+            let off = if shown.keep > 0.999 {
+                1.0
+            } else {
+                2.0 + 0.12 * inside
+            };
+            assert!(
+                (count - shown.keep * inside).abs() <= off,
+                "{axis}, {cover}: {count} of {inside}, {shown:?}"
+            );
+        }
     }
 }
 

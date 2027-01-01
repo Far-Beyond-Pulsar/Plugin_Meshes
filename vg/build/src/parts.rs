@@ -149,48 +149,6 @@ fn tri_area(a: V3, b: V3, c: V3) -> f32 {
     0.5 * length(cross(sub(b, a), sub(c, a)))
 }
 
-/// Jacobi eigen decomposition of a symmetric 3x3: eigenvalues descending, matching unit vectors.
-fn eigen(m: [[f64; 3]; 3]) -> ([f64; 3], [V3; 3]) {
-    let mut a = m;
-    let mut v = [[1.0f64, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    for _ in 0..32 {
-        let off = a[0][1].abs() + a[0][2].abs() + a[1][2].abs();
-        if off < 1e-18 {
-            break;
-        }
-        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
-            if a[p][q].abs() < 1e-30 {
-                continue;
-            }
-            let th = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
-            let t = th.signum() / (th.abs() + (th * th + 1.0).sqrt());
-            let c = 1.0 / (t * t + 1.0).sqrt();
-            let s = t * c;
-            for k in 0..3 {
-                let (akp, akq) = (a[k][p], a[k][q]);
-                a[k][p] = c * akp - s * akq;
-                a[k][q] = s * akp + c * akq;
-            }
-            for k in 0..3 {
-                let (apk, aqk) = (a[p][k], a[q][k]);
-                a[p][k] = c * apk - s * aqk;
-                a[q][k] = s * apk + c * aqk;
-            }
-            for k in 0..3 {
-                let (vkp, vkq) = (v[k][p], v[k][q]);
-                v[k][p] = c * vkp - s * vkq;
-                v[k][q] = s * vkp + c * vkq;
-            }
-        }
-    }
-    let mut idx = [0usize, 1, 2];
-    idx.sort_by(|&i, &j| a[j][j].total_cmp(&a[i][i]));
-    (
-        idx.map(|i| a[i][i]),
-        idx.map(|i| [v[0][i] as f32, v[1][i] as f32, v[2][i] as f32]),
-    )
-}
-
 struct Parts<'a> {
     mesh: &'a MeshInput<'a>,
     stride: usize,
