@@ -121,10 +121,12 @@ const PAGE_CUTS: usize = MAX_SHADOW_FACES;
 const STATIC_BIT: u32 = 2;
 /// The kinds a caster leaves out ([`helio_light_api::ShadowResident::flags`]): static ones.
 const SKIPS_STATIC: u32 = 16;
-/// Texels a side from which on a face may draw all the triangles one may
+/// Texels a side from which on a face of the atlas may draw all the triangles one may
 /// ([`MeshSetLimits::shadow_triangles`]). A smaller one draws less by its area, and no
 /// less than a quarter: so the lights' budget of texels a frame bounds the
 /// triangles of a submission too. Past some length of it the device is lost.
+/// A view of the sun's pages is not held to this: the pages planned a frame
+/// bound how many there are ([`TRACE_PAGES`]).
 const FULL_TILE: f32 = 1024.0;
 /// Texels of a local light's face a caster has to span.
 const LOCAL_MIN_TEXELS: f32 = 0.5;
@@ -712,7 +714,14 @@ impl RenderPass for MeshSetShadowPass {
                 ..Default::default()
             };
             for (job, face) in batch.jobs.iter().zip(&mut faces.each) {
-                let share = (job.tile[2] as f32 / FULL_TILE).powi(2).clamp(0.25, 1.0);
+                // A view of the sun's pages is a shadow map of the sun and gets a whole budget:
+                // its tile is small, but a coarse level's window holds as many casters as a
+                // cascade, and what one leaves out has no shadow in the pages kept from it.
+                let share = if job.cut >= PAGE_CUTS {
+                    1.0
+                } else {
+                    (job.tile[2] as f32 / FULL_TILE).powi(2).clamp(0.25, 1.0)
+                };
                 let triangles = (self.limits.shadow_triangles as f32 * share) as u32;
                 *face = FaceJob {
                     face: job.face as u32,

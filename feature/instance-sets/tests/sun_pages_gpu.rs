@@ -454,6 +454,25 @@ fn every_page_view_gets_the_casters_of_the_sets_that_stand_in_it() {
     assert_eq!((report.shadow_left_out, report.shadow_lost), (0, 0));
 }
 
+/// A view is a shadow map of the sun: its small tile does not take from its budget.
+#[test]
+fn a_page_view_draws_a_whole_budget() {
+    let Some(mut rig) = Rig::new(&[(9, 0.0), (9, 2.0)]) else {
+        return;
+    };
+    // The two cubes' worth: a face of the atlas this small would draw a quarter of it.
+    rig.link.set_limits(MeshSetLimits {
+        shadow_triangles: 2,
+        share_shadows: false,
+        ..Default::default()
+    });
+    for _ in 0..3 {
+        rig.frame();
+    }
+    assert_eq!(rig.drawn()[9], 2 * CUBE);
+    assert_eq!(rig.link.report().shadow_left_out, 0);
+}
+
 /// A page is kept: what its view leaves out for the budget is reported as a face's is, and
 /// stays out of the report no longer than until the pages are drawn anew.
 #[test]
@@ -461,9 +480,9 @@ fn what_a_page_view_leaves_out_is_reported() {
     let Some(mut rig) = Rig::new(&[(9, 0.0), (9, 2.0)]) else {
         return;
     };
-    // One cube's worth to a view this small, which draws a quarter of a full face's.
+    // One cube's worth.
     rig.link.set_limits(MeshSetLimits {
-        shadow_triangles: 4,
+        shadow_triangles: 1,
         share_shadows: false,
         ..Default::default()
     });
