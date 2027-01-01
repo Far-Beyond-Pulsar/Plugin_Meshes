@@ -42,6 +42,14 @@ pub static RAY_TRACING: Group = Group {
             false,
             "Saves video memory in large levels: meshes that the culling radius and angle leave out keep no ray structure, and get it back just before they are traced again. Moving very fast, distant meshes may appear in rays a moment late. Off: every loaded mesh keeps its structure",
         )),
+        live(integer(
+            "structure_memory_mb",
+            "Ray Structures Memory (MiB)",
+            "Ray Tracing",
+            (0, 65_536),
+            0,
+            "The most video memory the ray structures of all static meshes may take together. When they need more, those that look smallest from the camera, or one that takes most of it, are left out of reflections, bounced light and ray-traced shadows until there is room. Any limit also drops the structures of meshes out of reach, as Stream Ray Structures does. Characters and other meshes that change shape come on top. 0: no limit",
+        )),
         live(toggle(
             "cut_out_micromaps",
             "Cut-out Micromaps",
@@ -212,8 +220,11 @@ pub struct RayTracingSettings {
     /// Radians an instance past `culling_radius` must span to stay traced
     /// (its bounding sphere's angular diameter); 0 traces every instance.
     pub culling_angle: f64,
-    /// Only meshes traced, or about to be, hold a BLAS.
+    /// Only meshes traced, or about to be, hold a BLAS. Always so under
+    /// [`Self::structure_bytes`].
     pub stream_structures: bool,
+    /// Bytes the BLASes of the device's static meshes may take together.
+    pub structure_bytes: Option<u64>,
     /// Cut-out meshes' BLASes hold opacity micromaps, on a device that has
     /// them.
     pub cut_out_micromaps: bool,
@@ -250,13 +261,15 @@ impl Default for RayTracingSettings {
 impl RayTracingSettings {
     pub fn from_settings(settings: &Resolved) -> Self {
         debug_assert!(std::ptr::eq(settings.group(), &RAY_TRACING));
+        let structure_mb = settings.number("structure_memory_mb").max(0.0) as u64;
         Self {
             culling_radius: settings.number("culling_radius").max(0.0),
             culling_angle: settings
                 .number("culling_angle")
                 .clamp(0.0, 90.0)
                 .to_radians(),
-            stream_structures: settings.bool("stream_structures"),
+            stream_structures: settings.bool("stream_structures") || structure_mb > 0,
+            structure_bytes: (structure_mb > 0).then_some(structure_mb << 20),
             cut_out_micromaps: settings.bool("cut_out_micromaps"),
             skinned_refit_triangles: settings.number("skinned_refit_triangles").max(1.0) as u64,
             build_triangles: settings.number("build_triangles").max(1.0) as u64,
@@ -306,11 +319,14 @@ impl RayTracingSettings {
     /// both (an instance already traced leaves only past `slack` times the
     /// thresholds, so one at a threshold does not flicker in and out).
     pub fn traces(&self, distance: f64, radius: f64, slack: f64) -> bool {
-        if distance <= self.culling_radius * slack || self.culling_angle <= 0.0 {
-            return true;
-        }
-        let span = 2.0 * (radius.max(0.0) / distance.max(1e-9)).atan();
-        span * slack >= self.culling_angle
+        distance <= self.culling_radius * slack
+            || self.culling_angle <= 0.0
+            || Self::span(distance, radius) * slack >= self.culling_angle
+    }
+
+    /// The angle a bounding sphere of `radius` spans at `distance` from the eye, radians.
+    pub fn span(distance: f64, radius: f64) -> f64 {
+        2.0 * (radius.max(0.0) / distance.max(1e-9)).atan()
     }
 }
 
@@ -389,12 +405,23 @@ mod budget_tests {
         let defaults = RayTracingSettings::default();
         assert_eq!(defaults.build_triangles, 1 << 20);
         assert_eq!(defaults.mesh_updates, 256);
+        assert_eq!(defaults.structure_bytes, None);
+    }
+
+    #[test]
+    fn a_memory_limit_is_in_mebibytes_and_streams_structures() {
+        let limited = RAY_TRACING
+            .resolve(|key| (key == "structure_memory_mb").then_some(Value::Number(256.0)));
+        let limited = RayTracingSettings::from_settings(&limited);
+        assert_eq!(limited.structure_bytes, Some(256 << 20));
+        assert!(limited.stream_structures);
     }
 
     #[test]
     fn every_setting_reaches_the_projections() {
         for setting in RAY_TRACING.settings {
             let changed_value = match &setting.default {
+                Value::Number(0.0) => Value::Number(1.0),
                 Value::Number(default) => Value::Number(default * 2.0),
                 Value::Color(c) => Value::Color([c[0] * 0.5, c[1] * 0.5, c[2] * 0.5, c[3]]),
                 Value::Text(t) => match setting.kind {

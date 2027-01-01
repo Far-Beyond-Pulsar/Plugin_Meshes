@@ -321,6 +321,7 @@ impl RenderHostPart for MeshesHostPart {
         device: &Arc<wgpu::Device>,
         mirror: &GpuMirrorHandle,
     ) -> Vec<Box<dyn SceneDerivation>> {
+        crate::geometry_memory::track(mirror);
         let skins = crate::skin_cache::SkinCache::new(device.clone());
         let skin_buffers = skins.derivation();
         self.skin_cache = Some(skins);
@@ -361,6 +362,9 @@ impl RenderHostPart for MeshesHostPart {
             .unwrap_or_else(vg_settings)
             .sanitized();
         let clade = clade_settings().at_scale(self.render_scale);
+        self.owned_geometry
+            .link()
+            .set_clade_geometry_shadows(clade.geometry_shadows);
         let mirror = {
             let scene = {
                 profiling::profile_scope!("meshes: scene read lock");
@@ -578,6 +582,16 @@ impl RenderHostPart for MeshesHostPart {
         }
         self.impostors.report(&stats);
         self.instanced.report(&stats);
+        // Loads finish on their own threads: a still viewport draws until
+        // they are taken in.
+        self.impostors
+            .runtime()
+            .set_host_pending(self.impostors.pending());
+        self.virtual_geometry.runtime().set_host_pending(
+            self.virtual_geometry.pending()
+                || self.owned_geometry.pending()
+                || self.instanced.pending(),
+        );
         #[cfg(feature = "prepare")]
         self.loading.follow(
             self.virtual_geometry.loading_meshes(),

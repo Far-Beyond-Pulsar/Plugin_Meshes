@@ -112,10 +112,13 @@ impl CubeLut {
         let size = size.ok_or_else(|| LutError::Parse("No LUT_SIZE declaration found".into()))?;
 
         let expected_count = if data_type_1d {
-            size as usize
+            Some(size as usize)
         } else {
-            (size * size * size) as usize
+            (size as usize).checked_pow(3)
         };
+        let expected_count = expected_count
+            .filter(|count| *count > 0)
+            .ok_or_else(|| LutError::Parse("Invalid LUT size".into()))?;
 
         if values.len() != expected_count {
             return Err(LutError::Parse(format!(
@@ -217,5 +220,14 @@ mod tests {
         assert_eq!(f32_to_f16(1.0), lut.data[29]);
         assert_eq!(f32_to_f16(1.0), lut.data[30]);
         assert_eq!(f32_to_f16(1.0), lut.data[31]);
+    }
+
+    /// A size whose cube is no number of values, or wraps to none.
+    #[test]
+    fn a_size_over_any_table_is_refused() {
+        for size in ["0", "65536", "4294967295"] {
+            let file = format!("LUT_3D_SIZE {size}\n");
+            assert!(CubeLut::parse(file.as_bytes()).is_err(), "{size}");
+        }
     }
 }

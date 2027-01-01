@@ -119,7 +119,11 @@ impl<'a> VgeoReader<'a> {
                 *csr.last().unwrap_or(&0) as usize,
             )?;
             for p in 0..a.page_count as usize {
-                page_deps[p] = flat[csr[p] as usize..csr[p + 1] as usize].to_vec();
+                // The offsets come from the file: they need not rise or stay inside.
+                page_deps[p] = flat
+                    .get(csr[p] as usize..csr[p + 1] as usize)
+                    .ok_or(ParseError::BadOffsets)?
+                    .to_vec();
             }
         }
         Ok(Self {

@@ -109,6 +109,7 @@ struct AppState {
 
     time_redraw_requested: Option<std::time::Instant>,
 
+    #[cfg(feature = "scenedb-inspector")]
     inspector_agent: Option<scenedb_inspector_agent::InlineAgent>,
 }
 
@@ -252,6 +253,7 @@ impl ApplicationHandler for App {
             physics_impulse_joints: ImpulseJointSet::new(),
             physics_multibody_joint_set: MultibodyJointSet::new(),
             physics_ccd_solver: CCDSolver::new(),
+            #[cfg(feature = "scenedb-inspector")]
             inspector_agent: scenedb_inspector_agent::InlineAgent::maybe_start(),
         });
     }
@@ -590,6 +592,7 @@ impl AppState {
         // A churn demo is exactly the case worth polling faster than
         // cloud_engine's ~10 Hz: the point is watching entities spawn/despawn
         // live, so publish every 3rd frame (~20 Hz at 60 fps) instead.
+        #[cfg(feature = "scenedb-inspector")]
         if let Some(agent) = &mut self.inspector_agent {
             if self.frame_count.is_multiple_of(3) {
                 agent.publish(&self.scene_db.world.telemetry_snapshot());

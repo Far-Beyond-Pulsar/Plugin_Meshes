@@ -44,11 +44,35 @@ pub use helio_asset_compat::RIG_NODE_ANIMATIONS;
 const UP_AXIS: &str = "up_axis";
 const IMPORT_ANIMATIONS: &str = "import_animations";
 
+/// Whether the unit an FBX or USD file states applies.
+use helio_asset_compat::{FILE_UNITS, FILE_UNITS_ON};
+/// The [`FILE_UNITS`] of an import not made yet, which
+/// [`settled_units`] turns into one of the other two.
+pub const FILE_UNITS_AUTO: &str = "auto";
+
+/// The [`FILE_UNITS`] of `options`.
+pub fn units_of(options: &asset_import::OptionValues) -> Option<String> {
+    let values = crate::mesh_cache::option_values_from_hashmap(options);
+    values
+        .get(FILE_UNITS)
+        .and_then(|units| units.as_str())
+        .map(str::to_string)
+}
+
+/// What `auto` stands for: a new import takes the file's unit, and one made
+/// before does as it did, so that re-importing never changes a size.
+/// `earlier` is the [`FILE_UNITS`] of the import before, if there was one.
+pub fn settled_units(earlier: Option<Option<&str>>) -> &'static str {
+    match earlier {
+        None | Some(Some(FILE_UNITS_ON)) => FILE_UNITS_ON,
+        Some(_) => "ignore",
+    }
+}
+
 /// Turns the textures upside down.
 const FLIP_TEXTURES: &str = "flip_uv_v";
 
-/// The key a format's scale is stored under, which is the loaders' own. A USD
-/// file's `metersPerUnit` is not read yet, so it is offered for USD too.
+/// The key a format's scale is stored under, which is the loaders' own.
 fn scale_key(ext: &str) -> Option<&'static str> {
     match ext {
         "fbx" => Some("unit_scale"),
@@ -81,8 +105,22 @@ pub fn fields(ext: &str) -> Vec<ImportField> {
             "Size",
             key,
             "Scale",
-            "Multiplies the size. For a file made in centimetres, use 0.01.",
+            "Multiplies the size, after the unit under File units. For a glTF or OBJ made in \
+             centimetres, use 0.01.",
             number_from(1.0, (0.0001, 10000.0), 0.01),
+        );
+    }
+    if ext == "fbx" || ext.starts_with("usd") {
+        add(
+            "Size",
+            FILE_UNITS,
+            "File units",
+            "Whether the unit the file states applies. Automatic applies it to a new import and \
+             leaves one made before as it was.",
+            one_of(
+                &[FILE_UNITS_AUTO, FILE_UNITS_ON, "ignore"],
+                &["Automatic", "As the file says", "Ignore"],
+            ),
         );
     }
 

@@ -30,6 +30,7 @@ gpu = [
     "dep:helio-pass-instance-sets",
     "dep:helio-pass-object-batch",
     "dep:helio-pass-occlusion-cull",
+    "dep:helio-pass-baked-visibility",
     "dep:helio-pass-mesh-rays",
     "dep:helio-pass-shadow",
     "dep:helio-pass-transparent",
@@ -52,7 +53,7 @@ gpu = [
 ]
 # Preparing assets (impostor atlases, virtual geometry) on the preparation
 # thread. The editor's and the packager's: a game is built without it.
-prepare = ["gpu", "dep:asset_preparation", "dep:helio-clade-build", "dep:editor_task_queue", "dep:futures"]
+prepare = ["gpu", "dep:asset_preparation", "dep:helio-clade-build", "dep:editor_task_queue", "dep:futures", "dep:pulsar_nebula", "dep:tempfile"]
 # Scene editing widgets are needed only when the editor links this component.
 editor = ["prepare", "dep:gpui-ce", "dep:ui", "dep:ui_common", "pulsar_reflection/prims-gpui", "plugin_editor_api/editor"]
 
@@ -76,6 +77,9 @@ rustc-hash = { workspace = true }
 smallvec = { workspace = true }
 # Decoding the one coarse level of a block-compressed atlas for its mean look (impostor_mean_reduce).
 bcdec_rs = { workspace = true, optional = true }
+# The builds of preparing: virtual geometry runs as a builder, impostors in the
+# GPU lane. `bake` for the byte form of builder inputs.
+pulsar_nebula = { workspace = true, features = ["bake"], optional = true }
 helio = { workspace = true, optional = true }
 helio-core = { workspace = true, optional = true }
 helio-feature-api = { workspace = true, optional = true }
@@ -95,6 +99,7 @@ helio-pass-impostor = { workspace = true, optional = true }
 helio-pass-instance-sets = { workspace = true, optional = true }
 helio-pass-object-batch = { workspace = true, optional = true }
 helio-pass-occlusion-cull = { workspace = true, optional = true }
+helio-pass-baked-visibility = { workspace = true, optional = true }
 helio-pass-mesh-rays = { workspace = true, optional = true }
 helio-pass-shadow = { workspace = true, optional = true }
 helio-pass-transparent = { workspace = true, optional = true }
@@ -142,6 +147,8 @@ glam = { workspace = true, features = ["serde"] }
 image = { workspace = true, optional = true }
 thiserror = { workspace = true }
 wgpu = { workspace = true, optional = true }
+# The scratch project an impostor bake for another machine is staged in.
+tempfile = { workspace = true, optional = true }
 gpui-ce = { workspace = true, optional = true }
 ui = { workspace = true, optional = true }
 ui_common = { workspace = true, optional = true }

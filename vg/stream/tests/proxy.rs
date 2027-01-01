@@ -550,7 +550,7 @@ fn cache_builds_in_the_background_and_evicts_to_budget() {
 /// vg_stress assets at 20 / 50 / 100 m from the surface, by the CPU reference
 /// cut (tau 1 px, 1080p, 60 degrees), against the asset's triangle count.
 #[test]
-#[ignore]
+#[ignore = "a diagnostic to read; needs the real vg_stress assets"]
 fn real_asset_cut_sizes() {
     let dir =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/assets/vg_stress/cache");

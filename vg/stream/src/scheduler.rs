@@ -1012,4 +1012,93 @@ mod tests {
         );
         assert_eq!(s.stats().waiting_class, Some(2));
     }
+
+    /// A camera that keeps moving along a row of pages, with a pool that holds a fraction of them: what is
+    /// beside it is in the pool every frame, however much farther off is still waiting.
+    #[test]
+    fn a_moving_camera_never_waits_for_what_is_beside_it() {
+        const PAGES: u32 = 2000;
+        const POOL: u32 = 256;
+        const NEAR: u32 = 20;
+        const SEEN: u32 = 200;
+        let mut s = sched(POOL);
+        for frame in 1..900u64 {
+            let at = 2 * frame as u32;
+            let seen = at.saturating_sub(SEEN)..(at + SEEN).min(PAGES);
+            for page in seen {
+                let class = if page.abs_diff(at) <= NEAR { 10 } else { 2 };
+                s.want(page, class, frame);
+            }
+            s.plan(frame, 16, 16, ready);
+            // The first view fills the pool from nothing.
+            if frame < 30 {
+                continue;
+            }
+            for page in at.saturating_sub(NEAR)..(at + NEAR).min(PAGES) {
+                assert!(
+                    s.is_resident(page),
+                    "frame {frame}: page {page}, camera at {at}, is missing"
+                );
+            }
+        }
+        assert!(s.stats().resident_pages <= POOL);
+    }
+
+    /// An edit viewport and a play session draw through one pool, a frame each in turn. Under memory
+    /// pressure both keep what is near them without taking it from each other, what was evicted loads
+    /// again when memory comes back, and a session that ended gives its pages to the one that is left.
+    #[test]
+    fn two_sessions_share_a_pool_under_pressure() {
+        const POOL: u32 = 256;
+        const TIGHT: u32 = 120;
+        const NEAR: u32 = 30;
+        let edit = 0..100u32;
+        let play = 100..200u32;
+        let mut s = PageScheduler::new(SchedulerConfig::default(), POOL, 16, POOL);
+        let draw = |s: &mut PageScheduler, view: &std::ops::Range<u32>, frame: u64| {
+            for page in view.clone() {
+                let class = if page - view.start < NEAR { 10 } else { 2 };
+                s.want(page, class, frame);
+            }
+            s.plan(frame, 16, 16, ready);
+        };
+        let held = |s: &PageScheduler, pages: std::ops::Range<u32>| {
+            pages.filter(|&p| s.is_resident(p)).count() as u32
+        };
+        let near = |v: &std::ops::Range<u32>| v.start..v.start + NEAR;
+        let both = |s: &mut PageScheduler, frames: std::ops::Range<u64>| {
+            for frame in frames {
+                draw(s, if frame % 2 == 0 { &play } else { &edit }, frame);
+            }
+        };
+
+        both(&mut s, 1..100);
+        assert_eq!((held(&s, edit.clone()), held(&s, play.clone())), (100, 100));
+
+        // Memory runs short.
+        s.set_limit(TIGHT, 100);
+        both(&mut s, 100..200);
+        let evictions = s.stats().evictions;
+        both(&mut s, 200..400);
+        assert_eq!(
+            s.stats().evictions,
+            evictions,
+            "the sessions take pages from each other"
+        );
+        assert!(s.stats().resident_pages <= TIGHT);
+        assert_eq!((held(&s, near(&edit)), held(&s, near(&play))), (NEAR, NEAR));
+
+        // It comes back: what was evicted loads again.
+        s.set_limit(POOL, 400);
+        both(&mut s, 400..500);
+        assert_eq!((held(&s, edit.clone()), held(&s, play.clone())), (100, 100));
+
+        // Short again, and the play session ends: the viewport gets the room it needs.
+        s.set_limit(TIGHT, 500);
+        for frame in 500..700 {
+            draw(&mut s, &edit, frame);
+        }
+        assert_eq!(held(&s, edit.clone()), 100);
+        assert!(held(&s, play.clone()) <= TIGHT - 100);
+    }
 }

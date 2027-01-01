@@ -779,6 +779,8 @@ fn bind_loaded_mesh(
         // No content id from the file: this load of this asset.
         (id.0 ^ u128::from(version).rotate_left(64)).max(1)
     });
+    crate::geometry_memory::name(component.geometry_key.0, component.mesh_asset.as_str());
+    crate::geometry_memory::name(mesh.content_id, component.mesh_asset.as_str());
     #[cfg(feature = "gpu")]
     show_loaded_fallback(component, &mesh);
 }
@@ -1961,7 +1963,9 @@ fn seed_from_asset_settings(component: &mut StaticMeshComponent) {
 /// D). The serialized form references its mesh by `mesh_asset`; decoding
 /// points the value at that mesh asset, which the world loads and binds
 /// (SceneDB#84). Nothing is read from disk here.
-fn decode_static_mesh_component(data: &serde_json::Value) -> Result<StaticMeshComponent, String> {
+pub(crate) fn decode_static_mesh_component(
+    data: &serde_json::Value,
+) -> Result<StaticMeshComponent, String> {
     let mut component: StaticMeshComponent = pulsar_world_registry::decode_json(data)?;
     attach_mesh_asset(&mut component);
     Ok(component)

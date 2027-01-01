@@ -9,7 +9,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
-use common::{build, SynthDag};
+use common::{SynthDag, build};
 use helio_core::graph::ports::{Io, Port, PortDecl, Texture};
 use helio_core::{
     CommandRecorder, GpuCameraUniforms, PassContext, PortReads, RenderGraph, RenderPass,
@@ -17,15 +17,15 @@ use helio_core::{
 };
 use helio_frame_api::depth::HIZ;
 use helio_pass_vg_bvh::gpu_types::{GpuBvhHeader, GpuBvhNode, NODE_LEAF_BIT};
-use helio_pass_vg_cull::reference::{choose_bin, select_clusters, RefInstance, RefView};
+use helio_pass_vg_cull::reference::{RefInstance, RefView, choose_bin, select_clusters};
 use helio_pass_vg_cull::{
-    pyramid, run_columns, state, stats, stats_ext, VgCullConfig, VgCullCore, VgCullDemand,
-    VgCullEarlyPass, VgCullFrame, VgCullInputs, VgCullShare, BIN_COUNT, BIN_SW, BIN_SW_MASKED,
-    FADE_ONE, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING,
+    BIN_COUNT, BIN_SW, BIN_SW_MASKED, FADE_ONE, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING,
+    VgCullConfig, VgCullCore, VgCullDemand, VgCullEarlyPass, VgCullFrame, VgCullInputs,
+    VgCullShare, pyramid, run_columns, state, stats, stats_ext,
 };
 use helio_vg_format::*;
 use helio_vg_stream::feedback::{self, FeedbackLayout};
-use helio_vg_stream::{VgStreamBuffers, PAGE_NOT_RESIDENT};
+use helio_vg_stream::{PAGE_NOT_RESIDENT, VgStreamBuffers};
 
 const W: u32 = 1920;
 const H: u32 = 1080;
@@ -318,6 +318,16 @@ fn upload(g: &Gpu, s: &Scene) -> Resources {
 }
 
 fn set_camera(g: &Gpu, r: &Resources, eye: [f32; 3]) -> RefView {
+    set_camera_with(g, r, eye, |_| {})
+}
+
+/// [`set_camera`] with the view changed by `edit` (a clip plane, a space).
+fn set_camera_with(
+    g: &Gpu,
+    r: &Resources,
+    eye: [f32; 3],
+    edit: impl FnOnce(&mut GpuCameraUniforms),
+) -> RefView {
     let eye_v = glam::Vec3::from(eye);
     let view = glam::camera::rh::view::look_at_mat4(
         eye_v,
@@ -325,7 +335,8 @@ fn set_camera(g: &Gpu, r: &Resources, eye: [f32; 3]) -> RefView {
         glam::Vec3::Y,
     );
     let proj = helio_core::depth::perspective(FOV, W as f32 / H as f32, 0.1);
-    let cam = GpuCameraUniforms::new(view, proj, eye_v, 0.1, 1.0e6, 0, [0.0, 0.0], proj * view);
+    let mut cam = GpuCameraUniforms::new(view, proj, eye_v, 0.1, 1.0e6, 0, [0.0, 0.0], proj * view);
+    edit(&mut cam);
     g.queue
         .write_buffer(&r.camera, 0, bytemuck::cast_slice(&[cam, cam]));
     RefView {
@@ -1557,7 +1568,7 @@ fn masked_cull(
 /// count asks for, and nothing lands in another family's bins.
 #[test]
 fn each_surface_family_bins_the_same_clusters_by_their_triangle_count() {
-    use helio_pass_vg_cull::{hw_class, BIN_HW, BIN_HW_CUT_OUT, BIN_HW_TWO_SIDED};
+    use helio_pass_vg_cull::{BIN_HW, BIN_HW_CUT_OUT, BIN_HW_TWO_SIDED, hw_class};
     let Some(g) = gpu() else {
         return;
     };
@@ -2552,7 +2563,7 @@ fn view_projection(eye: [f32; 3]) -> [[f32; 4]; 4] {
 
 #[test]
 fn every_counter_of_the_clade_report_matches_what_was_drawn() {
-    use helio_vg_format::composed::{part_placed, part_survives, ComposedHeader};
+    use helio_vg_format::composed::{ComposedHeader, part_placed, part_survives};
     use helio_vg_format::report::{CladeFrameReport, ENLARGED_MIN, ENLARGED_MORE, LEVELS};
     let Some(g) = gpu() else {
         eprintln!("skipping vg-cull GPU test: no adapter");
@@ -2970,15 +2981,17 @@ fn an_instance_narrower_than_a_pixel_draws_nothing() {
         width > 0.0 && width < 1.0,
         "the test needs a sub-pixel instance: {width} px"
     );
-    assert!(select_visible_clusters(
-        &asset,
-        &v,
-        1.0,
-        &s.instances[0],
-        helio_pass_vg_cull::INSTANCE_MIN_PX
-    )
-    .drawn
-    .is_empty());
+    assert!(
+        select_visible_clusters(
+            &asset,
+            &v,
+            1.0,
+            &s.instances[0],
+            helio_pass_vg_cull::INSTANCE_MIN_PX
+        )
+        .drawn
+        .is_empty()
+    );
 
     let config = |min_instance_px: f32| VgCullConfig {
         two_phase_occlusion: false,
@@ -4213,4 +4226,128 @@ fn a_level_fade_gives_every_pixel_to_exactly_one_level() {
         }
     }
     assert!(faded > 0, "no distance put a level change inside its fade");
+}
+
+/// One cull of `r` from `eye` by a view changed by `edit`.
+fn items_seen(
+    g: &Gpu,
+    r: &Resources,
+    eye: [f32; 3],
+    edit: impl FnOnce(&mut GpuCameraUniforms),
+) -> BTreeSet<Item> {
+    let mut core = VgCullCore::new(
+        &g.device,
+        VgCullConfig {
+            two_phase_occlusion: false,
+            initial_bin_capacity: 8192,
+            tau_px: 2.0,
+            ..Default::default()
+        },
+    );
+    set_camera_with(g, r, eye, edit);
+    r.reset_feedback(g);
+    begin(g, &mut core, r);
+    run_phase(g, &mut core, r, 0);
+    collect(g, &core, r, 0).0.items
+}
+
+/// A view with a clip plane (a reflection's water, a portal's destination)
+/// leaves out the clusters wholly behind it, keeps the rest, and rasterizes in
+/// hardware the ones that cross it.
+#[test]
+fn a_clipped_view_leaves_out_what_is_behind_its_plane() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    let s = scene(false);
+    let r = upload(&g, &s);
+    let eye = [31.0, 0.0, 400.0];
+    let reference = set_camera(&g, &r, eye);
+    let open = items_seen(&g, &r, eye, |_| {});
+    assert!(!open.is_empty());
+
+    let (mut left_out, mut kept, mut crossed) = (0, 0, 0);
+    // Through each instance, and tilted; not normalised, as a caller may pass it.
+    for plane in [
+        glam::Vec4::new(1.0, 0.0, 0.0, 150.0),
+        glam::Vec4::new(-3.0, 0.0, 0.0, 0.0),
+        glam::Vec4::new(0.0, 2.0, 0.0, -1.0),
+        glam::Vec4::new(1.0, 1.0, 1.0, 140.0),
+        glam::Vec4::new(0.0, 0.0, -1.0, 0.0),
+    ] {
+        let seen = items_seen(&g, &r, eye, |camera| {
+            *camera = camera.with_clip_plane(plane);
+            camera.view_info[1] |= helio_core::view::VIEW_CLIPPED;
+        });
+        let n = plane.truncate() / plane.truncate().length();
+        let w = plane.w / plane.truncate().length();
+        let mut want = BTreeSet::new();
+        for &(instance, slot, bin) in &open {
+            let inst = &s.instances[instance as usize];
+            let c = &s.dag.clusters[s.dag.index_of(slot)];
+            let [x, y, z, radius] = c.sphere;
+            let m = glam::Mat4::from_cols_array(&inst.matrix);
+            let center = m.transform_point3(glam::vec3(x, y, z));
+            // The bound is the box around the sphere, scaled with the instance.
+            let reach = radius * inst.scale() * n.abs().element_sum();
+            let side = n.dot(center) + w;
+            if side < -reach {
+                left_out += 1;
+                continue;
+            }
+            let bin = if side <= reach {
+                crossed += 1;
+                let edge = VgCullConfig::default().sw_edge_px;
+                let bounds = common::bounds_of(c);
+                choose_bin(&reference, inst, c, &bounds, VgMode::ForceHwRaster, edge)
+            } else {
+                kept += 1;
+                bin
+            };
+            want.insert((instance, slot, bin));
+        }
+        assert_eq!(seen, want, "plane {plane}");
+    }
+    assert!(
+        left_out > 0 && kept > 0 && crossed > 0,
+        "{left_out} behind, {kept} in front, {crossed} across"
+    );
+}
+
+/// A view restricted to one content space culls every instance of the others.
+#[test]
+fn a_view_of_one_space_culls_the_others() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    let s = scene(false);
+    let mut rows = Vec::new();
+    for (i, r) in s.instances.iter().enumerate() {
+        let at = r.matrix;
+        let mut row = object_row(at, [at[12], at[13], at[14], 300.0 * r.scale()]);
+        // The first instance is in space 2, the rest in the frame itself.
+        row[58] = helio_mesh_api::set_coordinate_space(0, if i == 0 { 2 } else { 0 });
+        rows.extend_from_slice(&row);
+    }
+    let mut r = upload(&g, &s);
+    r.objects = buf(&g, "objects in two spaces", &rows);
+    r.spaces = Some(buf(
+        &g,
+        "spaces",
+        &[glam::Mat4::IDENTITY; 3].map(|m| m.to_cols_array()),
+    ));
+    let eye = [31.0, 0.0, 400.0];
+    let every = items_seen(&g, &r, eye, |_| {});
+    let instances = |items: &BTreeSet<Item>| items.iter().map(|i| i.0).collect::<BTreeSet<_>>();
+    assert_eq!(instances(&every), BTreeSet::from([0, 1]));
+    // `view_info.w` is the space plus one.
+    for (space, want) in [(0, vec![1]), (1, vec![]), (2, vec![0])] {
+        let seen = items_seen(&g, &r, eye, |camera| camera.view_info[3] = space + 1);
+        let only: BTreeSet<Item> = every
+            .iter()
+            .filter(|i| want.contains(&i.0))
+            .copied()
+            .collect();
+        assert_eq!(seen, only, "space {space}");
+    }
 }

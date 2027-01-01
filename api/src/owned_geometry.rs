@@ -404,9 +404,23 @@ pub struct OwnedGeometryWants(pub Vec<OwnedGeometryWant>);
 /// draw them: a renderer's config carries one ([`crate::OwnedGeometryLink`] is a clone of the host's
 /// own), so a drawer builds its material segments from the same table the GPU rows come from.
 #[derive(Clone, Default)]
-pub struct OwnedGeometryLink(Arc<Mutex<Arc<[OwnedSection]>>>);
+pub struct OwnedGeometryLink(
+    Arc<Mutex<Arc<[OwnedSection]>>>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
 
 impl OwnedGeometryLink {
+    /// Sets whether the owners' composed plants cast from their clusters rather than as their
+    /// impostors (the project's `clade.shadow_source`), read each frame by their drawers.
+    pub fn set_clade_geometry_shadows(&self, on: bool) {
+        self.1.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// As last set; false until the host says otherwise.
+    pub fn clade_geometry_shadows(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Replaces the table: `sections[i]` describes row `i` of [`OWNED_GEOMETRY_SECTIONS`].
     pub fn set(&self, sections: Vec<OwnedSection>) {
         *self.0.lock().unwrap_or_else(|p| p.into_inner()) = sections.into();

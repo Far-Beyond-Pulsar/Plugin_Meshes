@@ -149,13 +149,6 @@ fn vg_vis_pack(cluster: u32, tri: u32) -> u32 {
 }
 fn vg_vis_cluster(id: u32) -> u32 { return id >> VG_VIS_TRI_BITS; }
 fn vg_vis_tri(id: u32) -> u32 { return id & VG_VIS_TRI_MASK; }
-// `raster_key` (Rust) as two words: the 64-bit key `depth_bits << 32 | id`
-// stored little-endian, so `.x` is the id and `.y` the depth bits (a zero
-// depth word is "empty"). The software raster's per-pixel key buffer uses it.
-fn vg_raster_key(depth: f32, id: u32) -> vec2<u32> { return vec2<u32>(id, bitcast<u32>(depth)); }
-fn vg_raster_key_depth(key: vec2<u32>) -> f32 { return bitcast<f32>(key.y); }
-fn vg_raster_key_id(key: vec2<u32>) -> u32 { return key.x; }
-
 // `run::INSTANCE_COUNT_WORD`: the word of a run's instance count buffer
 // (`VgPublished::count`) holding the instance rows its producer wrote this
 // frame. A reader clamps it to the instance buffer's length.

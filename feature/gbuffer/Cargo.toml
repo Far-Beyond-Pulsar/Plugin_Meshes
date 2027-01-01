@@ -13,7 +13,6 @@ gpu = []
 helio-light-api = { workspace = true }
 helio-mesh-api = { workspace = true }
 # Baked lighting's lightmap regions and surface payload id.
-helio-bake-api = { workspace = true }
 helio-frame-api = { workspace = true }
 # What portal chains show (the occurrence mode, its WGSL).
 helio-portal-api = { workspace = true }

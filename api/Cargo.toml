@@ -12,6 +12,8 @@ default = ["gpu"]
 gpu = [
     "dep:glam",
     "dep:helio-core",
+    "dep:helio-frame-api",
+    "dep:uuid",
     "dep:helio-mats",
     "dep:wgpu",
     "pulsar_scenedb/gpu",
@@ -26,6 +28,8 @@ bytemuck = { workspace = true, features = ["derive"] }
 half = { workspace = true }
 glam = { workspace = true, optional = true }
 helio-core = { workspace = true, optional = true }
+helio-frame-api = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 helio-mats = { workspace = true, optional = true }
 helio-vg-format = { workspace = true }
 pulsar_scenedb = { workspace = true }

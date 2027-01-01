@@ -175,9 +175,148 @@ pub const GBUFFER_PROGRAM_SNIPPETS: [helio_core::shader::ShaderSnippet; 12] = [
     helio_mesh_api::MESH_VERTEX_COLOR_SNIPPET,
     helio_frame_api::rays::stream::SNIPPET,
     helio_frame_api::gbuffer::OUTPUT_SNIPPET,
-    helio_bake_api::LIGHTMAP_REGIONS_SNIPPET,
+    helio_mesh_api::LIGHTMAP_REGIONS_SNIPPET,
     helio_portal_api::PORTAL_CHAIN_SNIPPET,
 ];
+
+/// Group 0, the mesh buffers. `occurrences`: the portal occurrence draw's,
+/// without what its stages do not read.
+fn bind_group_layout_0(
+    device: &wgpu::Device,
+    role: helio_mats::ProgramRole,
+    occurrences: bool,
+) -> wgpu::BindGroupLayout {
+    // ── Bind Group Layout 0 ───────────────────────────────────────────────
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("GBuffer BGL 0"),
+        entries: &[
+            // binding 0: camera (storage, VERTEX | FRAGMENT)
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            // binding 1: globals (uniform, VERTEX | FRAGMENT)
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            // binding 2: instance_data (storage read, VERTEX)
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            // binding 3: baked lighting's lightmap regions (storage read, VERTEX)
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: if occurrences {
+                    wgpu::ShaderStages::NONE
+                } else {
+                    wgpu::ShaderStages::VERTEX
+                },
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            // binding 4: compacted_indices_2 (storage read, VERTEX) — per-group
+            // surviving instance slots after frustum + Hi-Z occlusion culling
+            // (IndirectDispatchPass, then OcclusionCullPass).
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            // binding 5: coordinate_spaces (storage read, VERTEX) — current-frame
+            // per-space transforms (sublevels/portals), slot 0 = identity.
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            // binding 6: coordinate_spaces_prev (storage read, VERTEX) — same
+            // indexing, previous frame, for correct per-space motion vectors.
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            // binding 7: four joint indices + weights per vertex.
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            // binding 8: shared skinning palette as column-major mat4 rows.
+            wgpu::BindGroupLayoutEntry {
+                binding: 8,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            // binding 9: the mesh instances' cut-away boxes (storage read,
+            // FRAGMENT): the vertex stage has no storage buffer left at
+            // baseline WebGPU's limit of 8.
+            wgpu::BindGroupLayoutEntry {
+                binding: 9,
+                visibility: if occurrences && role == helio_mats::ProgramRole::Feedback {
+                    wgpu::ShaderStages::NONE
+                } else {
+                    wgpu::ShaderStages::FRAGMENT
+                },
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    })
+}
 
 /// What the occurrence mode adds (`GBufferPass::portal_occurrences`): the
 /// layout of group 3 (per occurrence its chain, the chains, their stages,
@@ -232,12 +371,23 @@ impl GBufferPass {
             },
             count: None,
         };
+        // The occurrence draw's vertices read no lightmap region, and its
+        // feedback fragments no cut-away box or chain stage: a layout counts
+        // what it makes visible, and baseline WebGPU allows 8 per stage.
+        let feedback = self.role == helio_mats::ProgramRole::Feedback;
+        self.bind_group_layout_0 = bind_group_layout_0(device, self.role, true);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GBuffer Occurrences BGL 3"),
             entries: &[
-                storage(0, wgpu::ShaderStages::VERTEX),
                 storage(1, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                storage(2, wgpu::ShaderStages::FRAGMENT),
+                storage(
+                    2,
+                    if feedback {
+                        wgpu::ShaderStages::NONE
+                    } else {
+                        wgpu::ShaderStages::FRAGMENT
+                    },
+                ),
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -322,129 +472,7 @@ impl GBufferPass {
             mapped_at_creation: false,
         });
 
-        // ── Bind Group Layout 0 ───────────────────────────────────────────────
-        let bind_group_layout_0 =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("GBuffer BGL 0"),
-                entries: &[
-                    // binding 0: camera (storage, VERTEX | FRAGMENT)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // binding 1: globals (uniform, VERTEX | FRAGMENT)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // binding 2: instance_data (storage read, VERTEX)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // binding 3: baked lighting's lightmap regions (storage read, VERTEX)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // binding 4: compacted_indices_2 (storage read, VERTEX) — per-group
-                    // surviving instance slots after frustum + Hi-Z occlusion culling
-                    // (IndirectDispatchPass, then OcclusionCullPass).
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // binding 5: coordinate_spaces (storage read, VERTEX) — current-frame
-                    // per-space transforms (sublevels/portals), slot 0 = identity.
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // binding 6: coordinate_spaces_prev (storage read, VERTEX) — same
-                    // indexing, previous frame, for correct per-space motion vectors.
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 6,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // binding 7: four joint indices + weights per vertex.
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 7,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // binding 8: shared skinning palette as column-major mat4 rows.
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 8,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // binding 9: the mesh instances' cut-away boxes (storage read,
-                    // FRAGMENT): the vertex stage has no storage buffer left at
-                    // baseline WebGPU's limit of 8.
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 9,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
+        let bind_group_layout_0 = bind_group_layout_0(device, role, false);
 
         // ── Bind Group Layout 1: material + textures ──────────────────────────
         let bind_group_layout_1 = create_material_bgl(device, material_binding, role);
@@ -807,10 +835,6 @@ impl RenderPass for GBufferPass {
                                 layout: &occurrences.layout,
                                 entries: &[
                                     wgpu::BindGroupEntry {
-                                        binding: 0,
-                                        resource: found.chains.as_entire_binding(),
-                                    },
-                                    wgpu::BindGroupEntry {
                                         binding: 1,
                                         resource: chains.as_entire_binding(),
                                     },
@@ -831,7 +855,7 @@ impl RenderPass for GBufferPass {
                         found.instances.clone(),
                         found.indirect.clone(),
                         found.segments.clone(),
-                        Some(group),
+                        Some((group, found.chains.clone())),
                     )
                 } else {
                     let Some(culled) = self.io.culled.map(|port| ctx.value(port)) else {
@@ -1042,8 +1066,9 @@ impl RenderPass for GBufferPass {
             } else {
                 pass.set_bind_group(2, &self.uv_grid_bind_group, &[]);
             }
-            if let Some(group) = occurrence_group.as_ref() {
+            if let Some((group, chains)) = occurrence_group.as_ref() {
                 pass.set_bind_group(3, group, &[]);
+                pass.set_vertex_buffer(3, chains.slice(..));
             }
             pass.set_vertex_buffer(0, vertices.slice(..));
             pass.set_vertex_buffer(1, slots.slice(..));
@@ -1159,7 +1184,7 @@ impl RenderPass for GBufferPass {
 
 impl GBufferPass {
     /// Write baked lighting's lightmap UV into the G-buffer's surface payload
-    /// (the graph requested `helio_bake_api::LIGHTMAP_UV`).
+    /// (the graph requested `helio_mesh_api::LIGHTMAP_UV`).
     pub fn with_lightmap_payload(mut self, on: bool) -> Self {
         self.lightmap_payload = on;
         self
@@ -1258,6 +1283,7 @@ impl GBufferPass {
             (None, false) => (self.pipeline_layout.clone(), "vs_main", "fs_main"),
             (None, true) => (self.pipeline_layout.clone(), "vs_main", "fs_feedback"),
         };
+        let occurrences = self.occurrences.is_some();
         let material_binding = self.material_binding;
         let specular_aa = self.specular_aa.constants();
         let feedback_layout = self.feedback_layout;
@@ -1345,7 +1371,9 @@ impl GBufferPass {
                                 }),
                                 Some(crate::DRAW_SLOT_LAYOUT),
                                 Some(crate::DRAW_VERTEX_LAYOUT),
-                            ],
+                                // Each occurrence's chain.
+                                Some(helio_mesh_api::DRAW_CHAIN_LAYOUT),
+                            ][..if occurrences { 4 } else { 3 }],
                         },
                         fragment: Some(wgpu::FragmentState {
                             module: &module,

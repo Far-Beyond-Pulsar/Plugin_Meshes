@@ -1631,7 +1631,7 @@ mod tests {
     /// (`--ignored`; a measurement, it writes nothing). `CLADE_COOKED` names the `.clade`; its
     /// `.cladevg` is read from beside it.
     #[test]
-    #[ignore]
+    #[ignore = "a measurement; needs a .clade file from outside the repository"]
     fn compare_a_cooked_plant_with_the_file_on_disk() {
         let Some(path) = std::env::var_os("CLADE_COOKED").map(std::path::PathBuf::from) else {
             eprintln!("CLADE_COOKED is not set");
@@ -1656,7 +1656,7 @@ mod tests {
     /// and triangles on the CPU cut (1440 px, 60 degrees, tau 1) at 15, 30, 60 and 120 m, as
     /// placements and as the proxy. With `CLADE_OUT` set, writes the `.cladevg`.
     #[test]
-    #[ignore]
+    #[ignore = "a measurement; needs a .clade file from outside the repository"]
     fn cook_a_source_and_report() {
         let Some(path) = std::env::var_os("CLADE_SOURCE") else {
             eprintln!("CLADE_SOURCE is not set");

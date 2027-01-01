@@ -25,6 +25,11 @@ fn configure_renderer(config: helio::RendererConfig) -> helio::RendererConfig {
 }
 
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
+    // The visibility bake, as Nebula runs it.
+    for builder in helio_pass_baked_visibility::builders(p.origin()) {
+        p.add(builder);
+    }
+
     // The object batch (first in the frame's prepare slot), its culling, the
     // G-buffer, shadow, forward and transparent drawers and virtual geometry.
     p.add(RenderFeatureRegistration {
@@ -101,6 +106,14 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         owner: "Virtual geometry",
         columns: meshes_component::virtual_geometry_host::MEMORY_COLUMNS,
         rows: meshes_component::virtual_geometry_host::memory_rows,
+    });
+
+    // Each mesh asset's share of the shared vertex and index pools.
+    p.add(MemoryOwnerRegistration {
+        origin: p.origin(),
+        owner: "Mesh geometry",
+        columns: meshes_component::geometry_memory::MEMORY_COLUMNS,
+        rows: meshes_component::geometry_memory::memory_rows,
     });
 
     // Each impostor atlas's memory, and its textures' claims on video memory.

@@ -121,6 +121,8 @@ use crate::copy_budget::{
     Copy, CopyCuts, CopyMemory, CopySettings, choose, floor_error, ladder, level_of, scale_step,
 };
 use crate::mesh_cache::MeshSection;
+#[cfg(feature = "prepare")]
+use crate::virtual_geometry_build;
 use crate::virtual_geometry_instances::{
     Output, VG_ASSET_READY_KEY, VG_ASSET_READY_ROW_BYTES, VgInstanceControl, VgInstanceKeys,
     VirtualGeometryInstances,
@@ -692,6 +694,12 @@ impl VirtualGeometryHost {
             }
             _ => {}
         }
+    }
+
+    /// Whether a load, a preparation or a cut runs, or a swap waits: only the
+    /// next frame's sync and apply take it in.
+    pub(crate) fn pending(&self) -> bool {
+        !self.busy.is_empty() || self.has_swaps()
     }
 
     /// Whether [`Self::apply`] has geometry to swap.
@@ -1736,7 +1744,7 @@ fn spawn_load(source: Source) -> mpsc::Receiver<Option<Arc<VgeoBytes>>> {
         helio_tasks::JobSpec::new(format!("Load virtual geometry: {name}")).owner("meshes"),
         move |task| {
             task.set_phase("Reading stored cluster data");
-            let stored = load_stored(&store, content).map(Arc::new);
+            let stored = load_to_draw(&store, content).map(Arc::new);
             if stored.is_some() {
                 report_build(&asset, None);
             }
@@ -1995,14 +2003,23 @@ fn load_stored(store: &Store, content: u128) -> Option<VgeoBytes> {
     .then_some(loaded)
 }
 
+/// The stored data a host takes as a mesh's own. A host that can prepare does
+/// not take data made for the other value of Keep Thin Shapes, so the mesh is
+/// prepared again; a game draws what it was shipped.
+fn load_to_draw(store: &Store, content: u128) -> Option<VgeoBytes> {
+    #[cfg(feature = "prepare")]
+    return load_prepared(store, content);
+    #[cfg(not(feature = "prepare"))]
+    load_stored(store, content)
+}
+
 /// Whether the project has thin shapes keep what they cover.
 #[cfg(feature = "prepare")]
 fn keep_thin_shapes() -> bool {
     crate::vg_settings::VirtualGeometrySettings::from_config(engine_state::settings::global_config()).keep_thin_shapes
 }
 
-/// [`load_stored`], if it was also made as the project's settings ask. Only the
-/// preparation asks: what is stored draws until it is replaced.
+/// [`load_stored`], if it was also made as the project's settings ask.
 #[cfg(feature = "prepare")]
 fn load_prepared(store: &Store, content: u128) -> Option<VgeoBytes> {
     load_stored(store, content)
@@ -2032,10 +2049,8 @@ impl Build {
         }
         task.set_phase("Building the cluster hierarchy");
         let started = std::time::Instant::now();
-        let positions: Vec<[f32; 3]> = vertices.iter().map(|v| v.position).collect();
         // A pose moves no colour: a skeletal mesh has none.
         let painted = skin.is_none() && vertices.iter().any(|v| v.color != PackedVertex::WHITE);
-        let attributes = attribute_bytes(vertices, painted);
         // One material section per `mesh_sections` entry: the scene join emits one
         // `static_objects` row per section in this order.
         let mut tri_material = Vec::new();
@@ -2049,30 +2064,30 @@ impl Build {
                 }
             }
         }
-        let input = helio_vg_build::MeshInput {
-            positions: &positions,
-            attributes: &attributes,
-            attribute_stride: attribute_stride(painted),
-            indices: &indices[..indices.len() / 3 * 3],
-            tri_material: &tri_material,
-        };
-        let skin = skin.as_ref().map(|joints| helio_vg_build::Skin {
-            influences: &joints.influences,
-            parents: &joints.parents,
-            pivots: &joints.pivots,
-        });
-        let options = helio_vg_build::BuildOptions {
+        let mesh = virtual_geometry_build::Mesh {
+            positions: vertices.iter().map(|v| v.position).collect(),
+            attributes: attribute_bytes(vertices, painted),
+            attribute_stride: attribute_stride(painted) as u32,
+            indices: indices[..indices.len() / 3 * 3].to_vec(),
+            tri_material,
+            skin: skin.as_ref().map(|joints| virtual_geometry_build::Joints {
+                influences: joints
+                    .influences
+                    .iter()
+                    .map(|v| (v.joints, v.weights))
+                    .collect(),
+                parents: joints.parents.clone(),
+                pivots: joints.pivots.clone(),
+            }),
             content_id: content_words(content),
-            resident_levels: 2,
+            keep_cover: keep_thin_shapes(),
         };
-        let bytes = helio_vg_build::build_vgeo_observed(
-            &input,
-            skin.as_ref(),
-            &options,
-            keep_thin_shapes(),
-            &mut |_| {},
-        )
-        .map_err(|e| helio_vg_build::explain(&e, &input))?;
+        let bytes = virtual_geometry_build::build(
+            format!("Virtual geometry: {}", source.name),
+            &mesh,
+            &|| task.is_cancelled(),
+        )?;
+        drop(mesh);
         tracing::info!(
             "virtual geometry: built {} triangles into {} KiB in {:.1} s",
             indices.len() / 3,
@@ -2624,5 +2639,50 @@ mod tests {
         slot.imported_surface.alpha = 0.5;
         mesh.material_slots.slots.push(slot);
         assert_eq!(wanted_content(&mesh), None);
+    }
+
+    /// The project setting is off here (its default), so data made with it on
+    /// is not taken as the mesh's own: the host has it prepared again.
+    #[cfg(feature = "prepare")]
+    #[test]
+    fn data_made_for_the_other_thin_shapes_setting_is_not_taken() {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let folder = std::env::temp_dir().join(format!("vg-thin-shapes-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let load = |keep_cover: bool| {
+            let bytes = helio_vg_build::build_vgeo_observed(
+                &helio_vg_build::MeshInput {
+                    positions: &positions,
+                    attributes: &attribute_bytes(&[PackedVertex::default(); 3], false),
+                    attribute_stride: helio_vg_format::ATTR_STRIDE as usize,
+                    indices: &[0, 1, 2],
+                    tri_material: &[],
+                },
+                None,
+                &helio_vg_build::BuildOptions {
+                    content_id: content_words(7),
+                    resident_levels: 2,
+                },
+                keep_cover,
+                &mut |_| {},
+            )
+            .expect("a triangle builds");
+            let path = folder.join(format!("{keep_cover}.vgeo"));
+            std::fs::write(&path, bytes).expect("written");
+            let source = Source {
+                content: 7,
+                name: "a triangle".into(),
+                asset: Default::default(),
+                store: Store::File(path),
+            };
+            spawn_load(source)
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the load ends")
+        };
+        let (other, same) = (load(true), load(false));
+        let taken = (other.is_some(), same.is_some());
+        drop((other, same));
+        std::fs::remove_dir_all(&folder).expect("removed");
+        assert_eq!(taken, (false, true));
     }
 }
