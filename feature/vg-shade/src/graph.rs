@@ -285,6 +285,7 @@ pub struct VgShadePass {
     impostor_switch: helio_mesh_api::ImpostorSwitch,
     globals: VgShadeGlobals,
     run: &'static VgRun,
+    idle: Option<helio_vg_format::VgIdle>,
     gate: Option<helio_vg_format::VgRunGate>,
     owned: Option<helio_mesh_api::OwnedGeometryLink>,
     /// The programs listed last frame, by key, and the list made of them.
@@ -338,6 +339,7 @@ impl VgShadePass {
             impostor_switch: Default::default(),
             globals: VgShadeGlobals::default(),
             run,
+            idle: None,
             gate: None,
             owned: sources.owned.clone(),
             keys: Default::default(),
@@ -372,6 +374,12 @@ impl VgShadePass {
             self.programs = programs;
         }
         self.shade.set_programs(&self.programs);
+    }
+
+    /// Asks `idle` whether the run draws nothing ([`RenderPass::draws_nothing`]).
+    pub fn with_idle(mut self, idle: helio_vg_format::VgIdle) -> Self {
+        self.idle = Some(idle);
+        self
     }
 
     /// Schedule this pass only while `gate` is open (a run whose content
@@ -413,6 +421,10 @@ impl RenderPass for VgShadePass {
     /// The shade's kernels and programs build off the frame.
     fn needs_frame(&self) -> bool {
         self.shade.kernels().compiling()
+    }
+
+    fn draws_nothing(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
+        self.idle.as_ref().is_some_and(|idle| idle())
     }
 
     fn name(&self) -> &'static str {

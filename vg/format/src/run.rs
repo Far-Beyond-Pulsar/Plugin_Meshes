@@ -292,6 +292,9 @@ impl VgRun {
 #[derive(Clone, Default)]
 pub struct VgRunGate(std::sync::Arc<GateState>);
 
+/// Whether a run has no instance to draw, asked before each frame.
+pub type VgIdle = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// A run's pipelines: one probe per compile, true once it landed.
 type ReadyProbe = Box<dyn Fn() -> bool + Send + Sync>;
 

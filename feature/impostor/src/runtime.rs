@@ -292,6 +292,11 @@ impl ImpostorRuntime {
         self.state().revision
     }
 
+    /// Whether it draws any mesh content.
+    pub fn any(&self) -> bool {
+        self.state().slots.iter().any(Option::is_some)
+    }
+
     /// The contents whose atlas is on the device, and their slots.
     pub fn ready(&self) -> Vec<(u128, u32)> {
         let state = self.state();

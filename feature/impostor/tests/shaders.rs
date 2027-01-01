@@ -46,6 +46,39 @@ fn the_conservative_gbuffer_shader_declares_early_depth() {
     validate("impostor_gbuffer_conservative", &source);
 }
 
+/// The forward drawer validates with every set of lights a device may have room
+/// for, with either form of the scene's textures and without them.
+#[test]
+fn the_forward_shader_is_valid() {
+    use helio_light_api::{ForwardLightParts, ForwardLighting};
+    use helio_mats::{MaterialBindingConfig, MaterialBindingMode};
+    use helio_pass_impostor::forward::{forward_snippets, forward_source};
+    let table = |mode| MaterialBindingConfig {
+        mode,
+        max_textures: 4,
+    };
+    for (shadows, probes) in [(false, false), (true, false), (true, true)] {
+        for textures in [
+            None,
+            Some(table(MaterialBindingMode::BindingArray)),
+            Some(table(MaterialBindingMode::Expanded)),
+        ] {
+            let parts = ForwardLightParts { shadows, probes };
+            let light = ForwardLighting::snippets(parts, &Default::default());
+            let source = helio_core::shader::resolve_with(
+                &forward_source(textures),
+                &forward_snippets(light),
+            )
+            .into_owned();
+            let mode = textures.map(|table| table.mode);
+            validate_resolved(
+                &format!("impostor_forward, shadows {shadows}, probes {probes}, {mode:?}"),
+                &source,
+            );
+        }
+    }
+}
+
 #[test]
 fn the_near_hull_build_shader_is_valid() {
     validate_resolved(

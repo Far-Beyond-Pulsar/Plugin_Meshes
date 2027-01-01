@@ -3,9 +3,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use helio_core::frame_values::{COORDINATE_SPACES, COORDINATE_SPACES_PREV};
+use helio_core::frame_values::COORDINATE_SPACES;
 use helio_core::graph::ports::{Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Texture, Value};
-use helio_core::shader::deferred::{DeferredCompute, DeferredRender};
+use helio_core::shader::deferred::DeferredCompute;
 use helio_core::{
     DescriptorContext, PassContext, PassIo, PortReads, PrepareContext, RenderPass,
     Result as HelioResult,
@@ -14,12 +14,12 @@ use helio_frame_api::gbuffer::{self, GBufferTargets};
 use helio_mesh_api::{ObjectBatchFrameData, OBJECT_BATCH};
 
 use crate::demand::{DemandList, DemandProbe};
+use crate::draw::{ImpostorDraw, InstancePorts, Program};
 use crate::lazy::Lazy;
 use crate::views::{legend, painted_by_drawer, DrawDebug, DrawDebugKit, DRAWER_VIEWS};
 use crate::{
-    frame_upload_budget, hull_layout, AtlasGpu, AtlasKey, HullBuilder, ImpostorAtlas,
-    ImpostorRuntime, SlotView, TileBuilder, HULL_PROXY_WGSL, MARCH_WGSL, MAX_SLOTS, PROXY_WGSL,
-    RAY_WGSL,
+    frame_upload_budget, AtlasGpu, AtlasKey, HullBuilder, ImpostorAtlas, ImpostorRuntime, SlotView,
+    TileBuilder, HULL_PROXY_WGSL, MARCH_WGSL, MAX_SLOTS, PROXY_WGSL, RAY_WGSL,
 };
 
 /// The atlases and lists the cull lays out, for the passes that draw them.
@@ -386,7 +386,7 @@ pub(crate) fn buffer_entry(
     }
 }
 
-fn bind(
+pub(crate) fn bind(
     device: &wgpu::Device,
     label: &str,
     layout: &wgpu::BindGroupLayout,
@@ -412,9 +412,9 @@ const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
     helio_mesh_api::DRAW_ROWS_SNIPPET,
     helio_mesh_api::REPRESENTATION_ROWS_SNIPPET,
     helio_mesh_api::REPRESENTATION_SNIPPET,
-    helio_frame_api::gbuffer::OUTPUT_SNIPPET,
-    helio_frame_api::gbuffer::MOTION_SNIPPET,
-    helio_frame_api::gbuffer::SURFACE_SNIPPET,
+    gbuffer::OUTPUT_SNIPPET,
+    gbuffer::MOTION_SNIPPET,
+    gbuffer::SURFACE_SNIPPET,
 ];
 
 /// The demand shader as given to the shader loader.
@@ -435,23 +435,23 @@ pub fn cull_source() -> &'static str {
 /// run before the march. Occluded proxy fragments are then never marched.
 /// Needs `SHADER_EARLY_DEPTH_TEST` on the device.
 pub fn conservative_draw_source() -> String {
-    debug_assert_eq!(
-        helio_core::depth::NEARER_EQUAL,
-        wgpu::CompareFunction::GreaterEqual
-    );
-    // A checkout may have CRLF line endings, which the pattern below would miss.
-    draw_source().replace("\r\n", "\n").replacen(
-        "@fragment\nfn fs_main(",
-        "@fragment @early_depth_test(less_equal)\nfn fs_main(",
-        1,
-    )
+    crate::draw::conservative(&draw_source())
 }
 
 /// The drawer's shader as given to the shader loader.
 pub fn draw_source() -> String {
     format!(
-        "{}\n{MARCH_WGSL}\n{RAY_WGSL}\n{PROXY_WGSL}\n{HULL_PROXY_WGSL}",
-        include_str!("../shaders/impostor_gbuffer.wgsl")
+        "{}\n{HULL_PROXY_WGSL}",
+        drawer_source(include_str!("../shaders/impostor_gbuffer.wgsl"))
+    )
+}
+
+/// A raster drawer's shader: what the drawers share, its own `entry` and the
+/// march.
+pub(crate) fn drawer_source(entry: &str) -> String {
+    format!(
+        "{}\n{entry}\n{MARCH_WGSL}\n{RAY_WGSL}\n{PROXY_WGSL}",
+        include_str!("../shaders/impostor_draw.wgsl")
     )
 }
 
@@ -483,10 +483,7 @@ impl Ports for ImpostorCullPorts {
 /// The ports of [`ImpostorGBufferPass`].
 #[derive(Clone, Copy)]
 pub struct ImpostorGBufferPorts {
-    draws: Opt<Value<SharedDraws>>,
-    batch: Opt<Value<ObjectBatchFrameData>>,
-    coords: Opt<Buffer>,
-    coords_prev: Opt<Buffer>,
+    instances: InstancePorts,
     targets: GBufferTargets,
     depth: Port<Texture>,
 }
@@ -494,10 +491,7 @@ pub struct ImpostorGBufferPorts {
 impl Ports for ImpostorGBufferPorts {
     fn declare(io: &mut Io) -> Self {
         Self {
-            draws: io.maybe("impostor_draws", DRAWS),
-            batch: io.maybe("object_batch", OBJECT_BATCH),
-            coords: io.host_maybe("coordinate_spaces", COORDINATE_SPACES),
-            coords_prev: io.host_maybe("coordinate_spaces_prev", COORDINATE_SPACES_PREV),
+            instances: InstancePorts::declare(io),
             targets: GBufferTargets::declare(io),
             depth: io.draw("depth", gbuffer::DEPTH),
         }
@@ -793,15 +787,8 @@ pub struct ImpostorGBufferPass {
     runtime: ImpostorRuntime,
     decls: Vec<PortDecl>,
     ports: ImpostorGBufferPorts,
-    layout: wgpu::BindGroupLayout,
-    pipeline: DeferredRender,
-    /// The same draw with the far rectangle's vertex entry (`vs_far`), without culling: the bands past
-    /// an offer's `near_bands`.
-    far_pipeline: DeferredRender,
-    globals: wgpu::Buffer,
-    draw_slots: helio_mesh_api::DrawSlots,
+    draw: ImpostorDraw,
     view: helio_core::view::ViewDescription,
-    switch: helio_mesh_api::ImpostorSwitch,
     /// The march's pipeline constants (Quality settings).
     march: crate::ImpostorMarch,
     stats: helio_core::stats::FrameStats,
@@ -809,20 +796,10 @@ pub struct ImpostorGBufferPass {
     /// The program that counts and paints the drawer's views, made when first
     /// asked for.
     debug: Lazy<DrawDebugKit>,
-    /// Instances other plugins offer, drawn after the batch's.
-    sources: helio_mesh_api::ImpostorSources,
-    /// The far proxy as the box's silhouette hexagon, for sources that write
-    /// its vertex count.
-    hexagon_pipeline: DeferredRender,
-    /// The near proxy as the outline of the atlas's near hull, where
-    /// `impostors.near_hull` is on: its pipeline and the layout of group 2.
-    near_hull: Option<(DeferredRender, wgpu::BindGroupLayout)>,
     /// The other way to draw the same lists (`impostors.march_path`).
     compute: Option<crate::compute::ComputeMarch>,
     /// This frame draws by `compute`.
     compute_frame: bool,
-    /// The drawer of the second batch (`ImpostorLateSources`): offers only.
-    late: bool,
 }
 
 impl ImpostorGBufferPass {
@@ -836,149 +813,33 @@ impl ImpostorGBufferPass {
         stats: &helio_core::stats::FrameStats,
         near_hull: bool,
     ) -> Self {
-        let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
-        let read = wgpu::BufferBindingType::Storage { read_only: true };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Impostor GBuffer"),
-            entries: &[
-                buffer_entry(0, vf, read),
-                buffer_entry(1, vf, wgpu::BufferBindingType::Uniform),
-                buffer_entry(2, vf, read),
-                buffer_entry(3, wgpu::ShaderStages::VERTEX, read),
-                buffer_entry(4, vf, read),
-                buffer_entry(5, wgpu::ShaderStages::FRAGMENT, read),
-            ],
-        });
-        let atlas = atlas_layout(device);
-        let conservative = device
-            .features()
-            .contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST);
-        let source = if conservative {
-            conservative_draw_source()
-        } else {
-            draw_source()
+        let program = Program {
+            label: "Impostor GBuffer",
+            source: &draw_source(),
+            snippets: snippets(),
+            targets: &gbuffer::color_targets(),
+            groups: &[],
+            near_hull,
         };
-        let module = helio_core::shader::module_with(
-            device,
-            "Impostor GBuffer",
-            source.as_str(),
-            snippets(),
-        );
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Impostor GBuffer"),
-            bind_group_layouts: &[Some(&layout), Some(&atlas)],
-            immediate_size: 0,
-        });
-        let mut constants = vec![(
-            helio_frame_api::view::CLIP_CONSTANT,
-            f64::from(u8::from(view.clipped)),
-        )];
-        constants.extend(march.constants());
-        constants.push((
-            "IMPOSTOR_CONSERVATIVE_DEPTH",
-            f64::from(u8::from(conservative)),
-        ));
-        let targets = helio_frame_api::gbuffer::color_targets();
-        let hexagon = [("IMPOSTOR_FAR_HEXAGON", 1.0)];
-        let make = |layout: &wgpu::PipelineLayout,
-                    entry: &str,
-                    cull_mode: Option<wgpu::Face>,
-                    vertex: &[(&str, f64)]| {
-            helio_core::shader::create_render_pipeline_deferred(
-                device,
-                wgpu::RenderPipelineDescriptor {
-                    label: Some("Impostor GBuffer"),
-                    layout: Some(layout),
-                    vertex: wgpu::VertexState {
-                        module: &module,
-                        entry_point: Some(entry),
-                        compilation_options: wgpu::PipelineCompilationOptions {
-                            constants: vertex,
-                            ..Default::default()
-                        },
-                        buffers: &[Some(helio_mesh_api::DRAW_SLOT_LAYOUT)],
-                    },
-                    primitive: wgpu::PrimitiveState {
-                        front_face: view.front_face(),
-                        cull_mode,
-                        ..Default::default()
-                    },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: wgpu::TextureFormat::Depth32Float,
-                        depth_write_enabled: Some(true),
-                        depth_compare: Some(helio_core::depth::NEARER_EQUAL),
-                        stencil: wgpu::StencilState::default(),
-                        bias: wgpu::DepthBiasState::default(),
-                    }),
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &module,
-                        entry_point: Some("fs_main"),
-                        compilation_options: wgpu::PipelineCompilationOptions {
-                            constants: &constants,
-                            ..Default::default()
-                        },
-                        targets: &targets,
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                },
-            )
-        };
-        let pipeline = make(&pipeline_layout, "vs_main", Some(wgpu::Face::Back), &[]);
-        let far_pipeline = make(&pipeline_layout, "vs_far", None, &[]);
-        let hexagon_pipeline = make(&pipeline_layout, "vs_far", None, &hexagon);
-        let near_hull = near_hull.then(|| {
-            let hulls = hull_layout(device);
-            let with_hulls = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Impostor GBuffer Hull"),
-                bind_group_layouts: &[Some(&layout), Some(&atlas), Some(&hulls)],
-                immediate_size: 0,
-            });
-            // The vertex stage picks the level and the views with the march's constants.
-            let mut vertex = constants.clone();
-            vertex.push((
-                "IMPOSTOR_HULL_FRONT_CW",
-                f64::from(u8::from(view.front_face() == wgpu::FrontFace::Cw)),
-            ));
-            (
-                make(&with_hulls, "vs_hull", Some(wgpu::Face::Back), &vertex),
-                hulls,
-            )
-        });
         let (decls, ports) = ImpostorGBufferPorts::declared(Vec::new());
         Self {
             decls,
             ports,
             runtime,
-            layout,
-            pipeline,
-            far_pipeline,
-            globals: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Impostor Globals"),
-                size: std::mem::size_of::<Globals>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            draw_slots: Default::default(),
+            draw: ImpostorDraw::new(device, program, view, switch, march),
             view,
-            switch,
             march,
             stats: stats.clone(),
             mode: 0,
             debug: Lazy::new(),
-            sources: Default::default(),
-            hexagon_pipeline,
-            near_hull,
             compute: None,
             compute_frame: false,
-            late: false,
         }
     }
 
     /// Draws the instances offered through `sources` after the object batch's.
     pub fn with_sources(mut self, sources: helio_mesh_api::ImpostorSources) -> Self {
-        self.sources = sources;
+        self.draw.sources = sources;
         self
     }
 
@@ -994,7 +855,7 @@ impl ImpostorGBufferPass {
     /// The drawer of a second batch: its sources ([`helio_mesh_api::ImpostorLateSources`])
     /// only, none of the object batch's instances.
     pub fn late(mut self) -> Self {
-        self.late = true;
+        self.draw.late = true;
         self
     }
 
@@ -1007,11 +868,16 @@ impl ImpostorGBufferPass {
 
 impl RenderPass for ImpostorGBufferPass {
     fn name(&self) -> &'static str {
-        if self.late {
+        if self.draw.late {
             "ImpostorGBufferLate"
         } else {
             "ImpostorGBuffer"
         }
+    }
+
+    /// Without an atlas of a mesh, nor an instance another plugin offers.
+    fn draws_nothing(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
+        self.draw.draws_nothing(&self.runtime)
     }
 
     fn ports(&self) -> &[PortDecl] {
@@ -1025,7 +891,7 @@ impl RenderPass for ImpostorGBufferPass {
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         // The compute march records its own passes; the late drawer has
         // nothing to open one for without offers.
-        if self.compute_frame || (self.late && self.sources.sources().is_empty()) {
+        if self.compute_frame || (self.draw.late && self.draw.sources.sources().is_empty()) {
             return None;
         }
         let targets = self.ports.targets.ports();
@@ -1068,7 +934,7 @@ impl RenderPass for ImpostorGBufferPass {
 
     fn debug_views(&self) -> &'static [helio_core::DebugViewDescriptor] {
         // One drawer lists them.
-        if self.late {
+        if self.draw.late {
             &[]
         } else {
             &DRAWER_VIEWS
@@ -1089,15 +955,13 @@ impl RenderPass for ImpostorGBufferPass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        let globals = Globals::new(ctx, &self.runtime, self.switch);
-        ctx.queue
-            .write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
+        self.draw.prepare(ctx, &self.runtime);
         if self.wants_debug() {
             let (view, stats, march) = (self.view, self.stats.clone(), self.march);
-            let near_hull = self.near_hull.is_some();
+            let near_hull = self.draw.near_hull();
             let params = DrawDebug {
                 view: self.mode,
-                switch_pixels: self.switch.size.at(ctx.render_scale()),
+                switch_pixels: self.draw.switch.size.at(ctx.render_scale()),
                 instances: self
                     .stats
                     .latest()
@@ -1119,12 +983,15 @@ impl RenderPass for ImpostorGBufferPass {
         // The debug views and counts are the raster program's.
         self.compute_frame = false;
         if !self.wants_debug() {
-            let resident = ctx.ports.try_value(self.ports.draws).map_or(0, |shared| {
-                let draws = lock(&shared);
-                (0..draws.slots)
-                    .filter(|&slot| draws.atlas(slot).is_some())
-                    .count()
-            });
+            let resident = ctx
+                .ports
+                .try_value(self.ports.instances.draws)
+                .map_or(0, |shared| {
+                    let draws = lock(&shared);
+                    (0..draws.slots)
+                        .filter(|&slot| draws.atlas(slot).is_some())
+                        .count()
+                });
             let (view, march, stats) = (self.view, self.march, self.stats.clone());
             if let Some(compute) = self.compute.as_mut() {
                 self.compute_frame = compute.ready(ctx.device, resident, view, march, &stats);
@@ -1134,175 +1001,52 @@ impl RenderPass for ImpostorGBufferPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let Some(shared) = ctx.try_value(self.ports.draws) else {
+        let Some(instances) = self.ports.instances.read(ctx) else {
             return Ok(());
         };
-        let draws = lock(&shared);
-        if draws.slots == 0 {
+        let offered = self.draw.offered();
+        if !self.compute_frame {
+            let kit = self.debug.get().filter(|_| self.wants_debug());
+            let debug = kit.map(|kit| (kit, self.stats.buffer()));
+            self.draw.record(ctx, &instances, &offered, &[], debug);
             return Ok(());
         }
-        let batch = ctx.try_value(self.ports.batch);
-        let coords = ctx.try_buffer(self.ports.coords);
-        let coords_prev = ctx.try_buffer(self.ports.coords_prev);
-        let (Some(batch), Some(coords), Some(coords_prev), Some(args), Some(visible)) = (
-            batch,
-            coords,
-            coords_prev,
-            draws.args.as_ref(),
-            draws.visible.as_ref(),
-        ) else {
+        let draws = lock(&instances.shared);
+        let (Some(args), Some(visible)) = (draws.args.as_ref(), draws.visible.as_ref()) else {
             return Ok(());
         };
-        // What other plugins offer: their instances and lists in place of the
-        // batch's, the same bindings otherwise.
-        let offered: Vec<helio_mesh_api::ImpostorSourceBuffers> = self
-            .sources
-            .sources()
-            .iter()
-            .filter_map(|source| source.buffers())
-            .filter(|offer| offer.slots > 0)
-            .collect();
-        if self.late && offered.is_empty() {
+        if draws.slots == 0 || (self.draw.late && offered.is_empty()) {
             return Ok(());
         }
-        if self.compute_frame {
-            let mut lists = Vec::with_capacity(offered.len() + 1);
-            if !self.late {
-                lists.push(crate::compute::Source {
-                    instances: &batch.instances,
-                    visible,
-                    args,
-                    slots: draws.slots,
-                    bands: 1,
-                });
-            }
-            lists.extend(offered.iter().map(|offer| crate::compute::Source {
-                instances: &offer.instances,
-                visible: &offer.visible,
-                args: &offer.args,
-                slots: offer.slots.min(draws.slots),
-                bands: offer.bands,
-            }));
-            let views = self.ports.targets.ports().map(|port| ctx.view(port));
-            let depth = ctx.view(self.ports.depth);
-            if let Some(compute) = self.compute.as_mut() {
-                compute.record(
-                    ctx,
-                    &draws,
-                    &self.globals,
-                    [&coords, &coords_prev],
-                    &lists,
-                    std::array::from_fn(|i| &views[i]),
-                    &depth,
-                );
-            }
-            return Ok(());
+        let mut lists = Vec::with_capacity(offered.len() + 1);
+        if !self.draw.late {
+            lists.push(crate::compute::Source {
+                instances: &instances.batch.instances,
+                visible,
+                args,
+                slots: draws.slots,
+                bands: 1,
+            });
         }
-        let kit = self.debug.get().filter(|_| self.wants_debug());
-        let mut buffers = vec![
-            ctx.camera,
-            &self.globals,
-            &batch.instances,
-            visible,
-            &coords,
-            &coords_prev,
-        ];
-        let (layout, pipeline) = match kit {
-            Some(kit) => {
-                buffers.extend([&kit.params, self.stats.buffer()]);
-                (&kit.layout, &kit.pipeline)
-            }
-            None => (&self.layout, &*self.pipeline),
-        };
-        let group = bind(ctx.device, "Impostor GBuffer", layout, &buffers);
-        let offered_groups: Vec<wgpu::BindGroup> = offered
-            .iter()
-            .map(|offer| {
-                let mut buffers = buffers.clone();
-                buffers[2] = &offer.instances;
-                buffers[3] = &offer.visible;
-                bind(ctx.device, "Impostor GBuffer Source", layout, &buffers)
-            })
-            .collect();
-        let rows = offered
-            .iter()
-            .map(|offer| (offer.visible.size() / 4) as u32)
-            .fold((visible.size() / 4) as u32, u32::max);
-        let slots = self.draw_slots.buffer(ctx.device, rows);
-        // The near draws with hulls: their pipeline and layout of group 2. The debug
-        // program counts and paints what they launch.
-        let hull = match kit {
-            Some(kit) => kit
-                .hull_pipeline
-                .as_ref()
-                .zip(self.near_hull.as_ref().map(|h| &h.1)),
-            None => self
-                .near_hull
-                .as_ref()
-                .map(|(hull, layout)| (&**hull, layout)),
-        };
-        // Each slot's hulls, once built; the box draws until then.
-        let hull_groups: Vec<Option<&wgpu::BindGroup>> = (0..draws.slots)
-            .map(|slot| {
-                let (_, layout) = hull?;
-                draws.atlas(slot)?.hull_group(ctx.device, layout)
-            })
-            .collect();
-        let Some(mut pass) = ctx.render_cmds() else {
-            return Ok(());
-        };
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.set_vertex_buffer(0, slots.slice(..));
-        for slot in 0..draws.slots {
-            if self.late {
-                break;
-            }
-            if let Some(atlas) = draws.atlas(slot) {
-                match (hull, hull_groups[slot as usize]) {
-                    (Some((hull, _)), Some(group)) => {
-                        pass.set_pipeline(hull);
-                        pass.set_bind_group(2, group, &[]);
-                    }
-                    _ => pass.set_pipeline(pipeline),
-                }
-                pass.set_bind_group(1, atlas.bind_group(), &[]);
-                pass.draw_indirect(args, u64::from(slot) * ARGS_BYTES);
-            }
-        }
-        let hexagon = self.sources.far_hexagon();
-        for (offer, group) in offered.iter().zip(&offered_groups) {
-            pass.set_bind_group(0, group, &[]);
-            // Nearest band first: what it covers rejects the proxies behind it before their
-            // atlas is marched. A slot's atlas is bound again for each band.
-            for band in 0..offer.bands.clamp(1, helio_mesh_api::IMPOSTOR_MAX_BANDS) {
-                // The far bands draw their proxies, in the debug program too.
-                let far = band >= offer.near_bands;
-                pass.set_pipeline(match (far, kit) {
-                    (true, Some(kit)) if hexagon => &kit.hexagon_pipeline,
-                    (true, Some(kit)) => &kit.far_pipeline,
-                    (true, None) if hexagon => &self.hexagon_pipeline,
-                    (true, None) => &self.far_pipeline,
-                    (false, _) => pipeline,
-                });
-                for slot in 0..offer.slots.min(draws.slots) {
-                    if let Some(atlas) = draws.atlas(slot) {
-                        if !far {
-                            match (hull, hull_groups[slot as usize]) {
-                                (Some((hull, _)), Some(group)) => {
-                                    pass.set_pipeline(hull);
-                                    pass.set_bind_group(2, group, &[]);
-                                }
-                                _ => pass.set_pipeline(pipeline),
-                            }
-                        }
-                        pass.set_bind_group(1, atlas.bind_group(), &[]);
-                        let draw = u64::from(band) * u64::from(helio_mesh_api::IMPOSTOR_MAX_SLOTS)
-                            + u64::from(slot);
-                        pass.draw_indirect(&offer.args, draw * ARGS_BYTES);
-                    }
-                }
-            }
+        lists.extend(offered.iter().map(|offer| crate::compute::Source {
+            instances: &offer.instances,
+            visible: &offer.visible,
+            args: &offer.args,
+            slots: offer.slots.min(draws.slots),
+            bands: offer.bands,
+        }));
+        let views = self.ports.targets.ports().map(|port| ctx.view(port));
+        let depth = ctx.view(self.ports.depth);
+        if let Some(compute) = self.compute.as_mut() {
+            compute.record(
+                ctx,
+                &draws,
+                &self.draw.globals,
+                [&instances.coords, &instances.coords_prev],
+                &lists,
+                std::array::from_fn(|i| &views[i]),
+                &depth,
+            );
         }
         Ok(())
     }

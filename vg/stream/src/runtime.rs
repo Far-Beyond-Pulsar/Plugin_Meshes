@@ -375,6 +375,11 @@ impl VgRuntime {
         lock(&self.0.state).assets.contains_key(&content)
     }
 
+    /// Whether any asset is requested, registered or pending.
+    pub fn any_asset(&self) -> bool {
+        !lock(&self.0.state).assets.is_empty()
+    }
+
     /// Every requested asset that was not rejected, registered or pending:
     /// its content id and bytes. For consumers that read assets on the CPU,
     /// such as a scene TLAS's proxies.
