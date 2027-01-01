@@ -10,7 +10,7 @@
 //! green axis of an OpenGL normal map), which is toward decreasing V: the
 //! engine's V runs down the image.
 
-use bevy_mikktspace::{generate_tangents, Geometry, TangentSpace};
+use bevy_mikktspace::{Geometry, TangentSpace, generate_tangents};
 use std::collections::HashMap;
 
 /// A corner's attributes as MikkTSpace reads them.

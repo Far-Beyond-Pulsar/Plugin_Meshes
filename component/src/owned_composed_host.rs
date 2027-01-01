@@ -340,6 +340,12 @@ impl ComposedHolder {
         matches!(self.stage, Stage::Off)
     }
 
+    /// Whether a derivation, a preparation or a load runs: only
+    /// [`Self::advance`] takes its result.
+    pub(crate) fn is_loading(&self) -> bool {
+        !matches!(self.stage, Stage::Off | Stage::Ready { .. })
+    }
+
     /// Moves the plant along (derivation, preparation, load, residency). Returns whether what it
     /// adds to the table changed.
     pub fn advance(&mut self, runtime: &VgRuntime) -> bool {
@@ -736,6 +742,18 @@ mod tests {
             name: mesh.to_owned(),
             state,
         }
+    }
+
+    #[test]
+    fn a_plant_loads_until_it_is_ready_or_off() {
+        let mut ready = holder(loaded(Some(plant())), |_| None);
+        assert!(ready.is_loading(), "its result waits for a frame");
+        ready.advance(&VgRuntime::default());
+        assert!(
+            !ready.is_loading(),
+            "ready: the runtime streams it from here"
+        );
+        assert!(!holder(Stage::Off, |_| None).is_loading());
     }
 
     /// A mesh with no plant source beside it gets one derived from it, once, on the preparation thread;

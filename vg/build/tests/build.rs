@@ -957,3 +957,17 @@ fn a_file_takes_twenty_bytes_a_source_triangle_at_most() {
         "{per_triangle:.2} bytes a source triangle"
     );
 }
+
+/// A damaged dependency table is an error, not a panic.
+#[test]
+fn page_dependencies_that_run_backwards_are_refused() {
+    let mesh = icosphere(3);
+    let mut bytes = build_vgeo(&mesh.input(), &opts()).unwrap();
+    // The last word of the meta block that follows the header.
+    let at = helio_vg_format::VGEO_META_OFFSET + 28;
+    let table = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    assert_ne!(table, 0, "the file has a dependency table");
+    // The first of the CSR offsets, now past the last.
+    bytes[table..table + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(VgeoReader::parse(&bytes).is_err());
+}

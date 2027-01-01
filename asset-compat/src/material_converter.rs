@@ -2,12 +2,12 @@
 
 use helio_mats::MaterialWorkflow;
 use helio_mats::{
-    GpuMaterial, MaterialTextureData, MaterialTextureSlot, TextureTransform, FLAG_ALPHA_TEST,
+    FLAG_ALPHA_TEST, GpuMaterial, MaterialTextureData, MaterialTextureSlot, TextureTransform,
 };
 use solid_rs::scene::{AlphaMode, Material as SolidMaterial, TextureRef as SolidTextureRef};
 
-use crate::texture_loader::TextureSemantic;
 use crate::Result;
+use crate::texture_loader::TextureSemantic;
 
 const MATERIAL_WORKFLOW_EPSILON: f32 = 1.0e-6;
 

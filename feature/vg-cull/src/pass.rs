@@ -318,6 +318,11 @@ impl RenderPass for VgCullEarlyPass {
         self.run.names.cull_early
     }
 
+    /// A pipeline the settings ask for compiles off the frame.
+    fn needs_frame(&self) -> bool {
+        self.core.lock().unwrap().compiling()
+    }
+
     fn ports(&self) -> &[PortDecl] {
         &self.decls
     }

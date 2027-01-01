@@ -620,6 +620,22 @@ impl RenderPass for ImpostorCullPass {
         "ImpostorCull"
     }
 
+    /// Atlases go up in slices, one budget a frame, and the host takes its
+    /// loads in only while frames are drawn.
+    fn needs_frame(&self) -> bool {
+        lock(&self.shared).uploading > 0 || self.runtime.host_pending()
+    }
+
+    /// What a view drew is read back a few frames later, and the host plans
+    /// the atlases' resolutions from it.
+    fn settling_frames(&self) -> u32 {
+        if self.runtime.demand_wanted() {
+            crate::demand::SETTLING_FRAMES
+        } else {
+            0
+        }
+    }
+
     fn ports(&self) -> &[PortDecl] {
         &self.decls
     }
@@ -1065,6 +1081,11 @@ impl RenderPass for ImpostorGBufferPass {
 
     fn debug_view_category(&self, _debug_mode: u32) -> &'static str {
         helio_mesh_api::IMPOSTOR_DEBUG_CATEGORY
+    }
+
+    /// The debug and compute programs are made off the frame.
+    fn needs_frame(&self) -> bool {
+        self.debug.compiling() || self.compute.as_ref().is_some_and(|c| c.compiling())
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
