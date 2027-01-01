@@ -116,6 +116,8 @@ pub mod runtime;
 #[cfg(feature = "editor")]
 mod clade_tools;
 #[cfg(feature = "editor")]
+mod mesh_tools;
+#[cfg(feature = "editor")]
 pub mod editor;
 
 // The plugin as a library of its own, loaded by the editor from `plugins/editor`
