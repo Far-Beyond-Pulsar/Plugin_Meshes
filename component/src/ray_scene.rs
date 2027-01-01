@@ -94,6 +94,16 @@
 //!   traces, unless the eye outruns the build budget: then an instance joins
 //!   late (`helio_mesh_api::stats::RAY_INSTANCES_WAITING`).
 //!
+//! - **A limit on their memory** (`structure_memory_mb`, off by default). The
+//!   structures are streamed as above, and where those of the meshes within the
+//!   criterion take more than the limit, the meshes that look smallest, or one that
+//!   takes most of it, are left out as if culled ([`crate::ray_budget`] decides, for
+//!   all scenes of the device). The re-test measures how large each structure's
+//!   meshes look, so the choice is made again when the eye has moved, when meshes
+//!   came, and when the size of a structure became known. Builds wait while the memory they need is
+//!   still being given back, so while a level loads the limit is passed only
+//!   by what new structures take before they are compacted.
+//!
 //! What it traces: every enabled, visible static or skinned mesh section
 //! whose material is opaque or a cut-out, within the culling criterion.
 //! Cut-outs are non-opaque segments flagged `RAY_INSTANCE_MASKED`, so a ray
@@ -166,6 +176,7 @@ use crate::mesh_places::{MeshPlaces, world_sphere};
 use crate::plant_cards::PlantCards;
 use crate::plant_scene::{Baking, PlantScene, Slots};
 use crate::proxy_pool::ProxyPool;
+use crate::ray_budget::Want;
 use crate::ray_standins::{Brick, MeshShade, Shades};
 use crate::ray_table::{RayPrograms, RayTable, runs};
 use crate::shared_blas::{SharedBlases, SharedInner, SharedKey, SharedState};
@@ -229,6 +240,18 @@ const CULLING_RETEST: f64 = 0.05;
 /// of the criterion change together once it has looked at all, so the TLAS is
 /// built once a re-test, not once a frame of it.
 const CULLING_SWEEP: usize = 16 * 1024;
+
+/// The share of the culling radius the eye moves before that under a memory limit:
+/// it decides about meshes next to the eye, whose size changes in a few steps.
+const LIMITED_RETEST: f64 = 0.0125;
+/// Meshes a frame of a re-test looks at then: each looks its BLAS up.
+const LIMITED_SWEEP: usize = 4 * 1024;
+/// The least time between re-tests that only new meshes or sizes ask for.
+const REPLAN: Duration = Duration::from_millis(500);
+/// How long meshes are left out for the memory limit before a finding says so, and
+/// what its numbers are rounded to.
+const SHORT: Duration = Duration::from_secs(5);
+const SHORT_STEP: u64 = 64 << 20;
 
 /// How far past the culling thresholds a mesh's BLAS is held or built ahead.
 const PREFETCH: f64 = 1.25;
@@ -386,6 +409,10 @@ struct Blas {
     own_indices: Option<OwnIndices>,
     /// What its micromaps are made from, when it has cut-outs.
     cut_outs: Option<Arc<CutOutMesh>>,
+    /// The memory limit leaves it out, as this scene last heard.
+    left_out: bool,
+    /// The largest angle one of its meshes spans, and the re-test that found it.
+    looks: (u64, f64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -662,6 +689,20 @@ pub struct WorldRayScene {
     /// Since when BLASes wanted again wait to be built, and the finding on it.
     late_since: Option<Instant>,
     late: LateFinding,
+    /// This scene's name in the device's memory plan, the generation of the plan
+    /// it follows, and the finding on what that leaves out.
+    budget_id: u64,
+    plan_seen: u64,
+    short_since: Option<Instant>,
+    short: ShortFinding,
+    /// Meshes the plan does not know came, or one it leaves out moved; the plan
+    /// changed; and when the last re-test began, by its number.
+    unplanned: bool,
+    replanned: bool,
+    swept_at: Option<Instant>,
+    sweep_number: u64,
+    /// Builds wait for memory.
+    held_back: bool,
     /// Shared poses whose BLAS is not built, and the frames since those
     /// nobody shows were dropped.
     posed_queue: Vec<BlasKey>,
@@ -814,6 +855,15 @@ impl WorldRayScene {
             dropped: 0,
             late_since: None,
             late: LateFinding::default(),
+            budget_id: next_scene(),
+            plan_seen: 0,
+            short_since: None,
+            short: ShortFinding::default(),
+            unplanned: false,
+            replanned: false,
+            swept_at: None,
+            sweep_number: 0,
+            held_back: false,
             posed_queue: Vec::new(),
             posed_swept: 0,
             next_id: 0,
@@ -912,6 +962,9 @@ impl WorldRayScene {
                     .extend(self.entries.keys().iter().map(|entity| (*entity, 0)));
             }
             self.settings = settings;
+            if settings.structure_bytes.is_none() {
+                self.leave_plan();
+            }
             self.tested_at = None;
             self.sweep.clear();
             self.flips.clear();
@@ -981,6 +1034,7 @@ impl WorldRayScene {
             // Those that wait too: what they were is traced where they are now.
             self.place(skins.places());
         }
+        self.follow_plan();
         self.retest();
         self.drop_idle();
         if origin != self.origin {
@@ -1024,6 +1078,7 @@ impl WorldRayScene {
             self.admit_built();
         }
         self.report_late();
+        self.report_short();
         {
             profiling::profile_scope!("ray_scene: mesh instance sets");
             if self.ray_sets.standins.on {
@@ -1106,6 +1161,21 @@ impl WorldRayScene {
             built += u64::from(micromaps.built);
             making += u64::from(micromaps.making.is_some());
         }
+        let left_out = shared.budget.left_out();
+        let limit = shared.budget.limit().unwrap_or(0);
+        for (name, value) in [
+            (
+                helio_mesh_api::stats::RAY_STRUCTURES_LEFT_OUT,
+                left_out.structures,
+            ),
+            (
+                helio_mesh_api::stats::RAY_STRUCTURES_LEFT_OUT_BYTES,
+                left_out.bytes,
+            ),
+            (helio_mesh_api::stats::RAY_STRUCTURES_LIMIT_BYTES, limit),
+        ] {
+            stats.add_named(name, value);
+        }
         stats.add_named(helio_mesh_api::stats::RAY_MICROMAPS, built);
         stats.add_named(helio_mesh_api::stats::RAY_MICROMAPS_MAKING, making);
         drop(shared);
@@ -1172,9 +1242,21 @@ impl WorldRayScene {
     /// at them all.
     fn retest(&mut self) {
         profiling::profile_scope!("ray_scene: culling re-test");
-        let far = (self.settings.culling_radius * CULLING_RETEST).max(1.0);
-        if self.sweep.is_empty() && self.tested_at.is_none_or(|at| at.distance(self.eye) > far) {
+        let limited = self.settings.structure_bytes.is_some();
+        let step = if limited {
+            LIMITED_RETEST
+        } else {
+            CULLING_RETEST
+        };
+        let far = (self.settings.culling_radius * step).max(1.0);
+        if self.sweep.is_empty()
+            && (self.tested_at.is_none_or(|at| at.distance(self.eye) > far)
+                || (limited && self.plan_is_due()))
+        {
             self.tested_at = Some(self.eye);
+            self.swept_at = Some(self.now);
+            self.sweep_number += 1;
+            (self.unplanned, self.replanned) = (false, false);
             self.flips.clear();
             self.sweep.extend(
                 self.entries
@@ -1182,18 +1264,39 @@ impl WorldRayScene {
                     .filter(|(_, e)| e.state.is_ok())
                     .map(|(entity, _)| *entity),
             );
+            if self.sweep.is_empty() {
+                self.plan();
+            }
         }
         if self.sweep.is_empty() {
             return;
         }
-        let rest = self.sweep.len().saturating_sub(CULLING_SWEEP);
+        let slice = if limited {
+            LIMITED_SWEEP
+        } else {
+            CULLING_SWEEP
+        };
+        let rest = self.sweep.len().saturating_sub(slice);
         for at in rest..self.sweep.len() {
             let entity = self.sweep[at];
-            if let Some(Ok(traced)) = self.entries.get(&entity).map(|e| &e.state)
-                && (self.culls(traced) != traced.culled
-                    || self.wants_structure(traced) != traced.near)
-            {
-                self.flips.push(entity);
+            if let Some(Ok(traced)) = self.entries.get(&entity).map(|e| &e.state) {
+                if limited
+                    && wants_built(&self.settings, self.eye, traced, false)
+                    && let Some(blas) = self.blases.get_mut(&traced.key)
+                {
+                    let looks = looks(self.eye, traced);
+                    blas.looks = match blas.looks {
+                        (number, largest) if number == self.sweep_number => {
+                            (number, largest.max(looks))
+                        }
+                        _ => (self.sweep_number, looks),
+                    };
+                }
+                if self.culls(traced) != traced.culled
+                    || self.wants_structure(traced) != traced.near
+                {
+                    self.flips.push(entity);
+                }
             }
         }
         self.sweep.truncate(rest);
@@ -1201,12 +1304,89 @@ impl WorldRayScene {
             for entity in std::mem::take(&mut self.flips) {
                 self.cull(entity);
             }
+            self.plan();
         }
+    }
+
+    /// Whether the memory limit should be applied again though the eye is still.
+    fn plan_is_due(&self) -> bool {
+        self.replanned
+            || (self
+                .swept_at
+                .is_none_or(|at| self.now.saturating_duration_since(at) >= REPLAN)
+                && (self.unplanned || self.shared.lock().plan_is_stale()))
+    }
+
+    /// Tells the device's memory plan what the re-test that just ended found.
+    fn plan(&mut self) {
+        let Some(limit) = self.settings.structure_bytes else {
+            return;
+        };
+        let wants = self
+            .blases
+            .iter()
+            .filter(|(_, blas)| {
+                blas.looks.0 == self.sweep_number && blas.state != BlasState::Failed
+            })
+            .filter_map(|(key, blas)| {
+                let want = Want {
+                    importance: blas.looks.1,
+                    triangles: blas.triangles,
+                };
+                Some((key.shared()?, want))
+            })
+            .collect();
+        self.shared.lock().plan(self.budget_id, limit, wants);
+        self.follow_plan();
+    }
+
+    /// Takes over which BLASes the device's memory plan leaves out, if that changed
+    /// (another scene may have changed it): the next re-test culls their meshes.
+    fn follow_plan(&mut self) {
+        if self.settings.structure_bytes.is_none() {
+            return;
+        }
+        let shared = self.shared.lock();
+        if shared.budget.generation() == self.plan_seen {
+            return;
+        }
+        self.plan_seen = shared.budget.generation();
+        self.replanned = true;
+        for (key, blas) in &mut self.blases {
+            blas.left_out = key
+                .shared()
+                .is_some_and(|key| shared.budget.leaves_out(&key));
+        }
+    }
+
+    /// The memory limit is gone: nothing is left out for it.
+    fn leave_plan(&mut self) {
+        self.shared.lock().budget.withdraw(self.budget_id);
+        self.plan_seen = 0;
+        for blas in self.blases.values_mut() {
+            blas.left_out = false;
+        }
+    }
+
+    /// Says so while the memory limit has left meshes out for longer than [`SHORT`].
+    fn report_short(&mut self) {
+        let left_out = self.settings.structure_bytes.and_then(|limit| {
+            let left_out = self.shared.lock().budget.left_out();
+            let short = left_out.bytes.div_ceil(SHORT_STEP) * SHORT_STEP;
+            (left_out.structures > 0).then_some((limit, short))
+        });
+        if left_out.is_none() {
+            self.short_since = None;
+        }
+        let since = left_out.map(|_| *self.short_since.get_or_insert(self.now));
+        let told = since.is_some_and(|since| self.now.saturating_duration_since(since) > SHORT);
+        self.short.set(left_out.filter(|_| told));
     }
 
     /// Says so while BLASes wanted again have waited longer than [`LATE`].
     fn report_late(&mut self) {
-        if self.build_queue.is_empty() {
+        // One that waits for memory is no matter of the build budget.
+        if self.build_queue.is_empty() || self.held_back {
             self.late_since = None;
         }
         let late = self
@@ -1217,12 +1397,21 @@ impl WorldRayScene {
 
     /// Whether the criterion leaves `traced` out at this frame's eye.
     fn culls(&self, traced: &Traced) -> bool {
-        leaves_out(&self.settings, self.eye, traced)
+        leaves_out(&self.settings, self.eye, traced, self.no_memory(traced))
     }
 
     /// Whether `traced` wants its BLAS built at this frame's eye ([`wants_built`]).
     fn wants_structure(&self, traced: &Traced) -> bool {
-        wants_built(&self.settings, self.eye, traced)
+        wants_built(&self.settings, self.eye, traced, self.no_memory(traced))
+    }
+
+    /// Whether the memory limit leaves `traced`'s BLAS out.
+    fn no_memory(&self, traced: &Traced) -> bool {
+        self.settings.structure_bytes.is_some()
+            && self
+                .blases
+                .get(&traced.key)
+                .is_some_and(|blas| blas.left_out)
     }
 
     /// One near mesh more for the BLAS `key`, whose triangles are at `source`: it
@@ -1251,14 +1440,43 @@ impl WorldRayScene {
         blas.near -= 1;
         if blas.near == 0 {
             blas.idle_since = Some(self.now);
-            self.idle.push_back((self.now, key.clone()));
+            if blas.left_out {
+                self.drop_structure(key);
+            } else {
+                self.idle.push_back((self.now, key.clone()));
+            }
         }
     }
 
-    /// Drops the BLASes no near mesh has used for [`STRUCTURE_GRACE`].
+    /// Lets go of the shared BLAS `key`, which no near mesh uses.
+    fn drop_structure(&mut self, key: &BlasKey) {
+        let (Some(blas), Some(shared)) = (self.blases.get_mut(key), key.shared()) else {
+            return;
+        };
+        if matches!(blas.state, BlasState::Dropped | BlasState::Failed) {
+            return;
+        }
+        blas.state = BlasState::Dropped;
+        blas.idle_since = None;
+        self.dropped += 1;
+        self.shared.lock().release(&shared);
+    }
+
+    /// Drops the BLASes no near mesh has used for [`STRUCTURE_GRACE`], or at all while
+    /// builds wait for memory.
     fn drop_idle(&mut self) {
+        if self.idle.is_empty() {
+            return;
+        }
+        let short =
+            self.settings.structure_bytes.is_some() && self.shared.lock().budget.is_waiting();
+        let grace = if short {
+            Duration::ZERO
+        } else {
+            STRUCTURE_GRACE
+        };
         while let Some((since, _)) = self.idle.front() {
-            if self.now.saturating_duration_since(*since) < STRUCTURE_GRACE {
+            if self.now.saturating_duration_since(*since) < grace {
                 return;
             }
             let Some((since, key)) = self.idle.pop_front() else {
@@ -1274,13 +1492,8 @@ impl WorldRayScene {
             }
             if blas.users == 0 {
                 self.remove_structure(&key);
-            } else if blas.state != BlasState::Failed
-                && let Some(shared) = key.shared()
-            {
-                blas.state = BlasState::Dropped;
-                blas.idle_since = None;
-                self.dropped += 1;
-                self.shared.lock().release(&shared);
+            } else {
+                self.drop_structure(&key);
             }
         }
     }
@@ -1578,15 +1791,27 @@ impl WorldRayScene {
             self.emitters.remove_owner(entity_bits(entity));
             return;
         };
+        let mut left_out = false;
         if let Ok(traced) = &mut entry.state {
             for (row, program) in traced.rows.iter_mut().zip(&traced.programs) {
                 row.program = self.programs.acquire(*program);
             }
+            if self.settings.structure_bytes.is_some()
+                && let Some(shared) = traced.key.shared()
+            {
+                left_out = match self.blases.get(&traced.key) {
+                    Some(blas) => blas.left_out,
+                    None => self.shared.lock().budget.leaves_out(&shared),
+                };
+                // Until the next plan it is taken for one that fits.
+                self.unplanned = true;
+            }
             traced.culled = traced.template
+                || left_out
                 || !self
                     .settings
                     .traces(traced.center.distance(self.eye), traced.radius, 1.0);
-            traced.near = self.wants_structure(traced);
+            traced.near = wants_built(&self.settings, self.eye, traced, left_out);
             if traced.culled {
                 self.culled += 1;
             }
@@ -1667,6 +1892,8 @@ impl WorldRayScene {
                             refit_due: false,
                             own_indices: None,
                             cut_outs: traced.cut_outs.clone(),
+                            left_out,
+                            looks: (0, 0.0),
                         })
                     }
                 };
@@ -1717,6 +1944,8 @@ impl WorldRayScene {
                 refit_due: false,
                 own_indices: None,
                 cut_outs: None,
+                left_out: false,
+                looks: (0, 0.0),
             },
         );
         BlasState::Queued
@@ -2552,13 +2781,21 @@ impl WorldRayScene {
     /// (a crowd is thousands), then what they share in turn.
     fn place(&mut self, places: &MeshPlaces) {
         let (settings, eye, origin) = (&self.settings, self.eye, self.origin);
+        let blases = settings.structure_bytes.map(|_| &self.blases);
+        // One the memory limit leaves out moved: it may look larger now.
+        let left_out_moved = std::sync::atomic::AtomicBool::new(false);
         let place = |entity: &Entity, entry: &mut Entry, ()| {
             let traced = entry.state.as_mut().ok()?;
             let matrix = places.matrix(entity)?;
             traced.world = matrix;
             (traced.center, traced.radius) = world_sphere(matrix, traced.bounds_local);
-            let changes_sides = leaves_out(settings, eye, traced) != traced.culled
-                || wants_built(settings, eye, traced) != traced.near;
+            let blas = blases.and_then(|blases| blases.get(&traced.key));
+            let left_out = blas.is_some_and(|blas| blas.left_out);
+            if left_out {
+                left_out_moved.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            let changes_sides = leaves_out(settings, eye, traced, left_out) != traced.culled
+                || wants_built(settings, eye, traced, left_out) != traced.near;
             // Its emitters move with it, culled or not.
             let emits = matches!(traced.key, BlasKey::Mesh { .. })
                 && traced.rows.iter().any(|row| row.emitter != 0);
@@ -2572,6 +2809,7 @@ impl WorldRayScene {
         };
         let moved = places.moved().iter().map(|entity| (*entity, ()));
         let placed = self.entries.par_each(moved, TOGETHER, place);
+        self.unplanned |= left_out_moved.into_inner();
         let mut changed_sides = Vec::new();
         for placed in placed.into_iter().flatten().flatten() {
             if let Some(slot) = placed.slot {
@@ -2620,6 +2858,8 @@ impl WorldRayScene {
         // Held until the static builds are submitted, so no scene sees one before.
         let shared_blases = Arc::clone(&self.shared);
         let mut shared = shared_blases.lock();
+        // Those that wait for memory, in their order.
+        let mut held_back = Vec::new();
         while let Some(key) = self.build_queue.front() {
             let Some(blas) = self.blases.get(key) else {
                 self.build_queue.pop_front();
@@ -2650,6 +2890,13 @@ impl WorldRayScene {
             }
             if built_any && due > budget {
                 break;
+            }
+            if self.settings.structure_bytes.is_some()
+                && let Some(shared_key) = key.shared()
+                && (!held_back.is_empty() || shared.is_full(&shared_key, due, self.now))
+            {
+                held_back.extend(self.build_queue.pop_front());
+                continue;
             }
             let key = self.build_queue.pop_front().expect("front");
             let blas = self.blases.get_mut(&key).expect("present");
@@ -2777,6 +3024,10 @@ impl WorldRayScene {
             }
             budget = budget.saturating_sub(triangles);
             built_any = true;
+        }
+        self.held_back = !held_back.is_empty();
+        for key in held_back.into_iter().rev() {
+            self.build_queue.push_front(key);
         }
         if let (Some(vertex_pool), Some(index_pool)) = (&vertex_pool, &index_pool) {
             let pools = (&vertex_pool.buffer, &index_pool.buffer);
@@ -3825,11 +4076,62 @@ impl Drop for LateFinding {
     }
 }
 
+/// A name for a scene that no other has.
+fn next_scene() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// One scene's finding that the memory limit leaves meshes out, withdrawn with it.
+#[derive(Default)]
+struct ShortFinding {
+    source: Option<String>,
+    /// The limit and what is missing, as published.
+    published: Option<(u64, u64)>,
+}
+
+impl ShortFinding {
+    fn set(&mut self, short: Option<(u64, u64)>) {
+        use pulsar_findings::{Category, Finding, Severity};
+        if short == self.published {
+            return;
+        }
+        self.published = short;
+        let finding = short.map(|(limit, missing)| {
+            Finding::new(
+                "ray-structures-memory",
+                Category::Performance,
+                Severity::Info,
+                "Meshes are missing from reflections and ray-traced shadows",
+            )
+            .detail(format!(
+                "Their ray structures do not fit in {} MiB; about {} MiB more would hold all that are in \
+                 reach. The meshes that look smallest are left out, or one that takes most of it. Raise Ray Structures Memory (Project \
+                 Settings, Ray Tracing), or set it to 0 for no limit.",
+                limit >> 20,
+                missing >> 20,
+            ))
+        });
+        let source = self
+            .source
+            .get_or_insert_with(|| format!("Ray structures memory#{}", next_scene()));
+        pulsar_findings::publish(source, finding.into_iter().collect());
+    }
+}
+
+impl Drop for ShortFinding {
+    fn drop(&mut self) {
+        self.set(None);
+    }
+}
+
 /// A scene going (its view closed, its renderer replaced, its device lost) releases what it
 /// held of the device's shared BLASes.
 impl Drop for WorldRayScene {
     fn drop(&mut self) {
         let mut shared = self.shared.lock();
+        shared.budget.withdraw(self.budget_id);
         let held = self
             .blases
             .iter()
@@ -3840,17 +4142,36 @@ impl Drop for WorldRayScene {
     }
 }
 
+/// The angle `traced` spans from `eye`; one that others are instances of counts as
+/// everywhere.
+fn looks(eye: DVec3, traced: &Traced) -> f64 {
+    if traced.template {
+        return f64::INFINITY;
+    }
+    RayTracingSettings::span(traced.center.distance(eye), traced.radius)
+}
+
 /// Whether the culling leaves out `traced` for an eye at `eye`; one it traces
-/// it keeps a little longer.
-fn leaves_out(settings: &RayTracingSettings, eye: DVec3, traced: &Traced) -> bool {
+/// it keeps a little longer. `no_memory`: the memory limit leaves its BLAS out.
+fn leaves_out(settings: &RayTracingSettings, eye: DVec3, traced: &Traced, no_memory: bool) -> bool {
     let slack = if traced.culled { 1.0 } else { CULLING_SLACK };
-    traced.template || !settings.traces(traced.center.distance(eye), traced.radius, slack)
+    traced.template
+        || no_memory
+        || !settings.traces(traced.center.distance(eye), traced.radius, slack)
 }
 
 /// Whether `traced` wants its BLAS built for an eye at `eye`: it is traced or
 /// will be soon. Always, where structures are not streamed or its BLAS is its
-/// own.
-fn wants_built(settings: &RayTracingSettings, eye: DVec3, traced: &Traced) -> bool {
+/// own; never while the memory limit leaves it out (`no_memory`).
+fn wants_built(
+    settings: &RayTracingSettings,
+    eye: DVec3,
+    traced: &Traced,
+    no_memory: bool,
+) -> bool {
+    if no_memory && !traced.template {
+        return false;
+    }
     let slack = if traced.near {
         PREFETCH * CULLING_SLACK
     } else {
@@ -3972,6 +4293,31 @@ fn tlas_transform(matrix: DMat4, origin: DVec3) -> [f32; 12] {
     ]
 }
 
+/// A device with ray queries, if there is one.
+#[cfg(test)]
+pub(crate) fn ray_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+    let device = pollster::block_on(async {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..helio_core::wgpu_instance_descriptor()
+        });
+        let adapter = instance.request_adapter(&Default::default()).await.ok()?;
+        adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+                required_limits: adapter.limits(),
+                experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+                ..Default::default()
+            })
+            .await
+            .ok()
+    });
+    if device.is_none() {
+        eprintln!("skipping: no ray-query device");
+    }
+    device.map(|(device, queue)| (Arc::new(device), Arc::new(queue)))
+}
+
 #[cfg(test)]
 mod crowd_tests;
 mod ground_changes;
@@ -4055,6 +4401,8 @@ mod culling_tests {
             refit_due: false,
             own_indices: None,
             cut_outs: None,
+            left_out: false,
+            looks: (0, 0.0),
         }
     }
 
@@ -4080,30 +4428,6 @@ mod culling_tests {
             skinned: false,
             template: false,
         }
-    }
-
-    /// A device with ray queries, if there is one.
-    fn ray_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
-        let device = pollster::block_on(async {
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
-                ..helio_core::wgpu_instance_descriptor()
-            });
-            let adapter = instance.request_adapter(&Default::default()).await.ok()?;
-            adapter
-                .request_device(&wgpu::DeviceDescriptor {
-                    required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
-                    required_limits: adapter.limits(),
-                    experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
-                    ..Default::default()
-                })
-                .await
-                .ok()
-        });
-        if device.is_none() {
-            eprintln!("skipping: no ray-query device");
-        }
-        device.map(|(device, queue)| (Arc::new(device), Arc::new(queue)))
     }
 
     /// Builds what is queued, as far as the bookkeeping goes.
@@ -4393,6 +4717,118 @@ mod culling_tests {
                 .blases
                 .values()
                 .all(|b| b.state == BlasState::Built)
+        );
+    }
+
+    /// A walk past 60 meshes of several sizes under a memory limit that holds ten of their
+    /// structures: never more are held, what is traced is part of what is traced without a limit,
+    /// and nothing left out looks clearly larger than what is kept. Without the limit all of them
+    /// are traced again.
+    #[test]
+    fn under_a_memory_limit_the_meshes_that_look_largest_are_traced() {
+        let Some((device, queue)) = ray_device() else {
+            return;
+        };
+        const HOLDS: u64 = 10;
+        let mut rays = WorldRayScene::new(device, queue, PlantCards::default()).unwrap();
+        // No size is known without real builds: 64 bytes for each one's only triangle.
+        rays.settings.structure_bytes = Some(HOLDS * 64);
+        rays.settings.stream_structures = true;
+        let mut world = World::new();
+        for i in 0..60u32 {
+            let entity = world.spawn();
+            let center = DVec3::new(f64::from(i) * 20.0, 0.0, 10.0);
+            let radius = [0.3, 1.0, 4.0][i as usize % 3];
+            let key = BlasKey::Mesh {
+                geometry: 5000 + u128::from(i),
+                sections: [(0, 3, true)].into(),
+                cut_outs: Vec::new(),
+            };
+            let mut traced = traced(
+                key.clone(),
+                vec![bytemuck::Zeroable::zeroed()],
+                center,
+                radius,
+            );
+            // Nothing is traced or built before the first plan.
+            (traced.culled, traced.near) = (true, false);
+            rays.culled += 1;
+            rays.dropped += 1;
+            let mut held = blas(0, 0, BlasState::Dropped);
+            held.users = 1;
+            rays.blases.insert(key, held);
+            let state = Ok(traced);
+            rays.entries.insert(
+                entity,
+                Entry {
+                    placed: false,
+                    state,
+                },
+            );
+        }
+        let start = Instant::now();
+        let mut frames = 0;
+        let mut frame = |rays: &mut WorldRayScene, x: f64| {
+            frames += 1;
+            rays.now = start + Duration::from_millis(100 * frames);
+            rays.eye.x = x;
+            rays.follow_plan();
+            rays.retest();
+            rays.drop_idle();
+            build_queued(rays);
+            rays.admit_built();
+        };
+        let meshes = |rays: &WorldRayScene| -> Vec<(bool, f64)> {
+            let of = rays
+                .entries
+                .iter()
+                .filter_map(|(_, e)| e.state.as_ref().ok());
+            of.map(|traced| {
+                let reached = !leaves_out(&rays.settings, rays.eye, traced, false);
+                assert!(traced.slot.is_none() || reached);
+                let span = if reached {
+                    looks(rays.eye, traced)
+                } else {
+                    0.0
+                };
+                (traced.slot.is_some(), span)
+            })
+            .collect()
+        };
+        for x in (0..80).map(|i| f64::from(i) * 15.0) {
+            for _ in 0..8 {
+                frame(&mut rays, x);
+            }
+            let held = rays.blases.len() - rays.dropped;
+            assert!(held as u64 <= HOLDS, "{held} held at {x} m");
+            let meshes = meshes(&rays);
+            let kept = meshes.iter().filter(|mesh| mesh.0).map(|mesh| mesh.1);
+            let (count, least) = (kept.clone().count(), kept.fold(f64::INFINITY, f64::min));
+            let missing = meshes.iter().filter(|mesh| !mesh.0).map(|mesh| mesh.1);
+            let most = missing.fold(0.0, f64::max);
+            assert!(
+                count > 0 && most <= least * 1.3,
+                "{most} is left out, {least} kept, at {x} m"
+            );
+        }
+        assert!(rays.shared.lock().budget.left_out().structures > 0);
+        let generation = rays.shared.lock().budget.generation();
+        for _ in 0..50 {
+            frame(&mut rays, 79.0 * 15.0);
+        }
+        let now = rays.shared.lock().budget.generation();
+        assert_eq!(now, generation, "a still eye changes nothing");
+
+        rays.settings.structure_bytes = None;
+        rays.leave_plan();
+        rays.tested_at = None;
+        for _ in 0..3 {
+            frame(&mut rays, 600.0);
+        }
+        assert!(
+            meshes(&rays)
+                .iter()
+                .all(|(traced, span)| *traced == (*span > 0.0))
         );
     }
 

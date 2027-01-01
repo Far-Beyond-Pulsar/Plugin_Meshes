@@ -13,6 +13,8 @@ default = ["gpu"]
 # the plugin without it: the components and their geometry.
 gpu = [
     "dep:helio",
+    "dep:helio-pass-baked-visibility",
+    "dep:pulsar_nebula",
     "dep:helio-pass-mesh-rays",
     "dep:helio-pass-impostor",
     "dep:helio-pass-transparent",
@@ -49,6 +51,9 @@ helio-pass-impostor = { workspace = true, optional = true }
 helio-pass-transparent = { workspace = true, optional = true }
 # The plugin gate and the registrations' collection.
 pulsar_plugins = { workspace = true }
+# The visibility bake, registered as a Nebula builder.
+helio-pass-baked-visibility = { workspace = true, optional = true }
+pulsar_nebula = { workspace = true, optional = true }
 # The plugin's crates.
 meshes_component = { path = "component", default-features = false }
 meshes_editor = { workspace = true, optional = true }
@@ -94,6 +99,10 @@ glam = { workspace = true, optional = true }
 # The render graph node test: the lights plugin opens the shadow caster phase
 # the meshes' shadow nodes are placed in.
 lights_plugin = { workspace = true }
+# The impostor bake's test draws the mesh with a graph material and a texture.
+materials_plugin = { workspace = true }
+psgc = { workspace = true }
+pulsar_nebula = { workspace = true }
 # The plugin's integration tests (`tests/`): the plugin as a game links it.
 pollster = { workspace = true }
 editor_task_queue = { workspace = true }

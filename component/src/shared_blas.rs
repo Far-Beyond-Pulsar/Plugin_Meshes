@@ -15,14 +15,19 @@
 //! scene builds one, a TLAS build that takes it is submitted after it. A scene that goes away
 //! before building what it asked for leaves it [`SharedState::Pending`], and the next scene that
 //! wants it builds it from its own pools.
+//!
+//! **Memory.** What all of them may take together, and which are left out for it, is decided here
+//! for the device ([`RayBudget`]); each scene then stops tracing those.
 
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Instant;
 
 use helio_core::{BlasManager, SHARED_BLAS_ID};
 
 use crate::cut_out_micromaps::{CutOut, Micromaps};
+use crate::ray_budget::{RayBudget, Want};
 
 /// What one BLAS is: the loaded geometry, each traced section's first index, index count and
 /// opacity, and what decides the parts of each that is a cut-out (empty: of none).
@@ -96,6 +101,10 @@ impl<K: Clone + Eq + Hash> Ledger<K> {
         self.held.get(key).map(|held| held.state)
     }
 
+    fn id(&self, key: &K) -> Option<u64> {
+        self.held.get(key).map(|held| held.id)
+    }
+
     /// Records `key`'s build (by its id) with `build`. It reads built only after
     /// [`Self::commit`].
     pub(crate) fn record(
@@ -135,6 +144,8 @@ pub(crate) struct SharedInner {
     pub(crate) ledger: Ledger<SharedKey>,
     /// How far each structure's micromaps are; none before they are asked for.
     pub(crate) micromaps: HashMap<SharedKey, Micromaps>,
+    /// Which structures the project's memory limit leaves out.
+    pub(crate) budget: RayBudget<SharedKey>,
     /// The builds recorded since the last [`Self::submit`].
     encoder: Option<wgpu::CommandEncoder>,
 }
@@ -165,6 +176,32 @@ impl SharedInner {
                 queue.submit([encoder.finish()]);
             }
         });
+    }
+
+    /// Whether structures were built or compacted since the memory limit was last applied.
+    pub(crate) fn plan_is_stale(&self) -> bool {
+        self.budget.is_stale(self.work())
+    }
+
+    fn work(&self) -> u64 {
+        let counters = self.blas.counters();
+        counters.builds + counters.compactions
+    }
+
+    /// `scene` wants `wants`, under `limit` bytes for the device ([`RayBudget::publish`]).
+    pub(crate) fn plan(&mut self, scene: u64, limit: u64, wants: HashMap<SharedKey, Want>) {
+        let work = self.work();
+        let (blas, ledger) = (&self.blas, &self.ledger);
+        self.budget.publish(scene, limit, wants, work, |key| {
+            ledger.id(key).and_then(|id| blas.final_bytes(id))
+        });
+    }
+
+    /// Whether `key`'s build has to wait at `now` for memory that others are about to free.
+    pub(crate) fn is_full(&mut self, key: &SharedKey, triangles: u64, now: Instant) -> bool {
+        let settling = self.blas.is_compacting() || self.plan_is_stale();
+        let held = self.blas.memory().bytes;
+        self.budget.is_full(key, triangles, held, settling, now)
     }
 
     pub(crate) fn release(&mut self, key: &SharedKey) {
@@ -202,6 +239,7 @@ impl SharedBlases {
                 blas: BlasManager::new(device.clone()),
                 ledger: Ledger::default(),
                 micromaps: HashMap::new(),
+                budget: RayBudget::default(),
                 encoder: None,
             }),
         });
@@ -277,5 +315,121 @@ mod tests {
         ledger.acquire(&2);
         ledger.release(&2);
         assert_eq!(ledger.state(&2), Some(SharedState::Pending));
+    }
+
+    /// Twelve real structures under a limit for about four of them, built two a frame as they come:
+    /// what is held stays under it but for the structure that crosses it, and settles below it with
+    /// the most important ones.
+    #[test]
+    fn real_structures_stay_under_the_limit_while_they_load() {
+        use helio_core::{BlasGeometry, BlasSegment, Movability};
+        use wgpu::util::DeviceExt;
+        let Some((device, queue)) = crate::ray_scene::ray_device() else {
+            return;
+        };
+        let buffer = |contents: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents,
+                usage: wgpu::BufferUsages::BLAS_INPUT,
+            })
+        };
+        const SIDE: u32 = 48;
+        let corner = |i: u32| [(i % SIDE) as f32, ((i * 7) % 5) as f32, (i / SIDE) as f32];
+        let corners: Vec<[f32; 3]> = (0..SIDE * SIDE).map(corner).collect();
+        let quads = (0..SIDE - 1).flat_map(|y| (0..SIDE - 1).map(move |x| y * SIDE + x));
+        let quad = |a: u32| [a, a + 1, a + SIDE, a + 1, a + SIDE + 1, a + SIDE];
+        let indices: Vec<u32> = quads.flat_map(quad).collect();
+        let vertices = buffer(bytemuck::cast_slice(&corners));
+        let index_buffer = buffer(bytemuck::cast_slice(&indices));
+        let count = indices.len() as u32;
+        let triangles = u64::from(count / 3);
+        let store = SharedBlases::of(&device);
+        let mut shared = store.lock();
+        let key = |i: u32| -> SharedKey { (u128::from(i), [(0, count, true)].into(), Vec::new()) };
+        let build = |shared: &mut SharedInner, i: u32| {
+            shared.ledger.acquire(&key(i));
+            let segments = vec![BlasSegment {
+                geometry: BlasGeometry {
+                    positions_revision: 0,
+                    topology_revision: 0,
+                    vertices: &vertices,
+                    first_vertex: 0,
+                    vertex_count: SIDE * SIDE,
+                    vertex_stride: 12,
+                    indices: Some(&index_buffer),
+                    first_index: 0,
+                    index_count: count,
+                },
+                opaque: true,
+            }];
+            let built = shared.record(&key(i), &device, |manager, id, encoder| {
+                let built = manager.build(id, encoder, segments, Movability::Static);
+                built.map(drop).map_err(|error| error.to_string())
+            });
+            built.unwrap();
+        };
+        // One to learn the sizes.
+        build(&mut shared, 0);
+        shared.submit(&queue);
+        let built = shared.blas.memory().bytes;
+        let settle = |shared: &mut SharedInner| {
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            shared.blas.maintain(&queue);
+        };
+        for _ in 0..4 {
+            settle(&mut shared);
+        }
+        let size = shared.blas.memory().bytes;
+        assert!(!shared.blas.is_compacting());
+        let limit = size * 4 + size / 2;
+        // The later ones are the more important.
+        let wants = || {
+            let want = |i| Want {
+                importance: f64::from(i + 1),
+                triangles,
+            };
+            (0..12)
+                .map(|i| (key(i), want(i)))
+                .collect::<HashMap<_, _>>()
+        };
+        let mut queued: Vec<u32> = (1..12).collect();
+        let (start, mut most) = (Instant::now(), 0);
+        for frame in 0..60u64 {
+            let now = start + std::time::Duration::from_millis(100 * frame);
+            settle(&mut shared);
+            if frame == 3 || (frame > 3 && shared.plan_is_stale()) {
+                shared.plan(1, limit, wants());
+                for i in 0..12 {
+                    if shared.budget.leaves_out(&key(i)) {
+                        shared.release(&key(i));
+                        queued.retain(|waits| *waits != i);
+                    }
+                }
+            } else if frame < 3 {
+                // The limit is known before what the level holds is.
+                shared.plan(1, limit, [(key(0), wants()[&key(0)])].into());
+            }
+            for _ in 0..2 {
+                let Some(&next) = queued.first() else { break };
+                if shared.is_full(&key(next), triangles, now) {
+                    break;
+                }
+                queued.remove(0);
+                build(&mut shared, next);
+            }
+            shared.submit(&queue);
+            most = most.max(shared.blas.memory().bytes);
+        }
+        assert!(queued.is_empty(), "{queued:?} wait for ever");
+        assert!(most <= limit + built, "{most} of {limit} were held");
+        let held: Vec<u32> = (0..12)
+            .filter(|i| shared.ledger.id(&key(*i)).is_some())
+            .collect();
+        assert_eq!(held, [8, 9, 10, 11]);
+        assert!(shared.blas.memory().bytes <= limit);
+        eprintln!(
+            "{triangles} triangles: {built} bytes, {size} compacted; most held {most} of {limit}"
+        );
     }
 }

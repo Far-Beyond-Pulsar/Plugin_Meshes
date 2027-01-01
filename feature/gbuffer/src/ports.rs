@@ -102,7 +102,7 @@ impl GBufferIo {
             environment: io.host(ENVIRONMENT.name, ENVIRONMENT),
             spaces: io.host(COORDINATE_SPACES.name, COORDINATE_SPACES),
             spaces_prev: io.host(COORDINATE_SPACES_PREV.name, COORDINATE_SPACES_PREV),
-            lightmap: io.optional("lightmap_regions", helio_bake_api::LIGHTMAP_REGIONS),
+            lightmap: io.optional("lightmap_regions", helio_mesh_api::LIGHTMAP_REGIONS),
         }
     }
 }

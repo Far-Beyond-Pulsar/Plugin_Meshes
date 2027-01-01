@@ -253,6 +253,18 @@ mod tests {
         }
     }
 
+    /// Nebula finds the meshes' bake, as this plugin's.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn registers_its_builder() {
+        let installed = pulsar_nebula::installed();
+        let builder = installed
+            .builders
+            .iter()
+            .find(|b| b.builder.id == "bake.visibility");
+        assert_eq!(builder.map(|b| b.plugin.as_str()), Some("pulsar.meshes"));
+    }
+
     /// Every registration of the plugin names this root, so it resolves to
     /// the plugin's id.
     #[test]

@@ -17,11 +17,16 @@
 //!   ([`RAY_PROGRAMS`]) and the emitting sections as the frame's lights
 //!   ([`RAY_EMITTERS`]).
 //!
+//! What bakes give a frame (lightmap regions, the potentially visible set) is
+//! here too ([`LIGHTMAP_REGIONS`], [`BAKED_PVS`]): the meshes' passes read it.
+//!
 //! No passes: a kind that reads meshes depends on this crate, never on the
 //! meshes' feature crates. With `host-rows`, the rows as SceneDB components
 //! for standalone hosts ([`host_rows`]).
 
 mod asset_types;
+#[cfg(feature = "gpu")]
+mod baked;
 #[cfg(feature = "gpu")]
 mod canopy_volumes;
 #[cfg(feature = "gpu")]
@@ -91,6 +96,11 @@ pub use vg_columns::{
 };
 
 pub use asset_types::{MeshUpload, PackedVertex, SectionedMeshUpload, SkinVertex};
+#[cfg(feature = "gpu")]
+pub use baked::{
+    bake_mesh_id, baked_object_row, BakedPvsData, LightmapRegion, BAKED_PVS, LIGHTMAP_REGIONS,
+    LIGHTMAP_REGIONS_MARKER, LIGHTMAP_REGIONS_SNIPPET, LIGHTMAP_UV,
+};
 #[cfg(feature = "gpu")]
 pub(crate) use canopy_volumes::box_distance_squared;
 #[cfg(feature = "gpu")]

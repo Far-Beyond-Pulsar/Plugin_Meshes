@@ -26,7 +26,7 @@ struct CullParams {
     // Rows `draw_calls` holds. The indirect dispatch covers the live groups.
     draw_capacity:      u32,
     hiz_mip_count:      u32,
-    // Baked PVS grid (helio-bake, published as `baked_pvs`); 0 = none.
+    // Baked PVS grid (the meshes' baked visibility, `baked_pvs`); 0 = none.
     pvs_available:      u32,
     pvs_grid_x:         u32,
     pvs_grid_y:         u32,
