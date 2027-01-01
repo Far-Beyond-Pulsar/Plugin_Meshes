@@ -82,6 +82,3 @@ fn vg_load_cluster_bounds(slot: u32, index: u32) -> VgClusterBounds {
         bitcast<f32>(vg_page_pool[w + 6u]));
     return b;
 }
-
-/// Lattice (xyz origin, w step) of an asset's quantized positions.
-fn vg_asset_quant_of(asset_slot: u32) -> vec4<f32> { return vg_asset_quant[asset_slot]; }
