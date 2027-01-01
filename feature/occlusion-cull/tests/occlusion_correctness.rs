@@ -322,7 +322,6 @@ impl Rig {
             readback_shadow_transmissive_draw_count: 0,
             shadow_static_generation: 0,
             draw_counts: None,
-            structure_changed: false,
         };
         let mut io = Io::with_params(Vec::new());
         let batch_port = io.publish("object_batch", OBJECT_BATCH);

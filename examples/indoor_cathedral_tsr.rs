@@ -26,7 +26,7 @@
 use meshes_examples::v3_demo_common;
 
 use helio::{Camera, HelioAction, HelioCommandBridge, Renderer, RendererBuilder, RendererConfig};
-use helio_bake::BakeConfig;
+use helio_light_host::LightBakeConfig;
 use helio_pass_perf_overlay::PerfOverlayMode;
 use helio_pass_tsr::TsrQuality;
 use pulsar_scenedb::{Entity, SceneDb};
@@ -204,10 +204,8 @@ impl ApplicationHandler for App {
         let graph_scene_db = scene_db_handle(&scene_db);
         let mut renderer = RendererBuilder::new(config, graph_scene_db.clone())
             .with_editor_mode(true)
-            .with_graph(helio_mesh_host::presets::with(
+            .with_graph(helio_mesh_host::presets::preset(
                 helio_presets::Preset::Deferred,
-                // Baked lighting: adds its nodes once the cathedral is baked.
-                &helio_bake_host::features(),
             ))
             .build_with_graphics_context(&mut graphics)
             .expect("Helio renderer");
@@ -533,11 +531,12 @@ impl ApplicationHandler for App {
         // install it: the graph rebuilds with the bake's nodes. The renderer
         // never walks the scene: the bake reads SceneDB's projection
         // (Helio#256).
-        helio_bake_host::bake(
+        helio_light_host::bake_lighting(
             &mut renderer,
-            helio_bake_host::bake_scene_from_world(&scene_db.world),
-            BakeConfig::fast("indoor_cathedral")
-                .with_store(helio_bake_host::disk_store("bake_cache")),
+            &helio_mesh_host::bake_scene_from_world(&scene_db.world),
+            &LightBakeConfig::fast("indoor_cathedral").with_store(std::sync::Arc::new(
+                helio_light_host::DirStore::new("bake_cache"),
+            )),
         )
         .expect("bake the cathedral");
 
@@ -665,7 +664,7 @@ impl ApplicationHandler for App {
                     PerfOverlayMode::TileLightCount => PerfOverlayMode::PassOutput,
                     PerfOverlayMode::PassOutput => PerfOverlayMode::Disabled,
                 };
-                if let Ok(mut renderer) = state.renderer.lock() {
+                if let Ok(renderer) = state.renderer.lock() {
                     if let Some(overlay) = renderer.offered(helio_pass_perf_overlay::PERF_OVERLAY) {
                         overlay.0.lock().unwrap().set_mode(state.perf_overlay_mode);
                     }
@@ -684,7 +683,7 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 state.debug_overlay_enabled = !state.debug_overlay_enabled;
-                if let Ok(mut renderer) = state.renderer.lock() {
+                if let Ok(renderer) = state.renderer.lock() {
                     if let Some(overlay) = renderer.offered(helio_pass_debug_overlay::DEBUG_OVERLAY)
                     {
                         overlay.0.lock().unwrap().enabled = state.debug_overlay_enabled;

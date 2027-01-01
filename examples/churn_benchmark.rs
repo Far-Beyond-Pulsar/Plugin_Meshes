@@ -19,7 +19,6 @@ use helio::{Camera, Renderer, RendererBuilder, RendererConfig};
 use pulsar_scenedb::{Entity, SceneDb};
 use rapier3d::prelude::*;
 
-use crate::nalgebra::UnitQuaternion;
 use std::collections::HashSet;
 use std::sync::Arc;
 use winit::{
@@ -110,6 +109,7 @@ struct AppState {
 
     time_redraw_requested: Option<std::time::Instant>,
 
+    #[cfg(feature = "scenedb-inspector")]
     inspector_agent: Option<scenedb_inspector_agent::InlineAgent>,
 }
 
@@ -197,19 +197,17 @@ impl ApplicationHandler for App {
             40.0,
         );
 
-        let mut mesh_list = Vec::new();
-        mesh_list.push(spawn_mesh(
-            &mut scene_db.world,
-            cube_mesh([0.0, 0.0, 0.0], 0.35),
-        ));
-        mesh_list.push(spawn_mesh(
-            &mut scene_db.world,
-            box_mesh([0.0, 0.0, 0.0], [0.15, 0.65, 0.15]),
-        ));
-        mesh_list.push(spawn_mesh(
-            &mut scene_db.world,
-            box_mesh([0.0, 0.0, 0.0], [0.60, 0.20, 0.20]),
-        ));
+        let mesh_list = vec![
+            spawn_mesh(&mut scene_db.world, cube_mesh([0.0, 0.0, 0.0], 0.35)),
+            spawn_mesh(
+                &mut scene_db.world,
+                box_mesh([0.0, 0.0, 0.0], [0.15, 0.65, 0.15]),
+            ),
+            spawn_mesh(
+                &mut scene_db.world,
+                box_mesh([0.0, 0.0, 0.0], [0.60, 0.20, 0.20]),
+            ),
+        ];
 
         let offset = 20.0;
         spawn_light(
@@ -255,6 +253,7 @@ impl ApplicationHandler for App {
             physics_impulse_joints: ImpulseJointSet::new(),
             physics_multibody_joint_set: MultibodyJointSet::new(),
             physics_ccd_solver: CCDSolver::new(),
+            #[cfg(feature = "scenedb-inspector")]
             inspector_agent: scenedb_inspector_agent::InlineAgent::maybe_start(),
         });
     }
@@ -593,8 +592,9 @@ impl AppState {
         // A churn demo is exactly the case worth polling faster than
         // cloud_engine's ~10 Hz: the point is watching entities spawn/despawn
         // live, so publish every 3rd frame (~20 Hz at 60 fps) instead.
+        #[cfg(feature = "scenedb-inspector")]
         if let Some(agent) = &mut self.inspector_agent {
-            if self.frame_count % 3 == 0 {
+            if self.frame_count.is_multiple_of(3) {
                 agent.publish(&self.scene_db.world.telemetry_snapshot());
             }
         }
@@ -641,7 +641,7 @@ impl AppState {
             300.0,
         );
 
-        if self.frame_count % 2 == 0 {
+        if self.frame_count.is_multiple_of(2) {
             self.spawn_objects();
         }
 
@@ -681,7 +681,7 @@ impl AppState {
         self.frame_count += 1;
         self.time_render_end = Some(std::time::Instant::now());
 
-        if self.frame_count % 60 == 0 {
+        if self.frame_count.is_multiple_of(60) {
             eprintln!(
                 "Churn: frame {} objects={} spawn_rate={} dt={:.3}ms",
                 self.frame_count,

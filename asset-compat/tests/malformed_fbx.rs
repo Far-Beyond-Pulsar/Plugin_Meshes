@@ -144,3 +144,15 @@ fn damaged_gltf_and_glb() {
     survives("gltf", "gltf", GLTF.as_bytes());
     survives("glb", "glb", &glb());
 }
+
+/// An index that is no index breaks the parser's arithmetic, which panics in a
+/// debug build. The loader of bytes refuses it like the loader of files does.
+#[test]
+fn bytes_that_break_the_parser_are_an_error() {
+    let bad = FBX.replace(
+        "PolygonVertexIndex: *3 { a: 0,1,-3 }",
+        "PolygonVertexIndex: *3 { a: 0,1,-3 }\n        LayerElementNormal: 0 {\n            MappingInformationType: \"ByPolygonVertex\"\n            ReferenceInformationType: \"IndexToDirect\"\n            Normals: *3 { a: 0,0,1 }\n            NormalsIndex: *3 { a: -1,-1,-1 }\n        }",
+    );
+    let loaded = helio_asset_compat::load_scene_bytes(bad.as_bytes(), "fbx", None);
+    assert!(loaded.is_err() || !cfg!(debug_assertions));
+}

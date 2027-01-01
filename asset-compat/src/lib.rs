@@ -24,25 +24,26 @@ mod uv_repair;
 use std::io::Cursor;
 use std::path::PathBuf;
 
-pub use camera_converter::{extract_camera_data, CameraData};
+pub use camera_converter::{CameraData, extract_camera_data};
 pub use ies::{IesError, IesProfile};
 pub use lut::{CubeLut, LutError};
 pub use material_converter::{
-    convert_material, ConvertedMaterial, ConvertedMaterialTextures, ConvertedTextureRef,
+    ConvertedMaterial, ConvertedMaterialTextures, ConvertedTextureRef, convert_material,
 };
 pub use mesh_converter::{convert_primitive, convert_vertex};
 pub use rig_converter::{
-    extract_rigs, unrigged_animations, ImportedBone, ImportedClip, ImportedInterpolation,
-    ImportedJoint, ImportedKey, ImportedLod, ImportedRig, ImportedTrack, RigSection, RigVertex,
+    ImportedBone, ImportedClip, ImportedInterpolation, ImportedJoint, ImportedKey, ImportedLod,
+    ImportedRig, ImportedTrack, RigSection, RigVertex, extract_rigs, unrigged_animations,
 };
 pub use rig_morphs::{ImportedCurve, RigMorphDelta};
 pub use scene_converter::{
-    convert_scene, ConvertedMesh, ConvertedMeshSection, ConvertedScene, ConvertedSectionedMesh,
+    ConvertedMesh, ConvertedMeshSection, ConvertedScene, ConvertedSectionedMesh, EmbeddedImage,
     LightSource, MaterialCoverage, MaterialFactors, MaterialImage, MaterialSource, MeshInstance,
+    convert_scene,
 };
 /// Which files a glTF may name.
 pub use solid_gltf::uri as gltf_uri;
-pub use tangents::{corner_tangents, Corner, CornerTangent};
+pub use tangents::{Corner, CornerTangent, corner_tangents};
 pub use texture_loader::TextureSemantic;
 
 use std::path::Path;
@@ -79,6 +80,11 @@ pub struct LoadConfig {
     /// transform so it acts as a unit-conversion factor (e.g. `Vec3::splat(0.01)`
     /// to convert centimetres → metres).  Defaults to `Vec3::ONE` (no change).
     pub import_scale: glam::Vec3,
+    /// Scale a source by the unit it states (a USD stage's `metersPerUnit`, an
+    /// FBX file's `UnitScaleFactor`), so it comes in as metres. `import_scale`
+    /// applies on top. A file that states none is left as it is. Off by
+    /// default, so that what was imported before keeps its size.
+    pub file_units: bool,
     /// Decode the source's images into [`ConvertedScene::textures`]. A caller
     /// that only wants the files ([`ConvertedScene::material_sources`]) turns
     /// this off: the materials then have no texture slots.
@@ -104,12 +110,19 @@ pub struct LoadConfig {
     pub baked_instance_budget: Option<u64>,
 }
 
+/// The option that says whether the file's unit applies
+/// ([`LoadConfig::file_units`]): [`FILE_UNITS_ON`] or `"ignore"`.
+pub const FILE_UNITS: &str = "file_units";
+/// The [`FILE_UNITS`] value that applies the file's unit.
+pub const FILE_UNITS_ON: &str = "file";
+
 impl Default for LoadConfig {
     fn default() -> Self {
         Self {
             flip_uv_y: false,
             merge_meshes: false,
             import_scale: glam::Vec3::ONE,
+            file_units: false,
             load_textures: true,
             repair_stretched_uvs: false,
             rig_node_animations: false,
@@ -120,6 +133,18 @@ impl Default for LoadConfig {
 }
 
 impl LoadConfig {
+    /// [`Self::file_units`], from what the loaded scene states.
+    fn in_stated_units(mut self, scene: &solid_rs::scene::Scene) -> Self {
+        let meters = scene.metadata.extra.get("metersPerUnit");
+        let meters = meters.filter(|_| self.file_units);
+        if let Some(meters) = meters.and_then(|value| value.as_float()) {
+            if meters.is_finite() && meters > 0.0 {
+                self.import_scale *= meters as f32;
+            }
+        }
+        self
+    }
+
     /// The limit of a source of `format` (an extension or a loader's format
     /// id). USD composes instances, so a small file can draw far more than
     /// memory holds; other formats have no limit here.
@@ -160,6 +185,9 @@ impl LoadConfig {
             flip_uv_y: values.bool_or(keys::FLIP_UV_V, false),
             merge_meshes: values.bool_or("merge_meshes", false),
             import_scale: glam::Vec3::splat(scale),
+            file_units: values.get(FILE_UNITS).is_some_and(|units| {
+                units.as_str() == Some(FILE_UNITS_ON) || units.as_i64() == Some(1)
+            }),
             load_textures: values.bool_or("load_textures", true),
             repair_stretched_uvs: values.bool_or(REPAIR_STRETCHED_UVS, false),
             rig_node_animations: values.bool_or(RIG_NODE_ANIMATIONS, false),
@@ -234,7 +262,7 @@ pub fn load_scene_file_with_config<P: AsRef<Path>>(
         .unwrap_or_else(|| PathBuf::from("."));
 
     // Convert to Helio structures
-    let config = config.limited_for(extension);
+    let config = config.limited_for(extension).in_stated_units(&solid_scene);
     let mut scene = convert_scene(&solid_scene, &base_dir, &config)?;
     gltf_materials::apply_file(path, &mut scene);
     Ok(scene)
@@ -430,7 +458,9 @@ pub fn load_scene_file_with_values<P: AsRef<Path>>(
 
     // Honour the conversion-layer keys (uv flip, scale) during conversion; the
     // loader has already honoured the ones it understands.
-    let config = LoadConfig::from_option_values(values).limited_for(extension);
+    let config = LoadConfig::from_option_values(values)
+        .limited_for(extension)
+        .in_stated_units(&solid_scene);
     let mut scene = convert_scene(&solid_scene, &base_dir, &config)?;
     gltf_materials::apply_file(path, &mut scene);
     Ok(scene)
@@ -468,9 +498,8 @@ pub fn load_scene_bytes_with_config(
     if format_id.eq_ignore_ascii_case("fbx") {
         fbx_guard::check(bytes)?;
     }
-    let mut solid_scene = registry
-        .load_from(Cursor::new(bytes), format_id, &options)
-        .map_err(AssetError::Solid)?;
+    let mut solid_scene =
+        read_sound(|| registry.load_from(Cursor::new(bytes), format_id, &options))?;
     apply_source_options(&mut solid_scene, format_id, &OptionValues::new());
 
     log::info!(
@@ -485,7 +514,7 @@ pub fn load_scene_bytes_with_config(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let config = config.limited_for(format_id);
+    let config = config.limited_for(format_id).in_stated_units(&solid_scene);
     let mut scene = convert_scene(&solid_scene, &conversion_base_dir, &config)?;
     if matches!(format_id, "gltf" | "glb") {
         gltf_materials::apply(bytes, &mut scene);
@@ -515,7 +544,7 @@ pub enum AssetError {
 #[cfg(test)]
 mod configurator_tests {
     use super::{
-        apply_source_options, options_schema_for_extension, LoadConfig, OptionValue, OptionValues,
+        LoadConfig, OptionValue, OptionValues, apply_source_options, options_schema_for_extension,
     };
     use solid_rs::configurator::keys;
 

@@ -12,10 +12,10 @@
 
 use std::sync::Arc;
 
-use helio_component::texture_assets::{BoundTextureImage, bound_image};
 use helio_core::OpacityMicromaps;
 use helio_mats::{CutOutAlpha, CutOutDetail, CutOutOpacity, CutOutTest, cut_out_opacity};
 use helio_mesh_api::PackedVertex;
+use helio_textures::texture_assets::{BoundTextureImage, bound_image};
 use pulsar_scenedb::gpu::GpuMirrorHandle;
 use pulsar_scenedb::{DerivedRequest, Prefetch, Residency, SharedSlice};
 
@@ -213,7 +213,7 @@ pub(crate) struct Micromaps {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helio_component::texture_assets::LoadedTexture;
+    use helio_textures::texture_assets::LoadedTexture;
     use wgpu::BlasTriangleOpacity as Opacity;
 
     /// Two cards side by side in the mesh, the second with a transform that

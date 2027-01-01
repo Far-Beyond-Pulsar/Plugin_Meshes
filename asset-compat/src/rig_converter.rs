@@ -17,8 +17,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use solid_rs::scene::{AnimationTarget, Interpolation, NodeId};
 use solid_rs::Scene;
+use solid_rs::scene::{AnimationTarget, Interpolation, NodeId};
 
 use crate::rig_morphs::{ImportedCurve, RigMorphDelta, RigMorphs};
 
@@ -1163,24 +1163,30 @@ mod tests {
         assert!(valid.is_valid());
         // The shared Solid bridge also accepts FBX, whose times can start
         // before zero. Do not impose glTF's nonnegative-time rule here.
-        assert!(Curve {
-            times: &[-1., 2.],
-            ..valid
-        }
-        .is_valid());
+        assert!(
+            Curve {
+                times: &[-1., 2.],
+                ..valid
+            }
+            .is_valid()
+        );
         for times in [&[][..], &[0., 0.], &[2., 0.], &[0., f32::NAN]] {
             assert!(!Curve { times, ..valid }.is_valid());
         }
-        assert!(!Curve {
-            values: &[1.; 17],
-            ..valid
-        }
-        .is_valid());
-        assert!(!Curve {
-            values: &[f32::INFINITY; 18],
-            ..valid
-        }
-        .is_valid());
+        assert!(
+            !Curve {
+                values: &[1.; 17],
+                ..valid
+            }
+            .is_valid()
+        );
+        assert!(
+            !Curve {
+                values: &[f32::INFINITY; 18],
+                ..valid
+            }
+            .is_valid()
+        );
         let quaternion = Curve {
             values: &[0.; 24],
             stride: 4,

@@ -342,6 +342,14 @@ fn bound_in_frustum(b: VgBound) -> bool {
     return !(view_clips() && bound_outside(b, view_clip()));
 }
 
+// The pixels a composed part's size is measured in: the view's height, or, in a run of several views
+// (shadow faces, `vg_shadow_faces.wgsl`), the texels the view's camera carries. (Any other camera
+// has its texture bias in that word.)
+fn composed_height() -> f32 {
+    if (params.flags & VGC_FLAG_VIEWS) != 0u { return f32(cameras[view].view_info.x); }
+    return f32(params.screen_height);
+}
+
 fn view_depth_of(c: vec3<f32>) -> f32 {
     return -(cameras[view].view * vec4<f32>(c, 1.0)).z;
 }
@@ -942,7 +950,7 @@ fn composed_level(ic: InstCtx, row: u32) -> u32 {
 // collapse to points (`vg_composed_place`).
 fn composed_draws(ic: InstCtx, flags: u32, first: VgComposedPart) -> bool {
     let vp = cameras[view].view_proj;
-    let h = f32(params.screen_height);
+    let h = composed_height();
     if (first.kind & VG_COMPOSED_KIND_CLUSTER) != 0u {
         return vg_composed_cluster_survives(ic.cref, first, ic.m, vp, h);
     }
@@ -961,7 +969,7 @@ fn report_composed(ic: InstCtx, row: u32, first: VgComposedPart, triangles: u32)
     if (first.kind & VG_COMPOSED_KIND_CLUSTER) != 0u {
         lead = vg_composed_part(ic.cref, row + 1u);
     }
-    let f = vg_composed_factors(lead, ic.m, cameras[view].view_proj, f32(params.screen_height));
+    let f = vg_composed_factors(lead, ic.m, cameras[view].view_proj, composed_height());
     let grow = max(f.x, f.y);
     if grow > VGC_RP_ENLARGED_MORE {
         report_add(VGC_RP_CLUSTERS_ENLARGED_MORE, 1u);

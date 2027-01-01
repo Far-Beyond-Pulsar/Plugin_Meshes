@@ -2,7 +2,7 @@
 //! shadow faces and of movable casters.
 //!
 //! A movable caster that comes or goes dirties the dynamic layer of the faces that
-//! see it. The atlas visits every face in that frame, and the GPU skips the clean
+//! see it. The atlas visits every face in every frame, and the GPU skips the clean
 //! ones; the drawer lists the casters a face can see for a few faces only and
 //! draws every movable caster into the others. That frame is the one to watch. A static caster that comes dirties no dynamic
 //! layer: its rows show the cost of the visits themselves, and of the static

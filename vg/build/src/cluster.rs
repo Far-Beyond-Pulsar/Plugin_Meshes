@@ -257,13 +257,7 @@ fn union_verts(local: &[[u32; 3]], a: &[u32], b: &[u32]) -> usize {
 /// Merge clusters below `CLUSTER_MIN_TRIS`: first into the adjacent cluster
 /// sharing the most edges, then (for disconnected islands) by concatenating
 /// small clusters that are close in Morton order.
-fn merge_small(
-    clusters: &mut Vec<Vec<u32>>,
-    local: &[[u32; 3]],
-    adj: &Adj,
-    order: &[u32],
-    n: usize,
-) {
+fn merge_small(clusters: &mut [Vec<u32>], local: &[[u32; 3]], adj: &Adj, order: &[u32], n: usize) {
     let mut cl_of = vec![0u32; n];
     for (c, cl) in clusters.iter().enumerate() {
         for &t in cl {

@@ -1081,7 +1081,6 @@ fn table_handle(
     }
 }
 
-#[allow(dead_code)]
 const _: [(); SELECTION_ROW_BYTES as usize] = [(); std::mem::size_of::<LodSelectionRow>()];
 const _: [(); ASSET_ROW_BYTES as usize] = [(); std::mem::size_of::<AssetGeometryRow>()];
 const _: [(); SECTION_ROW_BYTES as usize] = [(); std::mem::size_of::<AssetSectionRow>()];
