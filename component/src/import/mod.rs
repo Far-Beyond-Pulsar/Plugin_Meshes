@@ -300,7 +300,10 @@ fn import_parts(
         })
         .collect();
     if placed {
-        instances::write(&list, &written, &scene.instances)?;
+        if let Err(error) = instances::write(&list, &written, &scene.instances) {
+            mesh_cache::remove_new_parts(&written);
+            return Err(error);
+        }
         outputs.push(ImportOutput {
             path: asset_import::db::relative_key(root, &list),
             kind: instances::OUTPUT_KIND.to_string(),
