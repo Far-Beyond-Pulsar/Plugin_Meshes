@@ -494,6 +494,17 @@ impl OwnedGeometryHost {
         })
     }
 
+    /// Whether a plant is still being derived, prepared or loaded: only the
+    /// next frame's [`Self::sync`] takes it in.
+    pub(crate) fn pending(&self) -> bool {
+        self.holders.values().any(|holder| {
+            holder
+                .composed
+                .as_ref()
+                .is_some_and(ComposedHolder::is_loading)
+        })
+    }
+
     /// Brings the holders and the table up to date. Cheap when nothing changed: one query of
     /// the owners' components, then a few rows' reads for the meshes held.
     pub fn sync(

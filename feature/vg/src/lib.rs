@@ -136,6 +136,12 @@ impl RenderPass for VgStreamBeginPass {
         "VgStream"
     }
 
+    /// Pages stream, and the host takes in its loads, only while frames are
+    /// drawn.
+    fn needs_frame(&self) -> bool {
+        self.runtime.busy()
+    }
+
     fn ports(&self) -> &[PortDecl] {
         &self.decls
     }
