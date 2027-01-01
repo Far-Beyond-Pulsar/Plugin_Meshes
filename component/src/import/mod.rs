@@ -9,6 +9,8 @@ mod placed;
 #[cfg(feature = "prepare")]
 mod plant;
 mod preview;
+#[cfg(test)]
+mod reimport_tests;
 pub mod rig;
 pub mod settings;
 mod simpler;
@@ -50,8 +52,40 @@ impl Importer for ModelImporter {
         source: &Path,
         options: &OptionValues,
     ) -> Result<Vec<(String, String)>, String> {
-        let scene = mesh_cache::load_import_scene(source, options, false)?;
+        // The window previews a new import with `auto`: show it as it will be.
+        let mut values = mesh_cache::hashmap_from_option_values(
+            &mesh_cache::option_values_from_hashmap(options),
+        );
+        let dir = source.parent().unwrap_or_else(|| Path::new(""));
+        self.settle_options(&mut values, &self.asset_path(dir, source), None);
+        let scene = mesh_cache::load_import_scene(source, &values, false)?;
         Ok(preview::lines(&scene, &Settings::read(options)))
+    }
+    fn settle_options(
+        &self,
+        options: &mut OptionValues,
+        asset: &Path,
+        earlier: Option<&asset_import::ImportRecord>,
+    ) {
+        if settings::units_of(options).as_deref() != Some(settings::FILE_UNITS_AUTO) {
+            return;
+        }
+        let earlier = match earlier {
+            Some(record) => Some(
+                record
+                    .options
+                    .as_ref()
+                    .and_then(mesh_cache::option_values_from_json)
+                    .and_then(|options| settings::units_of(&options)),
+            ),
+            // No record, and yet its files are there.
+            None => asset_import::replaced_file(self, asset).map(|_| None),
+        };
+        let units = settings::settled_units(earlier.as_ref().map(|units| units.as_deref()));
+        options.insert(
+            helio_asset_compat::FILE_UNITS.to_string(),
+            Box::new(units.to_string()),
+        );
     }
     fn remedy(&self, problem: &str) -> Option<String> {
         if problem.contains("no sectioned mesh geometry") || problem.contains("no geometry") {
@@ -227,8 +261,9 @@ pub fn assign_default_materials(
 
 /// A source with several meshes becomes one `.mesh` per mesh, named
 /// `<model>_<mesh>.mesh` beside where the single mesh would have gone. The
-/// first is the import's primary asset and the rest are recorded as outputs
-/// named for the mesh they came from. A source with instances also gets the
+/// first is the import's primary asset, and every one is recorded as an output
+/// named for the mesh it came from, which the next import writes to where
+/// that file is by then. A source with instances also gets the
 /// list of their placements ([`instances`]).
 fn import_parts(
     scene: &helio_asset_compat::ConvertedScene,
@@ -242,7 +277,38 @@ fn import_parts(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("model");
-    let written = mesh_cache::write_mesh_parts(scene, dir, stem)?;
+    let root = previous.project_root;
+    let key = asset_import::db::relative_key(root, source);
+    // What other sources made is theirs to write.
+    let others: std::collections::HashSet<PathBuf> = asset_import::ImportDb::load(root)
+        .records
+        .into_iter()
+        .filter(|record| record.source != key)
+        .flat_map(|record| {
+            std::iter::once(record.asset).chain(record.outputs.into_iter().map(|o| o.path))
+        })
+        .map(|path| root.join(path))
+        .collect();
+    // The list of placements names its meshes by file name, so they stay
+    // beside it.
+    let list = previous
+        .outputs
+        .iter()
+        .find(|output| output.kind == instances::OUTPUT_KIND)
+        .map(|output| root.join(&output.path))
+        .filter(|path| !others.contains(path))
+        .unwrap_or_else(|| dir.join(format!("{stem}.{}", instances::EXTENSION)));
+    let list_dir = list.parent().unwrap_or(dir);
+    let placed = !scene.instances.is_empty();
+    let earlier: Vec<(String, PathBuf)> = previous
+        .outputs
+        .iter()
+        .filter(|output| output.kind == "mesh")
+        .filter_map(|output| Some((output.source_name.clone()?, root.join(&output.path))))
+        .filter(|(_, path)| !placed || path.parent() == Some(list_dir))
+        .collect();
+    let new_dir = if placed { list_dir } else { dir };
+    let written = mesh_cache::write_mesh_parts(scene, new_dir, stem, &earlier, &others)?;
     let parts: Vec<ImportedPart> = written
         .iter()
         .map(|part| ImportedPart {
@@ -254,9 +320,9 @@ fn import_parts(
                 .collect(),
         })
         .collect();
+    // The first mesh is listed too: the next import finds it by its name.
     let mut outputs: Vec<ImportOutput> = written
         .iter()
-        .skip(1)
         .map(|part| ImportOutput {
             path: asset_import::db::relative_key(previous.project_root, &part.path),
             kind: "mesh".to_string(),
@@ -265,11 +331,13 @@ fn import_parts(
             source_skin: None,
         })
         .collect();
-    if !scene.instances.is_empty() {
-        let path = dir.join(format!("{stem}.{}", instances::EXTENSION));
-        instances::write(&path, &written, &scene.instances)?;
+    if placed {
+        if let Err(error) = instances::write(&list, &written, &scene.instances) {
+            mesh_cache::remove_new_parts(&written);
+            return Err(error);
+        }
         outputs.push(ImportOutput {
-            path: asset_import::db::relative_key(previous.project_root, &path),
+            path: asset_import::db::relative_key(root, &list),
             kind: instances::OUTPUT_KIND.to_string(),
             id: None,
             source_name: None,

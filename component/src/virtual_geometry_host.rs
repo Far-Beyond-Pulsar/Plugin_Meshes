@@ -1726,7 +1726,7 @@ fn spawn_load(source: Source) -> mpsc::Receiver<Option<Arc<VgeoBytes>>> {
         helio_tasks::JobSpec::new(format!("Load virtual geometry: {name}")).owner("meshes"),
         move |task| {
             task.set_phase("Reading stored cluster data");
-            let stored = load_stored(&store, content).map(Arc::new);
+            let stored = load_to_draw(&store, content).map(Arc::new);
             if stored.is_some() {
                 report_build(&asset, None);
             }
@@ -1985,14 +1985,23 @@ fn load_stored(store: &Store, content: u128) -> Option<VgeoBytes> {
     .then_some(loaded)
 }
 
+/// The stored data a host takes as a mesh's own. A host that can prepare does
+/// not take data made for the other value of Keep Thin Shapes, so the mesh is
+/// prepared again; a game draws what it was shipped.
+fn load_to_draw(store: &Store, content: u128) -> Option<VgeoBytes> {
+    #[cfg(feature = "prepare")]
+    return load_prepared(store, content);
+    #[cfg(not(feature = "prepare"))]
+    load_stored(store, content)
+}
+
 /// Whether the project has thin shapes keep what they cover.
 #[cfg(feature = "prepare")]
 fn keep_thin_shapes() -> bool {
     crate::vg_settings::VirtualGeometrySettings::from_config(engine_state::settings::global_config()).keep_thin_shapes
 }
 
-/// [`load_stored`], if it was also made as the project's settings ask. Only the
-/// preparation asks: what is stored draws until it is replaced.
+/// [`load_stored`], if it was also made as the project's settings ask.
 #[cfg(feature = "prepare")]
 fn load_prepared(store: &Store, content: u128) -> Option<VgeoBytes> {
     load_stored(store, content)
@@ -2609,5 +2618,50 @@ mod tests {
         slot.imported_surface.alpha = 0.5;
         mesh.material_slots.slots.push(slot);
         assert_eq!(wanted_content(&mesh), None);
+    }
+
+    /// The project setting is off here (its default), so data made with it on
+    /// is not taken as the mesh's own: the host has it prepared again.
+    #[cfg(feature = "prepare")]
+    #[test]
+    fn data_made_for_the_other_thin_shapes_setting_is_not_taken() {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let folder = std::env::temp_dir().join(format!("vg-thin-shapes-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let load = |keep_cover: bool| {
+            let bytes = helio_vg_build::build_vgeo_observed(
+                &helio_vg_build::MeshInput {
+                    positions: &positions,
+                    attributes: &attribute_bytes(&[PackedVertex::default(); 3]),
+                    attribute_stride: helio_vg_format::ATTR_STRIDE as usize,
+                    indices: &[0, 1, 2],
+                    tri_material: &[],
+                },
+                None,
+                &helio_vg_build::BuildOptions {
+                    content_id: content_words(7),
+                    resident_levels: 2,
+                },
+                keep_cover,
+                &mut |_| {},
+            )
+            .expect("a triangle builds");
+            let path = folder.join(format!("{keep_cover}.vgeo"));
+            std::fs::write(&path, bytes).expect("written");
+            let source = Source {
+                content: 7,
+                name: "a triangle".into(),
+                asset: Default::default(),
+                store: Store::File(path),
+            };
+            spawn_load(source)
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the load ends")
+        };
+        let (other, same) = (load(true), load(false));
+        let taken = (other.is_some(), same.is_some());
+        drop((other, same));
+        std::fs::remove_dir_all(&folder).expect("removed");
+        assert_eq!(taken, (false, true));
     }
 }
