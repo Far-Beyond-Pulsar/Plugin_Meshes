@@ -1696,6 +1696,8 @@ mod tests {
                     set: 0,
                 },
                 want: OwnedGeometryWant::new("tree.mesh", ""),
+                released: false,
+                judged: Default::default(),
                 load: 1,
                 state: Loading::Waiting,
                 object: Default::default(),
