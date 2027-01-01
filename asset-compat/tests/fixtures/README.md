@@ -19,3 +19,5 @@ the spot's and the sun's nodes are turned differently in the two files. The plug
 
 `blender_scene.usdc` is two meshes with two materials, exported by Blender 5.3.1 from a
 script. It is the sound file that `malformed_usd.rs` damages.
+
+`blender_arm.usdc` is a two-bone arm with one animation, Z up, exported by Blender 5.3.1.

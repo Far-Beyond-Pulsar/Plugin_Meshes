@@ -285,7 +285,7 @@ fn usdz(files: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 #[test]
-fn a_usdz_gives_the_image_it_holds_and_reports_a_skeleton_it_drops() {
+fn a_usdz_gives_the_image_it_holds_and_reports_blend_shapes() {
     const LAYER: &str = r#"#usda 1.0
 def Mesh "Box" {
     point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
@@ -307,7 +307,7 @@ def Material "Look" {
         float3 outputs:rgb
     }
 }
-def Skeleton "Bones" {
+def BlendShape "Smile" {
 }
 "#;
     let png = [0x89, b'P', b'N', b'G', 1, 2, 3];
@@ -329,10 +329,37 @@ def Skeleton "Bones" {
         )
         .unwrap();
 
-    assert_eq!(
-        imported.missing,
-        ["skeletons and their animations are not read"]
-    );
+    assert_eq!(imported.missing, ["blend shapes are not read"]);
     let image = &imported.surfaces[0].images[0];
     assert_eq!(std::fs::read(&image.path).unwrap(), png);
+}
+
+#[test]
+fn a_skinned_usd_file_imports_its_skeleton_mesh_and_animation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = root.join("arm.usdc");
+    std::fs::write(
+        &source,
+        include_bytes!("../../../asset-compat/tests/fixtures/blender_arm.usdc"),
+    )
+    .unwrap();
+    let previous = Previous {
+        project_root: root,
+        outputs: &[],
+    };
+    let imported = ModelImporter
+        .import(
+            &source,
+            &source.with_extension("mesh"),
+            &OptionValues::new(),
+            &previous,
+        )
+        .unwrap();
+    let mut kinds: Vec<&str> = imported.outputs.iter().map(|o| o.kind.as_str()).collect();
+    kinds.sort_unstable();
+    assert_eq!(kinds.len(), 3, "{kinds:?}");
+    for output in &imported.outputs {
+        assert!(root.join(&output.path).is_file(), "{}", output.path);
+    }
 }
