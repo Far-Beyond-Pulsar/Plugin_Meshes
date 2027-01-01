@@ -29,10 +29,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use asset_preparation::{Job, TaskContext};
-use helio_clade_build::cook::{COOK_REVISION, CookOptions, OPTIONS_HASH, cook_layered};
+use helio_clade_build::cook::{COOK_REVISION, OPTIONS_HASH};
 use helio_clade_build::layer::{self, Layer};
 use helio_clade_build::plant_tuning::{BUDGET, hand_over_of};
-use helio_clade_build::report::{HierarchyReport, PrototypeHierarchy, ProxyReport, ReportStamp};
+use helio_clade_build::report::{HierarchyReport, PrototypeHierarchy, ProxyReport};
 use helio_clade_format::source::{EXTENSION, PlantSource};
 
 use crate::clade_job::{Details, Key, Output};
@@ -91,7 +91,7 @@ pub fn current_composed(
 }
 
 /// Prototype lines of the hierarchy's report a cook writes to its task log (then a count of the rest).
-const HIERARCHY_LOG_PROTOTYPES: usize = 64;
+pub(crate) const HIERARCHY_LOG_PROTOTYPES: usize = 64;
 
 /// The findings source of one plant's gate: one a plant source, by its path, so a plant's failures
 /// are replaced by its next cook's and cleared when one passes (`docs/public/docs/engine-dev/foundations/problems.md`).
@@ -336,65 +336,56 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
     let input = bytes.len() as u64;
     Ok(Job::new(format!("clade:{:016x}:{COOK_REVISION}:{:016x}:{}", wanted.source_hash, wanted.options_hash, helio_vg_build::COOK_REVISION), if layer.cook_hash() == 0 { format!("Prepare Clade: {name}") } else { format!("Prepare Clade: {name} (edited)") }, move |task| {
         task.set_phase("Reading the source");
-        let source = PlantSource::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         if task.is_cancelled() {
             return Err("cancelled".into());
         }
         let started = std::time::Instant::now();
         let mut job = Details { layer: Some((layer.edits.len(), layer.materials.len())), ..Details::default() };
-        let stored = if again { None } else { store.load(wanted) };
-        let (plant, saved, report) = match stored {
-            // A stored plant keeps the report it was cooked with: it is not rewritten from a cook that did not run.
-            Some(plant) => (plant, None, None),
-            None => {
-                task.set_phase(format!("Applying the edit layer ({} placement edits, {} material overrides)", layer.edits.len(), layer.materials.len()));
-                task.set_phase("Cooking levels");
-                let (plant, report, notes) = cook_layered(&source, wanted.source_hash, &layer, &CookOptions::DEFAULT);
-                job.orphans = notes.orphans.iter().map(|e| format!("{e:?}")).collect();
-                job.unknown_materials = notes.unknown_materials.clone();
-                if !notes.orphans.is_empty() || !notes.unknown_materials.is_empty() {
-                    tracing::warn!("clade: {} edit layer: {} edits found no placement, {} material overrides name no material", path.display(), notes.orphans.len(), notes.unknown_materials.len());
-                }
-                if plant.tuning.twig_px > 0.0 {
-                    task.info(format!("twigs are thinned under {} times the twig width setting", plant.tuning.twig_px));
-                }
-                if task.is_cancelled() {
-                    return Err("cancelled".into());
-                }
-                task.set_phase("Saving");
-                let encoded = plant.encode().map_err(|e| format!("{}: {e}", path.display()))?;
-                let saved = store.save(&encoded)?;
-                // The report is a sidecar of the cook: a failure to write it is logged, never the cook's failure.
-                let report_bytes = report.encode(ReportStamp::of(&plant));
-                match report_store.save(&report_bytes) {
-                    Ok(at) => {
-                        job.report_written = Some(true);
-                        job.outputs.push(Output { kind: "cladereport".into(), path: at.display().to_string(), bytes: report_bytes.len() as u64 });
-                    }
-                    Err(error) => {
-                        job.report_written = Some(false);
-                        tracing::warn!("clade: {} cook report is not written ({error})", path.display());
-                    }
-                }
-                (plant, Some((saved, encoded.len())), Some(report))
-            }
+        // A stored plant keeps the report it was cooked with: it is not rewritten from a cook that did not run.
+        let stored = if again { None } else { store.load(wanted) }.and_then(|plant| plant.encode().ok());
+        let stored_current = stored.is_some();
+        let layer_bytes = if stored_current || layer.cook_hash() != 0 {
+            engine_fs::virtual_fs::read_file(&path.with_extension(layer::EXTENSION)).unwrap_or_default()
+        } else {
+            // An empty layer changes nothing, so there is nothing to send.
+            Vec::new()
         };
+        let input = crate::clade_build::Input { source: bytes, source_hash: wanted.source_hash, layer: layer_bytes, stored };
+        let out = crate::clade_build::run(format!("Clade: {name}"), &input, task).map_err(|e| format!("{}: {e}", path.display()))?;
         if task.is_cancelled() {
             return Err("cancelled".into());
         }
-        task.set_phase("Building the hierarchy above the pieces (prototypes, proxy, mean look)");
-        let (mut composed, hierarchy) = crate::clade_vg_cook::cook(&plant).map_err(|e| format!("{}: {e}", path.display()))?;
-        composed.section_overrides = layer.section_overrides();
-        if task.is_cancelled() {
-            return Err("cancelled".into());
+        let mut saved = None;
+        if let Some(cooked) = &out.plant {
+            job.orphans = cooked.orphans.clone();
+            job.unknown_materials = cooked.unknown_materials.clone();
+            if !cooked.orphans.is_empty() || !cooked.unknown_materials.is_empty() {
+                tracing::warn!("clade: {} edit layer: {} edits found no placement, {} material overrides name no material", path.display(), cooked.orphans.len(), cooked.unknown_materials.len());
+            }
+            if cooked.twig_px > 0.0 {
+                task.info(format!("twigs are thinned under {} times the twig width setting", cooked.twig_px));
+            }
+            task.set_phase("Saving");
+            saved = Some((store.save(&cooked.clade)?, cooked.clade.len()));
+            // The report is a sidecar of the cook: a failure to write it is logged, never the cook's failure.
+            match report_store.save(&cooked.report) {
+                Ok(at) => {
+                    job.report_written = Some(true);
+                    job.outputs.push(Output { kind: "cladereport".into(), path: at.display().to_string(), bytes: cooked.report.len() as u64 });
+                }
+                Err(error) => {
+                    job.report_written = Some(false);
+                    tracing::warn!("clade: {} cook report is not written ({error})", path.display());
+                }
+            }
         }
         // The gate. Nothing that failed is in the composed plant (a refused level is not written, a
         // proxy outside the floor is not made), so it is saved and drawn within its error; where the
         // hierarchy fell short is an error in the Problems panel until a cook of this plant passes.
         // There is no fallback to the full mesh: the cook has to be fixed.
-        let failures = hierarchy.failures();
-        for line in hierarchy.lines(HIERARCHY_LOG_PROTOTYPES) {
-            if failures.is_empty() { task.info(&line) } else { task.warn(&line) }
+        let failures = out.gate_failures();
+        for line in &out.lines {
+            if failures.is_empty() { task.info(line) } else { task.warn(line) }
         }
         job.gate = Some(failures.is_empty());
         job.gate_failures = failures.iter().map(|f| f.title.clone()).collect();
@@ -403,43 +394,40 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
         }
         let mut findings = gate_findings(&name, &path, &failures);
         // Over the budget is reported, not a gate failure.
-        let triangles = hand_over_of(&plant);
+        let triangles = out.hand_over;
         task.info(format!("{triangles:.0} triangles at the hand-over (budget {BUDGET:.0})"));
         findings.extend(budget_finding(&name, &path, triangles));
-        composed.hand_over = Some(triangles);
         pulsar_findings::publish(&gate_source(&path), findings);
-        let composed_bytes = composed.encode();
-        let composed_saved = composed_store.save(&composed_bytes)?;
-        job.key = Some(Key { cook_revision: plant.cook_revision, source_hash: plant.source_hash, options_hash: plant.options_hash });
+        let composed_saved = composed_store.save(&out.composed)?;
+        job.key = Some(Key { cook_revision: out.cook_revision, source_hash: out.source_hash, options_hash: out.options_hash });
         if let Some((at, len)) = &saved {
             job.outputs.push(Output { kind: "clade".into(), path: at.display().to_string(), bytes: *len as u64 });
         }
-        job.outputs.push(Output { kind: "cladevg".into(), path: composed_saved.display().to_string(), bytes: composed_bytes.len() as u64 });
+        job.outputs.push(Output { kind: "cladevg".into(), path: composed_saved.display().to_string(), bytes: out.composed.len() as u64 });
         task.set_details(job.to_pairs());
         tracing::info!(
             "clade: {} composed: {} prototypes, {} placements, {} triangles in its assets, {:.1} MB -> {}",
             path.display(),
-            composed.prototypes.len(),
-            composed.placements.len(),
-            composed.prototypes.iter().map(|p| p.triangles).sum::<u64>(),
-            composed_bytes.len() as f64 / 1e6,
+            out.prototypes,
+            out.placements,
+            out.asset_triangles,
+            out.composed.len() as f64 / 1e6,
             composed_saved.display()
         );
         let Some((saved, encoded_len)) = saved else {
             return Ok(());
         };
-        let levels = report.as_ref().map_or_else(String::new, |r| {
-            let (all, refused) = r.counts();
-            format!("; {all} levels built, {refused} refused{}", if r.truncated { " (report truncated)" } else { "" })
-        });
+        let Some(cooked) = &out.plant else { return Ok(()) };
+        let (all, refused, truncated) = cooked.levels;
         tracing::info!(
-            "clade: {} cooked in {:.1} s: {} meshes, {} triangles stored, {:.1} MB -> {}{levels}",
+            "clade: {} cooked in {:.1} s: {} meshes, {} triangles stored, {:.1} MB -> {}; {all} levels built, {refused} refused{}",
             path.display(),
             started.elapsed().as_secs_f32(),
-            plant.meshes.len(),
-            plant.stored_triangles(),
+            out.meshes,
+            out.stored_triangles,
             encoded_len as f64 / 1e6,
-            saved.display()
+            saved.display(),
+            if truncated { " (report truncated)" } else { "" }
         );
         Ok(())
     })

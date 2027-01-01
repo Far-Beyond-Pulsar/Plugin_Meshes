@@ -80,7 +80,12 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
         // A static mesh's is written into its `.mesh`.
         derived: &[meshes_component::components::CLUSTERS_EXTENSION],
     });
-    // Virtual geometry is built as a Nebula builder, here or on a cluster.
+    // Impostor atlases, plant Clades and virtual geometry are built as Nebula
+    // builders, here or on a cluster.
+    #[cfg(feature = "prepare")]
+    p.add(meshes_component::impostor_build::builder(p.origin()));
+    #[cfg(feature = "prepare")]
+    p.add(meshes_component::clade_build::builder(p.origin()));
     #[cfg(feature = "prepare")]
     p.add(meshes_component::virtual_geometry_build::builder(
         p.origin(),

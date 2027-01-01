@@ -53,7 +53,7 @@ gpu = [
 ]
 # Preparing assets (impostor atlases, virtual geometry) on the preparation
 # thread. The editor's and the packager's: a game is built without it.
-prepare = ["gpu", "dep:asset_preparation", "dep:helio-clade-build", "dep:editor_task_queue", "dep:futures", "dep:pulsar_nebula"]
+prepare = ["gpu", "dep:asset_preparation", "dep:helio-clade-build", "dep:editor_task_queue", "dep:futures", "dep:pulsar_nebula", "dep:tempfile"]
 # Scene editing widgets are needed only when the editor links this component.
 editor = ["prepare", "dep:gpui-ce", "dep:ui", "dep:ui_common", "pulsar_reflection/prims-gpui", "plugin_editor_api/editor"]
 
@@ -147,6 +147,8 @@ glam = { workspace = true, features = ["serde"] }
 image = { workspace = true, optional = true }
 thiserror = { workspace = true }
 wgpu = { workspace = true, optional = true }
+# The scratch project an impostor bake for another machine is staged in.
+tempfile = { workspace = true, optional = true }
 gpui-ce = { workspace = true, optional = true }
 ui = { workspace = true, optional = true }
 ui_common = { workspace = true, optional = true }

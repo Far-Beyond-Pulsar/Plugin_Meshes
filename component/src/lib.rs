@@ -39,6 +39,8 @@ pub mod authored_lod;
 #[cfg(feature = "gpu")]
 mod canopy_cover;
 #[cfg(feature = "prepare")]
+pub mod clade_build;
+#[cfg(feature = "prepare")]
 pub mod clade_job;
 #[cfg(feature = "prepare")]
 pub mod clade_prepare;
@@ -71,6 +73,8 @@ pub mod host_part;
 pub mod import;
 #[cfg(feature = "gpu")]
 mod impostor_blocks;
+#[cfg(feature = "prepare")]
+pub mod impostor_build;
 #[cfg(feature = "gpu")]
 mod impostor_findings;
 #[cfg(feature = "gpu")]

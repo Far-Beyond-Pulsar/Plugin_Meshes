@@ -3,8 +3,8 @@
 //! on any machine of a cluster.
 
 use helio_vg_format::skin::Influences;
-use pulsar_nebula::proto::{BuildId, LaneKind, Outcome};
-use pulsar_nebula::{Build, Builder, BuilderJob, Input, JobContext, Resources, baking};
+use pulsar_nebula::proto::LaneKind;
+use pulsar_nebula::{Builder, JobContext, Resources};
 use serde::{Deserialize, Serialize};
 
 const ID: &str = "mesh.virtual_geometry";
@@ -49,7 +49,7 @@ pub(crate) struct Joints {
 }
 
 fn run_builder(job: &JobContext<'_>, _: &Resources, input: &[u8]) -> Result<Vec<u8>, String> {
-    let mesh: Mesh = baking::decode(input)?;
+    let mesh: Mesh = pulsar_nebula::decode(input)?;
     job.log(format!("{} triangles", mesh.indices.len() / 3));
     let input = helio_vg_build::MeshInput {
         positions: &mesh.positions,
@@ -96,34 +96,13 @@ pub(crate) fn build(
     mesh: &Mesh,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<u8>, String> {
-    let input = baking::encode(mesh)?;
-    let mut output = None;
-    let mut build = Build::new(BuildId::new()).label(title.clone());
-    build.cancel_when(cancelled);
-    build
-        .builder_job(
-            BuilderJob {
-                title,
-                builder: &VIRTUAL_GEOMETRY,
-                input: Input::from(input),
-                store: None,
-                resources: Resources::default(),
-                output: &mut output,
-            },
-            &[],
-        )
-        .map_err(|e| e.to_string())?;
-    let report = pulsar_nebula::run(build);
-    output.ok_or_else(|| {
-        report
-            .outcomes
-            .into_iter()
-            .find_map(|outcome| match outcome {
-                Outcome::Failed(why) => Some(why),
-                _ => None,
-            })
-            .unwrap_or_else(|| "the virtual geometry build did not run".to_owned())
-    })
+    pulsar_nebula::run_job(
+        &VIRTUAL_GEOMETRY,
+        title,
+        pulsar_nebula::encode(mesh)?,
+        Resources::default(),
+        Some(cancelled),
+    )
 }
 
 #[cfg(test)]

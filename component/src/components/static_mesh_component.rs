@@ -1961,7 +1961,9 @@ fn seed_from_asset_settings(component: &mut StaticMeshComponent) {
 /// D). The serialized form references its mesh by `mesh_asset`; decoding
 /// points the value at that mesh asset, which the world loads and binds
 /// (SceneDB#84). Nothing is read from disk here.
-fn decode_static_mesh_component(data: &serde_json::Value) -> Result<StaticMeshComponent, String> {
+pub(crate) fn decode_static_mesh_component(
+    data: &serde_json::Value,
+) -> Result<StaticMeshComponent, String> {
     let mut component: StaticMeshComponent = pulsar_world_registry::decode_json(data)?;
     attach_mesh_asset(&mut component);
     Ok(component)
