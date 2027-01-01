@@ -72,7 +72,7 @@ impl MeshInput<'_> {
         if self.positions.iter().flatten().any(|x| !x.is_finite()) {
             return Err(BuildError::NonFinitePosition);
         }
-        if self.indices.len() % 3 != 0 {
+        if !self.indices.len().is_multiple_of(3) {
             return Err(BuildError::BadIndexCount);
         }
         if self

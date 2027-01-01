@@ -267,7 +267,7 @@ impl MotionKernels {
         let module = helio_core::shader::module(device, "Scene Join Motion", &source);
         let pipeline = |entry: &str| {
             helio_core::shader::create_compute_pipeline_deferred(
-                &device,
+                device,
                 wgpu::ComputePipelineDescriptor {
                     label: Some(entry),
                     layout: None,
@@ -438,7 +438,7 @@ impl MovedJoin {
                 immediate_size: 0,
             });
             helio_core::shader::create_compute_pipeline_deferred(
-                &device,
+                device,
                 wgpu::ComputePipelineDescriptor {
                     label: Some(entry),
                     layout: Some(&pipeline_layout),
@@ -598,7 +598,7 @@ impl SceneJoin {
         let pipeline = |label: &str, source: &str, entry: &str| {
             let module = helio_core::shader::module(device, label, &join_wgsl(source));
             helio_core::shader::create_compute_pipeline_deferred(
-                &device,
+                device,
                 wgpu::ComputePipelineDescriptor {
                     label: Some(label),
                     layout: None,
@@ -896,7 +896,7 @@ impl SceneDerivation for SceneJoin {
             self.input(inputs, placement_key, TRANSFORM_ROW_BYTES)
         };
         let spaces = self.input(inputs, helio_scene_join::OBJECT_SPACE_KEY, 4);
-        let recorded;
+
         let (origin_hi, origin_lo) = origin_pair(ctx.world_origin);
 
         // ── Meshes ──────────────────────────────────────────────────────
@@ -947,7 +947,7 @@ impl SceneDerivation for SceneJoin {
         let structure_changed = grew || self.last_structure_inputs != Some(structure_signature);
         let placement_changed =
             origin_changed || !matches!((&moves, &reshapes), (Changed::Nothing, Changed::Nothing));
-        if structure_changed || placement_changed {
+        let recorded = if structure_changed || placement_changed {
             helio_core::cpu_scope!("SceneJoin: meshes");
             self.last_structure_inputs = Some(structure_signature);
             self.moved.last_transforms = transforms_now;
@@ -1143,10 +1143,10 @@ impl SceneDerivation for SceneJoin {
                 // Owners follow the structure only (a full join rewrote them).
                 self.owners.content_generation = self.structure_generation;
             }
-            recorded = true;
+            true
         } else {
-            recorded = self.settle(ctx.device, encoder);
-        }
+            self.settle(ctx.device, encoder)
+        };
 
         let buffers = vec![
             (OBJECTS_KEY, self.objects.handle()),

@@ -70,12 +70,12 @@ engine_backend = { path = "../../../../crates/core/engine_backend", default-feat
 helio_component = { workspace = true }
 helio_textures = { workspace = true }
 # A crowd's poses and the strips of an impostor atlas, shared among workers.
-rayon = "1"
+rayon = { workspace = true }
 # Tables of entities that a crowd reads by the ten thousand a frame.
-rustc-hash = "2"
+rustc-hash = { workspace = true }
 smallvec = { workspace = true }
 # Decoding the one coarse level of a block-compressed atlas for its mean look (impostor_mean_reduce).
-bcdec_rs = { version = "0.2", optional = true }
+bcdec_rs = { workspace = true, optional = true }
 helio = { workspace = true, optional = true }
 helio-core = { workspace = true, optional = true }
 helio-feature-api = { workspace = true, optional = true }
@@ -103,7 +103,7 @@ helio-vg-format = { workspace = true, optional = true }
 helio-vg-stream = { workspace = true, optional = true }
 helio-vg-build = { workspace = true, optional = true }
 # The simpler levels of an imported skinned mesh (`import::simpler`).
-meshopt = { version = "=0.7.0", optional = true }
+meshopt = { workspace = true, optional = true }
 # Clade: the cooked file (read by the store) and, preparing, the cook (`clade_prepare`).
 helio-clade-format = { workspace = true, optional = true }
 helio-clade-build = { workspace = true, optional = true }
@@ -127,7 +127,6 @@ pulsar_settings = { workspace = true }
 # The model importer (`asset_import::ImporterRegistration`) and the record
 # migrations (`pulsar_class::records::RecordMigrationRegistration`).
 asset_import = { workspace = true, optional = true }
-pulsar_class = { workspace = true }
 # The virtual-geometry project settings (`vg_settings`).
 pulsar-config = { workspace = true }
 plugin_editor_api = { workspace = true }
@@ -155,8 +154,8 @@ profiling = { workspace = true }
 
 [dev-dependencies]
 # The unit tests: headless devices and WGSL validation.
-pollster = "=0.4.0"
-naga = { version = "31", features = ["wgsl-in"] }
+pollster = { workspace = true }
+naga = { workspace = true, features = ["wgsl-in"] }
 tempfile = { workspace = true }
 
 [[example]]

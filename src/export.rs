@@ -397,34 +397,34 @@ fn material(
     });
     let mut material = json!({"name": name, "doubleSided": factors.double_sided});
 
-    if let Some(source) = image(SourceImageRole::BaseColor) {
-        if let Some(info) = reference(source, false, lost) {
-            pbr["baseColorTexture"] = info;
-        }
+    if let Some(source) = image(SourceImageRole::BaseColor)
+        && let Some(info) = reference(source, false, lost)
+    {
+        pbr["baseColorTexture"] = info;
     }
-    if let Some(source) = image(SourceImageRole::Normal) {
-        if let Some(mut info) = reference(source, source.green_down, lost) {
-            info["scale"] = json!(source.strength);
-            material["normalTexture"] = info;
-        }
+    if let Some(source) = image(SourceImageRole::Normal)
+        && let Some(mut info) = reference(source, source.green_down, lost)
+    {
+        info["scale"] = json!(source.strength);
+        material["normalTexture"] = info;
     }
-    if let Some(source) = image(SourceImageRole::Occlusion) {
-        if let Some(mut info) = reference(source, false, lost) {
-            info["strength"] = json!(source.strength.clamp(0.0, 1.0));
-            material["occlusionTexture"] = info;
-        }
+    if let Some(source) = image(SourceImageRole::Occlusion)
+        && let Some(mut info) = reference(source, false, lost)
+    {
+        info["strength"] = json!(source.strength.clamp(0.0, 1.0));
+        material["occlusionTexture"] = info;
     }
     let emissive_image = image(SourceImageRole::Emissive);
-    if let Some(source) = emissive_image {
-        if let Some(info) = reference(source, false, lost) {
-            material["emissiveTexture"] = info;
-        }
+    if let Some(source) = emissive_image
+        && let Some(info) = reference(source, false, lost)
+    {
+        material["emissiveTexture"] = info;
     }
     let packed = image(SourceImageRole::MetallicRoughness);
-    if let Some(source) = packed {
-        if let Some(info) = reference(source, false, lost) {
-            pbr["metallicRoughnessTexture"] = info;
-        }
+    if let Some(source) = packed
+        && let Some(info) = reference(source, false, lost)
+    {
+        pbr["metallicRoughnessTexture"] = info;
     }
 
     // Separate maps: glTF has one image for both.

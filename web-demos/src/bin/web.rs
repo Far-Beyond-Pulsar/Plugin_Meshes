@@ -522,7 +522,7 @@ fn run_tui(manifest_dir: PathBuf, out_base: PathBuf, cc: Option<String>) {
     'main: loop {
         let all_done_val = all_done.load(Ordering::Relaxed);
 
-        terminal.draw(|f| ui(f, &mut app, all_done_val)).unwrap();
+        terminal.draw(|f| ui(f, &app, all_done_val)).unwrap();
 
         if event::poll(tick).unwrap() {
             if let Event::Key(key) = event::read().unwrap() {

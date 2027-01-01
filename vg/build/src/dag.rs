@@ -334,7 +334,7 @@ fn take_back(dag: &mut Dag, cur: Vec<u32>, error: f32) -> Vec<u32> {
 
 /// The clusters of the level above `cur`, of cells `size` large. A group's cells are taken from
 /// the original triangles its clusters stand for, not from what those had become.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn level_of_cells(
     dag: &mut Dag,
     cur: Vec<u32>,

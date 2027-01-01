@@ -274,7 +274,7 @@ impl StaticObjectRow {
     /// `mesh_slot` and `material_slot` are plain SceneDB row indices. The
     /// renderer is intentionally absent: resolving those indices and the
     /// associated draw range belongs to the asset/component authoring side.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         mesh_slot: u32,
         mesh_generation: u32,

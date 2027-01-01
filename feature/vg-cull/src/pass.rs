@@ -121,7 +121,6 @@ pub(crate) fn make_passes(
     run: &'static helio_vg_format::VgRun,
     share: &VgCullShare,
 ) -> (VgCullEarlyPass, VgCullLatePass) {
-    let reads_last_pyramid = config.current_hiz && config.two_pass_over_current_hiz;
     let core = VgCullCore::new_sharing(device, config, share);
     let buffers = core.buffers().clone();
     let core = Arc::new(Mutex::new(core));
@@ -146,7 +145,6 @@ pub(crate) fn make_passes(
             report_revision: 0,
             fallback_sink: None,
             tests_depth: Arc::new(AtomicBool::new(true)),
-            reads_last_pyramid,
             run,
             gate: None,
         },
@@ -287,8 +285,6 @@ pub struct VgCullEarlyPass {
     fallback_sink: Option<VgCullFallbackSink>,
     /// Whether the last frame's cull tests depth, for the run's pyramid passes.
     tests_depth: Arc<AtomicBool>,
-    /// The run culls two-pass over this frame's depth: it reads last frame's pyramid beside it.
-    reads_last_pyramid: bool,
     run: &'static helio_vg_format::VgRun,
     gate: Option<helio_vg_format::VgRunGate>,
 }
