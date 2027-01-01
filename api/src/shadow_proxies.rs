@@ -118,6 +118,37 @@ pub struct ShadowSourceFrame<'a> {
     pub origin: [f32; 4],
     /// Writes bytes into a buffer before the frame's work (`PassContext::write_buffer`).
     pub write: &'a dyn Fn(&wgpu::Buffer, u64, &[u8]),
+    /// The shadow drawer draws the [`ClusterCasterSource`]'s casters into this frame's sun faces,
+    /// so a source must leave them out of its own lists: one caster a plant.
+    pub cluster_casters: bool,
+}
+
+/// Instances an owner publishes to cast into the sun's static faces from their clusters
+/// (`helio_vg_format::VgPublished`: stored foliage's Clade plants). Held by value: handles.
+#[derive(Clone)]
+pub struct PublishedCasters {
+    /// `GpuVgInstance` rows marked `INST_PUBLISHED`; every row past those written is zero.
+    pub instances: wgpu::Buffer,
+    /// `StaticObjectRow` rows the instances' `object_row` indexes.
+    pub objects: wgpu::Buffer,
+    /// The composed instances' part rows (`helio_vg_format::composed`).
+    pub composed_parts: wgpu::Buffer,
+}
+
+/// An owner of casters that have no entry in the object batch and are drawn from clusters. The shadow
+/// drawer asks only while its [`ClusterCasterDrawer`] is ready, and only on frames with a sun face to
+/// draw.
+pub trait ClusterCasterSource: Send + Sync {
+    /// Moves when what the source would publish changes (a face that cached it is redrawn).
+    fn revision(&self) -> u64;
+
+    /// Records on `cmds`, ahead of the faces, the work that lists the casters, where it changed.
+    /// `None`: it has none to add (its setting is off, or nothing is there).
+    fn casters(
+        &self,
+        frame: &ShadowSourceFrame<'_>,
+        cmds: &mut helio_core::CommandRecorder<'_>,
+    ) -> Option<PublishedCasters>;
 }
 
 /// The casters one face draws, as the proxy drawer reads them (a [`ShadowProxyBuffers`] without the
@@ -172,6 +203,10 @@ pub struct ClusterCasterFrame<'a> {
     /// The `materials` rows and the texture table the cut-outs are tested with.
     pub materials: &'a wgpu::Buffer,
     pub textures: helio_mats::MaterialTextureBindings<'a>,
+    /// One `u32` of dirty bits a face.
+    pub face_dirty: &'a wgpu::Buffer,
+    /// An owner's casters, which go into every static sun face besides those `casters` marks.
+    pub published: Option<&'a PublishedCasters>,
 }
 
 /// One layer of one face, and which instances cast into it from their clusters.
@@ -183,6 +218,9 @@ pub struct ClusterCasterFace<'a> {
     /// instance casts when a section of it is.
     pub casters: &'a wgpu::Buffer,
     pub bit: u32,
+    /// The dirty bit the published casters are gated on (0: the layer is rebuilt), as
+    /// [`ShadowSourceJob::gate`]. The marked casters are gated by the cull that marked them.
+    pub gate: u32,
     /// The depth the face is drawn into (loaded), and its tile there: x, y, size.
     pub view: &'a wgpu::TextureView,
     pub tile: [u32; 3],
@@ -291,6 +329,7 @@ struct Offers {
     sources: Vec<(&'static str, Arc<dyn ShadowCasterSource>)>,
     traced: Vec<(&'static str, Arc<dyn TracedCasterSource>)>,
     clusters: Option<Arc<dyn ClusterCasterDrawer>>,
+    cluster_source: Option<Arc<dyn ClusterCasterSource>>,
 }
 
 /// The graph's offer of proxies: the offering feature sets it, the shadow
@@ -317,6 +356,15 @@ impl ShadowProxies {
 
     pub fn clusters(&self) -> Option<Arc<dyn ClusterCasterDrawer>> {
         self.offers().clusters.clone()
+    }
+
+    /// Offers an owner's published casters. One owner: its rows are one set of object and part rows.
+    pub fn offer_cluster_source(&self, source: Arc<dyn ClusterCasterSource>) {
+        self.offers().cluster_source = Some(source);
+    }
+
+    pub fn cluster_source(&self) -> Option<Arc<dyn ClusterCasterSource>> {
+        self.offers().cluster_source.clone()
     }
 
     /// Offers `source` under `name`, replacing the offer of that name (a graph rebuilt offers
