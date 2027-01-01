@@ -518,6 +518,7 @@ impl ClusterCasterDrawer for VgShadowCasters {
                 visible: &bins.visible,
                 vg_instances: &seeds,
                 objects: frame.objects,
+                published: None,
                 contexts: &bins.contexts,
                 poses: frame.poses,
                 spaces: frame.spaces,
