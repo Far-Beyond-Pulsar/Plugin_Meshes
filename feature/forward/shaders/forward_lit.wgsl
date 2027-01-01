@@ -222,5 +222,5 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let ambient = globals.ambient_color.rgb * globals.ambient_intensity * albedo * ao;
     let color = lit.diffuse + lit.specular + ambient + emissive;
 
-    return vec4<f32>(color, alpha);
+    return vec4<f32>(helio_scene_color(color, cameras[0].view_info.z), alpha);
 }

@@ -24,7 +24,7 @@ fn transparent_programs_compile_under_fxc() {
     let mut sources = vec![
         (
             "composite".to_string(),
-            include_str!("../shaders/oit_composite.wgsl").to_string(),
+            helio_core::shader::resolve(include_str!("../shaders/oit_composite.wgsl")).to_string(),
         ),
         (
             "blur".to_string(),

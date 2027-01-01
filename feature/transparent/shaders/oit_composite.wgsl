@@ -1,3 +1,4 @@
+//!use helio_prelude
 // Resolves the transparent layers (`transparent.wgsl`) over the opaque scene
 // colour: the scene behind, read where the layers' summed refraction sends
 // it and blurred by their averaged level, times their coloured transmittance,
@@ -14,6 +15,7 @@ struct VertexOutput {
 // `l` of `refraction` is about 2^l pixels wide; level 0 of this is 2 pixels).
 @group(0) @binding(4) var background: texture_2d<f32>;
 @group(0) @binding(5) var linear_clamp: sampler;
+@group(0) @binding(6) var<storage, read> cameras: array<Camera, 2>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
@@ -53,6 +55,8 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
     let coverage = 1.0 - clamp(kept.a, 0.0, 1.0);
+    // The layers hold light; the scene behind and its blur, scene colour.
     let radiance = accum.rgb / max(accum.a, 1.0e-5);
-    return vec4<f32>(behind * clamp(kept.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) + radiance * coverage, scene.a);
+    let added = helio_scene_color(radiance * coverage, cameras[0].view_info.z);
+    return vec4<f32>(behind * clamp(kept.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) + added, scene.a);
 }

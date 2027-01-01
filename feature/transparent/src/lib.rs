@@ -1352,7 +1352,7 @@ pub struct TransparentCompositePass {
     io: CompositePorts,
     pipeline: helio_core::shader::DeferredRender,
     layout: wgpu::BindGroupLayout,
-    bindings: Option<([wgpu::TextureView; 5], wgpu::BindGroup)>,
+    bindings: Option<([wgpu::TextureView; 5], wgpu::Buffer, wgpu::BindGroup)>,
     sampler: wgpu::Sampler,
     blur_pipeline: helio_core::shader::DeferredRender,
     blur_layout: wgpu::BindGroupLayout,
@@ -1387,6 +1387,16 @@ impl TransparentCompositePass {
                     binding: 5,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -1671,7 +1681,11 @@ impl RenderPass for TransparentCompositePass {
             .as_ref()
             .map_or_else(|| self.no_background.clone(), |levels| levels.all.clone());
         let views = [scene, accumulation, transmittance, refraction, background];
-        if self.bindings.as_ref().map(|(old, _)| old) != Some(&views) {
+        if self
+            .bindings
+            .as_ref()
+            .is_none_or(|(old, camera, _)| *old != views || camera != ctx.camera)
+        {
             let mut entries: Vec<_> = views
                 .iter()
                 .enumerate()
@@ -1684,8 +1698,13 @@ impl RenderPass for TransparentCompositePass {
                 binding: 5,
                 resource: wgpu::BindingResource::Sampler(&self.sampler),
             });
+            entries.push(wgpu::BindGroupEntry {
+                binding: 6,
+                resource: ctx.camera.as_entire_binding(),
+            });
             self.bindings = Some((
                 views.clone(),
+                ctx.camera.clone(),
                 ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Transparent OIT Composite BG"),
                     layout: &self.layout,
@@ -1702,7 +1721,7 @@ impl RenderPass for TransparentCompositePass {
             occlusion_query_set: None,
             multiview_mask: None,
         };
-        let group = self.bindings.as_ref().expect("made above").1.clone();
+        let group = self.bindings.as_ref().expect("made above").2.clone();
         let mut pass = ctx.begin_render_pass(&descriptor);
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &group, &[]);
