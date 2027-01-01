@@ -1,0 +1,24 @@
+[package]
+name = "helio-pass-baked-visibility"
+version = "0.1.0"
+edition = "2021"
+description = "Helio pass: the meshes' baked visibility. The potentially-visible-set builder Nebula runs, and the feature that publishes its result to the meshes' culling"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+helio-core = { workspace = true }
+helio-feature-api = { workspace = true }
+helio-frame-api = { workspace = true }
+# The PVS contract the meshes' culling reads.
+helio-mesh-api = { workspace = true }
+# Nebula: the baker, and the builds it runs as.
+pulsar_nebula = { workspace = true, features = ["bake"] }
+
+wgpu = { workspace = true }
+log = { workspace = true }
+# Blocking wrapper around Nebula's async bake API.
+pollster = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+
+[lints]
+workspace = true
