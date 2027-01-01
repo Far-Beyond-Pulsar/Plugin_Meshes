@@ -117,9 +117,11 @@ pub(crate) fn conservative(source: &str) -> String {
         wgpu::CompareFunction::GreaterEqual
     );
     // A checkout may have CRLF line endings, which the pattern below would miss.
+    // The declaration takes a line of its own: a line of the file that Rust
+    // rewrites has no place for an edit made next to it while it runs.
     source.replace("\r\n", "\n").replacen(
         "@fragment\nfn fs_main(",
-        "@fragment @early_depth_test(less_equal)\nfn fs_main(",
+        "@fragment\n@early_depth_test(less_equal)\nfn fs_main(",
         1,
     )
 }
