@@ -67,6 +67,7 @@ mod detail_memory;
 mod entity_map;
 #[cfg(feature = "gpu")]
 mod expected_geometry;
+pub mod geometry_memory;
 #[cfg(feature = "gpu")]
 pub mod host_part;
 #[cfg(feature = "gpu")]
