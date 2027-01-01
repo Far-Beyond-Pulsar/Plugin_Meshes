@@ -321,6 +321,7 @@ impl RenderHostPart for MeshesHostPart {
         device: &Arc<wgpu::Device>,
         mirror: &GpuMirrorHandle,
     ) -> Vec<Box<dyn SceneDerivation>> {
+        crate::geometry_memory::track(mirror);
         let skins = crate::skin_cache::SkinCache::new(device.clone());
         let skin_buffers = skins.derivation();
         self.skin_cache = Some(skins);
@@ -361,6 +362,9 @@ impl RenderHostPart for MeshesHostPart {
             .unwrap_or_else(vg_settings)
             .sanitized();
         let clade = clade_settings().at_scale(self.render_scale);
+        self.owned_geometry
+            .link()
+            .set_clade_geometry_shadows(clade.geometry_shadows);
         let mirror = {
             let scene = {
                 profiling::profile_scope!("meshes: scene read lock");
