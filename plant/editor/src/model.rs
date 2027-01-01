@@ -468,9 +468,18 @@ const MEASURED_PX: u32 = 760;
 
 /// Measures [`Model::matches`] and the concerns that follow from them. Slow (seconds): in an editor task.
 pub fn measure(model: &Model, doc: &Document) -> Model {
+    measure_unless(model, doc, &|| false).unwrap_or_else(|| model.clone())
+}
+
+/// [`measure`], given up between two pictures once `cancelled` says so: `None` then.
+pub fn measure_unless(
+    model: &Model,
+    doc: &Document,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Model> {
     let mut out = model.clone();
     let Some(drawn) = Drawn::of(doc) else {
-        return out;
+        return Some(out);
     };
     let paint = drawn::materials(doc);
     if let Some(original) = original::load(doc) {
@@ -487,30 +496,39 @@ pub fn measure(model: &Model, doc: &Document) -> Model {
                 &Look::default(),
             )
         };
-        let sides: Vec<_> = (0..SIDES)
-            .map(|side| from(&original.plant, &plain, side))
-            .collect();
+        let mut sides = Vec::with_capacity(SIDES as usize);
+        for side in 0..SIDES {
+            if cancelled() {
+                return None;
+            }
+            sides.push(from(&original.plant, &plain, side));
+        }
         let materials: Vec<&Material> = paint.iter().collect();
-        out.matches = DISTANCES.map(|d| {
+        for (at, d) in DISTANCES.into_iter().enumerate() {
             let plant = drawn.plant(d);
             let smaller = (view.scale * d / drawn::px_per_metre_at_one()) as u32;
-            let sum = (0..SIDES)
-                .zip(&sides)
-                .fold((0.0, 0.0), |sum, (side, original)| {
-                    let o = from(&plant, &materials, side)
-                        .smaller(smaller)
-                        .outline(&original.smaller(smaller));
-                    (sum.0 + o.same, sum.1 + o.area)
-                });
-            Some(Match {
+            let mut sum = (0.0, 0.0);
+            for (side, original) in (0..SIDES).zip(&sides) {
+                if cancelled() {
+                    return None;
+                }
+                let o = from(&plant, &materials, side)
+                    .smaller(smaller)
+                    .outline(&original.smaller(smaller));
+                sum = (sum.0 + o.same, sum.1 + o.area);
+            }
+            out.matches[at] = Some(Match {
                 outline: sum.0 / SIDES as f32,
                 area: sum.1 / SIDES as f32,
-            })
-        });
+            });
+        }
     }
     // The area each block's simplest form covers, in pixels of the farthest distance.
     let materials: Vec<&Material> = paint.iter().collect();
     let far = drawn::px_per_metre_at_one() / DISTANCES[DISTANCES.len() - 1];
+    if cancelled() {
+        return None;
+    }
     let covered: Vec<f32> = out
         .blocks
         .iter()
@@ -524,7 +542,7 @@ pub fn measure(model: &Model, doc: &Document) -> Model {
         })
         .collect();
     out.concerns = concerns(&out, doc, &covered);
-    out
+    Some(out)
 }
 
 /// What is wrong, most serious first. `covered`: per block, the pixels one copy's simplest form covers at the farthest

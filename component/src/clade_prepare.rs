@@ -25,6 +25,7 @@
 //! file instances, each as one prototype, placed where the file draws them.
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -311,6 +312,48 @@ pub fn jobs(_task: &TaskContext, project: &Path, asset: &Path) -> Result<Vec<Job
         .collect())
 }
 
+/// The key of the preparation job that cooks the source `wanted` describes (`asset_preparation::job_state`).
+fn key_of(wanted: Wanted) -> String {
+    format!(
+        "clade:{:016x}:{COOK_REVISION}:{:016x}:{}",
+        wanted.source_hash,
+        wanted.options_hash,
+        helio_vg_build::COOK_REVISION
+    )
+}
+
+/// [`key_of`] the plant source at `asset` as it and its edit layer are now. Reads both: never on the UI thread.
+pub fn job_key(asset: &Path) -> Result<String, String> {
+    let bytes =
+        engine_fs::virtual_fs::read_file(asset).map_err(|e| format!("{}: {e}", asset.display()))?;
+    Ok(key_of(wanted(&bytes, &layer_of(asset)?)))
+}
+
+/// The findings source of one plant's failed build, by its source's path.
+fn build_source(source: &Path) -> String {
+    format!(
+        "Clade build#{}",
+        source.to_string_lossy().replace('\\', "/")
+    )
+}
+
+/// What a build of the plant at `source` that ended with `outcome` says in the Problems panel: an error while the
+/// last one failed, nothing once one succeeds.
+fn publish_build(name: &str, source: &Path, outcome: &Result<(), String>) {
+    use pulsar_findings::{Category, Finding, Severity};
+    let findings = outcome.as_ref().err().map(|error| {
+        Finding::new(
+            "clade-build",
+            Category::Project,
+            Severity::Error,
+            format!("The Clade of {name} failed to build"),
+        )
+        .detail(format!("{error}. Source: {}.", source.display()))
+        .subject(name.to_string())
+    });
+    pulsar_findings::publish(&build_source(source), findings.into_iter().collect());
+}
+
 /// Cooks the plant source at `asset` again, current or not: what a person asks for in the Clade editor. The
 /// stored files stay until the new ones replace them, and an earlier failure is no reason not to try. Reads
 /// the source: never on the UI thread.
@@ -334,46 +377,77 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
         .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
     let path = asset.to_path_buf();
     let input = bytes.len() as u64;
-    Ok(Job::new(format!("clade:{:016x}:{COOK_REVISION}:{:016x}:{}", wanted.source_hash, wanted.options_hash, helio_vg_build::COOK_REVISION), if layer.cook_hash() == 0 { format!("Prepare Clade: {name}") } else { format!("Prepare Clade: {name} (edited)") }, move |task| {
+    let title = if layer.cook_hash() == 0 {
+        format!("Prepare Clade: {name}")
+    } else {
+        format!("Prepare Clade: {name} (edited)")
+    };
+    let (finding_name, finding_path) = (name.clone(), path.clone());
+    let cook = move |task: &TaskContext| -> Result<(), String> {
         task.set_phase("Reading the source");
         let source = PlantSource::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         if task.is_cancelled() {
             return Err("cancelled".into());
         }
         let started = std::time::Instant::now();
-        let mut job = Details { layer: Some((layer.edits.len(), layer.materials.len())), ..Details::default() };
+        let mut job = Details {
+            layer: Some((layer.edits.len(), layer.materials.len())),
+            ..Details::default()
+        };
         let stored = if again { None } else { store.load(wanted) };
         let (plant, saved, report) = match stored {
             // A stored plant keeps the report it was cooked with: it is not rewritten from a cook that did not run.
             Some(plant) => (plant, None, None),
             None => {
-                task.set_phase(format!("Applying the edit layer ({} placement edits, {} material overrides)", layer.edits.len(), layer.materials.len()));
+                task.set_phase(format!(
+                    "Applying the edit layer ({} placement edits, {} material overrides)",
+                    layer.edits.len(),
+                    layer.materials.len()
+                ));
                 task.set_phase("Cooking levels");
-                let (plant, report, notes) = cook_layered(&source, wanted.source_hash, &layer, &CookOptions::DEFAULT);
+                let (plant, report, notes) =
+                    cook_layered(&source, wanted.source_hash, &layer, &CookOptions::DEFAULT);
                 job.orphans = notes.orphans.iter().map(|e| format!("{e:?}")).collect();
                 job.unknown_materials = notes.unknown_materials.clone();
                 if !notes.orphans.is_empty() || !notes.unknown_materials.is_empty() {
-                    tracing::warn!("clade: {} edit layer: {} edits found no placement, {} material overrides name no material", path.display(), notes.orphans.len(), notes.unknown_materials.len());
+                    tracing::warn!(
+                        "clade: {} edit layer: {} edits found no placement, {} material overrides name no material",
+                        path.display(),
+                        notes.orphans.len(),
+                        notes.unknown_materials.len()
+                    );
                 }
                 if plant.tuning.twig_px > 0.0 {
-                    task.info(format!("twigs are thinned under {} times the twig width setting", plant.tuning.twig_px));
+                    task.info(format!(
+                        "twigs are thinned under {} times the twig width setting",
+                        plant.tuning.twig_px
+                    ));
                 }
                 if task.is_cancelled() {
                     return Err("cancelled".into());
                 }
                 task.set_phase("Saving");
-                let encoded = plant.encode().map_err(|e| format!("{}: {e}", path.display()))?;
+                let encoded = plant
+                    .encode()
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
                 let saved = store.save(&encoded)?;
                 // The report is a sidecar of the cook: a failure to write it is logged, never the cook's failure.
                 let report_bytes = report.encode(ReportStamp::of(&plant));
                 match report_store.save(&report_bytes) {
                     Ok(at) => {
                         job.report_written = Some(true);
-                        job.outputs.push(Output { kind: "cladereport".into(), path: at.display().to_string(), bytes: report_bytes.len() as u64 });
+                        job.outputs.push(Output {
+                            kind: "cladereport".into(),
+                            path: at.display().to_string(),
+                            bytes: report_bytes.len() as u64,
+                        });
                     }
                     Err(error) => {
                         job.report_written = Some(false);
-                        tracing::warn!("clade: {} cook report is not written ({error})", path.display());
+                        tracing::warn!(
+                            "clade: {} cook report is not written ({error})",
+                            path.display()
+                        );
                     }
                 }
                 (plant, Some((saved, encoded.len())), Some(report))
@@ -383,7 +457,8 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
             return Err("cancelled".into());
         }
         task.set_phase("Building the hierarchy above the pieces (prototypes, proxy, mean look)");
-        let (mut composed, hierarchy) = crate::clade_vg_cook::cook(&plant).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (mut composed, hierarchy) =
+            crate::clade_vg_cook::cook(&plant).map_err(|e| format!("{}: {e}", path.display()))?;
         composed.section_overrides = layer.section_overrides();
         if task.is_cancelled() {
             return Err("cancelled".into());
@@ -394,27 +469,49 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
         // There is no fallback to the full mesh: the cook has to be fixed.
         let failures = hierarchy.failures();
         for line in hierarchy.lines(HIERARCHY_LOG_PROTOTYPES) {
-            if failures.is_empty() { task.info(&line) } else { task.warn(&line) }
+            if failures.is_empty() {
+                task.info(&line)
+            } else {
+                task.warn(&line)
+            }
         }
         job.gate = Some(failures.is_empty());
         job.gate_failures = failures.iter().map(|f| f.title.clone()).collect();
         if !failures.is_empty() {
-            tracing::error!("clade: {} fails the fidelity gate: {}", path.display(), job.gate_failures.join("; "));
+            tracing::error!(
+                "clade: {} fails the fidelity gate: {}",
+                path.display(),
+                job.gate_failures.join("; ")
+            );
         }
         let mut findings = gate_findings(&name, &path, &failures);
         // Over the budget is reported, not a gate failure.
         let triangles = hand_over_of(&plant);
-        task.info(format!("{triangles:.0} triangles at the hand-over (budget {BUDGET:.0})"));
+        task.info(format!(
+            "{triangles:.0} triangles at the hand-over (budget {BUDGET:.0})"
+        ));
         findings.extend(budget_finding(&name, &path, triangles));
         composed.hand_over = Some(triangles);
         pulsar_findings::publish(&gate_source(&path), findings);
         let composed_bytes = composed.encode();
         let composed_saved = composed_store.save(&composed_bytes)?;
-        job.key = Some(Key { cook_revision: plant.cook_revision, source_hash: plant.source_hash, options_hash: plant.options_hash });
+        job.key = Some(Key {
+            cook_revision: plant.cook_revision,
+            source_hash: plant.source_hash,
+            options_hash: plant.options_hash,
+        });
         if let Some((at, len)) = &saved {
-            job.outputs.push(Output { kind: "clade".into(), path: at.display().to_string(), bytes: *len as u64 });
+            job.outputs.push(Output {
+                kind: "clade".into(),
+                path: at.display().to_string(),
+                bytes: *len as u64,
+            });
         }
-        job.outputs.push(Output { kind: "cladevg".into(), path: composed_saved.display().to_string(), bytes: composed_bytes.len() as u64 });
+        job.outputs.push(Output {
+            kind: "cladevg".into(),
+            path: composed_saved.display().to_string(),
+            bytes: composed_bytes.len() as u64,
+        });
         task.set_details(job.to_pairs());
         tracing::info!(
             "clade: {} composed: {} prototypes, {} placements, {} triangles in its assets, {:.1} MB -> {}",
@@ -430,7 +527,14 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
         };
         let levels = report.as_ref().map_or_else(String::new, |r| {
             let (all, refused) = r.counts();
-            format!("; {all} levels built, {refused} refused{}", if r.truncated { " (report truncated)" } else { "" })
+            format!(
+                "; {all} levels built, {refused} refused{}",
+                if r.truncated {
+                    " (report truncated)"
+                } else {
+                    ""
+                }
+            )
         });
         tracing::info!(
             "clade: {} cooked in {:.1} s: {} meshes, {} triangles stored, {:.1} MB -> {}{levels}",
@@ -442,6 +546,22 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
             saved.display()
         );
         Ok(())
+    };
+    Ok(Job::new(key_of(wanted), title, move |task| {
+        // A cook that panics is a failed one too.
+        let outcome = catch_unwind(AssertUnwindSafe(move || cook(task))).unwrap_or_else(|panic| {
+            publish_build(
+                &finding_name,
+                &finding_path,
+                &Err("the cook panicked".into()),
+            );
+            resume_unwind(panic)
+        });
+        // A cancelled cook says nothing about the plant: what the last one said stays.
+        if !(task.is_cancelled() && outcome.is_err()) {
+            publish_build(&finding_name, &finding_path, &outcome);
+        }
+        outcome
     })
     .touches(asset)
     .input_bytes(input))
@@ -610,6 +730,31 @@ mod tests {
         });
         plant.mean_look.mean.albedo[3] = 0.2;
         assert!(keys(&plant).is_empty() && stored_hierarchy(&plant).passed());
+    }
+
+    /// A failed build is an error of the plant until one succeeds, under a source of its own.
+    #[test]
+    fn a_failed_build_is_a_finding_until_one_succeeds() {
+        let source = Path::new("trees/elm/elm.plantsrc");
+        publish_build("elm", source, &Err("no room".into()));
+        let found = pulsar_findings::snapshot();
+        let finding = &found[&build_source(source)][0];
+        assert_eq!(finding.severity, pulsar_findings::Severity::Error);
+        assert!(finding.detail.contains("no room"));
+        publish_build("elm", source, &Ok(()));
+        assert!(!pulsar_findings::snapshot().contains_key(&build_source(source)));
+    }
+
+    /// The key asked for is the key the cook's job has.
+    #[test]
+    fn the_job_key_is_the_cooks() {
+        let dir = std::env::temp_dir().join(format!("clade_job_key_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("plant.plantsrc");
+        std::fs::write(&source, b"source").unwrap();
+        let job = cook_job(&dir, &source, b"source".to_vec(), false).unwrap();
+        assert_eq!(job_key(&source).unwrap(), job.key);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Only a count over the budget is reported, as a warning of the plant.
