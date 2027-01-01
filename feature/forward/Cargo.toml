@@ -30,6 +30,7 @@ glam = { workspace = true }
 naga = { workspace = true, features = ["wgsl-in"] }
 pollster = { workspace = true }
 half = { workspace = true }
+pulsar_scenedb = { workspace = true }
 
 [lints]
 workspace = true
