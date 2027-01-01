@@ -939,6 +939,11 @@ impl VgRaster {
         move || masked.get().is_some_and(|masked| !masked.is_pending())
     }
 
+    /// Whether the masked pipelines are being built now.
+    pub fn masked_compiling(&self) -> bool {
+        self.masked.get().is_some_and(Compiling::is_pending)
+    }
+
     /// Starts the masked compile if it was not, and blocks until it landed.
     fn wait_for_pipelines(&self) {
         self.start_masked_compile();
@@ -996,7 +1001,7 @@ impl VgRaster {
     ///
     /// With a `timer` each [`VgRasterStage`] is a pass of its own, so that it can be timed;
     /// without one the hardware stages share a pass, and so do the compute ones.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn encode_phase(
         &self,
         device: &wgpu::Device,
@@ -1105,27 +1110,23 @@ impl VgRaster {
         // Tier 1.
         {
             let g0v = g0(&self.bgl0_vertex, &t.params[slot]);
-            let masked_hw = i
-                .masked
-                .as_ref()
-                .map(|mi| {
-                    let m = self.masked_pipelines()?;
-                    let alpha = self.hw_alpha.get(
-                        device,
-                        &wgpu::BindGroupDescriptor {
-                            label: Some("VG HW Masked alpha"),
-                            layout: &m.hw_bgl1,
-                            entries: &helio_mats::vg_alpha::drawing_bind_entries(
-                                self.binding,
-                                0,
-                                mi.materials,
-                                mi.material_textures,
-                            ),
-                        },
-                    );
-                    Some((m, alpha))
-                })
-                .flatten();
+            let masked_hw = i.masked.as_ref().and_then(|mi| {
+                let m = self.masked_pipelines()?;
+                let alpha = self.hw_alpha.get(
+                    device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some("VG HW Masked alpha"),
+                        layout: &m.hw_bgl1,
+                        entries: &helio_mats::vg_alpha::drawing_bind_entries(
+                            self.binding,
+                            0,
+                            mi.materials,
+                            mi.material_textures,
+                        ),
+                    },
+                );
+                Some((m, alpha))
+            });
             // The surface families in the cull's order, each a draw per triangle class.
             let families = [
                 Some((&self.hw, None)),

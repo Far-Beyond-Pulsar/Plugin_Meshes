@@ -348,6 +348,17 @@ impl InstancedMeshHost {
         overflowed || !self.changes.is_empty()
     }
 
+    /// Whether a file's index or a batch of records is being read: only the
+    /// next frame's [`Self::sync`] takes it, which reads nothing without sets.
+    pub(crate) fn pending(&self) -> bool {
+        !self.sets.is_empty()
+            && (self.reading.is_some()
+                || self
+                    .files
+                    .values()
+                    .any(|file| matches!(file, File::Reading(_))))
+    }
+
     /// Brings the sets up to date. `owned` has been synced this frame or is
     /// synced after: a want is answered a frame or more later either way. `pixels`: how many
     /// pixels across a sphere of 1 m radius is at 1 m, once a camera has drawn.
@@ -1672,6 +1683,38 @@ impl SceneDerivation for InstancedMeshPublisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_under_way_keeps_frames_coming_while_a_set_wants_it() {
+        let mut host = InstancedMeshHost::new();
+        let (_tx, rx) = mpsc::channel();
+        host.reading = Some(rx);
+        assert!(!host.pending(), "no set: sync would never take it");
+        let mut world = World::new();
+        let owner = world.spawn();
+        host.sets.insert(
+            owner,
+            Set {
+                owner,
+                authored: InstancedMeshComponent::default(),
+                source: Source {
+                    path: PathBuf::from("forest.instances"),
+                    set: 0,
+                },
+                want: OwnedGeometryWant::new("tree.mesh", ""),
+                released: false,
+                judged: Default::default(),
+                load: 1,
+                state: Loading::Waiting,
+                object: Default::default(),
+                prev_object: Default::default(),
+                shown: true,
+            },
+        );
+        assert!(host.pending());
+        host.reading = None;
+        assert!(!host.pending());
+    }
 
     #[test]
     fn the_wait_for_clusters_is_reported_once_none_waits() {

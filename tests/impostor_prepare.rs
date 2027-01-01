@@ -8,10 +8,12 @@
 mod common;
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use meshes_component::{impostor_store, mesh_cache};
 // The plugin as the editor links it: its root, with every registration.
 use meshes_plugin as _;
+use pulsar_nebula::proto::{BuildId, Event, EventKind, Graph, LaneKind, Outcome};
 
 fn tasks() -> Vec<editor_task_queue::TaskSnapshot> {
     editor_task_queue::global()
@@ -19,6 +21,19 @@ fn tasks() -> Vec<editor_task_queue::TaskSnapshot> {
         .into_iter()
         .filter(|task| task.title.starts_with("Prepare impostor"))
         .collect()
+}
+
+/// The impostor jobs that have succeeded in Nebula's GPU lane.
+#[derive(Default)]
+struct Lane(Mutex<Vec<String>>);
+
+impl pulsar_nebula::Observer for Lane {
+    fn event(&self, _: BuildId, graph: &Graph, event: &Event) {
+        let job = &graph.jobs()[event.job.0 as usize];
+        if job.lane == LaneKind::Gpu && event.kind == EventKind::Finished(Outcome::Succeeded) {
+            self.0.lock().unwrap().push(job.title.clone());
+        }
+    }
 }
 
 #[test]
@@ -52,6 +67,8 @@ fn an_asset_is_prepared_once_without_a_renderer() {
     settings.impostor = true;
     mesh_cache::set_asset_settings(&mesh, settings).expect("settings");
 
+    let lane = Arc::new(Lane::default());
+    pulsar_nebula::local().observe(lane.clone());
     let started = std::time::Instant::now();
     // Two loads of one mesh at once: one bake.
     let loads = [(); 2].map(|()| asset_preparation::prepare_asset(project.path(), &mesh));
@@ -72,6 +89,7 @@ fn an_asset_is_prepared_once_without_a_renderer() {
     let atlases = impostor_store::atlas_files(&mesh);
     assert_eq!(atlases.len(), 1, "the atlas is beside the mesh");
     assert_eq!(tasks().len(), 1);
+    assert_eq!(*lane.0.lock().unwrap(), ["Impostor: torus.mesh"]);
 
     let started = std::time::Instant::now();
     let again = asset_preparation::prepare_all(project.path(), std::slice::from_ref(&mesh));

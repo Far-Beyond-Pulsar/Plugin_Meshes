@@ -100,7 +100,7 @@ impl Side {
 /// `None` when there is none. `flip_uv_y` says the conversion will flip V
 /// after this, so the new coordinates are given flipped to come out right.
 pub(crate) fn repair(vertices: &[Vertex], indices: &[u32], flip_uv_y: bool) -> Option<Repaired> {
-    if indices.len() % 3 != 0 || indices.iter().any(|&i| i as usize >= vertices.len()) {
+    if !indices.len().is_multiple_of(3) || indices.iter().any(|&i| i as usize >= vertices.len()) {
         return None;
     }
     let mut stretched = Vec::new();

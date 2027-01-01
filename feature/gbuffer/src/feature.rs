@@ -4,7 +4,7 @@
 //! occurrences through the frame's portal chains (`helio_portal_api`).
 
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
-use helio_frame_api::{FrameNode, Phase, Slot};
+use helio_frame_api::{phase_settings, FrameNode, Phase, Slot};
 
 use crate::feedback_draws::{
     ClassicFeedbackDrawsPass, ClassicFeedbackDrawsPorts, FeedbackDrawsPass, FeedbackDrawsPorts,
@@ -65,7 +65,7 @@ impl Feature for GBufferDrawers {
                     // Baked lighting asked for each object's lightmap UV as the
                     // G-buffer's surface payload.
                     let lightmap = helio_frame_api::gbuffer::payload(build.env)
-                        == Some(helio_bake_api::LIGHTMAP_UV);
+                        == Some(helio_mesh_api::LIGHTMAP_UV);
                     let mut pass = GBufferPass::new(build.env.device)
                         .with_specular_aa(specular_aa(build.env))
                         .with_lightmap_payload(lightmap)
@@ -130,7 +130,8 @@ impl Feature for GBufferDrawers {
         // same draws again after the phase, at a reduced resolution, into no
         // target, noting the textures their materials read where the surface
         // is the frame's visible one. The shading passes record nothing, so
-        // they keep early depth rejection.
+        // they keep early depth rejection. Members only where the G-buffer
+        // phase runs; without it the forward drawer has its own feedback.
         registrar.node(
             pass_node(
                 "gbuffer_feedback",
@@ -138,6 +139,9 @@ impl Feature for GBufferDrawers {
                 "Passes: Feedback",
                 "The G-buffer's meshes again at a fraction of the resolution, a part of their instances each frame, noting which mip of each material texture the visible surfaces read (texture streaming's demand). Draws no pixels.",
                 |build| {
+                    if !phase_settings(build.env).runs(Phase::GBuffer) {
+                        return Ok(());
+                    }
                     let layout = feedback_layout(build.env);
                     if !layout.enabled {
                         return Ok(());
@@ -165,6 +169,9 @@ impl Feature for GBufferDrawers {
                 "Passes: Feedback",
                 "The offered instances again at a fraction of the resolution, a part of them each frame, noting the textures they read where they are visible. A member only while an offered source is live.",
                 |build| {
+                    if !phase_settings(build.env).runs(Phase::GBuffer) {
+                        return Ok(());
+                    }
                     let layout = feedback_layout(build.env);
                     if !layout.enabled {
                         return Ok(());
@@ -197,6 +204,9 @@ impl Feature for GBufferDrawers {
                 "Passes: Feedback",
                 "The meshes' occurrences through the frame's portal chains, again at a fraction of the resolution, noting the textures they read where they are visible. A member only while the frame has portal chains.",
                 |build| {
+                    if !phase_settings(build.env).runs(Phase::GBuffer) {
+                        return Ok(());
+                    }
                     let layout = feedback_layout(build.env);
                     if !layout.enabled {
                         return Ok(());

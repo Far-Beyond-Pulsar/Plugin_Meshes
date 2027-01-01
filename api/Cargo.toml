@@ -12,6 +12,8 @@ default = ["gpu"]
 gpu = [
     "dep:glam",
     "dep:helio-core",
+    "dep:helio-frame-api",
+    "dep:uuid",
     "dep:helio-mats",
     "dep:helio-vg-format",
     "dep:wgpu",
@@ -24,9 +26,11 @@ host-rows = ["gpu", "dep:helio-components", "dep:pulsar_scenedb_derive", "dep:pu
 
 [dependencies]
 bytemuck = { workspace = true, features = ["derive"] }
-half = "2"
+half = { workspace = true }
 glam = { workspace = true, optional = true }
 helio-core = { workspace = true, optional = true }
+helio-frame-api = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 helio-mats = { workspace = true, optional = true }
 helio-vg-format = { workspace = true, optional = true }
 pulsar_scenedb = { workspace = true }
@@ -40,4 +44,7 @@ serde_json = { workspace = true, optional = true }
 [dev-dependencies]
 # The WGSL row tests: the frame's unit-vector packing the skin cache rows use.
 helio-frame-api = { workspace = true }
-naga = { version = "31", features = ["wgsl-in"] }
+naga = { workspace = true, features = ["wgsl-in"] }
+
+[lints]
+workspace = true

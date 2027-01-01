@@ -36,7 +36,9 @@ impl Crown {
             return 0;
         }
         let start = (self.start_px / START_STEP).round().clamp(1.0, 255.0) as u32;
-        u32::from(self.broad_transmission) * BROAD | blend << BLEND_SHIFT | start << START_SHIFT
+        (u32::from(self.broad_transmission) * BROAD)
+            | (blend << BLEND_SHIFT)
+            | (start << START_SHIFT)
     }
 }
 

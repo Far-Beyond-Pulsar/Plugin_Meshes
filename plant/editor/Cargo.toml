@@ -12,7 +12,7 @@ helio-clade-build = { workspace = true }
 # The original mesh's vertices (`src/original.rs`), and the stills' textures and pictures.
 helio-mesh-api = { workspace = true }
 image = { workspace = true }
-rayon = "1"
+rayon = { workspace = true }
 # Where the cooked and composed files are kept, and whether they are current (the preparer's own test).
 meshes_component = { workspace = true, features = ["prepare"] }
 engine_fs = { workspace = true }

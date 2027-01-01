@@ -144,10 +144,10 @@ pub fn release_held_bones(world: &mut World, instance: Entity) {
     if !driven {
         return;
     }
-    if let Some(mut mesh) = world.get_mut::<SkeletalMeshComponent>(instance) {
-        if let Some((names, pose)) = mesh.under_rig.take() {
-            mesh.show_pose(names, pose);
-        }
+    if let Some(mut mesh) = world.get_mut::<SkeletalMeshComponent>(instance)
+        && let Some((names, pose)) = mesh.under_rig.take()
+    {
+        mesh.show_pose(names, pose);
     }
 }
 

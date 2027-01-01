@@ -1052,3 +1052,13 @@ disposition = "keep: the owner, parent and transform journals say which meshes m
 target_contract = "docs/public/docs/engine-dev/rendering/render-graph.md"
 test = "none: no named test covers this site"
 status = "unverified"
+
+[[pass]]
+crate = "helio-pass-baked-visibility"
+in_default_graph = false
+reads = []
+owner = "helio-pass-baked-visibility"
+disposition = "keep: the potentially-visible-set builder, and its publication to the culling while a host installs one"
+target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
+test = "plugins/vendor/meshes/host/tests/visibility_frame.rs"
+status = "verified"

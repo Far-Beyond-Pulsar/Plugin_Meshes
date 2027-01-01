@@ -11,7 +11,7 @@
 //! again), Memory, Shadows and Debug.
 
 use helio_core::DisplayPixels;
-use helio_impostor_bake::{BakeOptions, REFERENCE_OCCLUSION_RANGE};
+use helio_impostor_bake::{square_side, BakeOptions, REFERENCE_OCCLUSION_RANGE};
 use helio_impostor_format::ViewMapping;
 use helio_mesh_api::quality;
 use helio_settings::{
@@ -296,6 +296,14 @@ pub static IMPOSTORS: Group = Group {
             448,
             "The limit on the picture size Baked Detail may give a big mesh. Higher keeps large trees sharper for more memory. Every stand-in is baked again",
         ))),
+        advanced(live(integer(
+            "bake_min_resolution",
+            "Smallest Picture (texels)",
+            BAKING,
+            (32, 1024),
+            192,
+            "The least picture size Baked Detail may give a small mesh. Every mesh changes to its stand-in at the same width on screen, so a grass tuft with a small picture shows as coarse blocks. Higher is sharper; the memory of each small mesh grows with the square. Stand-ins of small meshes are baked again",
+        ))),
         advanced(live(pick(
             "bake_views_from",
             "Baked Directions",
@@ -567,12 +575,33 @@ pub struct ImpostorFarHexagon(pub bool);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImpostorBakeSettings {
     pub options: BakeOptions,
+    /// The least square frame, in texels, that a texel size gives a mesh
+    /// ([`Self::options_for`]).
+    pub min_resolution: u32,
     pub batches_per_submission: u32,
     pub at_once: usize,
     /// Bytes the resident atlases may take; 0: no limit.
     pub budget_bytes: u64,
     /// Block compress atlases where the device samples BC.
     pub compress: bool,
+}
+
+impl ImpostorBakeSettings {
+    /// The options to bake a mesh of bounding `radius` with. Every mesh changes to
+    /// its impostor at one width on screen (`impostors.switch_size`), so one that
+    /// the texel size gives fewer than [`Self::min_resolution`] texels would be
+    /// magnified more than the larger ones: it gets a frame of that many instead.
+    pub fn options_for(&self, radius: f32) -> BakeOptions {
+        let least = self.min_resolution.min(self.options.max_resolution);
+        if self.options.texel > 0.0 && square_side(&self.options, radius) < least {
+            return BakeOptions {
+                texel: 0.0,
+                resolution: least,
+                ..self.options
+            };
+        }
+        self.options
+    }
 }
 
 impl Default for ImpostorBakeSettings {
@@ -677,6 +706,7 @@ impl ImpostorSettings {
                     occlusion_range: settings.number("bake_occlusion_range") as f32,
                     visibility_rays: whole("bake_visibility_rays") as u32,
                 },
+                min_resolution: whole("bake_min_resolution") as u32,
                 batches_per_submission: whole("bake_batches_per_submission").max(1.0) as u32,
                 at_once: whole("bakes_at_once").max(1.0) as usize,
                 budget_bytes: (whole("atlas_budget_mb") as u64) << 20,
@@ -780,6 +810,7 @@ mod tests {
             ..BakeOptions::default()
         };
         assert_eq!(o, d);
+        assert_eq!(s.bake.min_resolution, 192);
         assert_eq!(s.bake.batches_per_submission, 4);
         assert_eq!(s.bake.at_once, 2);
         assert_eq!(s.bake.budget_bytes, 0);
@@ -848,6 +879,7 @@ mod tests {
             ("bake_resolution", Value::Number(448.0)),
             ("bake_texel_cm", Value::Number(8.0)),
             ("bake_max_resolution", Value::Number(512.0)),
+            ("bake_min_resolution", Value::Number(128.0)),
             ("bake_views_from", Value::Text("sphere".into())),
             ("bake_supersample", Value::Number(2.0)),
             ("bake_occlusion_rays", Value::Number(8.0)),
@@ -974,6 +1006,25 @@ mod tests {
     }
 
     #[test]
+    fn a_small_mesh_gets_the_least_frame_and_a_larger_one_keeps_its_own() {
+        let bake = ImpostorBakeSettings::default();
+        let side =
+            |bake: &ImpostorBakeSettings, radius| square_side(&bake.options_for(radius), radius);
+        // A grass tuft, which the texel size alone gives 64 texels.
+        assert_eq!(square_side(&bake.options, 1.7), 64);
+        assert_eq!(side(&bake, 1.7), 192);
+        // A tree keeps the options, and so its stored atlas.
+        assert_eq!(bake.options_for(8.0), bake.options);
+        assert_eq!(side(&bake, 8.0), 320);
+        // The largest picture and a fixed size win.
+        let mut other = bake;
+        other.options.max_resolution = 128;
+        assert_eq!(side(&other, 1.7), 128);
+        other.options.texel = 0.0;
+        assert_eq!(other.options_for(1.7), other.options);
+    }
+
+    #[test]
     fn what_rebuilds_and_what_applies_live() {
         let rebuilds = |key: &str| IMPOSTORS.setting(key).unwrap().applies == Applies::Rebuild;
         // Pipeline constants and graph settings.
@@ -1024,6 +1075,7 @@ mod tests {
             "bake_resolution",
             "bake_texel_cm",
             "bake_max_resolution",
+            "bake_min_resolution",
             "bake_views_from",
             "bake_supersample",
             "bake_occlusion_rays",

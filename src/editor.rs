@@ -134,6 +134,9 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
 
     // The same numbers as MCP tools (`clade_report`, `clade_why`).
     crate::clade_tools::add(p);
+
+    // A mesh asset's materials and detail settings (`mesh_asset`, `mesh_asset_set`).
+    crate::mesh_tools::add(p);
 }
 
 #[cfg(test)]

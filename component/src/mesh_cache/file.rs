@@ -19,7 +19,7 @@ const _: () = {
     assert!(offset_of!(PackedVertex, tex_coords1) == 20);
     assert!(offset_of!(PackedVertex, normal) == 24);
     assert!(offset_of!(PackedVertex, tangent) == 28);
-    assert!(HEADER_V6 % 64 == 0);
+    assert!(HEADER_V6.is_multiple_of(64));
 };
 
 /// What a `.mesh` header says, and where each part of the file lies.

@@ -45,19 +45,13 @@ pub fn new_scene_db_with_gpu_mirror_and(
         max_cells_metadata: 0,
     };
     let mut gpu_store = pulsar_scenedb::gpu::SceneGpuStore::new(&ctx, gpu_cfg);
-    helio_mesh_host::MeshComponent::register_gpu_columns_growable(&mut gpu_store, 4096, device);
+    helio_mesh_host::MeshComponent::register_gpu_columns_growable(&gpu_store, 4096, device);
     helio_mats::host_rows::MaterialComponent::register_gpu_columns_growable(
-        &mut gpu_store,
-        4096,
-        device,
+        &gpu_store, 4096, device,
     );
-    helio_mesh_host::StaticObjectComponent::register_gpu_columns_growable(
-        &mut gpu_store,
-        4096,
-        device,
-    );
+    helio_mesh_host::StaticObjectComponent::register_gpu_columns_growable(&gpu_store, 4096, device);
     helio_light_host::LightComponent::register_gpu_columns_growable(
-        &mut gpu_store,
+        &gpu_store,
         helio_light_api::MAX_LIGHTS,
         device,
     );
@@ -65,6 +59,7 @@ pub fn new_scene_db_with_gpu_mirror_and(
     let gpu_store = Arc::new(gpu_store);
     let mirror = pulsar_scenedb::gpu::GpuMirrorHandle::new(gpu_store, queue.clone());
     scene_db.world.attach_gpu_mirror(mirror);
+    #[cfg(feature = "scenedb-inspector")]
     scenedb_inspector_agent::install_world(&mut scene_db.world);
     scene_db
 }
@@ -525,7 +520,7 @@ pub fn update_object_transform(
         transform.w_axis.z,
         object.bounds[3],
     ];
-    *object = object.with_transform(transform, bounds).into();
+    *object = object.with_transform(transform, bounds);
     Ok(())
 }
 
@@ -731,7 +726,7 @@ pub const SHADOW_BASES: [u32; 5] = [0, 6, 12, 18, 24];
 /// wherever geometry blocks it. Scattering gain 1, full volumetric shadow.
 pub fn volumetric_light(mut light: GpuLight, shadow_base: u32) -> GpuLight {
     debug_assert!(
-        shadow_base % 6 == 0,
+        shadow_base.is_multiple_of(6),
         "shadow bases are caster slots of 6 layers"
     );
     light.shadow_index = shadow_base;

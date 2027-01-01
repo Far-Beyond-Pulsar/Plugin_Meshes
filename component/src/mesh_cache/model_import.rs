@@ -256,10 +256,10 @@ pub fn resolve_options(native: &Path, ext: &str) -> HashMap<String, Box<dyn Any 
     if let Some(root) = engine_state::get_project_path() {
         let root = Path::new(&root);
         let key = engine_fs::import_options::asset_key(root, native);
-        if let Some(json) = engine_fs::import_options::get(root, &key) {
-            if let Ok(values) = serde_json::from_value::<helio_asset_compat::OptionValues>(json) {
-                return hashmap_from_option_values(&values);
-            }
+        if let Some(json) = engine_fs::import_options::get(root, &key)
+            && let Ok(values) = serde_json::from_value::<helio_asset_compat::OptionValues>(json)
+        {
+            return hashmap_from_option_values(&values);
         }
     }
     let defaults = options_schema(ext)
@@ -578,6 +578,8 @@ pub fn write_static_mesh(
 /// What [`write_mesh_parts`] wrote for one mesh of the source.
 #[derive(Debug)]
 pub struct WrittenPart {
+    /// Whether this write made the file.
+    pub new: bool,
     /// Index of the [`helio_asset_compat::ConvertedScene::parts`] entry.
     pub part: usize,
     /// The mesh's name in the source (`Name_2` for a second instance).
@@ -588,31 +590,66 @@ pub struct WrittenPart {
     pub source_materials: Vec<Option<usize>>,
 }
 
-/// Write each mesh of a converted scene as its own native `.mesh`, named
-/// `<stem>_<mesh name>.mesh` in `dir`. Node transforms are baked in, so the
-/// parts placed together at the origin rebuild the source model.
+/// Write each mesh of a converted scene as its own native `.mesh`. Node
+/// transforms are baked in, so the parts placed together at the origin
+/// rebuild the source model.
+///
+/// `earlier` is where the meshes of the last import of the source are now, as
+/// (the mesh's name in the source, its file): a mesh of the same name is
+/// written there again, so a renamed or moved file is updated in place. Meshes
+/// that share a name are paired in the source's order. Any other mesh is
+/// named `<stem>_<mesh name>.mesh` in `dir`. No file in `others` (what other
+/// sources made) is written.
 pub fn write_mesh_parts(
     scene: &helio_asset_compat::ConvertedScene,
     dir: &Path,
     stem: &str,
+    earlier: &[(String, PathBuf)],
+    others: &std::collections::HashSet<PathBuf>,
 ) -> Result<Vec<WrittenPart>, String> {
     let mut written: Vec<WrittenPart> = Vec::new();
     // A scene with instances baked has a part per placement, so thousands.
+    let mut kept: std::collections::HashMap<&str, std::collections::VecDeque<&PathBuf>> =
+        Default::default();
+    // Reserved before any new name is chosen, so a new mesh cannot take one.
     let mut taken = std::collections::HashSet::new();
+    for (name, path) in earlier {
+        if !others.contains(path) && taken.insert(path.clone()) {
+            kept.entry(name.as_str()).or_default().push_back(path);
+        }
+    }
     for (index, part) in scene.parts.iter().enumerate() {
         let Some((mut upload, source_materials)) = mesh_asset_from_part(scene, part) else {
             continue;
         };
         weld_vertices(&mut upload.geometry);
-        let mut file = format!("{stem}_{}", sanitize_file_name(&part.name));
-        // Distinct meshes can share a name; the file must not.
-        let mut suffix = 1;
-        while !taken.insert(file.clone()) {
-            suffix += 1;
-            file = format!("{stem}_{}_{suffix}", sanitize_file_name(&part.name));
-        }
-        let path = write_mesh_asset(upload, &dir.join(format!("{file}.mesh")))?;
+        let earlier_file = kept
+            .get_mut(part.name.as_str())
+            .and_then(std::collections::VecDeque::pop_front);
+        let target = match earlier_file {
+            Some(path) => path.clone(),
+            None => {
+                let name = sanitize_file_name(&part.name);
+                let mut target = dir.join(format!("{stem}_{name}.mesh"));
+                // Distinct meshes can share a name; the file must not.
+                let mut suffix = 1;
+                while others.contains(&target) || !taken.insert(target.clone()) {
+                    suffix += 1;
+                    target = dir.join(format!("{stem}_{name}_{suffix}.mesh"));
+                }
+                target
+            }
+        };
+        let new = !engine_fs::virtual_fs::exists(&target).unwrap_or(true);
+        let path = match write_mesh_asset(upload, &target) {
+            Ok(path) => path,
+            Err(error) => {
+                remove_new_parts(&written);
+                return Err(error);
+            }
+        };
         written.push(WrittenPart {
+            new,
             part: index,
             name: part.name.clone(),
             path,
@@ -623,6 +660,16 @@ pub fn write_mesh_parts(
         return Err("model contained no sectioned mesh geometry".to_string());
     }
     Ok(written)
+}
+
+/// Take away what a failed import added. A file that was there before stays:
+/// it holds the new mesh already, and something may name it.
+pub fn remove_new_parts(written: &[WrittenPart]) {
+    for part in written.iter().filter(|part| part.new) {
+        if let Err(error) = engine_fs::virtual_fs::delete_path(&part.path) {
+            tracing::warn!("could not remove {}: {error}", part.path.display());
+        }
+    }
 }
 
 /// Write one source part at a host-selected path, retaining its default materials.
@@ -846,6 +893,8 @@ mod tests {
             let usd = ext.starts_with("usd");
             let expected: Vec<&str> = scale
                 .into_iter()
+                // Only FBX and USD files state a unit.
+                .chain((usd || ext == "fbx").then_some("file_units"))
                 .chain(shared.into_iter().filter(|key| match *key {
                     "keep_instances" | "plant" => usd,
                     "import_animations" => ext != "obj",

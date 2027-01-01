@@ -80,6 +80,16 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
         // A static mesh's is written into its `.mesh`.
         derived: &[meshes_component::components::CLUSTERS_EXTENSION],
     });
+    // Impostor atlases, plant Clades and virtual geometry are built as Nebula
+    // builders, here or on a cluster.
+    #[cfg(feature = "prepare")]
+    p.add(meshes_component::impostor_build::builder(p.origin()));
+    #[cfg(feature = "prepare")]
+    p.add(meshes_component::clade_build::builder(p.origin()));
+    #[cfg(feature = "prepare")]
+    p.add(meshes_component::virtual_geometry_build::builder(
+        p.origin(),
+    ));
     #[cfg(feature = "prepare")]
     p.add(asset_preparation::AssetPreparer {
         origin: p.origin(),
@@ -117,6 +127,8 @@ pub mod runtime;
 mod clade_tools;
 #[cfg(feature = "editor")]
 pub mod editor;
+#[cfg(feature = "editor")]
+mod mesh_tools;
 
 // The plugin as a library of its own, loaded by the editor from `plugins/editor`
 // (`cargo build -p <this package> --release --features dll`).

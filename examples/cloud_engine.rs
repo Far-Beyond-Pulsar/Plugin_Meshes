@@ -529,7 +529,7 @@ impl PerfOverlay {
             PERF_OVERLAY_TEXTURE_WIDTH as usize,
             PERF_OVERLAY_TEXTURE_HEIGHT as usize,
             4,
-            ((PERF_OVERLAY_TEXTURE_HEIGHT as usize - FHEIGHT as usize) / 2) as i32,
+            ((PERF_OVERLAY_TEXTURE_HEIGHT as usize - FHEIGHT) / 2) as i32,
             &text,
             u32::MAX,
         )
@@ -599,7 +599,6 @@ impl PerfOverlay {
     }
 }
 
-#[allow(dead_code)]
 fn main() {
     run(false);
 }
@@ -701,6 +700,7 @@ struct State {
     // agent to re-snapshot every few frames; nothing else in this example
     // mutates it after setup today.
     scene_db: pulsar_scenedb::SceneDb,
+    #[cfg(feature = "scenedb-inspector")]
     inspector_agent: Option<scenedb_inspector_agent::InlineAgent>,
 }
 
@@ -1506,6 +1506,7 @@ impl App {
             egui_state,
             egui_painter,
             egui_wants_pointer: false,
+            #[cfg(feature = "scenedb-inspector")]
             inspector_agent: scenedb_inspector_agent::InlineAgent::maybe_start(),
             scene_db,
         }
@@ -1833,8 +1834,9 @@ impl State {
     fn render(&mut self) {
         // Cheap enough to call every frame, but the inspector UI doesn't
         // need it that often -- throttle to ~10 Hz at 60 fps.
+        #[cfg(feature = "scenedb-inspector")]
         if let Some(agent) = &mut self.inspector_agent {
-            if self.frame % 6 == 0 {
+            if self.frame.is_multiple_of(6) {
                 agent.publish(&self.scene_db.world.telemetry_snapshot());
             }
         }
