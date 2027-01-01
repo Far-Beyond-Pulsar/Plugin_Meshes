@@ -53,7 +53,7 @@ gpu = [
 ]
 # Preparing assets (impostor atlases, virtual geometry) on the preparation
 # thread. The editor's and the packager's: a game is built without it.
-prepare = ["gpu", "dep:asset_preparation", "dep:helio-clade-build", "dep:editor_task_queue", "dep:futures"]
+prepare = ["gpu", "dep:asset_preparation", "dep:helio-clade-build", "dep:editor_task_queue", "dep:futures", "dep:pulsar_nebula"]
 # Scene editing widgets are needed only when the editor links this component.
 editor = ["prepare", "dep:gpui-ce", "dep:ui", "dep:ui_common", "pulsar_reflection/prims-gpui", "plugin_editor_api/editor"]
 
@@ -77,6 +77,9 @@ rustc-hash = { workspace = true }
 smallvec = { workspace = true }
 # Decoding the one coarse level of a block-compressed atlas for its mean look (impostor_mean_reduce).
 bcdec_rs = { workspace = true, optional = true }
+# The builds of preparing: virtual geometry runs as a builder, impostors in the
+# GPU lane. `bake` for the byte form of builder inputs.
+pulsar_nebula = { workspace = true, features = ["bake"], optional = true }
 helio = { workspace = true, optional = true }
 helio-core = { workspace = true, optional = true }
 helio-feature-api = { workspace = true, optional = true }

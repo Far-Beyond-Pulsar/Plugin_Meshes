@@ -30,6 +30,10 @@ mod drawing;
 #[cfg(feature = "gpu")]
 pub use drawing::*;
 
+/// The virtual-geometry build as a Nebula builder.
+#[cfg(feature = "prepare")]
+pub mod virtual_geometry_build;
+
 #[cfg(feature = "gpu")]
 pub mod authored_lod;
 #[cfg(feature = "gpu")]

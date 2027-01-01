@@ -13,6 +13,8 @@
 //!   save     beside the mesh ([`crate::impostor_store`])
 //! ```
 //!
+//! Bake and save are one job in Nebula's GPU lane.
+//!
 //! No renderer's frames are involved. Each accepted batch is kept until the
 //! atlas is saved ([`crate::impostor_progress`]), so an interrupted bake
 //! carries on where it stopped.
@@ -34,6 +36,7 @@ use helio_pass_impostor::{
 };
 use helio_textures::texture_demand::{self, DemandEntry};
 use helio_textures::texture_tiles;
+use pulsar_nebula::proto::{BuildId, JobSpec, LaneKind, Outcome};
 use pulsar_scenedb::Entity;
 use pulsar_scenedb::gpu::GpuMirrorHandle;
 
@@ -349,6 +352,32 @@ fn bake(task: &TaskContext, stage: &mut Stage, ready: &Ready) -> Result<(), Stri
         task.info("the stored atlas is current");
         return Ok(());
     }
+    // In Nebula's GPU lane, so that it queues with the other bakes instead of
+    // sharing the card, and shows with them. On this thread, whose compiled
+    // programs it reuses; not a builder, since it reads the project's
+    // materials and streams its textures.
+    let title = format!("Impostor: {}", stage.name);
+    let mut result = Ok(());
+    let outcome = pulsar_nebula::run_here(
+        BuildId::new(),
+        JobSpec::new(title, "mesh.impostor", LaneKind::Gpu),
+        |_| {
+            result = bake_atlas(task, stage, ready, identity);
+            result.clone().map(|()| pulsar_nebula::Status::Done)
+        },
+    );
+    match outcome {
+        Outcome::Failed(why) => Err(why),
+        _ => result,
+    }
+}
+
+fn bake_atlas(
+    task: &TaskContext,
+    stage: &mut Stage,
+    ready: &Ready,
+    identity: Identity,
+) -> Result<(), String> {
     let started = Instant::now();
     task.set_phase(format!("{}: laying the atlas out", stage.name));
     let source = &ready.source;
