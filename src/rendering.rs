@@ -103,6 +103,14 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         rows: meshes_component::virtual_geometry_host::memory_rows,
     });
 
+    // Each mesh asset's share of the shared vertex and index pools.
+    p.add(MemoryOwnerRegistration {
+        origin: p.origin(),
+        owner: "Mesh geometry",
+        columns: meshes_component::geometry_memory::MEMORY_COLUMNS,
+        rows: meshes_component::geometry_memory::memory_rows,
+    });
+
     // Each impostor atlas's memory, and its textures' claims on video memory.
     p.add(MemoryOwnerRegistration {
         origin: p.origin(),

@@ -1977,7 +1977,7 @@ mod lens_tests {
 #[cfg(test)]
 mod placement_dump {
     #[test]
-    #[ignore]
+    #[ignore = "prints placements to copy, not a check"]
     fn print_statue_placements() {
         use crate::vg_stress_data::{dims::Dims, layout::museum_layout_with};
         let layout = museum_layout_with(

@@ -127,6 +127,10 @@ pub struct UpdateOps {
     pub ready_changed: Vec<(u32, bool)>,
 }
 
+/// Updates with nothing to do before streaming counts as settled: longer than
+/// a readback's way back, the eviction grace and the pressure's settle time.
+pub const QUIET_UPDATES: u32 = 16;
+
 pub struct StoreCore {
     pub cfg: VgStreamConfig,
     pub frame: u64,
@@ -155,6 +159,8 @@ pub struct StoreCore {
     unready: Vec<u32>,
     /// An asset was released since the last [`Self::update`].
     released: bool,
+    /// Updates since one had something to do ([`Self::settling`]).
+    quiet: u32,
 }
 
 fn validate_page(bytes: &[u8], local: u32) -> Result<(), String> {
@@ -198,6 +204,7 @@ impl StoreCore {
             pressure: Pressure::default(),
             unready: Vec::new(),
             released: false,
+            quiet: 0,
         }
     }
 
@@ -338,8 +345,20 @@ impl StoreCore {
     /// `most` times (1: off). Returns the factor on the asked-for error.
     pub fn step_pressure(&mut self, most: f32) -> f32 {
         let (roots, limit) = (self.sched.pinned_roots(), self.sched.slot_limit());
+        let before = self.pressure.raise();
         self.pressure.step(&self.demand, roots, limit, most);
+        // The views cull against the new error from the next frame on.
+        if self.pressure.raise() != before {
+            self.quiet = 0;
+        }
         self.pressure.raise()
+    }
+
+    /// Whether pages are still on their way, or were within the last
+    /// [`QUIET_UPDATES`]: a readback a few frames old can still ask for finer
+    /// ones.
+    pub fn settling(&self) -> bool {
+        self.quiet < QUIET_UPDATES
     }
 
     /// Let the pool hold at most `slots` pages ([`PageScheduler::set_limit`]). Returns what to copy
@@ -540,7 +559,7 @@ impl StoreCore {
     /// recompute readiness. Increments the frame counter.
     pub fn update(&mut self) -> UpdateOps {
         self.frame += 1;
-        self.registered = 0;
+        let registered = std::mem::take(&mut self.registered) > 0;
         let frame = self.frame;
         let shrink = std::mem::take(&mut self.released)
             .then(|| self.sched.give_back())
@@ -638,6 +657,20 @@ impl StoreCore {
         if !table_writes.is_empty() {
             self.table_version += 1;
         }
+        let busy = registered
+            || shrink.is_some()
+            || !table_writes.is_empty()
+            || !ready_changed.is_empty()
+            // A page being read from its file.
+            || self
+                .caches
+                .values()
+                .any(|entry| entry.asked == frame && entry.prefetch.is_some());
+        self.quiet = if busy {
+            0
+        } else {
+            self.quiet.saturating_add(1)
+        };
         UpdateOps {
             shrink,
             uploads,
@@ -660,6 +693,23 @@ mod tests {
             grow_chunk_slots: budget_slots,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn streaming_settles_once_nothing_moves() {
+        let mut c = StoreCore::new(cfg(8), 8);
+        for _ in 0..QUIET_UPDATES {
+            assert!(c.settling(), "a readback may still be on its way");
+            c.update();
+        }
+        assert!(!c.settling());
+        c.register(Arc::new(FakeSource::new(1, 6, 2))).unwrap();
+        c.update();
+        assert!(c.settling(), "the root pages went up");
+        for _ in 0..QUIET_UPDATES {
+            c.update();
+        }
+        assert!(!c.settling(), "resident pages ask for no frames");
     }
 
     #[test]

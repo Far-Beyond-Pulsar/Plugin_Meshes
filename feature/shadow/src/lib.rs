@@ -477,7 +477,7 @@ impl MeshShadowDrawer {
         self.sun_pages = Some((filler, cull));
     }
 
-    #[allow(clippy::too_many_arguments)] // one frame's inputs of one private step
+    #[expect(clippy::too_many_arguments)] // one frame's inputs of one private step
     fn draw_views(
         &self,
         ctx: &mut PassContext,
@@ -1416,5 +1416,4 @@ impl RenderPass for MeshShadowDrawer {
     }
 }
 
-#[allow(dead_code)]
 fn _assert_arc_used(_: Arc<wgpu::Buffer>) {}

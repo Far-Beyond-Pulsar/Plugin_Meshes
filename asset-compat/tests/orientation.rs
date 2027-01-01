@@ -4,7 +4,7 @@
 use std::fs;
 
 use glam::Vec3;
-use helio_asset_compat::{load_scene_file_with_values, OptionValue, OptionValues};
+use helio_asset_compat::{OptionValue, OptionValues, load_scene_file_with_values};
 
 /// Two triangles: one 200 by 100 facing +Z, one 50 by 100 facing -X. Swapping
 /// or mirroring any axis moves a corner.
@@ -116,16 +116,20 @@ fn dir() -> std::path::PathBuf {
 #[test]
 fn a_centimetre_model_has_one_size_and_facing_in_every_format() {
     for (name, text, scale_key) in [
-        ("shape.obj", obj(), "import_scale"),
-        ("shape.gltf", gltf(), "import_scale"),
-        ("shape.fbx", fbx(), "unit_scale"),
-        ("shape.usda", usda(), "import_scale"),
+        ("shape.obj", obj(), Some("import_scale")),
+        ("shape.gltf", gltf(), Some("import_scale")),
+        ("shape.fbx", fbx(), Some("unit_scale")),
+        // The stage states centimetres, so it needs no scale.
+        ("shape.usda", usda(), None),
     ] {
         let path = dir().join(name);
         fs::write(&path, text).unwrap();
         let mut values = OptionValues::new();
         values.set("merge_meshes", OptionValue::Bool(true));
-        values.set(scale_key, OptionValue::Float(0.01));
+        values.set("file_units", OptionValue::Choice("file".into()));
+        if let Some(scale_key) = scale_key {
+            values.set(scale_key, OptionValue::Float(0.01));
+        }
         let scene =
             load_scene_file_with_values(&path, &values).unwrap_or_else(|e| panic!("{name}: {e}"));
         let mesh = scene.sectioned_mesh.expect("a mesh");
@@ -160,4 +164,43 @@ fn a_centimetre_model_has_one_size_and_facing_in_every_format() {
         assert_eq!(found, [true, true], "{name}");
     }
     let _ = fs::remove_dir_all(dir());
+}
+
+/// The widest x of the file's mesh, imported with `units` and the Scale 2.
+fn width(name: &str, text: &str, units: Option<&str>) -> f32 {
+    // Its own folder: the test above removes the shared one.
+    let folder = dir().with_extension("units");
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(name);
+    fs::write(&path, text).unwrap();
+    let mut values = OptionValues::new();
+    values.set("merge_meshes", OptionValue::Bool(true));
+    values.set("import_scale", OptionValue::Float(2.0));
+    if let Some(units) = units {
+        values.set("file_units", OptionValue::Choice(units.into()));
+    }
+    let scene = load_scene_file_with_values(&path, &values).unwrap();
+    let mesh = scene.sectioned_mesh.expect("a mesh");
+    mesh.vertices
+        .iter()
+        .map(|vertex| vertex.position[0])
+        .fold(f32::MIN, f32::max)
+}
+
+#[test]
+fn the_files_unit_applies_only_when_asked_and_under_the_scale() {
+    // 2.54 centimetres a unit, which is an inch.
+    let inches = fbx().replacen(
+        "Objects:",
+        "GlobalSettings:  {\n    Properties70:  {\n        \
+         P: \"UnitScaleFactor\", \"double\", \"Number\", \"\",2.54\n    }\n}\nObjects:",
+        1,
+    );
+    for (name, text, unit) in [("units.fbx", inches, 0.0254), ("units.usda", usda(), 0.01)] {
+        let kept = width(name, &text, None);
+        assert_eq!(width(name, &text, Some("ignore")), kept, "{name}");
+        let applied = width(name, &text, Some("file"));
+        assert!((applied - kept * unit).abs() < 1e-5, "{name}: {applied}");
+    }
+    fs::remove_dir_all(dir().with_extension("units")).ok();
 }

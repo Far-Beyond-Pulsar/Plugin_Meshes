@@ -14,6 +14,10 @@ const BYTES: u64 = MAX_SLOTS as u64 * 4;
 /// Staging buffers: one mapping while the next is copied, a third for a slow
 /// map.
 const RING: usize = 3;
+
+/// The frames after activity in which a view's last readings reach the
+/// runtime: the ring, the mapping and one to take them.
+pub(crate) const SETTLING_FRAMES: u32 = RING as u32 * 2 + 2;
 /// Invocations of one workgroup.
 const WORKGROUP: u32 = 64;
 

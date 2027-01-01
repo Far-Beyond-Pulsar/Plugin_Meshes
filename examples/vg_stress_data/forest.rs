@@ -802,7 +802,7 @@ mod tests {
     /// anything: run it with `--ignored --nocapture` after changing the terrain
     /// or the scatter, and update the shot list from its output).
     #[test]
-    #[ignore]
+    #[ignore = "prints camera positions for the shot list, not a check"]
     fn print_vantage_points() {
         let config = all_trees();
         let forest = build(&config);

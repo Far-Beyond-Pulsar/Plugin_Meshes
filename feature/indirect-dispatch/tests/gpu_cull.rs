@@ -17,12 +17,11 @@ use helio_core::{
     Result as HelioResult,
 };
 use helio_mesh_api::{
-    DrawIndexedIndirectArgs, GpuDrawCall, GpuInstanceData, IndirectDispatchArgs,
-    ObjectBatchFrameData, INSTANCE_FLAG_ALWAYS_VISIBLE, INSTANCE_FLAG_CLASSIC_SUPPRESSED,
-    OBJECT_BATCH,
+    DrawIndexedIndirectArgs, GpuDrawCall, GpuInstanceData, INSTANCE_FLAG_ALWAYS_VISIBLE,
+    INSTANCE_FLAG_CLASSIC_SUPPRESSED, IndirectDispatchArgs, OBJECT_BATCH, ObjectBatchFrameData,
 };
 use helio_pass_indirect_dispatch::{
-    IndirectDispatchFrameData, IndirectDispatchPass, INDIRECT_DISPATCH,
+    INDIRECT_DISPATCH, IndirectDispatchFrameData, IndirectDispatchPass,
 };
 
 #[path = "../../occlusion-cull/tests/support.rs"]
@@ -75,6 +74,9 @@ struct View {
     tan_y: f32,
     aspect: f32,
     near: f32,
+    /// The one content space the view is restricted to, as a portal's or a
+    /// capture's may be.
+    only: Option<usize>,
 }
 
 impl View {
@@ -106,6 +108,7 @@ impl View {
             tan_y: (fov * 0.5).tan(),
             aspect,
             near,
+            only: None,
         }
     }
 
@@ -237,10 +240,13 @@ impl Batch {
         if inst.flags & INSTANCE_FLAG_CLASSIC_SUPPRESSED != 0 {
             return false;
         }
+        let space = ((inst.flags >> 8) & 0xff) as usize;
+        if view.only.is_some_and(|only| only != space) {
+            return false;
+        }
         if inst.flags & INSTANCE_FLAG_ALWAYS_VISIBLE != 0 {
             return true;
         }
-        let space = ((inst.flags >> 8) & 0xff) as usize;
         let world = self.spaces[space].as_dmat4();
         let eye = view.view.as_dmat4();
         let b = self.aabbs[i];
@@ -470,7 +476,13 @@ fn frustum_cull_matches_the_cpu_reference_over_random_views_and_places() {
     // Totals: instances that must be drawn, must not, may either way; groups drawn in part, dropped as sub-pixel.
     let (mut inside, mut outside, mut either, mut partial, mut subpixel) = (0, 0, 0, 0, 0);
     for trial in 0..TRIALS {
-        let view = View::random(&mut rng);
+        let mut view = View::random(&mut rng);
+        // One view in four is of one content space (`view_info.w`: it plus one).
+        if trial % 4 == 3 {
+            let only = rng.below(SPACES as u32);
+            view.only = Some(only as usize);
+            view.uniforms.view_info[3] = only + 1;
+        }
         let batch = Batch::random(&mut rng, &view);
         scene.set_camera(view.uniforms);
         queue.write_buffer(&instances, 0, bytemuck::cast_slice(&batch.instances));

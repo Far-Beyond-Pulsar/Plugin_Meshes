@@ -194,6 +194,12 @@ impl MeshesHostPart {
     }
 }
 
+impl Default for MeshesHostPart {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Use `settings` instead of the project's virtual-geometry settings on
 /// `renderer`'s scene renderers, now and when it builds one (`None`
 /// restores them). Tests and tools.
@@ -315,6 +321,7 @@ impl RenderHostPart for MeshesHostPart {
         device: &Arc<wgpu::Device>,
         mirror: &GpuMirrorHandle,
     ) -> Vec<Box<dyn SceneDerivation>> {
+        crate::geometry_memory::track(mirror);
         let skins = crate::skin_cache::SkinCache::new(device.clone());
         let skin_buffers = skins.derivation();
         self.skin_cache = Some(skins);
@@ -572,6 +579,16 @@ impl RenderHostPart for MeshesHostPart {
         }
         self.impostors.report(&stats);
         self.instanced.report(&stats);
+        // Loads finish on their own threads: a still viewport draws until
+        // they are taken in.
+        self.impostors
+            .runtime()
+            .set_host_pending(self.impostors.pending());
+        self.virtual_geometry.runtime().set_host_pending(
+            self.virtual_geometry.pending()
+                || self.owned_geometry.pending()
+                || self.instanced.pending(),
+        );
         #[cfg(feature = "prepare")]
         self.loading.follow(
             self.virtual_geometry.loading_meshes(),

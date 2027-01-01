@@ -559,7 +559,7 @@ impl AppState {
         self.frame_count += 1;
         self.time_render_end = Some(std::time::Instant::now());
 
-        if self.frame_count % 60 == 0 {
+        if self.frame_count.is_multiple_of(60) {
             eprintln!(
                 "Rapier Pendulum: frame {} segments={} sim={}",
                 self.frame_count,
