@@ -99,7 +99,7 @@ override MESH_CUT_AWAY: bool = false;
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(1) var<uniform>          globals:                Globals;
 @group(0) @binding(2) var<storage, read>    instance_data:          array<GpuInstanceData>;
-// Baked lighting's per-object regions (`helio_bake_api::LIGHTMAP_REGIONS`),
+// Baked lighting's per-object regions (`helio_mesh_api::LIGHTMAP_REGIONS`),
 // by `static_objects` row; a one-region stand-in without a bake.
 @group(0) @binding(3) var<storage, read>    lightmap_regions:       array<LightmapRegion>;
 // Per-draw-call-group compacted original instance slots, surviving both
@@ -137,9 +137,9 @@ override MESH_CUT_AWAY: bool = false;
 @group(2) @binding(1) var uv_reference_sampler: sampler;
 
 // The occurrence pipelines' (`helio_mesh_api::PortalOccurrenceFrameData`):
-// per occurrence its chain (the instance slot is `compacted_indices`), the
-// frame's live chains and their stages and holes, and the aperture mask.
-@group(3) @binding(0) var<storage, read> occurrence_chains: array<u32>;
+// the frame's live chains and their stages and holes, and the aperture mask.
+// Each occurrence's chain is per-instance vertex data (`vs_occurrence`), and its
+// instance slot is `compacted_indices`.
 @group(3) @binding(1) var<storage, read> portal_chains:     array<GpuPortalChain>;
 @group(3) @binding(2) var<storage, read> portal_stages:     array<GpuPortalStage>;
 @group(3) @binding(3) var portal_mask: texture_2d<u32>;
@@ -202,6 +202,24 @@ fn vs_main(v: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u32) -
         let inst = instance_data[compacted_indices[slot]];
         out.chain = (mesh_dissolve_level(mesh_switch_ratio_of(inst), MESH_DISSOLVE_BAND) << 16u) | mesh_dissolve_key(inst.bounds.xyz);
     }
+    // The object's lightmap atlas UV, as the surface payload, when the graph
+    // requested it (baked lighting's `LIGHTMAP_UV`); otherwise the plain tag.
+    //
+    // The lightmap UV is the mesh's UV1 channel: a unique, non-overlapping
+    // [0,1] layout (tiled UV0 is not one), which the bake used too. Only a
+    // mesh baked with UV1 has a region; every other object reads a zero
+    // region and keeps the plain tag. The region's half-texel clamp keeps
+    // bilinear filtering inside it.
+    //
+    // Here and not in `mesh_vertex`: an occurrence's payload is its chain's
+    // remap tag, and its vertex stage has no storage buffer to spare.
+    let object_row = instance_data[compacted_indices[slot]].object_row;
+    if LIGHTMAP_PAYLOAD && object_row < arrayLength(&lightmap_regions) {
+        let atlas = lightmap_atlas_uv(lightmap_regions[object_row], v.lightmap_uv);
+        if atlas.x >= 0.0 {
+            out.lightmap_uv = atlas;
+        }
+    }
     return out;
 }
 
@@ -209,8 +227,12 @@ fn vs_main(v: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u32) -
 // mapped by its chain's composed matrix (this frame's and last frame's, for
 // its motion).
 @vertex
-fn vs_occurrence(v: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u32) -> VertexOutput {
-    let chain_index = occurrence_chains[slot];
+fn vs_occurrence(
+    v: Vertex,
+    @location(15) slot: u32,
+    @location(14) pool_vertex: u32,
+    @location(13) chain_index: u32,
+) -> VertexOutput {
     let chain = portal_chains[chain_index];
     var out = mesh_vertex(
         v, instance_data[compacted_indices[slot]], pool_vertex,
@@ -317,22 +339,7 @@ fn mesh_vertex(
         || any(space_prev[2] != space[2]) || any(space_prev[3] != space[3]);
     out.marks = select(0u, MESH_MARK_MOVING, moved || (inst.flags & INSTANCE_FLAG_SKINNED) != 0u)
         | select(0u, MESH_MARK_NO_DECALS, (inst.flags & INSTANCE_FLAG_NO_DECALS) != 0u);
-    
-    // The object's lightmap atlas UV, as the surface payload, when the graph
-    // requested it (baked lighting's `LIGHTMAP_UV`); otherwise the plain tag.
-    //
-    // The lightmap UV is the mesh's UV1 channel: a unique, non-overlapping
-    // [0,1] layout (tiled UV0 is not one), which the bake used too. Only a
-    // mesh baked with UV1 has a region; every other object reads a zero
-    // region and keeps the plain tag. The region's half-texel clamp keeps
-    // bilinear filtering inside it.
     out.lightmap_uv = GBUFFER_TAG_PLAIN;
-    if LIGHTMAP_PAYLOAD && inst.object_row < arrayLength(&lightmap_regions) {
-        let atlas = lightmap_atlas_uv(lightmap_regions[inst.object_row], v.lightmap_uv);
-        if atlas.x >= 0.0 {
-            out.lightmap_uv = atlas;
-        }
-    }
     return out;
 }
 
@@ -416,8 +423,9 @@ fn fs_feedback(vertex: VertexOutput, @builtin(front_facing) front: bool) {
 fn fs_occurrence_feedback(vertex: VertexOutput, @builtin(front_facing) front: bool) {
     texture_feedback_begin(vertex.clip_position);
     mesh_keeps_cut_out = true;
-    // As `fs_feedback`: a lane the chain hides is evaluated and notes nothing.
-    if !occurrence_shows(vertex) { texture_demand_live = false; }
+    // The chain's clip is not tested: the guard's depth already keeps the
+    // visible surface, and the chain's stages would be a ninth and tenth
+    // fragment storage buffer.
     let chain = portal_chains[vertex.chain];
     let rotation = portal_chain_rotation(chain);
     let eye = transpose(rotation) * (cameras[0].position_near.xyz - chain.content_to_drawn[3].xyz);

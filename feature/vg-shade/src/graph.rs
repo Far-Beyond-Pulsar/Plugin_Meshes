@@ -410,6 +410,11 @@ impl RenderPass for VgShadePass {
         self.gate.as_ref().is_none_or(|gate| gate.is_open())
     }
 
+    /// The shade's kernels and programs build off the frame.
+    fn needs_frame(&self) -> bool {
+        self.shade.kernels().compiling()
+    }
+
     fn name(&self) -> &'static str {
         self.run.names.shade
     }

@@ -42,15 +42,13 @@ fn the_shading_and_feedback_passes_build_at_the_default_limits() {
     }
 }
 
-/// The portal occurrence draw binds the vertex stage's 8 mesh buffers and the
-/// occurrence list and portal chains: 10 against the default 8. Pre-existing
-/// (not the texture entry buffer, which is fragment-only); the fix moves a
-/// frame or mesh contract (`docs/public/docs/engine-dev/memory/texture-streaming.md`, T-2).
+/// The portal occurrence draws bind the mesh buffers and the portal chains,
+/// within the same 8 a stage.
 #[test]
-#[ignore = "T-2: the portal occurrence vertex stage needs 10 storage buffers; needs an owner decision"]
-fn the_portal_occurrence_layout_builds_at_the_default_limits() {
+fn the_portal_occurrence_layouts_build_at_the_default_limits() {
     if let Some(error) = build_at_default_limits(|device| {
-        let _portals = GBufferPass::new(device).portal_occurrences(device);
+        let _shading = GBufferPass::new(device).portal_occurrences(device);
+        let _feedback = GBufferPass::feedback(device).portal_occurrences(device);
     }) {
         assert!(error.is_none(), "a layout the device refuses: {error:?}");
     }

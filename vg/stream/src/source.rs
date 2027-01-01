@@ -91,7 +91,7 @@ impl VgeoBytes {
     /// file through it and calls [`Self::open_reader`].
     // Helio-layer crate (below Pulsar, so no `engine_fs`): the caller passes a
     // real path from a tool or an example.
-    #[allow(clippy::disallowed_methods)]
+    #[expect(clippy::disallowed_methods)]
     pub fn open(path: &std::path::Path) -> Result<Self, String> {
         let file =
             std::fs::File::open(path).map_err(|e| format!("vgeo: {}: {e}", path.display()))?;

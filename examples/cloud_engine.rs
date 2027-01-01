@@ -529,7 +529,7 @@ impl PerfOverlay {
             PERF_OVERLAY_TEXTURE_WIDTH as usize,
             PERF_OVERLAY_TEXTURE_HEIGHT as usize,
             4,
-            ((PERF_OVERLAY_TEXTURE_HEIGHT as usize - FHEIGHT as usize) / 2) as i32,
+            ((PERF_OVERLAY_TEXTURE_HEIGHT as usize - FHEIGHT) / 2) as i32,
             &text,
             u32::MAX,
         )
@@ -599,7 +599,6 @@ impl PerfOverlay {
     }
 }
 
-#[allow(dead_code)]
 fn main() {
     run(false);
 }
@@ -1834,7 +1833,7 @@ impl State {
         // Cheap enough to call every frame, but the inspector UI doesn't
         // need it that often -- throttle to ~10 Hz at 60 fps.
         if let Some(agent) = &mut self.inspector_agent {
-            if self.frame % 6 == 0 {
+            if self.frame.is_multiple_of(6) {
                 agent.publish(&self.scene_db.world.telemetry_snapshot());
             }
         }

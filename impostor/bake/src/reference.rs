@@ -185,7 +185,7 @@ enum Walk {
 
 /// `origin + direction * t` through view `cell`, texel by texel, front to back
 /// (`impostor_walk`).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn walk(
     impostor: &Impostor,
     bounds: &[FrameBounds],

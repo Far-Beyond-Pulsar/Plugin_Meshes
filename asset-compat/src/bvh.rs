@@ -19,6 +19,7 @@
 //! - **Body.** A spike from each joint to the next, to see the motion by until
 //!   it is on a character.
 
+use solid_rs::SolidError;
 use solid_rs::builder::SceneBuilder;
 use solid_rs::geometry::{Primitive, SkinWeights, Transform, Vertex};
 use solid_rs::glam::{EulerRot, Mat4, Quat, Vec3};
@@ -27,7 +28,6 @@ use solid_rs::scene::{
     Skin,
 };
 use solid_rs::traits::{FormatInfo, LoadOptions, Loader, ReadSeek};
-use solid_rs::SolidError;
 
 /// Seconds to each side that the root's way is smoothed over: a step.
 const SMOOTH: f32 = 0.5;

@@ -968,7 +968,7 @@ pub struct Choice {
 /// `pixel_error` pixels at the distance from the eye to the placement's bounding sphere (L0 when
 /// none does); then thinning by rank: foliage below `thin.min_part_px`, short bark tubes below
 /// `thin.min_twig_px` of width. `frame`: rotate the survivors every frame (temporal thinning).
-#[allow(clippy::too_many_arguments)] // the CPU twin of the cull's inputs, each one a setting or the view
+#[expect(clippy::too_many_arguments)] // the CPU twin of the cull's inputs, each one a setting or the view
 pub fn choose(
     plant: &Plant,
     cooked: &Cooked,
@@ -993,7 +993,7 @@ pub fn choose(
 }
 
 /// [`choose`] with given per-plant values (the cook's choice tries them).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn choose_at(
     plant: &Plant,
     cooked: &Cooked,
@@ -1021,7 +1021,7 @@ pub fn choose_at(
 
 /// [`choose_at`] with the thinning rank of each placement: the renderer's is
 /// [`helio_clade_format::thinning::part_rank`], which piece goes first within each placed prototype.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn choose_ranked(
     plant: &Plant,
     cooked: &Cooked,

@@ -30,6 +30,7 @@ gpu = [
     "dep:helio-pass-instance-sets",
     "dep:helio-pass-object-batch",
     "dep:helio-pass-occlusion-cull",
+    "dep:helio-pass-baked-visibility",
     "dep:helio-pass-mesh-rays",
     "dep:helio-pass-shadow",
     "dep:helio-pass-transparent",
@@ -46,12 +47,13 @@ gpu = [
     "helio-mats/instances",
     "helio-mesh-api/gpu",
     "helio_component/gpu",
+    "helio_textures/gpu",
     "pulsar_scenedb/gpu",
     "engine_backend/render",
 ]
 # Preparing assets (impostor atlases, virtual geometry) on the preparation
 # thread. The editor's and the packager's: a game is built without it.
-prepare = ["gpu", "dep:asset_preparation", "dep:helio-clade-build", "dep:editor_task_queue", "dep:futures"]
+prepare = ["gpu", "dep:asset_preparation", "dep:helio-clade-build", "dep:editor_task_queue", "dep:futures", "dep:pulsar_nebula", "dep:tempfile"]
 # Scene editing widgets are needed only when the editor links this component.
 editor = ["prepare", "dep:gpui-ce", "dep:ui", "dep:ui_common", "pulsar_reflection/prims-gpui", "plugin_editor_api/editor"]
 
@@ -67,13 +69,17 @@ required-features = ["gpu"]
 engine_backend = { path = "../../../../crates/core/engine_backend", default-features = false }
 # The engine's shared pieces: the asset seams, images, movability.
 helio_component = { workspace = true }
+helio_textures = { workspace = true }
 # A crowd's poses and the strips of an impostor atlas, shared among workers.
-rayon = "1"
+rayon = { workspace = true }
 # Tables of entities that a crowd reads by the ten thousand a frame.
-rustc-hash = "2"
+rustc-hash = { workspace = true }
 smallvec = { workspace = true }
 # Decoding the one coarse level of a block-compressed atlas for its mean look (impostor_mean_reduce).
-bcdec_rs = { version = "0.2", optional = true }
+bcdec_rs = { workspace = true, optional = true }
+# The builds of preparing: virtual geometry runs as a builder, impostors in the
+# GPU lane. `bake` for the byte form of builder inputs.
+pulsar_nebula = { workspace = true, features = ["bake"], optional = true }
 helio = { workspace = true, optional = true }
 helio-core = { workspace = true, optional = true }
 helio-feature-api = { workspace = true, optional = true }
@@ -93,6 +99,7 @@ helio-pass-impostor = { workspace = true, optional = true }
 helio-pass-instance-sets = { workspace = true, optional = true }
 helio-pass-object-batch = { workspace = true, optional = true }
 helio-pass-occlusion-cull = { workspace = true, optional = true }
+helio-pass-baked-visibility = { workspace = true, optional = true }
 helio-pass-mesh-rays = { workspace = true, optional = true }
 helio-pass-shadow = { workspace = true, optional = true }
 helio-pass-transparent = { workspace = true, optional = true }
@@ -101,7 +108,7 @@ helio-vg-format = { workspace = true, optional = true }
 helio-vg-stream = { workspace = true, optional = true }
 helio-vg-build = { workspace = true, optional = true }
 # The simpler levels of an imported skinned mesh (`import::simpler`).
-meshopt = { version = "=0.7.0", optional = true }
+meshopt = { workspace = true, optional = true }
 # Clade: the cooked file (read by the store) and, preparing, the cook (`clade_prepare`).
 helio-clade-format = { workspace = true, optional = true }
 helio-clade-build = { workspace = true, optional = true }
@@ -125,7 +132,6 @@ pulsar_settings = { workspace = true }
 # The model importer (`asset_import::ImporterRegistration`) and the record
 # migrations (`pulsar_class::records::RecordMigrationRegistration`).
 asset_import = { workspace = true, optional = true }
-pulsar_class = { workspace = true }
 # The virtual-geometry project settings (`vg_settings`).
 pulsar-config = { workspace = true }
 plugin_editor_api = { workspace = true }
@@ -141,6 +147,8 @@ glam = { workspace = true, features = ["serde"] }
 image = { workspace = true, optional = true }
 thiserror = { workspace = true }
 wgpu = { workspace = true, optional = true }
+# The scratch project an impostor bake for another machine is staged in.
+tempfile = { workspace = true, optional = true }
 gpui-ce = { workspace = true, optional = true }
 ui = { workspace = true, optional = true }
 ui_common = { workspace = true, optional = true }
@@ -153,8 +161,8 @@ profiling = { workspace = true }
 
 [dev-dependencies]
 # The unit tests: headless devices and WGSL validation.
-pollster = "=0.4.0"
-naga = { version = "31", features = ["wgsl-in"] }
+pollster = { workspace = true }
+naga = { workspace = true, features = ["wgsl-in"] }
 tempfile = { workspace = true }
 
 [[example]]

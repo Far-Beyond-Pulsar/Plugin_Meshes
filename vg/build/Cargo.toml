@@ -9,10 +9,13 @@ license = "MIT OR Apache-2.0"
 helio-vg-format = { workspace = true }
 helio-vg-codec = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
-rayon = "1"
-meshopt = "=0.7.0"
+rayon = { workspace = true }
+meshopt = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
 image = { workspace = true }
 zstd = { version = "0.13", default-features = false }
+
+[lints]
+workspace = true
