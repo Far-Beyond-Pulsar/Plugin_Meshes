@@ -130,7 +130,7 @@ pub const TRACER: &str = "meshes";
 pub fn tracer() -> Tracer {
     Tracer {
         name: TRACER,
-        supported: Arc::new(|env| helio_feature_api::ray_queries_supported(env)),
+        supported: Arc::new(helio_feature_api::ray_queries_supported),
         trace: Arc::new(|build, stream, id| {
             // Every mesh that casts draws a shadow map.
             if stream.shadow_maps {

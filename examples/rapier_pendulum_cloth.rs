@@ -435,8 +435,8 @@ impl AppState {
         // Link side-by-side nodes in each row to make the whole structure cloth-like
         for row in 0..chain_length {
             for chain_idx in 0..(chain_count - 1) {
-                let a = self.segments[(chain_idx * chain_length + row) as usize].body_handle;
-                let b = self.segments[((chain_idx + 1) * chain_length + row) as usize].body_handle;
+                let a = self.segments[chain_idx * chain_length + row].body_handle;
+                let b = self.segments[(chain_idx + 1) * chain_length + row].body_handle;
                 let mut side_joint = SphericalJoint::new();
                 side_joint.set_local_anchor1(Vector::new(0.0, 0.0, chain_spacing * 0.5));
                 side_joint.set_local_anchor2(Vector::new(0.0, 0.0, -chain_spacing * 0.5));
@@ -595,7 +595,7 @@ impl AppState {
         self.frame_count += 1;
         self.time_render_end = Some(std::time::Instant::now());
 
-        if self.frame_count % 60 == 0 {
+        if self.frame_count.is_multiple_of(60) {
             eprintln!(
                 "Rapier Pendulum: frame {} segments={} sim={}",
                 self.frame_count,

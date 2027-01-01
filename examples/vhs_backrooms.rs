@@ -178,8 +178,8 @@ fn carve_pt(grid: &mut [Vec<Cell>], ceiling_h: &mut [Vec<f32>], x: i32, y: i32, 
 }
 
 fn carve_corridor(
-    grid: &mut Vec<Vec<Cell>>,
-    ceiling_h: &mut Vec<Vec<f32>>,
+    grid: &mut [Vec<Cell>],
+    ceiling_h: &mut [Vec<f32>],
     rng: &mut Rng,
     from: (i32, i32),
     to: (i32, i32),
@@ -491,7 +491,7 @@ struct FlickerLight {
 }
 
 impl FlickerLight {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         main_id: Entity,
         fill_id: Entity,

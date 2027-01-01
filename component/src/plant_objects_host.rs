@@ -284,13 +284,13 @@ impl PlantObjectsHost {
             return;
         }
         self.unordered = true;
-        if let Some((key, _)) = self.objects.remove(&entity) {
-            if let Some(mesh) = self.meshes.get_mut(&key) {
-                mesh.objects.remove(&entity);
-                if mesh.objects.is_empty() {
-                    self.meshes.remove(&key);
-                    self.wants_changed = true;
-                }
+        if let Some((key, _)) = self.objects.remove(&entity)
+            && let Some(mesh) = self.meshes.get_mut(&key)
+        {
+            mesh.objects.remove(&entity);
+            if mesh.objects.is_empty() {
+                self.meshes.remove(&key);
+                self.wants_changed = true;
             }
         }
         let Some((key, content)) = object else {

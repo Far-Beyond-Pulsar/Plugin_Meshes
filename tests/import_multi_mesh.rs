@@ -63,14 +63,13 @@ fn each_mesh_of_a_source_gets_its_own_file() {
         .find_source("props.obj")
         .unwrap()
         .clone();
-    let mut meshes: Vec<String> = std::iter::once(record.asset.clone())
-        .chain(
-            record
-                .outputs
-                .iter()
-                .filter(|o| o.kind == "mesh")
-                .map(|o| o.path.clone()),
-        )
+    // Every mesh is recorded with its name, the main asset too.
+    assert!(record.outputs.iter().any(|o| o.path == record.asset));
+    let mut meshes: Vec<String> = record
+        .outputs
+        .iter()
+        .filter(|o| o.kind == "mesh")
+        .map(|o| o.path.clone())
         .collect();
     meshes.sort();
     assert_eq!(
