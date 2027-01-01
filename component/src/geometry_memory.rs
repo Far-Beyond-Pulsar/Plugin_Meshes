@@ -28,13 +28,20 @@ pub use table::{memory_rows, track, MEMORY_COLUMNS};
 
 #[cfg(feature = "gpu")]
 mod table {
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::sync::{Arc, Mutex, PoisonError, Weak};
+    use std::time::Duration;
 
     use helio_mesh_api::PackedVertex;
+    use pulsar_scene_model::attachments::ComponentOwner;
+    use pulsar_scene_model::components::Name;
+    use pulsar_scene_model::SceneWorldExt as _;
     use pulsar_scenedb::gpu::{GpuMirrorHandle, SceneGpuStore};
 
     use super::NAMES;
+
+    /// The most object names one row spells out.
+    const SHOWN: usize = 4;
 
     /// The stores whose pools are listed.
     static STORES: Mutex<Vec<Weak<SceneGpuStore>>> = Mutex::new(Vec::new());
@@ -59,8 +66,47 @@ mod table {
         users: u64,
     }
 
+    /// The names of the objects that show each mesh asset. A scene busy being
+    /// written for longer than a moment is left out this time.
+    fn objects() -> HashMap<String, BTreeSet<String>> {
+        let mut objects: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for scene in engine_backend::scene::live_scenes() {
+            let Some(scene) = scene.try_read_for(Duration::from_millis(20)) else {
+                continue;
+            };
+            let world = &scene.world;
+            let meshes = world.query::<(&crate::StaticMeshComponent, &ComponentOwner)>();
+            for (_, (mesh, owner)) in meshes {
+                let asset = mesh.mesh_asset.as_str();
+                if asset.is_empty() {
+                    continue;
+                }
+                let name = world.get::<Name>(owner.entity()).map(|name| name.0.clone());
+                let name = name.or_else(|| world.stable_id_of(owner.entity()).map(str::to_owned));
+                if let Some(name) = name {
+                    objects.entry(asset.to_owned()).or_default().insert(name);
+                }
+            }
+        }
+        objects
+    }
+
+    /// ": a, b and 2 more", or nothing for no objects.
+    fn spelled(objects: Option<&BTreeSet<String>>) -> String {
+        let Some(objects) = objects else {
+            return String::new();
+        };
+        let shown: Vec<_> = objects.iter().take(SHOWN).map(String::as_str).collect();
+        let mut text = format!(": {}", shown.join(", "));
+        if objects.len() > SHOWN {
+            text += &format!(" and {} more", objects.len() - SHOWN);
+        }
+        text
+    }
+
     /// Every geometry content in the live stores' mesh pools, the largest first:
-    /// its asset, how many rows and leases use it, and its bytes in each pool.
+    /// its asset, how many rows and leases use it, the objects that show it,
+    /// and its bytes in each pool.
     /// Meshes whose vertices move have ranges of their own and are not here.
     pub fn memory_rows() -> Vec<engine_backend::services::memory_owners::MemoryRow> {
         let stores: Vec<_> = STORES
@@ -93,17 +139,19 @@ mod table {
                 *key,
             )
         });
+        let objects = objects();
         let names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
         held.into_iter()
             .map(|(key, held)| {
-                let name = names
-                    .as_ref()
-                    .and_then(|names| names.get(&key))
-                    .cloned()
-                    .unwrap_or_else(|| format!("{key:032x}"));
+                let asset = names.as_ref().and_then(|names| names.get(&key));
+                let name = asset.cloned().unwrap_or_else(|| format!("{key:032x}"));
                 let users = if held.users == 1 { "use" } else { "uses" };
                 engine_backend::services::memory_owners::MemoryRow {
-                    label: format!("{name} ({} {users})", held.users),
+                    label: format!(
+                        "{name} ({} {users}){}",
+                        held.users,
+                        spelled(asset.and_then(|asset| objects.get(asset)))
+                    ),
                     bytes: vec![held.vertex_bytes, held.index_bytes],
                 }
             })
