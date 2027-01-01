@@ -321,6 +321,7 @@ impl RenderHostPart for MeshesHostPart {
         device: &Arc<wgpu::Device>,
         mirror: &GpuMirrorHandle,
     ) -> Vec<Box<dyn SceneDerivation>> {
+        crate::geometry_memory::track(mirror);
         let skins = crate::skin_cache::SkinCache::new(device.clone());
         let skin_buffers = skins.derivation();
         self.skin_cache = Some(skins);

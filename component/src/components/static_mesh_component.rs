@@ -779,6 +779,8 @@ fn bind_loaded_mesh(
         // No content id from the file: this load of this asset.
         (id.0 ^ u128::from(version).rotate_left(64)).max(1)
     });
+    crate::geometry_memory::name(component.geometry_key.0, component.mesh_asset.as_str());
+    crate::geometry_memory::name(mesh.content_id, component.mesh_asset.as_str());
     #[cfg(feature = "gpu")]
     show_loaded_fallback(component, &mesh);
 }
