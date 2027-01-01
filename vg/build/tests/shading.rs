@@ -151,6 +151,7 @@ fn uv_sphere(rings: u32, segments: u32) -> (Vec<[f32; 3]>, Vec<u8>, Vec<u32>) {
                     uv0: [segment as f32 / segments as f32, ring as f32 / rings as f32],
                     uv1: [segment as f32 / segments as f32, ring as f32 / rings as f32],
                     color: helio_vg_format::VertexAttr::WHITE,
+                    facet: 0,
                 }
                 .encode(),
             );

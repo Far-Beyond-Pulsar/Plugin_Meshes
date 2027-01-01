@@ -963,6 +963,7 @@ mod tests {
                     uv0: [0.25; 2],
                     uv1: [(v / 4) as f32 / 16.0; 2],
                     color: helio_vg_format::VertexAttr::WHITE,
+                    facet: 0,
                 }
                 .encode()
             })

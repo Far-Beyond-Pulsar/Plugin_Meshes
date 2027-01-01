@@ -89,7 +89,9 @@ pub use skin::Skin;
 /// Revision 26 (23 to 25 were never merged) goes on in volume cells where the loose pieces of a
 /// mesh take fewer of them, with trunks once they are thinner than a cell, and lets clusters
 /// that waited two levels move further.
-pub const COOK_REVISION: u32 = 26;
+/// Revision 27 keeps the facet of each of the mesh's vertices
+/// ([`helio_vg_format::VertexAttr::facet`]), which every earlier cook has as 0: none.
+pub const COOK_REVISION: u32 = 27;
 
 pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {
     header.asset.flags >> 16 == COOK_REVISION

@@ -634,6 +634,7 @@ fn between(source: &Source, corners: [u32; 3], w: [f32; 3]) -> VertexAttr {
             uv0: [0.0; 2],
             uv1: [0.0; 2],
             color: VertexAttr::WHITE,
+            facet: 0,
         })
     });
     fn mix<const N: usize>(
@@ -650,6 +651,7 @@ fn between(source: &Source, corners: [u32; 3], w: [f32; 3]) -> VertexAttr {
         uv0: mix(&of, w, |a| a.uv0),
         uv1: mix(&of, w, |a| a.uv1),
         color: mix(&of, w, |a| a.color),
+        facet: 0,
     }
 }
 

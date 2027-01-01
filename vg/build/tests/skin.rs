@@ -502,6 +502,7 @@ fn a_skinned_page_is_stored_as_streams() {
             uv0: uv,
             uv1: uv,
             color: helio_vg_format::VertexAttr::WHITE,
+            facet: 0,
         }
         .encode()
     };

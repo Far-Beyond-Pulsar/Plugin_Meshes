@@ -79,6 +79,7 @@ fn cooked(corners: &[Corner], indices: &[u32]) -> Vec<u8> {
             uv0: corner.uv,
             uv1: [0.0; 2],
             color: [1.0; 4],
+            facet: 0,
         }
         .encode()
     });

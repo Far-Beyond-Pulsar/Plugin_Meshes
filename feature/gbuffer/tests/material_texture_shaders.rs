@@ -99,6 +99,7 @@ fn depth_cutouts_validate_for_native_and_expanded_texture_bindings() {
                 helio_light_api::SHADOW_ATLAS_SNIPPET,
                 helio_mesh_api::DRAW_ROWS_SNIPPET,
                 helio_mesh_api::SKINNING_SNIPPET,
+                helio_mesh_api::FACETS_SNIPPET,
                 helio_mesh_api::MESH_VERTEX_COLOR_SNIPPET,
                 helio_frame_api::rays::stream::SNIPPET,
                 helio_mesh_api::SHADOW_PAGES_SNIPPET,

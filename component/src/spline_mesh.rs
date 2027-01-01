@@ -129,12 +129,15 @@ pub fn bend(
         });
     }
 
+    let mut geometry = MeshUpload {
+        vertices: out,
+        indices,
+    };
+    helio_mesh_api::mark_facets(&mut geometry);
     Ok(MeshAssetUpload {
-        bounds: MeshLocalBounds::from_vertices(&out).unwrap_or(MeshLocalBounds::EMPTY),
-        geometry: MeshUpload {
-            vertices: out,
-            indices,
-        },
+        bounds: MeshLocalBounds::from_vertices(&geometry.vertices)
+            .unwrap_or(MeshLocalBounds::EMPTY),
+        geometry,
         sections,
         material_slots: source.material_slots.clone(),
         settings: source.settings,

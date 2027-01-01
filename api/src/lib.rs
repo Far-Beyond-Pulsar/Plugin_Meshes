@@ -38,6 +38,7 @@ mod draw_segments;
 pub mod draw_slots;
 #[cfg(feature = "gpu")]
 mod emitters;
+mod facets;
 #[cfg(feature = "host-rows")]
 pub mod host_rows;
 #[cfg(feature = "gpu")]
@@ -89,6 +90,8 @@ pub mod vg_cost;
 pub use vg_columns::{
     vg_published_instances, vg_run_instances, VgPublishedInstances, VgRunInstances,
 };
+
+pub use facets::{mark_facets, unpack_facet};
 
 pub use asset_types::{MeshUpload, PackedVertex, SectionedMeshUpload, SkinVertex};
 #[cfg(feature = "gpu")]

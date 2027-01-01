@@ -8,14 +8,18 @@ struct VgVertexAttr {
     bitangent_sign: f32,
     uv0: vec2<f32>,
     uv1: vec2<f32>,
+    // The top byte of the normal's word (`VertexAttr::facet`; a cell's cover).
+    facet: u32,
 }
 
 fn vgd_attr(cluster_slot: u32, p: VgdPos, v: u32) -> VgVertexAttr {
     let w = vgd_page_word(cluster_slot) + (p.attr_byte >> 2u) + v * (VGD_ATTR_STRIDE / 4u);
-    let n = unpack4x8snorm(vg_page_pool[w]);
+    let normal = vg_page_pool[w];
+    let n = unpack4x8snorm(normal);
     let t = unpack4x8snorm(vg_page_pool[w + 1u]);
     var a: VgVertexAttr;
     a.normal = n.xyz;
+    a.facet = normal >> 24u;
     a.tangent = t.xyz;
     a.bitangent_sign = select(-1.0, 1.0, t.w >= 0.0);
     a.uv0 = unpack2x16float(vg_page_pool[w + 2u]);

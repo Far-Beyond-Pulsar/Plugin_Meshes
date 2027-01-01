@@ -1250,6 +1250,7 @@ mod tests {
                     normal: [0.0, 0.0, 1.0],
                     uv0: [p[0] / N as f32 + slid / N as f32, p[1] / N as f32],
                     uv1: [0.0; 2],
+                    facet: 0,
                     ..VertexAttr::decode(&[0; helio_vg_format::ATTR_STRIDE as usize]).unwrap()
                 })
             };

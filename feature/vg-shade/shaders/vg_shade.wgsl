@@ -321,6 +321,12 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     if any(colors != vec3<u32>(0xffffffffu)) {
         material_vertex_color = mesh_color(colors.x) * b.x + mesh_color(colors.y) * b.y + mesh_color(colors.z) * b.z;
     }
+    // The corners of a coarse triangle may come from different facets: the least turn of the three.
+    // A cell keeps its cover in that byte.
+    if !cells {
+        let pixel = mesh_pixel_size(p0 * bary.dx.x + p1 * bary.dx.y + p2 * bary.dx.z, p0 * bary.dy.x + p1 * bary.dy.y + p2 * bary.dy.z);
+        specular_aa_facet_turn = min(mesh_facet_turn(a0.facet, pixel), min(mesh_facet_turn(a1.facet, pixel), mesh_facet_turn(a2.facet, pixel)));
+    }
     texture_demand_take_turn(point.index, globals.frame);
     var surface = radiant_eval_surface(material, material_tex, material_input);
     // A thin surface lets light through as its row says

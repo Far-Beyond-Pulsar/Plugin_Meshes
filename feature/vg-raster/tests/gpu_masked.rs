@@ -807,6 +807,7 @@ fn cell_look(normal: Vec3, cover: f32, uv: [f32; 2]) -> [u8; 16] {
         uv0: uv,
         uv1: [0.0; 2],
         color: helio_vg_format::VertexAttr::WHITE,
+        facet: 0,
     };
     helio_vg_format::cell_record(&look, cover)
 }

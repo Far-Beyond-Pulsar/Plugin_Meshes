@@ -26,6 +26,7 @@
 //!use texture_feedback
 //!use frame_surface
 //!use mesh_draw_rows
+//!use mesh_facets
 //!use mesh_skinning
 //!use mesh_vertex_color
 //!use portal_chain
@@ -159,6 +160,9 @@ struct VertexOutput {
     // The view it is drawn in (`helio_view`): 0 the frame's own, else the
     // portal chain's.
     @location(9) @interpolate(flat) view: u32,
+    // The triangle's facet (`mesh_facet`) and the point in the mesh's own space.
+    @location(10) @interpolate(flat) facet: u32,
+    @location(11) mesh_position: vec3<f32>,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -200,6 +204,8 @@ fn vs_main(
     out.bitangent_sign = instance_bitangent_sign(inst, vertex.tangent);
     out.material_id    = inst.material_id;
     out.vertex_color   = mesh_color(vertex.color);
+    out.facet          = mesh_facet(vertex.normal);
+    out.mesh_position  = local_position;
     out.world_scale    = (length(inst.transform[0].xyz) + length(inst.transform[1].xyz)
         + length(inst.transform[2].xyz)) / 3.0 * length(space[0].xyz);
     out.view           = helio_view;
@@ -503,6 +509,7 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
     );
     // The material's own surface, its graph run (colour, opacity, normal,
     // roughness, emission per pixel).
+    specular_aa_facet_turn = mesh_facet_turn(input.facet, mesh_pixel_size(dpdx(input.mesh_position), dpdy(input.mesh_position)));
     let s = radiant_eval_surface(material, material_tex, material_input);
 
     var alpha = clamp(s.alpha, 0.0, 1.0);
@@ -681,6 +688,7 @@ fn fs_feedback(input: VertexOutput) {
         cameras[helio_view].position_near.xyz, globals.frame,
     );
     // The surface's own reads (its graph's), the same the shading entry makes.
+    specular_aa_facet_turn = mesh_facet_turn(input.facet, mesh_pixel_size(dpdx(input.mesh_position), dpdy(input.mesh_position)));
     let surface = radiant_eval_surface(material, material_tex, material_input);
     if surface.alpha <= 0.001 { discard; }
 }

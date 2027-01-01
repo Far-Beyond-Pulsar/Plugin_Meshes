@@ -1231,6 +1231,7 @@ fn cut_geometry(
                     uv0: [0.0; 2],
                     uv1: [0.0; 2],
                     color: helio_vg_format::VertexAttr::WHITE,
+                    facet: 0,
                 },
             );
             let mut vertex = PackedVertex::from_components(
@@ -1244,6 +1245,7 @@ fn cut_geometry(
             if let Some(&color) = proxy.colors.get(at) {
                 vertex.color = color;
             }
+            vertex.set_facet(attr.facet);
             vertex
         })
         .collect();
@@ -2395,6 +2397,7 @@ mod tests {
             uv0: [0.25, 0.5],
             uv1: [0.75, 1.0],
             color: helio_vg_format::VertexAttr::WHITE,
+            facet: 0,
         }
         .encode();
         let proxy = helio_vg_stream::ProxyBuild {

@@ -244,6 +244,7 @@ fn beads(count: usize, segments: usize) -> TestMesh {
                     uv0: [u, v],
                     uv1: [u, v],
                     color: helio_vg_format::VertexAttr::WHITE,
+                    facet: 0,
                 };
                 attributes.extend(attr.encode());
             }
@@ -946,6 +947,7 @@ fn a_file_takes_twenty_bytes_a_source_triangle_at_most() {
                 uv0: *uv,
                 uv1: *uv,
                 color: helio_vg_format::VertexAttr::WHITE,
+                facet: 0,
             }
             .encode()
         })
@@ -957,5 +959,49 @@ fn a_file_takes_twenty_bytes_a_source_triangle_at_most() {
     assert!(
         per_triangle <= 20.0,
         "{per_triangle:.2} bytes a source triangle"
+    );
+}
+
+/// Every level of detail keeps the facet its vertices came with.
+#[test]
+fn facets_reach_every_level() {
+    const FACET: u8 = 17 << 3 | 5;
+    let mut mesh = beads(4, 18);
+    for record in mesh
+        .attributes
+        .as_chunks_mut::<{ ATTR_STRIDE as usize }>()
+        .0
+    {
+        assert_eq!(record[3], 0);
+        record[3] = FACET;
+    }
+    let file = build_vgeo(&mesh.input(), &opts()).unwrap();
+    let r = VgeoReader::parse(&file).unwrap();
+    let (mut leaves, mut coarser) = (0, 0);
+    for p in 0..r.header.asset.page_count {
+        let page = r.page(p).unwrap();
+        for (i, c) in page.clusters().unwrap().iter().enumerate() {
+            // A cell keeps its cover in that byte.
+            if c.flags & GpuCluster::FLAG_CELLS != 0 {
+                continue;
+            }
+            for record in page
+                .decode_cluster(i as u32)
+                .unwrap()
+                .attributes
+                .chunks_exact(ATTR_STRIDE as usize)
+            {
+                assert_eq!(VertexAttr::decode(record).unwrap().facet, FACET);
+            }
+            if c.flags & GpuCluster::FLAG_LEAF != 0 {
+                leaves += 1;
+            } else {
+                coarser += 1;
+            }
+        }
+    }
+    assert!(
+        leaves > 0 && coarser > 0,
+        "{leaves} leaves, {coarser} coarser"
     );
 }
