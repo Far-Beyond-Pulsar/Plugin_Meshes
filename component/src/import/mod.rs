@@ -126,6 +126,7 @@ impl Importer for ModelImporter {
         let keep = plant || (usd && settings.keep_instances && !settings.combine_meshes);
         let scene = mesh_cache::load_import_scene(source, options, keep)?;
         let lamps = placed::lamps(&scene);
+        let scene_warnings = scene.source_warnings.clone();
         let (surfaces, missing) = surfaces_of(&scene, source, asset, Settings::read(options));
         let skins: Vec<_> = scene.rigs.iter().map(|rig| rig.source_skin).collect();
         let animations = match scene.rigs.is_empty() {
@@ -134,6 +135,7 @@ impl Importer for ModelImporter {
         };
         let mut imported = self.write(scene, source, asset, options, previous, plant, surfaces)?;
         imported.missing = missing;
+        imported.missing.extend(scene_warnings);
         if !animations.is_empty() {
             imported.missing.push(format!(
                 "animations {animations} (turn on \"Node animations\" to keep them)"
@@ -217,6 +219,27 @@ fn may_write(asset: &Path, file: &Path) -> bool {
             || ext == instances::EXTENSION
             || (ext == helio_clade_format::source::EXTENSION && name == stem))
         && (name == stem || name.starts_with(&format!("{stem}_")))
+}
+
+/// Write an image the source holds inside itself into `dir`, as a file a
+/// material can name. `None` for a kind of image nothing reads, or a file that
+/// cannot be written.
+fn write_embedded(
+    image: &helio_asset_compat::EmbeddedImage,
+    dir: &Path,
+    stem: &str,
+) -> Option<PathBuf> {
+    let extension = match image.data.get(..4)? {
+        [0x89, b'P', b'N', b'G'] => "png",
+        [0xff, 0xd8, 0xff, _] => "jpg",
+        _ => return None,
+    };
+    engine_fs::virtual_fs::create_dir_all(dir).ok()?;
+    let path = dir.join(format!("{stem}_image{}.{extension}", image.image));
+    if engine_fs::virtual_fs::read_file(&path).ok().as_deref() != Some(&*image.data) {
+        engine_fs::virtual_fs::save_file(&path, &image.data).ok()?;
+    }
+    Some(path)
 }
 
 /// Make each `(slot, material)` the native mesh's default for that slot, for
@@ -487,6 +510,32 @@ fn surfaces_of(
                         material.gpu.flags & helio_mats::FLAG_DOUBLE_SIDED != 0
                     }),
             };
+            // A glTF's own images are read from the document, below.
+            if !complete {
+                let images_dir = asset
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(format!("{model_stem}_images"));
+                for image in scene.embedded_images.iter().filter(|i| i.material == slot) {
+                    let Some(path) = write_embedded(image, &images_dir, model_stem) else {
+                        continue;
+                    };
+                    for &role in roles_of(image.semantic, settings) {
+                        surface.images.push(SourceImage {
+                            role,
+                            path: path.clone(),
+                            uv_set: image.uv_channel,
+                            transform: SourceUvTransform {
+                                offset: image.transform.offset,
+                                scale: image.transform.scale,
+                                rotation: image.transform.rotation_radians,
+                            },
+                            green_down: false,
+                            strength: 1.0,
+                        });
+                    }
+                }
+            }
             if complete {
                 let extras = document
                     .as_ref()

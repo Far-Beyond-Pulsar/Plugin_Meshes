@@ -37,8 +37,9 @@ pub use rig_converter::{
 };
 pub use rig_morphs::{ImportedCurve, RigMorphDelta};
 pub use scene_converter::{
-    ConvertedMesh, ConvertedMeshSection, ConvertedScene, ConvertedSectionedMesh, LightSource,
-    MaterialCoverage, MaterialFactors, MaterialImage, MaterialSource, MeshInstance, convert_scene,
+    ConvertedMesh, ConvertedMeshSection, ConvertedScene, ConvertedSectionedMesh, EmbeddedImage,
+    LightSource, MaterialCoverage, MaterialFactors, MaterialImage, MaterialSource, MeshInstance,
+    convert_scene,
 };
 /// Which files a glTF may name.
 pub use solid_gltf::uri as gltf_uri;
