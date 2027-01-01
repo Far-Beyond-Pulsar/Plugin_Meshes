@@ -146,3 +146,40 @@ fn a_file_another_source_made_since_is_left_alone() {
     assert_eq!(width(root, "house_Wall_2.mesh"), 4.0);
     assert_eq!(width(root, "house_Door.mesh"), 3.0);
 }
+
+#[test]
+fn an_import_that_fails_part_way_takes_its_new_files_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let first = source(&[("Door", 1.0)]);
+    import(root, "house.usda", &first, &[]);
+    let door = std::fs::read(root.join("house.mesh")).unwrap();
+
+    // A folder where the third mesh belongs stops the import there.
+    std::fs::create_dir(root.join("house_Roof.mesh")).unwrap();
+    let second = root.join("house.usda");
+    std::fs::write(
+        &second,
+        source(&[("Door", 2.0), ("Wall", 3.0), ("Roof", 4.0)]),
+    )
+    .unwrap();
+    let previous = Previous {
+        project_root: root,
+        outputs: &[],
+    };
+    let failed = ModelImporter.import(
+        &second,
+        &root.join("house.mesh"),
+        &OptionValues::new(),
+        &previous,
+    );
+
+    assert!(failed.is_err());
+    assert!(!root.join("house_Door.mesh").exists());
+    assert!(!root.join("house_Wall.mesh").exists());
+    assert_eq!(
+        std::fs::read(root.join("house.mesh")).unwrap(),
+        door,
+        "what was there before is left"
+    );
+}

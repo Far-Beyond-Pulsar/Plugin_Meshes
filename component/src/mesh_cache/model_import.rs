@@ -578,6 +578,8 @@ pub fn write_static_mesh(
 /// What [`write_mesh_parts`] wrote for one mesh of the source.
 #[derive(Debug)]
 pub struct WrittenPart {
+    /// Whether this write made the file.
+    pub new: bool,
     /// Index of the [`helio_asset_compat::ConvertedScene::parts`] entry.
     pub part: usize,
     /// The mesh's name in the source (`Name_2` for a second instance).
@@ -638,8 +640,16 @@ pub fn write_mesh_parts(
                 target
             }
         };
-        let path = write_mesh_asset(upload, &target)?;
+        let new = !engine_fs::virtual_fs::exists(&target).unwrap_or(true);
+        let path = match write_mesh_asset(upload, &target) {
+            Ok(path) => path,
+            Err(error) => {
+                remove_new_parts(&written);
+                return Err(error);
+            }
+        };
         written.push(WrittenPart {
+            new,
             part: index,
             name: part.name.clone(),
             path,
@@ -650,6 +660,16 @@ pub fn write_mesh_parts(
         return Err("model contained no sectioned mesh geometry".to_string());
     }
     Ok(written)
+}
+
+/// Take away what a failed import added. A file that was there before stays:
+/// it holds the new mesh already, and something may name it.
+pub fn remove_new_parts(written: &[WrittenPart]) {
+    for part in written.iter().filter(|part| part.new) {
+        if let Err(error) = engine_fs::virtual_fs::delete_path(&part.path) {
+            tracing::warn!("could not remove {}: {error}", part.path.display());
+        }
+    }
 }
 
 /// Write one source part at a host-selected path, retaining its default materials.
