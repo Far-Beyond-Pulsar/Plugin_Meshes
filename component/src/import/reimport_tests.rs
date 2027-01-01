@@ -238,3 +238,101 @@ fn a_new_import_takes_the_files_unit_and_an_older_one_keeps_its_size() {
     // Its file is there and no record says how it was made.
     assert_eq!(run(None).1, 100.0);
 }
+
+/// A stored zip of `files`, which is what a `.usdz` is.
+fn usdz(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let crc = |bytes: &[u8]| {
+        !bytes.iter().fold(!0u32, |crc, &byte| {
+            (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+                (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg())
+            })
+        })
+    };
+    let (mut out, mut directory) = (Vec::new(), Vec::new());
+    for (name, data) in files {
+        let mut fields = Vec::new();
+        for half in [20u16, 0, 0, 0, 0x21] {
+            fields.extend(half.to_le_bytes());
+        }
+        for word in [crc(data), data.len() as u32, data.len() as u32] {
+            fields.extend(word.to_le_bytes());
+        }
+        for half in [name.len() as u16, 0] {
+            fields.extend(half.to_le_bytes());
+        }
+        let at = out.len() as u32;
+        out.extend(b"PK\x03\x04");
+        out.extend(&fields);
+        out.extend(name.bytes());
+        out.extend(*data);
+        directory.extend(b"PK\x01\x02");
+        directory.extend(20u16.to_le_bytes());
+        directory.extend(&fields);
+        directory.extend([0u8; 10]);
+        directory.extend(at.to_le_bytes());
+        directory.extend(name.bytes());
+    }
+    let (at, length) = (out.len() as u32, directory.len() as u32);
+    let count = (files.len() as u16).to_le_bytes();
+    out.extend(directory);
+    out.extend(b"PK\x05\x06\0\0\0\0");
+    out.extend(count);
+    out.extend(count);
+    out.extend(length.to_le_bytes());
+    out.extend(at.to_le_bytes());
+    out.extend([0u8; 2]);
+    out
+}
+
+#[test]
+fn a_usdz_gives_the_image_it_holds_and_reports_a_skeleton_it_drops() {
+    const LAYER: &str = r#"#usda 1.0
+def Mesh "Box" {
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+    texCoord2f[] primvars:st = [(0, 0), (1, 0), (0, 1)] (interpolation = "vertex")
+    rel material:binding = </Look>
+}
+def Material "Look" {
+    token outputs:surface.connect = </Look/Surface.outputs:surface>
+    def Shader "Surface" {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor.connect = </Look/Image.outputs:rgb>
+        token outputs:surface
+    }
+    def Shader "Image" {
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @textures/wood.png@
+        float3 outputs:rgb
+    }
+}
+def Skeleton "Bones" {
+}
+"#;
+    let png = [0x89, b'P', b'N', b'G', 1, 2, 3];
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("box.usdz");
+    let archive = usdz(&[("box.usda", LAYER.as_bytes()), ("textures/wood.png", &png)]);
+    std::fs::write(&file, archive).unwrap();
+    let previous = Previous {
+        project_root: root,
+        outputs: &[],
+    };
+    let imported = ModelImporter
+        .import(
+            &file,
+            &root.join("box.mesh"),
+            &OptionValues::new(),
+            &previous,
+        )
+        .unwrap();
+
+    assert_eq!(
+        imported.missing,
+        ["skeletons and their animations are not read"]
+    );
+    let image = &imported.surfaces[0].images[0];
+    assert_eq!(std::fs::read(&image.path).unwrap(), png);
+}

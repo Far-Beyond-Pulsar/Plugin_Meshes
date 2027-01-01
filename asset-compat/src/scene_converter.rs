@@ -206,6 +206,28 @@ fn material_factors(material: &solid_rs::scene::Material) -> MaterialFactors {
     }
 }
 
+/// The texture slots `material` fills.
+fn texture_slots(
+    material: &solid_rs::scene::Material,
+) -> impl Iterator<Item = (TextureSemantic, &solid_rs::scene::TextureRef)> {
+    [
+        (TextureSemantic::BaseColor, &material.base_color_texture),
+        (TextureSemantic::Normal, &material.normal_texture),
+        (
+            TextureSemantic::MetallicRoughness,
+            &material.metallic_roughness_texture,
+        ),
+        (TextureSemantic::Occlusion, &material.occlusion_texture),
+        (TextureSemantic::Emissive, &material.emissive_texture),
+        (
+            TextureSemantic::SpecularColor,
+            &material.specular_color_texture,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(semantic, slot)| Some((semantic, slot.as_ref()?)))
+}
+
 /// The name and located image files of each source material, parallel to
 /// `scene.materials`.
 fn collect_material_sources(scene: &Scene, base_dir: &std::path::Path) -> Vec<MaterialSource> {
@@ -219,23 +241,7 @@ fn collect_material_sources(scene: &Scene, base_dir: &std::path::Path) -> Vec<Ma
                 images: Vec::new(),
                 missing: Vec::new(),
             };
-            for (slot, semantic) in [
-                (&material.base_color_texture, TextureSemantic::BaseColor),
-                (&material.normal_texture, TextureSemantic::Normal),
-                (
-                    &material.metallic_roughness_texture,
-                    TextureSemantic::MetallicRoughness,
-                ),
-                (&material.occlusion_texture, TextureSemantic::Occlusion),
-                (&material.emissive_texture, TextureSemantic::Emissive),
-                (
-                    &material.specular_color_texture,
-                    TextureSemantic::SpecularColor,
-                ),
-            ] {
-                let Some(texture) = slot else {
-                    continue;
-                };
+            for (semantic, texture) in texture_slots(material) {
                 let index = texture.texture_index;
                 let Some(path) = crate::texture_loader::locate_texture_file(scene, index, base_dir)
                 else {
@@ -254,6 +260,68 @@ fn collect_material_sources(scene: &Scene, base_dir: &std::path::Path) -> Vec<Ma
             source
         })
         .collect()
+}
+
+/// An image a source holds inside itself (a `.usdz` or a binary FBX), which a
+/// material slot draws. [`MaterialSource::images`] names only files.
+#[derive(Debug, Clone)]
+pub struct EmbeddedImage {
+    /// The index in [`ConvertedScene::material_sources`].
+    pub material: usize,
+    pub semantic: TextureSemantic,
+    /// The image's place in the source: slots that share it have the same one.
+    pub image: usize,
+    pub mime_type: String,
+    pub data: std::sync::Arc<[u8]>,
+    pub uv_channel: u32,
+    pub transform: helio_mats::TextureTransform,
+}
+
+fn embedded_images(scene: &Scene, base_dir: &std::path::Path) -> Vec<EmbeddedImage> {
+    let mut found = Vec::new();
+    let mut read: std::collections::HashMap<usize, std::sync::Arc<[u8]>> = Default::default();
+    for (material, source) in scene.materials.iter().enumerate() {
+        for (semantic, texture) in texture_slots(source) {
+            let index = texture.texture_index;
+            if crate::texture_loader::locate_texture_file(scene, index, base_dir).is_some() {
+                continue;
+            }
+            let Some(image) = scene.textures.get(index).map(|texture| texture.image_index) else {
+                continue;
+            };
+            let Some(solid_rs::scene::ImageSource::Embedded { mime_type, data }) =
+                scene.images.get(image).map(|image| &image.source)
+            else {
+                continue;
+            };
+            if data.is_empty() {
+                continue;
+            }
+            let read_ref = crate::material_converter::convert_texture_ref(texture, semantic);
+            found.push(EmbeddedImage {
+                material,
+                semantic,
+                image,
+                mime_type: mime_type.clone(),
+                data: read
+                    .entry(image)
+                    .or_insert_with(|| data.as_slice().into())
+                    .clone(),
+                uv_channel: read_ref.uv_channel,
+                transform: read_ref.transform,
+            });
+        }
+    }
+    found
+}
+
+/// What the loader says it left out of a source (a USD stage's warnings).
+fn source_warnings(scene: &Scene) -> Vec<String> {
+    let warnings = scene.metadata.extra.get("usd.warnings");
+    warnings
+        .and_then(|warnings| warnings.as_str())
+        .map(|text| text.split("; ").map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 /// Converted scene data ready for GPU upload.
@@ -281,6 +349,10 @@ pub struct ConvertedScene {
     /// The static `meshes` / `sectioned_mesh` above are produced as before
     /// either way.
     pub rigs: Vec<crate::ImportedRig>,
+    /// The images held inside the source that its materials draw.
+    pub embedded_images: Vec<EmbeddedImage>,
+    /// What of the source the loader left out, for the user to read.
+    pub source_warnings: Vec<String>,
     /// The animations that move what a source without a rig draws.
     pub unrigged_animations: Vec<String>,
     /// Where each of `parts` is drawn, when [`crate::LoadConfig::keep_instances`]
@@ -670,6 +742,8 @@ pub fn convert_scene(
             parts,
             rigs,
             unrigged_animations,
+            embedded_images: embedded_images(scene, base_dir),
+            source_warnings: source_warnings(scene),
             instances,
         });
     }
@@ -805,6 +879,8 @@ pub fn convert_scene(
             parts,
             rigs,
             unrigged_animations,
+            embedded_images: embedded_images(scene, base_dir),
+            source_warnings: source_warnings(scene),
             instances: Vec::new(),
         });
     }
@@ -829,6 +905,8 @@ pub fn convert_scene(
         parts,
         rigs,
         unrigged_animations,
+        embedded_images: embedded_images(scene, base_dir),
+        source_warnings: source_warnings(scene),
         instances: Vec::new(),
     })
 }
