@@ -700,6 +700,7 @@ struct State {
     // agent to re-snapshot every few frames; nothing else in this example
     // mutates it after setup today.
     scene_db: pulsar_scenedb::SceneDb,
+    #[cfg(feature = "scenedb-inspector")]
     inspector_agent: Option<scenedb_inspector_agent::InlineAgent>,
 }
 
@@ -1505,6 +1506,7 @@ impl App {
             egui_state,
             egui_painter,
             egui_wants_pointer: false,
+            #[cfg(feature = "scenedb-inspector")]
             inspector_agent: scenedb_inspector_agent::InlineAgent::maybe_start(),
             scene_db,
         }
@@ -1832,6 +1834,7 @@ impl State {
     fn render(&mut self) {
         // Cheap enough to call every frame, but the inspector UI doesn't
         // need it that often -- throttle to ~10 Hz at 60 fps.
+        #[cfg(feature = "scenedb-inspector")]
         if let Some(agent) = &mut self.inspector_agent {
             if self.frame.is_multiple_of(6) {
                 agent.publish(&self.scene_db.world.telemetry_snapshot());
