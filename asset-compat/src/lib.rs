@@ -498,9 +498,8 @@ pub fn load_scene_bytes_with_config(
     if format_id.eq_ignore_ascii_case("fbx") {
         fbx_guard::check(bytes)?;
     }
-    let mut solid_scene = registry
-        .load_from(Cursor::new(bytes), format_id, &options)
-        .map_err(AssetError::Solid)?;
+    let mut solid_scene =
+        read_sound(|| registry.load_from(Cursor::new(bytes), format_id, &options))?;
     apply_source_options(&mut solid_scene, format_id, &OptionValues::new());
 
     log::info!(
