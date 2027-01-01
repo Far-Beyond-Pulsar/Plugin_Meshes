@@ -483,6 +483,14 @@ impl VgShadeKernels {
         move || !built.get().is_some_and(Compiling::is_pending)
     }
 
+    /// Whether the kernels or a material program are being built now.
+    pub fn compiling(&self) -> bool {
+        self.0.built.get().is_some_and(Compiling::is_pending)
+            || self
+                .ready()
+                .is_some_and(|kernels| kernels.compile_states().0 > 0)
+    }
+
     /// Starts the build if it is not and waits for it: for a run nothing
     /// else draws meanwhile, tests and tools.
     pub fn wait(&self) {

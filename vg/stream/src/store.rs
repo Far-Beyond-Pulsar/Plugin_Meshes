@@ -509,6 +509,11 @@ impl VgAssetStore {
         }
     }
 
+    /// Whether streaming still moves ([`StoreCore::settling`]).
+    pub fn settling(&self) -> bool {
+        self.core.settling()
+    }
+
     /// One streaming step: collect feedback, schedule, upload (bounded by the
     /// configured per-frame budget), update the residency table.
     pub fn update(&mut self) {
