@@ -1707,7 +1707,7 @@ mod tests {
             failure: Some("outside the floor at 3 of 48 cameras; worst at yaw 45".into()),
             ..ok.clone()
         };
-        assert_eq!(DerivedStamp::decode(&failed.encode()), Some(failed.clone()));
+        assert_eq!(DerivedStamp::decode(&failed.encode()), Some(failed));
         let bare = DerivedStamp {
             source_hash: 0,
             leafless: true,

@@ -385,7 +385,7 @@ fn a_plant_is_measured_against_its_original_and_its_problems_are_named() {
     half.placements.truncate(2);
     std::fs::write(d.join("tree.mesh"), flat(&half)).unwrap();
     // And the source changed since the cook.
-    let mut edited = src.clone();
+    let mut edited = src;
     edited.placements[1].transform[1][3] += 0.1;
     std::fs::write(d.join("tree.plantsrc"), edited.encode().unwrap()).unwrap();
     let doc = Document::open(&d.join("tree.plantsrc"), Some(&d));

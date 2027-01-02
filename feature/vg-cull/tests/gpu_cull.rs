@@ -3628,7 +3628,7 @@ fn no_other_pyramid_takes_the_memory_of_one_the_cull_still_reads() {
         return;
     };
     let run = &VgRun::SETS;
-    let (device, queue) = (Arc::new(g.device.clone()), Arc::new(g.queue.clone()));
+    let (device, queue) = (Arc::new(g.device.clone()), Arc::new(g.queue));
     let mid_frame = |name, output| {
         Box::new(helio_pass_hiz::HiZBuildPass::mid_frame(
             &device, &queue, W, H, name, output,

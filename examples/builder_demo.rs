@@ -115,7 +115,7 @@ impl ApplicationHandler for App {
         let config = RendererConfig::new(w, h, surface_format);
         let mut scene_db = new_scene_db_with_gpu_mirror(&device, &queue);
         let graph_scene_db = scene_db_handle(&scene_db);
-        let renderer = RendererBuilder::new(config, graph_scene_db.clone())
+        let renderer = RendererBuilder::new(config, graph_scene_db)
             .with_editor_mode(true)
             .with_pass_build_context(Box::new(helio_mesh_host::presets::deferred))
             .build_with_graphics_context(&mut graphics)

@@ -432,7 +432,7 @@ impl RenderPass for VgPlantInstancesPass {
             cmds.clear_buffer(&self.work, 0, None);
         }
         let ports = self.ports;
-        let rows = |port: Port<Buffer>| ctx.rows(port).map(|rows| rows.buffer.clone());
+        let rows = |port: Port<Buffer>| ctx.rows(port).map(|rows| rows.buffer);
         let (
             Some(list),
             Some(count),

@@ -737,7 +737,7 @@ impl RenderPass for ImpostorCullPass {
         if self.runtime.demand_wanted() && self.demand.free() {
             lists.push(DemandList {
                 instances: batch.instances.clone(),
-                visible: visible.clone(),
+                visible,
                 args: args.clone(),
                 slots: draws.slots,
                 bands: 1,

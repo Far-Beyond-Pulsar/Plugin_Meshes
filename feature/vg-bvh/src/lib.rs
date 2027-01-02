@@ -1045,8 +1045,8 @@ impl RenderPass for VgBvhPass {
             rows: (instances.buffer.size() / INSTANCE_BYTES) as u32,
         };
         let rows = Rows {
-            instances: instances.buffer.clone(),
-            objects: objects.buffer.clone(),
+            instances: instances.buffer,
+            objects: objects.buffer,
             spaces: ctx
                 .ports
                 .try_buffer(self.ports.spaces)

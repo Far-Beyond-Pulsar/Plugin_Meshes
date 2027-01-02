@@ -492,7 +492,7 @@ mod tests {
         let texels = crate::impostor_host::gpu_texels(&impostor, true);
         store(false).save_blocks(&texels, baked);
         assert!(std::fs::metadata(&path).unwrap().len() < raw_len);
-        assert_eq!(store(false).load_blocks(baked), Some(texels.clone()));
+        assert_eq!(store(false).load_blocks(baked), Some(texels));
         assert!(
             store(false).load(baked).is_none(),
             "the raw reader leaves it alone"

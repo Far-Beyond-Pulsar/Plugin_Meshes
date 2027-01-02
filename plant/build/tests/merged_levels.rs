@@ -344,7 +344,7 @@ fn chains() {
     let original = original_triangles();
     let truth = Plant {
         materials: colours.clone(),
-        ..pieces.clone()
+        ..pieces
     };
     let radius = truth.sphere().1;
     for d in DISTANCES {

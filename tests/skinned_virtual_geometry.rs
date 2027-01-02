@@ -262,13 +262,7 @@ fn a_character_is_prepared_beside_its_mesh_loaded_and_posed() {
         table[second.index() as usize],
         "held once"
     );
-    show_own_pose(
-        &mut world,
-        own,
-        bones.clone(),
-        pose(2.0),
-        Default::default(),
-    );
+    show_own_pose(&mut world, own, bones, pose(2.0), Default::default());
     let table = frame(&world, &mut cache);
     assert_eq!(
         shown(&table, own, 1.5),

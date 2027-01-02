@@ -520,7 +520,7 @@ mod tests {
         let cards = PlantCards::default();
         let card = plant_card(&AtlasTexels::raw(&atlas(|_, _| true))).map(Arc::new);
         let start = cards.revision();
-        cards.set(7, card.clone());
+        cards.set(7, card);
         assert!(cards.get(7).is_some() && cards.revision() > start);
         let set = cards.revision();
         cards.forget(8);

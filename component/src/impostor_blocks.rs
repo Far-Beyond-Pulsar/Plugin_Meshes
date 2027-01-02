@@ -298,7 +298,7 @@ mod tests {
             "cut short"
         );
         assert!(decode_blocks(&bytes[..helio_impostor_format::HEAD_BYTES + 6]).is_err());
-        let mut wrong = bytes.clone();
+        let mut wrong = bytes;
         // The first level's length is the word after the version and the map's three words.
         let at = helio_impostor_format::HEAD_BYTES + 4 + 12;
         wrong[at] ^= 1;

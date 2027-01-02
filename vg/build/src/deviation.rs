@@ -1212,7 +1212,7 @@ mod tests {
         assert!(dot(face(&[b, c, d]), face(&[a, b, c])) < 0.0);
         assert!(cover(&folded, &t).is_some_and(|x| x < 1e-5));
         // A hole is still one.
-        let mut open = flat.clone();
+        let mut open = flat;
         open.swap_remove(30);
         assert_eq!(cover(&open, &t), None);
     }

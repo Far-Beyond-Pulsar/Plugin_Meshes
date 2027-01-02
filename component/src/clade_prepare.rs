@@ -522,7 +522,7 @@ mod tests {
         std::fs::write(&mesh, b"one").unwrap();
 
         let first = match_job(&dir, &source, b"source").expect("never checked");
-        checked().insert(source.clone(), first.key.clone());
+        checked().insert(source.clone(), first.key);
         assert!(match_job(&dir, &source, b"source").is_none());
 
         std::fs::write(&mesh, b"another").unwrap();

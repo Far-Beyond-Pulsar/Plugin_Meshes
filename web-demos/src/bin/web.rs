@@ -502,7 +502,6 @@ fn run_tui(manifest_dir: PathBuf, out_base: PathBuf, cc: Option<String>) {
         })
         .collect();
     {
-        let manifest_dir = manifest_dir.clone();
         let running = Arc::clone(&running);
         std::thread::spawn(move || {
             for (demo, out_dir, log) in jobs {

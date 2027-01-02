@@ -188,7 +188,7 @@ mod tests {
 
         // v2, as older projects hold it: its vertices are read.
         let old = dir.path().join("old.mesh");
-        let mut geometry = asset.geometry.clone();
+        let mut geometry = asset.geometry;
         geometry.vertices.resize(40_000, corner(1.0));
         geometry.vertices.push(corner(-3.0));
         let bytes = encode(&geometry, 7);

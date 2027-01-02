@@ -1187,7 +1187,7 @@ impl Render for Viewport {
                                 moving.update(cx, |this, cx| this.drag_divider(event, cx));
                             }
                         });
-                        let dropping = viewport.clone();
+                        let dropping = viewport;
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture && event.button == MouseButton::Left
                             {

@@ -697,7 +697,7 @@ mod edit_tests {
         );
         assert_eq!(apply(&p, &edits).0, a, "deterministic");
         // A re-ordered source keeps every edit: the keys name placements, not indices.
-        let mut shuffled = p.clone();
+        let mut shuffled = p;
         shuffled.placements.reverse();
         let (b, none) = apply(&shuffled, &edits);
         assert!(none.is_empty());
@@ -722,7 +722,7 @@ mod edit_tests {
             to: at(3.0, 7.0),
         };
         // The same plant with its two prototypes swapped (and the placements re-pointed).
-        let mut swapped = p.clone();
+        let mut swapped = p;
         swapped.prototypes.reverse();
         for pl in &mut swapped.placements {
             pl.prototype = 1 - pl.prototype;
@@ -1074,7 +1074,7 @@ mod cook_tests {
                     prototype: 0,
                     transform: at(5.0),
                 }],
-                ..base.clone()
+                ..base
             },
         ];
         let hashes: Vec<u64> = variants.iter().map(Layer::cook_hash).collect();

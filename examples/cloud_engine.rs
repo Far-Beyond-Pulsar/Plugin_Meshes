@@ -1030,7 +1030,7 @@ impl App {
         // not attach Helio's SkyActor here: its analytic sun disc would show
         // through the authored moon textures as an unwanted white rim.
         let graph_scene_db = scene_db_handle(&scene_db);
-        let mut scene_renderer = RendererBuilder::new(scene_config.clone(), graph_scene_db.clone())
+        let mut scene_renderer = RendererBuilder::new(scene_config.clone(), graph_scene_db)
             .with_pass_build_context(Box::new(helio_mesh_host::presets::deferred))
             .build(
                 device.clone(),
@@ -1449,7 +1449,7 @@ impl App {
             window,
             surface,
             device: device.clone(),
-            queue: queue.clone(),
+            queue,
             config,
             compute_pipeline,
             render_pipeline,

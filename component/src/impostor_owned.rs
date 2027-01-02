@@ -406,7 +406,7 @@ fn load_component(path: &str, materials: &str) -> Result<StaticMeshComponent, St
     let mesh = mesh_asset_residency(asset)
         .ok_or_else(|| format!("'{path}' is not a mesh asset of the open project"))?
         .get()
-        .map_err(|error| error.to_string())?;
+        ?;
     Ok(StaticMeshComponent::for_loaded_mesh(path, materials, mesh))
 }
 
@@ -529,7 +529,7 @@ mod tests {
         assert!(matches!(again.get(), Some(Ok(_))));
         assert!(!retained_meshes().contains_key(&key));
         // One nobody takes back goes after the idle time.
-        let held = again.clone();
+        let held = again;
         let mut owned = Owned::with_resolver(Box::new(move |_| held.clone()));
         owned.set_owner(e[0], vec![ImpostorWant::new(path, "")]);
         drop(owned);
@@ -586,7 +586,7 @@ mod tests {
         owned.set_owner(e[0], vec![tree.clone(), rock.clone()]);
         assert_eq!(owned.sources(), 2);
         // The same wants again are no change.
-        assert!(!owned.set_owner(e[0], vec![tree.clone(), rock.clone()]));
+        assert!(!owned.set_owner(e[0], vec![tree, rock]));
         // A new want of the tree: the tree stays loaded, the rock goes.
         let tree_again = ImpostorWant::new("tree.mesh", "");
         assert!(owned.set_owner(e[0], vec![tree_again]));
@@ -699,7 +699,7 @@ mod tests {
         let object = StaticMeshComponent {
             mesh_asset: MeshAssetPath::new("assets/tree.mesh"),
             impostor: true,
-            ..owner.clone()
+            ..owner
         };
         assert_eq!(impostor_key(&object), Some(key));
         assert_ne!(
