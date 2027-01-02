@@ -283,7 +283,8 @@ fn mount(input: &Input) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             disk.create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        disk.write_file(&path, bytes).map_err(|e| e.to_string())?;
+        disk.write_file_atomically(&path, bytes)
+            .map_err(|e| e.to_string())?;
     }
     engine_state::set_project_path(dir.path().display().to_string());
     if !input.texture_ids.is_empty() {
