@@ -52,6 +52,28 @@ fn face_count_offset(region: usize, face: usize) -> u64 {
     (region * MAX_SHADOW_FACES + face) as u64 * 4
 }
 
+/// The sources' job for a visited face: only the sun's faces take their casters
+/// ([`helio_mesh_api::ShadowCasterSource`]), and a lamp's would use up the
+/// places. A sun face is asked for whenever its static layer is open: the GPU
+/// marks a moved cascade this frame, which the CPU's `pending_bits` only shows
+/// frames later, when it was cleared without these casters. The gate skips a
+/// clean face.
+fn source_job(
+    svc: &helio_light_api::ShadowFaceService,
+    resident: &helio_light_api::ShadowResident,
+) -> Option<helio_mesh_api::ShadowSourceJob> {
+    let listed =
+        svc.mode == ShadowFaceMode::InPlace && resident.light_type == 0 && resident.flags & 16 == 0;
+    listed.then(|| helio_mesh_api::ShadowSourceJob {
+        face: svc.face as u32,
+        gate: if svc.static_dirty {
+            0
+        } else {
+            FACE_REGION_GATES[2]
+        },
+    })
+}
+
 #[derive(Default)]
 struct Scratch {
     cull: Vec<(usize, u32, u64)>,
@@ -779,10 +801,9 @@ impl RenderPass for MeshShadowDrawer {
         let mut cmds = ctx.graphics_cmds();
         for svc in selected {
             let matrices = match svc.mode {
-                // With the static layer closed, a face the GPU has just moved keeps its
-                // published matrix (`retire.wgsl`, `STATIC_UNDRAWN`): draw with it.
-                ShadowFaceMode::InPlace if atlas.static_work => desired,
-                ShadowFaceMode::InPlace | ShadowFaceMode::Held => &data.shadow_matrices,
+                ShadowFaceMode::InPlace => desired,
+                // Its cached static layer was drawn with this one.
+                ShadowFaceMode::Held => &data.shadow_matrices,
                 ShadowFaceMode::Swapped => spread_mat_buf,
             };
             let row = svc.face as u64 * MATRIX_ROW_BYTES;
@@ -848,26 +869,16 @@ impl RenderPass for MeshShadowDrawer {
                 jobs.len() < helio_mesh_api::MAX_SOURCE_FACES
             };
             for svc in selected {
-                let r = &residency.residents[svc.face / 6];
-                // A sun face is asked for whenever the static layer is open:
-                // the GPU marks a moved cascade this frame, which the CPU's
-                // `pending_bits` only shows frames later, when it was cleared
-                // without these casters. The source's gate skips a clean face.
-                if atlas.static_work
-                    && svc.mode == ShadowFaceMode::InPlace
-                    && r.flags & 16 == 0
-                    && (svc.static_dirty
-                        || r.light_type == 0
-                        || atlas.pending_bits[svc.face] & static_bit != 0)
-                    && room(&source_jobs)
+                if let Some(job) = source_job(svc, &residency.residents[svc.face / 6])
+                    .filter(|_| room(&source_jobs))
                 {
-                    source_jobs.push(helio_mesh_api::ShadowSourceJob {
-                        face: svc.face as u32,
-                        gate: if svc.static_dirty { 0 } else { static_bit },
-                    });
+                    source_jobs.push(job);
                 }
             }
-            if let Some(spread) = atlas.spread.filter(|s| s.next == 0) {
+            if let Some(spread) = atlas
+                .spread
+                .filter(|s| s.next == 0 && residency.residents[s.face / 6].light_type == 0)
+            {
                 if room(&source_jobs) {
                     source_jobs.push(helio_mesh_api::ShadowSourceJob {
                         face: spread.face as u32,
@@ -1543,3 +1554,37 @@ impl RenderPass for MeshShadowDrawer {
 }
 
 fn _assert_arc_used(_: Arc<wgpu::Buffer>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_suns_faces_take_a_place_among_the_sources() {
+        let visit = |static_dirty, mode| helio_light_api::ShadowFaceService {
+            face: 7,
+            static_dirty,
+            mode,
+        };
+        let light = |light_type, flags| helio_light_api::ShadowResident {
+            owner: 1,
+            light_type,
+            flags,
+            ..Default::default()
+        };
+        let gate = |svc, resident| source_job(&svc, &resident).map(|job| (job.face, job.gate));
+        let in_place = ShadowFaceMode::InPlace;
+        assert_eq!(gate(visit(true, in_place), light(0, 0)), Some((7, 0)));
+        assert_eq!(
+            gate(visit(false, in_place), light(0, 0)),
+            Some((7, FACE_REGION_GATES[2]))
+        );
+        // Point and spot lights.
+        for lamp in [1, 2] {
+            assert_eq!(gate(visit(true, in_place), light(lamp, 0)), None);
+        }
+        // A light without static casters, and a face whose static layer rests.
+        assert_eq!(gate(visit(true, in_place), light(0, 16)), None);
+        assert_eq!(gate(visit(false, ShadowFaceMode::Held), light(0, 0)), None);
+    }
+}
