@@ -926,7 +926,7 @@ mod tests {
         assert!(VG_CULL_WGSL.contains("longest * px_per_unit <= VGC_SW_MAX_EDGE_PX"));
         // No literal bound is left beside them.
         assert!(!VG_CULL_WGSL.contains("1048576u"));
-        assert!(WAVE_MAX > 0);
+        const { assert!(WAVE_MAX > 0) };
     }
 
     /// The queue's cursors move by fetch-add alone (the crate docs, "Traversal"): the only
@@ -957,10 +957,13 @@ mod tests {
             state::STATS_EXT,
             state::REPORT + helio_vg_format::report::word::COUNT
         );
-        assert!(
-            state::STATS_EXT + stats_ext::COUNT <= state::WORDS && state::WORDS <= state::HISTORY
-        );
-        assert!(stats_ext::SPIN_CUT < stats_ext::COUNT);
+        const {
+            assert!(
+                state::STATS_EXT + stats_ext::COUNT <= state::WORDS
+                    && state::WORDS <= state::HISTORY
+            )
+        };
+        const { assert!(stats_ext::SPIN_CUT < stats_ext::COUNT) };
         let mut words = vec![0u32; state::WORDS as usize];
         words[(state::STATS_EXT + stats_ext::INSTANCES_SMALL) as usize] = 7;
         words[(state::STATS_EXT + stats_ext::CLUSTERS_THINNED) as usize] = 9;

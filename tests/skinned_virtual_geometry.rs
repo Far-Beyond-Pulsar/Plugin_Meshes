@@ -5,6 +5,7 @@
 //! One test, because the project path links resolve against is a process global. Its last part
 //! needs a GPU adapter (lavapipe works). Run with `--features meshes_plugin/prepare`.
 #![cfg(feature = "prepare")]
+#![expect(clippy::disallowed_methods)]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -90,8 +91,8 @@ fn mirrored(world: &mut World, device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Que
         tombstone_headroom: 8,
         max_cells_metadata: 16,
     };
-    let mut store = SceneGpuStore::new(&ctx, config);
-    SkeletalMeshComponent::register_gpu_columns_growable(&mut store, 16, device);
+    let store = SceneGpuStore::new(&ctx, config);
+    SkeletalMeshComponent::register_gpu_columns_growable(&store, 16, device);
     world.attach_gpu_mirror(GpuMirrorHandle::new(Arc::new(store), queue.clone()));
 }
 
@@ -224,8 +225,8 @@ fn a_character_is_prepared_beside_its_mesh_loaded_and_posed() {
             .slice(..)
             .map_async(wgpu::MapMode::Read, |r| r.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let table = bytemuck::cast_slice(&staging.slice(..).get_mapped_range().unwrap()).to_vec();
-        table
+
+        bytemuck::cast_slice(&staging.slice(..).get_mapped_range().unwrap()).to_vec()
     };
     let bones: Arc<[String]> = ["upper".to_string(), "lower".to_string()].into();
     // The lower bone `by` further along than at rest.

@@ -44,13 +44,7 @@ fn words(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> V
     device
         .poll(wgpu::PollType::wait_indefinitely())
         .expect("poll");
-    bytemuck::pod_collect_to_vec(
-        &readback
-            .slice(..)
-            .get_mapped_range()
-            .expect("mapped")
-            .to_vec(),
-    )
+    bytemuck::pod_collect_to_vec(&readback.slice(..).get_mapped_range().expect("mapped"))
 }
 
 /// Small clumps far apart and a thin upright card: mostly empty views.
@@ -76,9 +70,9 @@ fn sparse_bake(
             let c = a + Vec3::new(next(), next(), next()) * 0.1;
             positions.extend([a, b, c]);
             normals.extend([(b - a).cross(c - a).normalize_or(Vec3::Y); 3]);
-            materials.push(0);
         }
     }
+    materials.resize(positions.len() / 3, 0);
     for [a, b, c] in [
         [
             Vec3::new(-0.02, 0.0, 0.0),

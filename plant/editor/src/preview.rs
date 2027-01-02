@@ -17,6 +17,8 @@
 //! `FoliageVolume` names a one-plant layer) built in an editor task: nothing here reads a file or makes a
 //! renderer on the UI thread. A half is made when a compare mode first draws it and hidden while none does.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use crate::drawn::{px_per_metre_at_one, side_yaw};
 use crate::look::Compare;
 use crate::model::SIDES;

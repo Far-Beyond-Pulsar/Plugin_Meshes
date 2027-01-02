@@ -5,6 +5,10 @@ edition = "2021"
 description = "The meshes' public contract: the rows their components author, the batch, draw and frame data their passes publish, the ray-instance rows their acceleration publishes, and their WGSL. The one crate another kind reads a mesh concept from."
 license = "MIT OR Apache-2.0"
 
+[package.metadata.cargo-shear]
+# Named only by what the macros expand to.
+ignored = ["pulsar_reflection"]
+
 [features]
 default = ["gpu"]
 # The rows, frame data and shaders of what draws meshes. Without it: the
@@ -22,7 +26,7 @@ gpu = [
 # Row components for standalone hosts (`host_rows`, re-exported by
 # `helio-mesh-host`): examples and tests enable it; engines derive the rows
 # from their own components.
-host-rows = ["gpu", "dep:helio-components", "dep:pulsar_scenedb_derive", "dep:pulsar_reflection", "dep:serde_json"]
+host-rows = ["gpu", "dep:helio-components", "dep:pulsar_scenedb_derive", "dep:pulsar_reflection"]
 
 [dependencies]
 bytemuck = { workspace = true, features = ["derive"] }
@@ -37,9 +41,8 @@ pulsar_scenedb = { workspace = true }
 wgpu = { workspace = true, optional = true }
 helio-components = { workspace = true, optional = true }
 pulsar_scenedb_derive = { workspace = true, optional = true }
-# `#[derive(SceneStore)]` expands to `::serde_json`, `::wgpu` and reflection paths.
+# `#[derive(SceneStore)]` expands to reflection paths.
 pulsar_reflection = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The WGSL row tests: the frame's unit-vector packing the skin cache rows use.

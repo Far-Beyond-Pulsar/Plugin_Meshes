@@ -4,6 +4,7 @@
 //!
 //! No GPU. Run with `--features meshes_plugin/prepare`.
 #![cfg(feature = "prepare")]
+#![expect(clippy::disallowed_methods)]
 
 use std::path::{Path, PathBuf};
 

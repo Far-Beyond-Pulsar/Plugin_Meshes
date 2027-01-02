@@ -186,7 +186,7 @@ pub fn build(leaves: usize, interleave: bool) -> SynthDag {
                 .map(|&c| span(clusters[c as usize].sphere).1)
                 .fold(f32::MIN, f32::max);
             let sphere = sphere_of(lo, hi);
-            let outs = (inputs.len() + 1) / 2;
+            let outs = inputs.len().div_ceil(2);
             let mut outputs = Vec::new();
             for k in 0..outs {
                 let slot = clusters.len() as u32;

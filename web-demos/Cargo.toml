@@ -12,6 +12,10 @@ wasm-opt = false
 [package.metadata.wasm-pack.profile.dev]
 wasm-opt = false
 
+[package.metadata.cargo-shear]
+# Named only to turn on a feature.
+ignored = ["getrandom03"]
+
 # cdylib  = wasm-bindgen output
 # rlib     = allows 'cargo check' on the native target for IDE support
 [lib]
@@ -57,7 +61,6 @@ helio-wasm = { workspace = true }
 helio               = { workspace = true }
 helio-asset-compat  = { workspace = true }
 pulsar_scenedb      = { workspace = true }
-helio-pass-fxaa     = { workspace = true, optional = true }
 helio-pass-postprocess = { workspace = true, optional = true }
 wgpu                = { workspace = true }
 glam                = { workspace = true, features = ["bytemuck"] }

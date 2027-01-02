@@ -1,6 +1,8 @@
 //! A USD that draws a mesh several times: baked, held to a limit counting
 //! every placement, or kept as one part with placements.
 
+#![expect(clippy::disallowed_methods)]
+
 use std::fs;
 
 use helio_asset_compat::{load_scene_file_with_config, ConvertedScene, LoadConfig};

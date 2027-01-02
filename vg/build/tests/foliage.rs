@@ -1,5 +1,8 @@
 //! Disconnected / open foliage geometry (needle cards, leaf cards, branch
 //! fragments) must still build a real DAG with a coarse root.
+
+#![expect(clippy::disallowed_methods)]
+
 mod common;
 
 use common::*;
@@ -206,7 +209,7 @@ fn real_assets_leaf_stats() {
         let m = leaf_mesh(&bytes);
         // connected components (by position) and open-edge share
         let mut parent: Vec<u32> = (0..m.positions.len() as u32).collect();
-        fn find(p: &mut Vec<u32>, mut x: u32) -> u32 {
+        fn find(p: &mut [u32], mut x: u32) -> u32 {
             while p[x as usize] != x {
                 p[x as usize] = p[p[x as usize] as usize];
                 x = p[x as usize];

@@ -4,6 +4,9 @@
 //! The editor is this test program, started a second time ([`the_importer_that_is_killed`]).
 
 // The plugin as a game links it: its root, with every registration.
+
+#![expect(clippy::disallowed_methods)]
+
 use meshes_plugin as _;
 
 // The model importer registers itself (`asset_import::ImporterRegistration`).
@@ -82,7 +85,9 @@ fn the_importer_that_is_killed() {
         return;
     };
     let project = Path::new(&project);
-    for edit in 1.. {
+    let mut edit = 0;
+    loop {
+        edit += 1;
         put(project, LINKED, &linked(edit));
         println!("starts");
         link(project);

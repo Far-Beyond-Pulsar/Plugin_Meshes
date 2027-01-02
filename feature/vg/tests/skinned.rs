@@ -3,6 +3,9 @@
 //! agree. The arm is bent out of the box its rest pose has, so a cull that tests the rest
 //! pose drops it; the reference knows nothing of joints, so neither side can be wrong the
 //! way the other is.
+
+#![expect(clippy::disallowed_methods)]
+
 mod common;
 
 use std::sync::Arc;

@@ -2,6 +2,9 @@
 //! another order on a reimport, and what the import did without.
 
 // The plugin as a game links it: its root, with every registration.
+
+#![expect(clippy::disallowed_methods)]
+
 use meshes_plugin as _;
 
 use std::path::Path;

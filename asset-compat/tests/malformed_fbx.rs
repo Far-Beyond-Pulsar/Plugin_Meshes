@@ -1,6 +1,8 @@
 //! Damaged model files are refused, or read as far as they make sense: none
 //! ends the process, panics or hangs the loader.
 
+#![expect(clippy::disallowed_methods)]
+
 use std::fs;
 use std::path::PathBuf;
 

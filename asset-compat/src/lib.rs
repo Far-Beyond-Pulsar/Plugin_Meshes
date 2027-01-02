@@ -24,26 +24,26 @@ mod uv_repair;
 use std::io::Cursor;
 use std::path::PathBuf;
 
-pub use camera_converter::{CameraData, extract_camera_data};
+pub use camera_converter::{extract_camera_data, CameraData};
 pub use ies::{IesError, IesProfile};
 pub use lut::{CubeLut, LutError};
 pub use material_converter::{
-    ConvertedMaterial, ConvertedMaterialTextures, ConvertedTextureRef, convert_material,
+    convert_material, ConvertedMaterial, ConvertedMaterialTextures, ConvertedTextureRef,
 };
 pub use mesh_converter::{convert_primitive, convert_vertex};
 pub use rig_converter::{
-    ImportedBone, ImportedClip, ImportedInterpolation, ImportedJoint, ImportedKey, ImportedLod,
-    ImportedRig, ImportedTrack, RigSection, RigVertex, extract_rigs, unrigged_animations,
+    extract_rigs, unrigged_animations, ImportedBone, ImportedClip, ImportedInterpolation,
+    ImportedJoint, ImportedKey, ImportedLod, ImportedRig, ImportedTrack, RigSection, RigVertex,
 };
 pub use rig_morphs::{ImportedCurve, RigMorphDelta};
 pub use scene_converter::{
-    ConvertedMesh, ConvertedMeshSection, ConvertedScene, ConvertedSectionedMesh, EmbeddedImage,
-    LightSource, MaterialCoverage, MaterialFactors, MaterialImage, MaterialSource, MeshInstance,
-    convert_scene,
+    convert_scene, ConvertedMesh, ConvertedMeshSection, ConvertedScene, ConvertedSectionedMesh,
+    EmbeddedImage, LightSource, MaterialCoverage, MaterialFactors, MaterialImage, MaterialSource,
+    MeshInstance,
 };
 /// Which files a glTF may name.
 pub use solid_gltf::uri as gltf_uri;
-pub use tangents::{Corner, CornerTangent, corner_tangents};
+pub use tangents::{corner_tangents, Corner, CornerTangent};
 pub use texture_loader::TextureSemantic;
 
 use std::path::Path;
@@ -541,10 +541,18 @@ pub enum AssetError {
     InvalidData(String),
 }
 
+/// What `read` makes of a source file. A damaged file can break the arithmetic of
+/// a parser, which panics in a debug build: that is an error of the file, too.
+fn read_sound<T>(read: impl FnOnce() -> solid_rs::Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .map_err(|_| AssetError::InvalidData("the file is damaged".into()))?
+        .map_err(AssetError::Solid)
+}
+
 #[cfg(test)]
 mod configurator_tests {
     use super::{
-        LoadConfig, OptionValue, OptionValues, apply_source_options, options_schema_for_extension,
+        apply_source_options, options_schema_for_extension, LoadConfig, OptionValue, OptionValues,
     };
     use solid_rs::configurator::keys;
 
@@ -658,12 +666,4 @@ mod configurator_tests {
         assert!(config.flip_uv_y);
         assert_eq!(config.import_scale, glam::Vec3::splat(0.01));
     }
-}
-
-/// What `read` makes of a source file. A damaged file can break the arithmetic of
-/// a parser, which panics in a debug build: that is an error of the file, too.
-fn read_sound<T>(read: impl FnOnce() -> solid_rs::Result<T>) -> Result<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
-        .map_err(|_| AssetError::InvalidData("the file is damaged".into()))?
-        .map_err(AssetError::Solid)
 }

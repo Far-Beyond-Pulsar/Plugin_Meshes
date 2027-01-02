@@ -81,7 +81,6 @@ fn straight_through_glass_shows_what_the_march_finds_there() {
     ]
     .join("\n");
     let source = helio_core::shader::resolve_with(&source, &[]).into_owned();
-    #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(source.into()),

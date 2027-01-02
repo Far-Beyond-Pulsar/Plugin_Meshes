@@ -197,7 +197,7 @@ fn refit_keeps_topology_and_stays_valid_after_motion() {
     let topology: Vec<(u32, u32)> = tree.nodes.iter().map(|n| (n.a, n.b)).collect();
     let mut rng = Rng(5);
     for o in objects.iter_mut() {
-        if rng.next_u32() % 3 == 0 {
+        if rng.next_u32().is_multiple_of(3) {
             for k in 0..3 {
                 o.bounds[k] += rng.unit() * 20.0 - 10.0;
             }

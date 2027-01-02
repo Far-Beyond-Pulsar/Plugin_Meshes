@@ -1,6 +1,9 @@
 //! A bake without a graph: a device, the baker driven batch by batch, and
 //! material rows of the test's own.
 
+// Each target that shares this module uses part of it.
+#![allow(dead_code)]
+
 use std::sync::Arc;
 
 use helio_impostor_bake::{BakeOptions, Mesh};

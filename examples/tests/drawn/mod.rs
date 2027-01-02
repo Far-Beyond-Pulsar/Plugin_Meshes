@@ -281,7 +281,6 @@ impl Drawn {
             DECODE,
             &[HASH_SNIPPET, STREAM, gbuffer::SURFACE_SNIPPET],
         );
-        #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
         let module = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {

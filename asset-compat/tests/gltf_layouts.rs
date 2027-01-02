@@ -2,6 +2,10 @@
 //! stride, normalized integer UVs, a sparse POSITION, nodes within nodes and
 //! materials with their own factors.
 
+#![expect(clippy::disallowed_methods)]
+// The fixture spells a quarter turn as a glTF file would.
+#![expect(clippy::approx_constant)]
+
 use std::fs;
 
 use glam::Vec3;

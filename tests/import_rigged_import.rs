@@ -2,6 +2,9 @@
 //! here, byte by byte, so no binary fixture is committed.
 
 // The plugin as a game links it: its root, with every registration.
+
+#![expect(clippy::disallowed_methods)]
+
 use meshes_plugin as _;
 
 // The meshes' model importer registers itself with the import service.
@@ -228,10 +231,9 @@ fn wait(id: TaskId) -> (TaskStatus, Option<String>) {
             .snapshots()
             .into_iter()
             .find(|s| s.id == id)
+            && !matches!(snapshot.status, TaskStatus::Queued | TaskStatus::Running)
         {
-            if !matches!(snapshot.status, TaskStatus::Queued | TaskStatus::Running) {
-                return (snapshot.status, snapshot.error);
-            }
+            return (snapshot.status, snapshot.error);
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }

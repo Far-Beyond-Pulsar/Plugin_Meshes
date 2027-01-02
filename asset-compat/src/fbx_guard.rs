@@ -6,6 +6,8 @@
 //! stack overflow) or reads the same records for ever, which no caller can
 //! catch.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::path::Path;
 
 use crate::{AssetError, Result};
@@ -15,6 +17,10 @@ const MAGIC: &[u8; 23] = b"Kaydara FBX Binary  \x00\x1a\x00";
 const MAX_DEPTH: usize = 64;
 
 /// [`check`] for the source at `path`, when its extension says it is an FBX.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "an import source on this machine's disk, which the loader itself opens by path"
+)]
 pub(crate) fn check_file(path: &Path, extension: &str) -> Result<()> {
     if !extension.eq_ignore_ascii_case("fbx") {
         return Ok(());

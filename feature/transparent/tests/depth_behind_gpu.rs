@@ -3,7 +3,6 @@
 //! depth behind it, and "nothing" over the sky. Runs on a software adapter
 //! only: it never takes the machine's GPU.
 
-use glam::Mat4;
 use wgpu::util::DeviceExt;
 
 const KERNEL: &str = r#"
@@ -41,7 +40,6 @@ fn the_distance_behind_is_in_metres_and_the_sky_is_nothing() {
     };
     let source = format!("{KERNEL}\n{}", helio_mats::depth_behind::wgsl(true));
     let source = helio_core::shader::resolve_with(&source, &[]).into_owned();
-    #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -57,7 +55,8 @@ fn the_distance_behind_is_in_metres_and_the_sky_is_nothing() {
     // Reversed depth with the far plane at infinity: depth is near / distance.
     let near = 0.1_f32;
     let mut camera: helio_core::GpuCameraUniforms = bytemuck::Zeroable::zeroed();
-    camera.proj = Mat4::perspective_infinite_reverse_rh(1.0, 1.0, near).to_cols_array();
+    camera.proj = glam::camera::rh::proj::directx::perspective_infinite_reverse(1.0, 1.0, near)
+        .to_cols_array();
     let cameras = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
         contents: bytemuck::cast_slice(&[camera, camera]),

@@ -16,6 +16,8 @@
 //! `CLADE_FRAMES`: jittered frames resolved per picture (default 16, the temporal pass's view).
 //! Field of view 45 degrees vertical, the editor viewport's.
 
+#![expect(clippy::disallowed_methods)]
+
 use std::path::{Path, PathBuf};
 
 use helio_clade_build::fidelity::*;

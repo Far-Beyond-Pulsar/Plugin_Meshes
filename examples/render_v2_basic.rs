@@ -27,25 +27,6 @@ use winit::{
 use std::collections::HashSet;
 use std::sync::Arc;
 
-#[cfg(test)]
-mod scene_light_tests {
-    use super::*;
-    use pulsar_scenedb::World;
-
-    #[test]
-    fn projection_reads_current_scene_db_positions() {
-        let mut world = World::new();
-        let entity = spawn_light(
-            &mut world,
-            point_light([7.0, 8.0, 9.0], [1.0, 1.0, 1.0], 4.0, 5.0),
-        );
-        let light = world
-            .get::<helio_light_host::LightComponent>(entity)
-            .expect("SceneDB light missing");
-        assert_eq!(&light.position_range[..3], &[7.0, 8.0, 9.0]);
-    }
-}
-
 pub fn main() {
     env_logger::init();
     log::info!("Starting Helio Render V2 Basic Example");
@@ -387,5 +368,24 @@ impl AppState {
         if let Err(e) = self.renderer.render_window_frame(&camera, &self.surface) {
             log::error!("Render error: {:?}", e);
         }
+    }
+}
+
+#[cfg(test)]
+mod scene_light_tests {
+    use super::*;
+    use pulsar_scenedb::World;
+
+    #[test]
+    fn projection_reads_current_scene_db_positions() {
+        let mut world = World::new();
+        let entity = spawn_light(
+            &mut world,
+            point_light([7.0, 8.0, 9.0], [1.0, 1.0, 1.0], 4.0, 5.0),
+        );
+        let light = world
+            .get::<helio_light_host::LightComponent>(entity)
+            .expect("SceneDB light missing");
+        assert_eq!(&light.position_range[..3], &[7.0, 8.0, 9.0]);
     }
 }

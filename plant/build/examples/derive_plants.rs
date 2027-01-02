@@ -42,10 +42,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[path = "../../../vg/build/examples/support/mesh_file.rs"]
-#[allow(dead_code)]
+#[expect(dead_code)]
 mod mesh_file;
 #[path = "../../../vg/build/examples/support/process.rs"]
-#[allow(dead_code)]
 mod process;
 
 /// The plant's bounding diameter in pixels: from inside its crown, whole, the impostor hand-over, a

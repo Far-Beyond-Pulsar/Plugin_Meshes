@@ -2091,7 +2091,6 @@ mod layered_tests {
                     transform: at(i as f32),
                 })
                 .collect(),
-            ..PlantSource::default()
         }
     }
 

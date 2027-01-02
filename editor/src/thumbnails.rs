@@ -12,6 +12,8 @@
 //! modification time is part of the thumbnail cache key, so assigning a new
 //! default material (which rewrites the `.mesh`) refreshes it.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::path::Path;
 
 use helio_clade_build::fidelity::{Material, Plant, Proto, Texture, Vertex, srgb_to_linear};

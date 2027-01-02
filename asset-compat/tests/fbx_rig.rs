@@ -2,6 +2,8 @@
 //! mesh in metres with Z up under a node that turns and scales it, the joints
 //! in centimetres with Y up.
 
+#![expect(clippy::disallowed_methods)]
+
 use std::fs;
 
 use glam::{Mat4, Quat, Vec3};

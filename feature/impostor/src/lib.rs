@@ -1095,9 +1095,7 @@ mod tests {
         let impostor = Impostor {
             desc,
             levels: (0..desc.mips)
-                .map(|level| {
-                    std::array::from_fn(|_| vec![[0u8; 4]; desc.level_texels(level) as usize])
-                })
+                .map(|level| std::array::from_fn(|_| vec![[0u8; 4]; desc.level_texels(level)]))
                 .collect(),
         };
         let texels = Arc::new(AtlasTexels::raw(&impostor));

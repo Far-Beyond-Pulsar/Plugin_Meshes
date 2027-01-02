@@ -1,6 +1,8 @@
 //! CPU proxies: consistent cuts from a real `.vgeo`, decoded
 //! positions identical to the reader's, background cache and budget.
 
+#![expect(clippy::disallowed_methods)]
+
 #[path = "../../build/tests/common/mod.rs"]
 mod common;
 

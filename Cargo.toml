@@ -10,6 +10,10 @@ description = "Meshes (`pulsar.meshes`): the plugin's root crate, the one place 
 # `examples/` is the plugin's examples crate, not this package's examples.
 autoexamples = false
 
+[package.metadata.cargo-shear]
+# `examples/` is a crate of its own.
+ignored-paths = ["examples/**"]
+
 [features]
 default = ["gpu"]
 # What draws the plugin's meshes and imports models. A dedicated server builds
@@ -38,7 +42,7 @@ dll = ["editor", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 # Preparing meshes (impostor atlases): the editor and packaging. A game is
 # built without it.
 prepare = ["gpu", "meshes_component/prepare", "dep:asset_preparation", "dep:pulsar_scene_model", "dep:glam"]
-editor = ["prepare", "dep:meshes_editor", "dep:clade_editor", "dep:pulsar_mcp", "dep:engine_state", "dep:helio-clade-format", "dep:plugin_manager", "dep:ui_level_editor", "dep:pulsar_content", "dep:ui_common", "dep:ui", "meshes_component/editor", "plugin_editor_api/editor", "dep:rust-i18n"]
+editor = ["prepare", "dep:meshes_editor", "dep:clade_editor", "dep:pulsar_mcp", "dep:engine_state", "dep:helio-clade-format", "dep:plugin_manager", "dep:ui_level_editor", "dep:pulsar_content", "dep:ui_common", "meshes_component/editor", "plugin_editor_api/editor", "dep:rust-i18n"]
 
 [dependencies]
 rust-i18n = { workspace = true, optional = true }
@@ -91,7 +95,6 @@ pulsar_content = { workspace = true, optional = true }
 # The editor's extension points.
 ui_level_editor = { workspace = true, optional = true }
 ui_common = { workspace = true, optional = true }
-ui = { workspace = true, optional = true }
 # The objects of a level's far squares and where they are (`src/far_squares.rs`).
 pulsar_scene_model = { workspace = true, optional = true }
 glam = { workspace = true, optional = true }

@@ -162,7 +162,7 @@ fn production_pipelines_accept_coverage_and_legacy_templates() {
                         "the legacy program still writes coverage: the transparent \
                          program's output changed, update this test's edit"
                     );
-                    pass.program = source.into();
+                    pass.program = source;
                 }
                 let key = RadiantShaderKey {
                     template_id: 0,

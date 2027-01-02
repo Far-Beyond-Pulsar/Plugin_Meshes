@@ -143,7 +143,7 @@ fn assert_matches(
         gpu.header.bounds_max, want.bounds_max,
         "{label}: bounds_max"
     );
-    let m = gpu.header.leaf_count as u32;
+    let m = gpu.header.leaf_count;
     assert_eq!(
         gpu.header.dispatch_leaves,
         [m.div_ceil(64), 1, 1],
@@ -170,7 +170,7 @@ fn scenario(
     queue: &wgpu::Queue,
     label: &str,
     instances: &[GpuVgInstance],
-    objects: &mut Vec<StaticObjectRow>,
+    objects: &mut [StaticObjectRow],
     cfg: BvhConfig,
 ) {
     let inst_buf = upload(device, "instances", instances);
@@ -193,7 +193,7 @@ fn scenario(
     // Move a third of the objects, upload, refit only.
     let mut rng = Rng(99);
     for o in objects.iter_mut() {
-        if rng.next_u32() % 3 == 0 {
+        if rng.next_u32().is_multiple_of(3) {
             for k in 0..3 {
                 o.bounds[k] += rng.unit() * 6.0 - 3.0;
             }
@@ -399,7 +399,7 @@ fn scenario_empty(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     instances: &[GpuVgInstance],
-    objects: &mut Vec<StaticObjectRow>,
+    objects: &mut [StaticObjectRow],
 ) {
     let inst_buf = upload(device, "instances", instances);
     let obj_buf = upload(device, "objects", objects);

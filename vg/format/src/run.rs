@@ -448,6 +448,6 @@ mod tests {
         for run in [VgRun::SECONDARY, VgRun::SETS] {
             assert!(run.published().is_none() && run.tree.is_none() && run.builds_hiz_early);
         }
-        assert!(INSTANCE_COUNT_WORD < INSTANCE_COUNT_WORDS);
+        const { assert!(INSTANCE_COUNT_WORD < INSTANCE_COUNT_WORDS) };
     }
 }

@@ -96,7 +96,7 @@ fn make_row(
         material_class,
         graph_hash_lo: graph_hash as u32,
         graph_hash_hi: (graph_hash >> 32) as u32,
-        flags: if rng.next_u32() % 2 == 0 {
+        flags: if rng.next_u32().is_multiple_of(2) {
             INSTANCE_FLAG_MOVABLE
         } else {
             0
@@ -416,7 +416,7 @@ fn same_count_static_caster_swap_changes_membership_fingerprint() {
     let mut rng = Rng(0x51AD_0B1E);
     let row = make_row(&mut rng, 1, 1, &[(0, 0)]);
     let materials = [TestMaterial::zeroed()];
-    let mut rows = vec![row.clone(), row];
+    let mut rows = vec![row, row];
     rows[0].flags = 0;
     rows[1].flags = INSTANCE_FLAG_MOVABLE;
     let before = pollster::block_on(run_gpu(&rows, &materials)).expect("GPU required");
@@ -510,13 +510,13 @@ fn gpu_object_batch_matches_cpu_reference() {
             let mut flags = 0u32;
             // Same shader class/hash, different raster PSO: leaves must not
             // be merged back into the single-sided opaque segment.
-            if bucket % 3 == 0 {
+            if bucket.is_multiple_of(3) {
                 flags |= 5;
             }
-            if bucket % 5 == 0 {
+            if bucket.is_multiple_of(5) {
                 flags |= FLAG_TRANSPARENT_ONLY;
             }
-            if bucket % 7 == 0 {
+            if bucket.is_multiple_of(7) {
                 flags |= FLAG_FORWARD_SHADING;
             }
             TestMaterial {

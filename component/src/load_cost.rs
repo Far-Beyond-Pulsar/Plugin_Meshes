@@ -2,6 +2,8 @@
 //! (`pulsar_scenedb::set_load_budget`), and how large meshes are, for loading
 //! those that are large on screen first.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{PoisonError, RwLock};

@@ -4464,10 +4464,10 @@ mod culling_tests {
     /// Builds what is queued, as far as the bookkeeping goes.
     fn build_queued(rays: &mut WorldRayScene) {
         while let Some(key) = rays.build_queue.pop_front() {
-            if let Some(blas) = rays.blases.get_mut(&key) {
-                if blas.state == BlasState::Queued {
-                    blas.state = BlasState::Built;
-                }
+            if let Some(blas) = rays.blases.get_mut(&key)
+                && blas.state == BlasState::Queued
+            {
+                blas.state = BlasState::Built;
             }
         }
     }

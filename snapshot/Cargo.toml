@@ -19,10 +19,10 @@ glam               = { workspace = true }
 image              = { workspace = true, features = ["png", "jpeg"] }
 pollster = { workspace = true }
 thiserror          = { workspace = true }
-log                = { workspace = true }
 futures-channel    = { workspace = true }
 
 [dev-dependencies]
+log                = { workspace = true }
 env_logger = { workspace = true }
 
 [[example]]

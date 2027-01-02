@@ -341,7 +341,7 @@ impl Bench {
             .map(|frame| self.frame(moved, (frame + 1) as f32 * 0.37))
             .collect();
         let median = |select: fn(&Stages) -> Duration, samples: &mut Vec<Stages>| {
-            samples.sort_by_key(|s| select(s));
+            samples.sort_by_key(&select);
             select(&samples[samples.len() / 2])
         };
         Stages {
