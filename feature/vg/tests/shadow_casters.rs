@@ -633,6 +633,24 @@ impl Side {
         }
     }
 
+    /// The faces the last cull of the classic casters listed, each of which may hold one draw at
+    /// the most: the ground's.
+    fn classic_lists(&mut self, when: &str) -> usize {
+        let Some((faces, kept)) = self
+            .renderer
+            .offered(helio_pass_shadow::CASTER_CULL)
+            .and_then(|report| report.last())
+        else {
+            return 0;
+        };
+        let kept = self.words(&kept);
+        assert!(
+            kept[..faces.len()].iter().all(|&draws| draws <= 1),
+            "{when}: drawn whole as well: {kept:?}"
+        );
+        faces.len()
+    }
+
     fn move_to(&mut self, step: u32) {
         if self.carried {
             self.renderer.set_coordinate_spaces(&[carrier_space(step)]);
@@ -870,7 +888,14 @@ fn clusters_cast_the_shadow_of_the_mesh_they_are_cut_from() {
                 carried,
             },
         );
-        clusters.settle(if triangles.is_some() { 96 } else { 48 });
+        // Only the ground is ever in the classic lists: watched on the frames the faces are
+        // drawn in, since at rest no face is redrawn and the cull lists none.
+        let mut listed = 0;
+        for _ in 0..if triangles.is_some() { 96 } else { 48 } {
+            clusters.settle(1);
+            listed += clusters.classic_lists(name);
+        }
+        assert!(listed > 0, "{name}: no face was ever culled");
         let mut check = |clusters: &mut Side, whole: &mut Side, moving: bool, when: String| {
             let apart = compare(clusters, whole, &mut ground, moving, &when);
             assert!(apart.held > 1000, "{when}: {apart:?}");
@@ -895,18 +920,6 @@ fn clusters_cast_the_shadow_of_the_mesh_they_are_cut_from() {
             &mut whole,
             true,
             format!("{name}, with what moves"),
-        );
-        // Only the ground is left in the classic lists.
-        let (faces, kept) = clusters
-            .renderer
-            .offered(helio_pass_shadow::CASTER_CULL)
-            .and_then(|report| report.last())
-            .expect("a caster cull");
-        assert!(!faces.is_empty() || triangles.is_some());
-        let kept = clusters.words(&kept);
-        assert!(
-            kept[..faces.len()].iter().all(|&draws| draws <= 1),
-            "drawn whole as well: {kept:?}"
         );
         for step in 1..4 {
             for side in [&mut clusters, &mut whole] {
