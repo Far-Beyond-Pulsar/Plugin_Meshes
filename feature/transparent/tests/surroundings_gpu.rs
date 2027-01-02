@@ -9,7 +9,7 @@
 use glam::{DVec3, Mat4, Vec3};
 use helio_core::GpuCameraUniforms;
 use helio_frame_api::lighting::sky;
-use helio_gi_api::{Clipmap, GpuFrame, DEFAULT_FINEST_SPACING, MOMENTS_WORD, PROBES, PROBE_WORDS};
+use helio_gi_api::{Clipmap, GpuFrame, DEFAULT_FINEST_SPACING, NEARNESS_WORD, PROBES, PROBE_WORDS};
 use wgpu::util::DeviceExt;
 
 /// The open sky's ambient over a surface facing up.
@@ -80,7 +80,7 @@ fn probes_under(radiance: f32, above: f32, reach: f32) -> Vec<u32> {
     record[2] = half(up, up);
     // Active, updated once.
     record[6] = 1 | (1 << 8);
-    record[MOMENTS_WORD as usize..].fill(half(reach, reach * reach));
+    record[NEARNESS_WORD as usize..].fill(reach.to_bits());
     record.repeat(PROBES as usize)
 }
 
