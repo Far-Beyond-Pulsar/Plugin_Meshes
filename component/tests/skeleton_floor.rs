@@ -6,6 +6,7 @@
 //!
 //! `CLADE_SKELETON_SOURCE` is one or more `.plantsrc` paths, separated by `;`.
 #![cfg(feature = "prepare")]
+#![expect(clippy::disallowed_methods)]
 
 use helio_clade_build::cook::{cook_asset, from_asset};
 use helio_clade_build::fidelity::{

@@ -7,6 +7,8 @@
 //! triangles, under each. The handle is the component's place on the object and
 //! the record's index in its set.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use engine_backend::scene::pick::{
     InstanceInfo, PickHit, PickRay, PickShape, RayTest, SelectionVolume, SubObjectFns, VolumeHits,
     VolumeRelation,

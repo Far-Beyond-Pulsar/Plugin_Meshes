@@ -120,7 +120,7 @@ fn a_resolution_wavering_about_a_level_change_changes_level_at_most_once() {
         screen_height: 1080.0 * scale,
         ..view(AT)
     };
-    let wavering = |frame: u32| at_scale(if frame % 2 == 0 { 1.05 } else { 0.95 });
+    let wavering = |frame: u32| at_scale(if frame.is_multiple_of(2) { 1.05 } else { 0.95 });
     let changes = |memory| changes_over((0..32).map(wavering), memory, TAU_HYST);
     assert_eq!((changes(true), changes(false)), (0, 31));
     let halved = (0..32).map(|frame| at_scale(if frame < 8 { 1.05 } else { 0.5 }));

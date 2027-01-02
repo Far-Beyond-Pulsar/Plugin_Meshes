@@ -6,6 +6,8 @@
 //! projects under the pixel error, is thinned by its projected size, and is counted. The totals are
 //! what the plant draws at that distance with the settings' defaults; [`why`] explains one piece.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use crate::document::Document;
 use helio_clade_build::cook::largest_scale;
 use helio_clade_build::layer::Overrides;

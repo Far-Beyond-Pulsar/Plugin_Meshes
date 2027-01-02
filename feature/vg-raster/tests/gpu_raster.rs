@@ -216,7 +216,7 @@ struct Resources {
 fn resources(g: &Gpu, s: &Scene) -> Resources {
     let st = wgpu::BufferUsages::STORAGE;
     let mut pages = s.built.bytes.clone();
-    while pages.len() % 16 != 0 {
+    while !pages.len().is_multiple_of(16) {
         pages.push(0);
     }
     pages.extend_from_slice(&[0u8; 16]);
@@ -525,7 +525,7 @@ fn check_tier2(s: &Scene, o: &Output) {
         }
     }
     assert!(
-        mismatch * 100 <= covered as u32 * 1,
+        mismatch * 100 <= (covered as u32),
         "Tier 2 differs from the reference at {mismatch}/{covered} pixels"
     );
     assert_eq!(o.stats[stat::BIN_OVERFLOW], 0);

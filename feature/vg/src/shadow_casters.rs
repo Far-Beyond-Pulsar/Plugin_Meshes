@@ -701,7 +701,7 @@ mod tests {
     #[test]
     fn a_face_that_lacked_detail_is_asked_for_again_while_pages_land() {
         let mut waiting = Waiting::default();
-        let mut due = |waiting: &mut Waiting, frame, uploads| {
+        let due = |waiting: &mut Waiting, frame, uploads| {
             let mut faces = Vec::new();
             waiting.due(frame, uploads, &mut |face| faces.push(face));
             faces

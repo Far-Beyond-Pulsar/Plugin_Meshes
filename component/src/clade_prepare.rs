@@ -24,6 +24,8 @@
 //! a USD imported as a plant writes beside its `.mesh` ([`crate::import`], "Plant"): the meshes the
 //! file instances, each as one prototype, placed where the file draws them.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

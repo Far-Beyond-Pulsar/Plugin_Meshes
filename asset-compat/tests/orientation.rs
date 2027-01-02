@@ -1,10 +1,12 @@
 //! One lopsided model authored in centimetres in each format comes in with the
 //! same size, the same way round and facing the same way.
 
+#![expect(clippy::disallowed_methods)]
+
 use std::fs;
 
 use glam::Vec3;
-use helio_asset_compat::{OptionValue, OptionValues, load_scene_file_with_values};
+use helio_asset_compat::{load_scene_file_with_values, OptionValue, OptionValues};
 
 /// Two triangles: one 200 by 100 facing +Z, one 50 by 100 facing -X. Swapping
 /// or mirroring any axis moves a corner.

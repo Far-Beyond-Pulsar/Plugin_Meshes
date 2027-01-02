@@ -1,6 +1,8 @@
 //! What a glTF's material extensions say of glass and of how strongly a surface
 //! glows reaches the material rows, whichever way the file is loaded.
 
+#![expect(clippy::disallowed_methods)]
+
 use std::fs;
 
 const PANES: &str = r#"{

@@ -9,6 +9,7 @@
 //! 2. CPU tests of the simplifier on synthetic shapes (a box with a hole, a thin plate, a fan of
 //!    cut-out leaf cards): the cut at every distance keeps the silhouette and the volume.
 #![allow(dead_code)]
+#![expect(clippy::disallowed_methods)]
 
 use std::path::{Path, PathBuf};
 
@@ -133,9 +134,9 @@ fn diff_image(a: &RgbImage, b: &RgbImage) -> RgbImage {
         let s = (luma(p) - luma(q)) * 4.0;
         let base = (luma(q) * 0.25) as u8;
         image::Rgb([
-            base.saturating_add(s.max(0.0).min(255.0) as u8),
+            base.saturating_add(s.clamp(0.0, 255.0) as u8),
             base,
-            base.saturating_add((-s).max(0.0).min(255.0) as u8),
+            base.saturating_add((-s).clamp(0.0, 255.0) as u8),
         ])
     })
 }
@@ -286,7 +287,6 @@ fn ab_images() {
 
 use helio_vg_build::*;
 use helio_vg_format::{attr_record, VertexAttr};
-use rayon::prelude::*;
 
 pub struct RawMesh {
     pub positions: Vec<[f32; 3]>,
@@ -662,7 +662,7 @@ fn cut_tris_colored(
 /// Labelled debug sheets of one camera: cluster colouring, cut error (pixels, log), triangle size
 /// (pixels, log; green is about one pixel), and the difference to the full mesh (coverage in red,
 /// normal angle in yellow).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn debug_sheets(
     name: &str,
     cam_name: &str,
@@ -1530,7 +1530,7 @@ fn cpu_textures_real_meshes() {
                 let d = r.decode(s).unwrap();
                 cut.extend(
                     d.tris.iter().map(|t| {
-                        t.map(|i| (d.positions[i as usize], uv(&d.attributes, i as usize)))
+                        t.map(|i| (d.positions[i as usize], uv(d.attributes, i as usize)))
                     }),
                 );
             }
@@ -1649,7 +1649,7 @@ fn cpu_ladder_real_meshes() {
                 let d = r.decode(s).unwrap();
                 cut.extend(
                     d.tris.iter().map(|t| {
-                        t.map(|i| (d.positions[i as usize], uv(&d.attributes, i as usize)))
+                        t.map(|i| (d.positions[i as usize], uv(d.attributes, i as usize)))
                     }),
                 );
             }

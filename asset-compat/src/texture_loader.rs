@@ -1,6 +1,8 @@
 //! Texture conversion from SolidRS assets to Helio uploads, and what else this
 //! crate reads beside the loader from the model's own path.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};

@@ -3,6 +3,8 @@
 //!
 //! `CLADE_COOKED` names a `.clade`; `CLADE_OUT` a folder for pictures.
 
+#![expect(clippy::disallowed_methods)]
+
 mod plants;
 
 use plants::{assemble, drawn, env, load, side_by_side};

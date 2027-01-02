@@ -1,6 +1,9 @@
 //! One triangle of an instance shaded alone, the raster's result for it made on the CPU: what
 //! the shade writes of its motion and normals, against corners the test placed itself.
 
+// Each target that shares this module uses part of it.
+#![allow(dead_code)]
+
 use crate::common::*;
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use helio_pass_vg_shade::{
@@ -272,7 +275,7 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
     gpu.queue.submit([encoder.finish()]);
 
     let velocity_px = read_texture(gpu, &velocity, 8, wgpu::TextureAspect::All);
-    let normal_px = read_texture(&gpu, &normal_tex, 4, wgpu::TextureAspect::All);
+    let normal_px = read_texture(gpu, &normal_tex, 4, wgpu::TextureAspect::All);
     let (mut worst_motion, mut worst_normal) = (0.0f32, 0.0f32);
     for (i, want) in want.iter().enumerate() {
         let got = f16s(&velocity_px, i);

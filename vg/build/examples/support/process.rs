@@ -1,5 +1,8 @@
 //! What this process has used so far (0 where the platform is not covered).
 
+// Each target that shares this module uses part of it.
+#![allow(dead_code)]
+
 #[cfg(windows)]
 mod sys {
     use std::ffi::c_void;

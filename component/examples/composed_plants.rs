@@ -10,6 +10,8 @@
 //! size on screen what each stage would draw (clusters and triangles sent to the raster, instances) and
 //! which stage the default settings take.
 
+#![expect(clippy::disallowed_methods)]
+
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;

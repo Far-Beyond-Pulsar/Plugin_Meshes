@@ -72,7 +72,11 @@ fn rows(rng: &mut Rng, count: usize) -> Vec<StaticObjectComponent> {
                 material_class: material_slot % 3,
                 graph_hash_lo: material_slot,
                 graph_hash_hi: 0,
-                flags: if rng.next_u32() % 3 == 0 { MOVABLE } else { 0 },
+                flags: if rng.next_u32().is_multiple_of(3) {
+                    MOVABLE
+                } else {
+                    0
+                },
                 section_index: 0,
             }
         })
@@ -153,7 +157,7 @@ fn a_placements_run_matches_a_full_run_over_the_moved_rows() {
     let mut after = before.clone();
     // Move a few hundred objects; nothing else about them changes.
     for row in after.iter_mut() {
-        if rng.next_u32() % 4 == 0 {
+        if rng.next_u32().is_multiple_of(4) {
             let (x, y, z) = (rng.unit() * 50.0, rng.unit() * 50.0, rng.unit() * 50.0);
             row.transform = translation(x, y, z);
             row.bounds[0] = x;
@@ -308,7 +312,7 @@ fn a_moved_rows_run_is_byte_identical_to_a_placements_run_over_every_row() {
     let mut after = before.clone();
     let mut moved_slots = Vec::new();
     for (i, row) in after.iter_mut().enumerate() {
-        if rng.next_u32() % 9 == 0 {
+        if rng.next_u32().is_multiple_of(9) {
             let (x, y, z) = (rng.unit() * 50.0, rng.unit() * 50.0, rng.unit() * 50.0);
             row.transform = translation(x, y, z);
             row.bounds[0] = x;
@@ -514,7 +518,7 @@ fn a_moved_static_caster_raises_the_static_move_count() {
     assert_eq!(moves(&pass), 0);
 
     let mut rows = base.clone();
-    let mut run = |pass: &mut ObjectBatchPass, rows: &[StaticObjectComponent]| {
+    let run = |pass: &mut ObjectBatchPass, rows: &[StaticObjectComponent]| {
         pass.run_placements_for_testing(&device, &queue, &buffer(rows), &materials_buf);
         moves(pass)
     };

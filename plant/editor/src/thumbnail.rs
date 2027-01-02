@@ -2,6 +2,8 @@
 //! whose `.clade` is beside it. The thumbnail service calls it in its own task and keeps the picture
 //! (`.pulsar/thumbnails`, under that folder's limit).
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::path::Path;
 
 use helio_clade_build::fidelity::Material;

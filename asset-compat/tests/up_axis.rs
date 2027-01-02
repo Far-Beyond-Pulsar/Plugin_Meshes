@@ -1,5 +1,7 @@
 //! A source's up axis, loaded with and without import options.
 
+#![expect(clippy::disallowed_methods)]
+
 use std::fs;
 
 use helio_asset_compat::{

@@ -4,6 +4,9 @@
 //! companion makes.
 
 // The plugin as a game links it: its root, with every registration.
+
+#![expect(clippy::disallowed_methods)]
+
 use meshes_plugin as _;
 
 // The meshes' model importer registers itself with the import service.
@@ -57,10 +60,9 @@ fn wait(id: editor_task_queue::TaskId) -> TaskStatus {
             .snapshots()
             .into_iter()
             .find(|s| s.id == id)
+            && !matches!(s.status, TaskStatus::Queued | TaskStatus::Running)
         {
-            if !matches!(s.status, TaskStatus::Queued | TaskStatus::Running) {
-                return s.status;
-            }
+            return s.status;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }

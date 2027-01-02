@@ -21,6 +21,8 @@
 //! Real cached assets: `VG_CACHE_DIR=<dir> cargo test --release -p helio-vg-build
 //! --test lod_validation real_cached_assets -- --ignored --nocapture`.
 #![allow(dead_code)]
+#![expect(clippy::disallowed_methods)]
+
 mod common;
 mod measure;
 

@@ -9,6 +9,8 @@
 //! removed. The folder goes once the atlas is saved; what is never finished is
 //! trimmed with the rest of the cache ([`crate::impostor_store::CACHE`]).
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 

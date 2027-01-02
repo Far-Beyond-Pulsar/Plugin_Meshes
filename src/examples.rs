@@ -3,6 +3,8 @@
 //! served read-only in the plugin's virtual folder and embedded from
 //! `examples_assets/`.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::sync::Arc;
 
 use engine_fs::{FolderSource, InGame, MemoryFolder, PluginFolder};

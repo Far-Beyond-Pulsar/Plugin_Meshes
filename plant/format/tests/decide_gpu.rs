@@ -87,7 +87,7 @@ fn wgsl_decision_matches_rust() {
             foliage: kind_bits == 1 || kind_bits == 2,
             // Half the cases with no per-plant values (the decision before them), half with random
             // ones a cook may write.
-            plant: if rng.next() % 2 == 0 {
+            plant: if rng.next().is_multiple_of(2) {
                 PlantTuning::NONE
             } else {
                 PlantTuning {

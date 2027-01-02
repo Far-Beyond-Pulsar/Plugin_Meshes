@@ -918,7 +918,8 @@ fn clusters_cast_the_shadow_of_the_mesh_they_are_cut_from() {
             side.settle(24);
         }
         check(&mut clusters, &mut whole, true, format!("{name}, moved"));
-        for side in [&mut whole] {
+        {
+            let side = &mut whole;
             side.move_to(0);
             side.settle(24);
         }

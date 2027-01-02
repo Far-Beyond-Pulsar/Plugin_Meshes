@@ -24,7 +24,7 @@ fn default_device() -> Option<wgpu::Device> {
 fn both_passes_build_at_the_default_limits() {
     let Some(device) = default_device() else {
         assert!(
-            std::env::var("PULSAR_REQUIRE_GPU").is_ok_and(|value| value == "1") == false,
+            !std::env::var("PULSAR_REQUIRE_GPU").is_ok_and(|value| value == "1"),
             "PULSAR_REQUIRE_GPU=1 and no adapter"
         );
         eprintln!("transparent limits: no adapter; skipped");

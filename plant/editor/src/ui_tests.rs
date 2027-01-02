@@ -2,6 +2,8 @@
 //! plant in a project of its own. Clicks land on the pixels the elements were laid out at. The viewport's renderers
 //! are not made here (they need a GPU); what the viewport is told to show is.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};

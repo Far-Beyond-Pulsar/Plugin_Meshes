@@ -16,7 +16,7 @@ use helio_portal_api::{GpuPortalChain, GpuPortalStage};
 use wgpu::util::DeviceExt;
 
 // Shared with the other tests: this one uses only `request_test_device`.
-#[allow(dead_code)]
+#[expect(dead_code)]
 mod support;
 
 const SPACES: usize = 3;

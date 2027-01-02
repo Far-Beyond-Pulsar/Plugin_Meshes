@@ -47,7 +47,7 @@ pub(super) struct Stage {
 impl Stage {
     pub(super) fn new() -> Option<Self> {
         let (device, queue) = device()?;
-        let mut store = SceneGpuStore::new(
+        let store = SceneGpuStore::new(
             &EngineGpuContext::new(device.clone(), queue.clone()),
             SceneGpuConfig {
                 classes: vec![RegionClassConfig {
@@ -58,8 +58,8 @@ impl Stage {
                 max_cells_metadata: 16,
             },
         );
-        SkeletalMeshComponent::register_gpu_columns_growable(&mut store, 16, &device);
-        StaticMeshComponent::register_gpu_columns_growable(&mut store, 16, &device);
+        SkeletalMeshComponent::register_gpu_columns_growable(&store, 16, &device);
+        StaticMeshComponent::register_gpu_columns_growable(&store, 16, &device);
         let mut world = World::new();
         world.attach_gpu_mirror(GpuMirrorHandle::new(Arc::new(store), queue.clone()));
         let mut asset = skeletal_assets::skmesh::SkeletalMeshAsset::new(None);

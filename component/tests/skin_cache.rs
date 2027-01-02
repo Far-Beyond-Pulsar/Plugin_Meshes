@@ -27,7 +27,7 @@ use skeletal_assets::skmesh::SkeletalMeshAsset;
 /// meshes' columns registration makes them.
 fn mirrored_world(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) -> World {
     let ctx = EngineGpuContext::new(device.clone(), queue.clone());
-    let mut store = SceneGpuStore::new(
+    let store = SceneGpuStore::new(
         &ctx,
         SceneGpuConfig {
             classes: vec![RegionClassConfig {
@@ -38,7 +38,7 @@ fn mirrored_world(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) -> World
             max_cells_metadata: 16,
         },
     );
-    SkeletalMeshComponent::register_gpu_columns_growable(&mut store, 16, device);
+    SkeletalMeshComponent::register_gpu_columns_growable(&store, 16, device);
     let mut world = World::new();
     world.attach_gpu_mirror(GpuMirrorHandle::new(Arc::new(store), queue.clone()));
     world
@@ -57,7 +57,6 @@ fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
 
 /// Three vertices: one on joint 0, one on joint 1, one half on each.
 // The component has private fields: no struct literal from outside.
-#[allow(clippy::field_reassign_with_default)]
 fn skinned_mesh(palette: [Mat4; 2]) -> SkeletalMeshComponent {
     let vertex = |x: f32| {
         PackedVertex::from_components(

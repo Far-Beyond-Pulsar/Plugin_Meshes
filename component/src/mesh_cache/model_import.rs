@@ -1,6 +1,8 @@
 //! Making and rewriting a native mesh asset: a source model converted, its
 //! options, and the metadata and virtual geometry an editor writes into a file.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use super::*;
 
 use std::any::Any;

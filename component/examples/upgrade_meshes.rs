@@ -5,6 +5,8 @@
 //! Each file keeps its content id, its settings and its virtual geometry. Close
 //! the editor first.
 
+#![expect(clippy::disallowed_methods)]
+
 use std::path::{Path, PathBuf};
 
 fn meshes_under(folder: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<()> {

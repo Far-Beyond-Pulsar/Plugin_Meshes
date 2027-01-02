@@ -6,6 +6,8 @@
 //! stack overflow) or reads the same records for ever, which no caller can
 //! catch.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::path::Path;
 
 use crate::{AssetError, Result};

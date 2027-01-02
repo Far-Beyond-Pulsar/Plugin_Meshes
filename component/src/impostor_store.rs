@@ -13,6 +13,8 @@
 //! bakes. Its materials are the cooked ones, so it checks the geometry and
 //! the baker ([`Identity::shape`]) and trusts the editor's bake for the rest.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

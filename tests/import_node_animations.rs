@@ -7,6 +7,9 @@
 //! from the importer's bones.
 
 // The plugin as a game links it: its root, with every registration.
+
+#![expect(clippy::disallowed_methods)]
+
 use meshes_plugin as _;
 
 // The meshes' model importer registers itself with the import service.

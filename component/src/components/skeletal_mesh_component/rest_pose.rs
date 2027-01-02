@@ -5,6 +5,8 @@
 //! The vertices are stored in mesh space, which need not be where the rest pose
 //! puts them: an armature root scaled or turned is part of the skeleton only.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::collections::HashMap;
 
 use pulsar_reflection::{AssetKind as _, SkeletonAssetKind};

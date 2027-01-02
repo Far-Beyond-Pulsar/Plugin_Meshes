@@ -1,6 +1,8 @@
 //! Error-metric validation: stored DAG errors vs measured geometric deviation,
 //! and screen-space triangle budget of the CPU cut.
 
+#![expect(clippy::disallowed_methods)]
+
 mod measure;
 
 use helio_vg_build::*;
@@ -233,7 +235,7 @@ fn harness_caches() {
         .unwrap()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().map_or(false, |e| e == "vgeo"))
+        .filter(|p| p.extension().is_some_and(|e| e == "vgeo"))
         .collect();
     files.sort();
     for f in files {

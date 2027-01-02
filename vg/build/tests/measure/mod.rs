@@ -6,6 +6,7 @@
 //! object-space deviation from the original mesh and to report how tight the
 //! bound is.
 #![allow(dead_code)]
+#![expect(clippy::disallowed_methods)]
 
 use std::collections::HashMap;
 

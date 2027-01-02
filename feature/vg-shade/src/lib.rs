@@ -1808,7 +1808,7 @@ mod tests {
         ];
         let mut tested = 0;
         for tri in triangles {
-            let c = tri.map(|p| cpu_ref::clip(view, proj, p.into()));
+            let c = tri.map(|p| cpu_ref::clip(view, proj, p));
             for y in (0..360).step_by(7) {
                 for x in (0..640).step_by(7) {
                     let ndc = cpu_ref::pixel_ndc(

@@ -306,7 +306,7 @@ fn expected(px: u32, py: u32) -> Option<bool> {
     if (fu - fu.round()).abs() < 0.05 || (fv - fv.round()).abs() < 0.05 {
         return None;
     }
-    Some((fu.floor() as u32 + fv.floor() as u32) % 2 == 0)
+    Some((fu.floor() as u32 + fv.floor() as u32).is_multiple_of(2))
 }
 
 struct Run {
@@ -327,7 +327,7 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
 }
 
 /// Draws every cluster of `s` as frame `frame` with one tier, between two times written to `times`.
-#[allow(clippy::too_many_arguments, reason = "a test's one draw")]
+#[expect(clippy::too_many_arguments, reason = "a test's one draw")]
 fn draw(
     g: &Gpu,
     raster: &VgRaster,
@@ -341,7 +341,7 @@ fn draw(
     let clusters = s.built.visible.len() as u32;
     let st = wgpu::BufferUsages::STORAGE;
     let mut pages = s.built.bytes.clone();
-    while pages.len() % 16 != 0 {
+    while !pages.len().is_multiple_of(16) {
         pages.push(0);
     }
     pages.extend_from_slice(&[0u8; 16]);

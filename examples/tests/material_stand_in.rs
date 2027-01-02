@@ -27,7 +27,7 @@ fn scene(
 ) -> pulsar_scenedb::SceneDb {
     let mut scene_db = pulsar_scenedb::SceneDb::new();
     let ctx = pulsar_scenedb::gpu::EngineGpuContext::new(device.clone(), queue.clone());
-    let mut store = pulsar_scenedb::gpu::SceneGpuStore::new(
+    let store = pulsar_scenedb::gpu::SceneGpuStore::new(
         &ctx,
         pulsar_scenedb::gpu::SceneGpuConfig {
             classes: Vec::new(),
@@ -35,17 +35,15 @@ fn scene(
             max_cells_metadata: 0,
         },
     );
-    MeshComponent::register_gpu_columns_growable(&mut store, 64, device);
-    StaticObjectComponent::register_gpu_columns_growable(&mut store, 64, device);
+    MeshComponent::register_gpu_columns_growable(&store, 64, device);
+    StaticObjectComponent::register_gpu_columns_growable(&store, 64, device);
     helio_light_host::LightComponent::register_gpu_columns_growable(
-        &mut store,
+        &store,
         helio_light_api::MAX_LIGHTS,
         device,
     );
     if materials {
-        helio_mats::host_rows::MaterialComponent::register_gpu_columns_growable(
-            &mut store, 64, device,
-        );
+        helio_mats::host_rows::MaterialComponent::register_gpu_columns_growable(&store, 64, device);
     }
     let mirror = pulsar_scenedb::gpu::GpuMirrorHandle::new(Arc::new(store), queue.clone());
     scene_db.world.attach_gpu_mirror(mirror);
