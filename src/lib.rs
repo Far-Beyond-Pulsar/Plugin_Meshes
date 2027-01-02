@@ -124,6 +124,8 @@ mod rendering;
 pub mod runtime;
 
 #[cfg(feature = "editor")]
+mod clade_rebuild;
+#[cfg(feature = "editor")]
 mod clade_tools;
 #[cfg(feature = "editor")]
 pub mod editor;

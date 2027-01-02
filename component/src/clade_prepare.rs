@@ -25,6 +25,7 @@
 //! file instances, each as one prototype, placed where the file draws them.
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -311,6 +312,68 @@ pub fn jobs(_task: &TaskContext, project: &Path, asset: &Path) -> Result<Vec<Job
         .collect())
 }
 
+/// The key of the preparation job that cooks the source `wanted` describes (`asset_preparation::job_state`).
+fn key_of(wanted: Wanted) -> String {
+    format!(
+        "clade:{:016x}:{COOK_REVISION}:{:016x}:{}",
+        wanted.source_hash,
+        wanted.options_hash,
+        helio_vg_build::COOK_REVISION
+    )
+}
+
+/// [`key_of`] the plant source at `asset` as it and its edit layer are now. Reads both: never on the UI thread.
+pub fn job_key(asset: &Path) -> Result<String, String> {
+    let bytes =
+        engine_fs::virtual_fs::read_file(asset).map_err(|e| format!("{}: {e}", asset.display()))?;
+    Ok(key_of(wanted(&bytes, &layer_of(asset)?)))
+}
+
+/// The findings source of one plant's failed build, by its source's path.
+fn build_source(source: &Path) -> String {
+    format!(
+        "Clade build#{}",
+        source.to_string_lossy().replace('\\', "/")
+    )
+}
+
+/// What a build of the plant at `source` that ended with `outcome` says in the Problems panel: an error while the
+/// last one failed, nothing once one succeeds.
+fn publish_build(name: &str, source: &Path, outcome: &Result<(), String>) {
+    use pulsar_findings::{Category, Finding, Severity};
+    let findings = outcome.as_ref().err().map(|error| {
+        Finding::new(
+            "clade-build",
+            Category::Project,
+            Severity::Error,
+            format!("The Clade of {name} failed to build"),
+        )
+        .detail(format!("{error}. Source: {}.", source.display()))
+        .subject(name.to_string())
+    });
+    pulsar_findings::publish(&build_source(source), findings.into_iter().collect());
+}
+
+/// `cook`, saying in the Problems panel how it ended.
+fn reporting(
+    name: String,
+    source: PathBuf,
+    cook: impl FnOnce(&TaskContext) -> Result<(), String> + Send + 'static,
+) -> impl FnOnce(&TaskContext) -> Result<(), String> + Send + 'static {
+    move |task| {
+        // A cook that panics is a failed one too.
+        let outcome = catch_unwind(AssertUnwindSafe(move || cook(task))).unwrap_or_else(|panic| {
+            publish_build(&name, &source, &Err("the cook panicked".into()));
+            resume_unwind(panic)
+        });
+        // A cancelled cook says nothing about the plant: what the last one said stays.
+        if !(task.is_cancelled() && outcome.is_err()) {
+            publish_build(&name, &source, &outcome);
+        }
+        outcome
+    }
+}
+
 /// Cooks the plant source at `asset` again, current or not: what a person asks for in the Clade editor. The
 /// stored files stay until the new ones replace them, and an earlier failure is no reason not to try. Reads
 /// the source: never on the UI thread.
@@ -334,7 +397,7 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
         .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
     let path = asset.to_path_buf();
     let input = bytes.len() as u64;
-    Ok(Job::new(format!("clade:{:016x}:{COOK_REVISION}:{:016x}:{}", wanted.source_hash, wanted.options_hash, helio_vg_build::COOK_REVISION), if layer.cook_hash() == 0 { format!("Prepare Clade: {name}") } else { format!("Prepare Clade: {name} (edited)") }, move |task| {
+    Ok(Job::new(key_of(wanted), if layer.cook_hash() == 0 { format!("Prepare Clade: {name}") } else { format!("Prepare Clade: {name} (edited)") }, reporting(name.clone(), path.clone(), move |task: &TaskContext| {
         task.set_phase("Reading the source");
         if task.is_cancelled() {
             return Err("cancelled".into());
@@ -430,7 +493,7 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
             if truncated { " (report truncated)" } else { "" }
         );
         Ok(())
-    })
+    }))
     .touches(asset)
     .input_bytes(input))
 }
@@ -598,6 +661,31 @@ mod tests {
         });
         plant.mean_look.mean.albedo[3] = 0.2;
         assert!(keys(&plant).is_empty() && stored_hierarchy(&plant).passed());
+    }
+
+    /// A failed build is an error of the plant until one succeeds, under a source of its own.
+    #[test]
+    fn a_failed_build_is_a_finding_until_one_succeeds() {
+        let source = Path::new("trees/elm/elm.plantsrc");
+        publish_build("elm", source, &Err("no room".into()));
+        let found = pulsar_findings::snapshot();
+        let finding = &found[&build_source(source)][0];
+        assert_eq!(finding.severity, pulsar_findings::Severity::Error);
+        assert!(finding.detail.contains("no room"));
+        publish_build("elm", source, &Ok(()));
+        assert!(!pulsar_findings::snapshot().contains_key(&build_source(source)));
+    }
+
+    /// The key asked for is the key the cook's job has.
+    #[test]
+    fn the_job_key_is_the_cooks() {
+        let dir = std::env::temp_dir().join(format!("clade_job_key_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("plant.plantsrc");
+        std::fs::write(&source, b"source").unwrap();
+        let job = cook_job(&dir, &source, b"source".to_vec(), false).unwrap();
+        assert_eq!(job_key(&source).unwrap(), job.key);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Only a count over the budget is reported, as a warning of the plant.
