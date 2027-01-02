@@ -1938,20 +1938,31 @@ impl SkinPass {
         queue.write_buffer(&self.frame, 0, bytemuck::bytes_of(&frame));
         // A pool there is none of is never read: any buffer stands in.
         let [vertices, skin, cache, morphs] = pools.map(|pool| pool.unwrap_or(&self.weights));
-        let group = self.group.buffers(
+        // The mesh pool may be larger than one binding covers.
+        let buffers = [
+            &self.frame,
+            &self.jobs,
+            vertices,
+            skin,
+            &self.joints,
+            cache,
+            morphs,
+            &self.weights,
+        ];
+        let entries: Vec<_> = (0..)
+            .zip(buffers)
+            .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                binding,
+                resource: helio_mesh_api::bindable(device, buffer),
+            })
+            .collect();
+        let group = self.group.get(
             device,
-            layout,
-            "Skin cache",
-            &[
-                &self.frame,
-                &self.jobs,
-                vertices,
-                skin,
-                &self.joints,
-                cache,
-                morphs,
-                &self.weights,
-            ],
+            &wgpu::BindGroupDescriptor {
+                label: Some("Skin cache"),
+                layout,
+                entries: &entries,
+            },
         );
         (groups, group)
     }

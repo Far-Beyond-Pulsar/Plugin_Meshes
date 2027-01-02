@@ -110,6 +110,8 @@ pub const RAY_SKIPPED_NO_MATERIALS: &str = "meshes.ray_skipped.without_materials
 pub const RAY_SKIPPED_DISABLED: &str = "meshes.ray_skipped.disabled";
 pub const RAY_SKIPPED_HIDDEN: &str = "meshes.ray_skipped.hidden";
 pub const RAY_SKIPPED_GLASS: &str = "meshes.ray_skipped.only_glass";
+/// Meshes whose geometry lies past what a shader can bind of the mesh pools.
+pub const RAY_SKIPPED_PAST_BINDING: &str = "meshes.ray_skipped.past_binding_limit";
 /// Groups of plants that are no entities (`RayPlants`: stored foliage, a cell each) the traced scene holds as
 /// the last TLAS slots, the plants in them and the bytes of their corners and pictures;
 /// `meshes.ray_instances` counts the meshes alone.

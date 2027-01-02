@@ -26,6 +26,10 @@
 
 mod asset_types;
 #[cfg(feature = "gpu")]
+mod binding;
+#[cfg(feature = "gpu")]
+pub use binding::{bindable, storage_binding_limit};
+#[cfg(feature = "gpu")]
 mod baked;
 #[cfg(feature = "gpu")]
 mod canopy_volumes;
