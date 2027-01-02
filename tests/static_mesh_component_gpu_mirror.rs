@@ -86,8 +86,8 @@ fn v(x: f32) -> PackedVertex {
 #[test]
 fn vertices_and_indices_land_in_their_shared_gpu_pools_through_world_insert() {
     let ctx = test_context();
-    let mut store = SceneGpuStore::new(&ctx, scene_cfg());
-    StaticMeshComponent::register_gpu_columns_growable(&mut store, 16, ctx.device());
+    let store = SceneGpuStore::new(&ctx, scene_cfg());
+    StaticMeshComponent::register_gpu_columns_growable(&store, 16, ctx.device());
     let store = Arc::new(store);
 
     let mut world = World::new();
@@ -165,8 +165,8 @@ fn vertices_and_indices_land_in_their_shared_gpu_pools_through_world_insert() {
 #[test]
 fn re_insert_with_different_length_data_still_round_trips_through_world() {
     let ctx = test_context();
-    let mut store = SceneGpuStore::new(&ctx, scene_cfg());
-    StaticMeshComponent::register_gpu_columns_growable(&mut store, 4, ctx.device());
+    let store = SceneGpuStore::new(&ctx, scene_cfg());
+    StaticMeshComponent::register_gpu_columns_growable(&store, 4, ctx.device());
     let store = Arc::new(store);
 
     let mut world = World::new();

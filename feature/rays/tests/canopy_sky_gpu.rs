@@ -89,10 +89,9 @@ fn run(source: &str, entry: &str, count: usize) -> Option<Vec<[f32; 4]>> {
 fn run_over(source: &str, entry: &str, count: usize, cover: &[[f32; 4]]) -> Option<Vec<[f32; 4]>> {
     let (device, queue) = device()?;
     let source = helio_core::shader::resolve_with(source, &SNIPPETS);
-    #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
-        source: wgpu::ShaderSource::Wgsl(source.into()),
+        source: wgpu::ShaderSource::Wgsl(source),
     });
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: None,

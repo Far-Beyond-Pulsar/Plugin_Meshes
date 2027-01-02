@@ -847,7 +847,7 @@ mod tests {
         for frame in 1..400u64 {
             for p in 0..1000u32 {
                 let class = 1 + (p.wrapping_mul(2_654_435_761) >> 28) as u8 % 12;
-                let flicker = ((p as u64 * 7 + frame * 13) % 5 == 0) as u8;
+                let flicker = (p as u64 * 7 + frame * 13).is_multiple_of(5) as u8;
                 s.want(p, class + flicker, frame);
             }
             s.plan(frame, 16, 64, ready);

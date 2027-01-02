@@ -545,51 +545,6 @@ impl RangeReadback {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tables_that_stop_catching_up_are_reported_once() {
-        let mut readback = RangeReadback::new();
-        // A copy taken and never published, call after call.
-        readback.copies = 1;
-        let mut reports = 0;
-        for _ in 0..3 * STALE_TABLES_ERROR_CALLS {
-            readback.calls += 1;
-            reports += usize::from(readback.report_stale_tables());
-        }
-        assert_eq!(reports, 1, "a stretch of stale tables is reported once");
-
-        // Published: caught up, nothing to report; the next stretch reports again.
-        readback.published = 1;
-        readback.calls += 1;
-        assert!(!readback.report_stale_tables());
-        readback.owed = true;
-        let mut reports = 0;
-        for _ in 0..2 * STALE_TABLES_ERROR_CALLS {
-            readback.calls += 1;
-            reports += usize::from(readback.report_stale_tables());
-        }
-        assert_eq!(reports, 1);
-    }
-
-    #[test]
-    fn the_usual_readback_latency_is_not_reported() {
-        let mut readback = RangeReadback::new();
-        // A batch running every frame: each copy published three calls later.
-        for call in 1..=10 * STALE_TABLES_ERROR_CALLS {
-            readback.calls = call;
-            readback.copies = call;
-            if call > 3 {
-                readback.published = call - 3;
-                readback.last_publish = call;
-            }
-            assert!(!readback.report_stale_tables());
-        }
-    }
-}
-
 /// Largest of the three range counts in a resolved generation's counts.
 fn required_range_capacity(gen: &Generation) -> u32 {
     let view = gen
@@ -661,4 +616,49 @@ fn read_ranges(staging: &wgpu::Buffer, count: u32) -> Vec<RangeTuple> {
     }
     drop(view);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tables_that_stop_catching_up_are_reported_once() {
+        let mut readback = RangeReadback::new();
+        // A copy taken and never published, call after call.
+        readback.copies = 1;
+        let mut reports = 0;
+        for _ in 0..3 * STALE_TABLES_ERROR_CALLS {
+            readback.calls += 1;
+            reports += usize::from(readback.report_stale_tables());
+        }
+        assert_eq!(reports, 1, "a stretch of stale tables is reported once");
+
+        // Published: caught up, nothing to report; the next stretch reports again.
+        readback.published = 1;
+        readback.calls += 1;
+        assert!(!readback.report_stale_tables());
+        readback.owed = true;
+        let mut reports = 0;
+        for _ in 0..2 * STALE_TABLES_ERROR_CALLS {
+            readback.calls += 1;
+            reports += usize::from(readback.report_stale_tables());
+        }
+        assert_eq!(reports, 1);
+    }
+
+    #[test]
+    fn the_usual_readback_latency_is_not_reported() {
+        let mut readback = RangeReadback::new();
+        // A batch running every frame: each copy published three calls later.
+        for call in 1..=10 * STALE_TABLES_ERROR_CALLS {
+            readback.calls = call;
+            readback.copies = call;
+            if call > 3 {
+                readback.published = call - 3;
+                readback.last_publish = call;
+            }
+            assert!(!readback.report_stale_tables());
+        }
+    }
 }

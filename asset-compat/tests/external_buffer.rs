@@ -1,6 +1,8 @@
 //! A glTF with an external `.bin` must load by path no matter what the
 //! process's working directory is: the buffer is named relative to the file.
 
+#![expect(clippy::disallowed_methods)]
+
 use std::fs;
 
 const TRIANGLE_GLTF: &str = r#"{

@@ -264,7 +264,6 @@ fn a_card_under_a_roof_is_dark_and_one_in_the_open_keeps_the_sky() {
             ],
         )
         .into_owned();
-        #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: None,
             source: wgpu::ShaderSource::Wgsl(source.into()),

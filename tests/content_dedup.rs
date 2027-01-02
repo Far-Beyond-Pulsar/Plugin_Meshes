@@ -13,6 +13,9 @@
 //! shared root, so tests stay independent without needing `--test-threads=1`.
 
 // The plugin as a game links it: its root, with every registration.
+
+#![expect(clippy::disallowed_methods)]
+
 use meshes_plugin as _;
 
 use helio_mesh_api::PackedVertex;
@@ -99,8 +102,8 @@ fn write_mesh_asset(name: &str, vert_count: usize) -> String {
 
 fn mirrored_world() -> (World, Arc<SceneGpuStore>, EngineGpuContext) {
     let ctx = test_context();
-    let mut store = SceneGpuStore::new(&ctx, scene_cfg());
-    StaticMeshComponent::register_gpu_columns_growable(&mut store, 16, ctx.device());
+    let store = SceneGpuStore::new(&ctx, scene_cfg());
+    StaticMeshComponent::register_gpu_columns_growable(&store, 16, ctx.device());
     let store = Arc::new(store);
     let mut world = World::new();
     world.attach_gpu_mirror(GpuMirrorHandle::new(

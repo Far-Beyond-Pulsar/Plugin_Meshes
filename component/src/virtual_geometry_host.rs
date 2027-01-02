@@ -91,6 +91,8 @@
 //! drawing before their clusters are resident take the skin cache's vertices,
 //! whose level of detail follows the mesh's size on the screen.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -2293,7 +2295,7 @@ mod tests {
             assert_eq!(mesh.source_key(), MeshGeometryKey(7));
             assert_eq!(mesh.source_vertices().len(), 9);
             assert_eq!(
-                crate::components::StaticMeshDraw::of(&mesh).vg_asset,
+                crate::components::StaticMeshDraw::of(mesh).vg_asset,
                 [7, 0, 0, 0],
                 "the asset identity is the full geometry's"
             );

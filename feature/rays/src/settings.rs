@@ -436,7 +436,6 @@ mod budget_tests {
                     _ => panic!("`{}` is text", setting.key),
                 },
                 Value::Bool(on) => Value::Bool(!on),
-                other => panic!("`{}` is {other:?}", setting.key),
             };
             let changed =
                 RAY_TRACING.resolve(|key| (key == setting.key).then_some(changed_value.clone()));

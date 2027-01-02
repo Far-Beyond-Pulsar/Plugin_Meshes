@@ -6,7 +6,7 @@
 
 /// The most bytes of one buffer a storage binding covers, a multiple of 256.
 pub fn storage_binding_limit(device: &wgpu::Device) -> u64 {
-    u64::from(device.limits().max_storage_buffer_binding_size) & !255
+    device.limits().max_storage_buffer_binding_size & !255
 }
 
 /// `buffer` as a storage binding: all of it, or its first [`storage_binding_limit`] bytes

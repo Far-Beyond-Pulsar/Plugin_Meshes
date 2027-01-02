@@ -87,7 +87,7 @@ fn every_leaf_to_root_path_draws_exactly_one_cluster() {
         let mut residencies = vec![all, root_only];
         for _ in 0..6 {
             let seedv: Vec<bool> = (0..dag.page_count())
-                .map(|g| g == dag.root_group() || lcg(&mut seed) % 3 == 0)
+                .map(|g| g == dag.root_group() || lcg(&mut seed).is_multiple_of(3))
                 .collect();
             residencies.push(dag.close_upward(&seedv));
         }
@@ -206,7 +206,7 @@ fn projection_is_monotone_in_the_containing_sphere() {
 #[test]
 fn tier_binning_rules() {
     let dag = build(32, false);
-    let v = view(100.0);
+    let _v = view(100.0);
     let c = dag.clusters[0]; // 32-128 tris, radius 1
     let auto = instance(1.0, 1.0, 0);
     // Far away the average triangle is sub-pixel: software.

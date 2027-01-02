@@ -2221,7 +2221,7 @@ mod tests {
         world.insert(entity, mesh);
         let sight = Sight::of(&SkinView {
             eye: glam::DVec3::ZERO,
-            view_proj: glam::Mat4::perspective_rh(1.0, 1.0, 0.1, 1000.0),
+            view_proj: glam::camera::rh::proj::directx::perspective(1.0, 1.0, 0.1, 1000.0),
             rays: Default::default(),
         });
         let mut places = MeshPlaces::default();
@@ -2288,7 +2288,7 @@ mod tests {
         let seen_from = |eye: glam::DVec3| {
             let sight = Sight::of(&SkinView {
                 eye,
-                view_proj: glam::Mat4::perspective_rh(1.0, 1.0, 0.1, 1000.0),
+                view_proj: glam::camera::rh::proj::directx::perspective(1.0, 1.0, 0.1, 1000.0),
                 rays: Default::default(),
             });
             let mut known = Known {

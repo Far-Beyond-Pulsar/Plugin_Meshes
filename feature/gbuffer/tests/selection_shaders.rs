@@ -142,7 +142,7 @@ fn a_selected_instance_another_drawer_draws_is_still_selected() {
     );
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
-        source: wgpu::ShaderSource::Wgsl(source.into()),
+        source: wgpu::ShaderSource::Wgsl(source),
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     for (entry, bindings) in [

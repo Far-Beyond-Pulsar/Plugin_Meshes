@@ -1,7 +1,7 @@
 //! The debug views' shaders compose and validate, and every program they and
 //! the counting passes make is made on each backend the editor runs.
 
-use helio_pass_impostor::pass::{cull_source, ImpostorCullPass, ImpostorGBufferPass, SharedDraws};
+use helio_pass_impostor::pass::{ImpostorCullPass, ImpostorGBufferPass, SharedDraws};
 use helio_pass_impostor::views;
 use helio_pass_impostor::ImpostorRuntime;
 

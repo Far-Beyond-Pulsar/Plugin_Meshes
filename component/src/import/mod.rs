@@ -3,6 +3,8 @@
 //! skeletal asset set ([`rig`]). Registered with the engine's import
 //! service (`asset_import::ImporterRegistration`).
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 pub mod gltf_extras;
 pub mod instances;
 mod placed;
@@ -756,7 +758,7 @@ mod tests {
             .collect();
         let image_at = bin.len();
         bin.extend_from_slice(&png);
-        while bin.len() % 4 != 0 {
+        while !bin.len().is_multiple_of(4) {
             bin.push(0);
         }
         let json = serde_json::json!({
@@ -787,7 +789,7 @@ mod tests {
             }]
         });
         let mut json = serde_json::to_vec(&json).unwrap();
-        while json.len() % 4 != 0 {
+        while !json.len().is_multiple_of(4) {
             json.push(b' ');
         }
         let total = 12 + 8 + json.len() + 8 + bin.len();

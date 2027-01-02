@@ -2,6 +2,9 @@
 //! sections and the vertex pool's layout survive each step.
 
 // The plugin as a game links it: its root, with every registration.
+
+#![expect(clippy::disallowed_methods)]
+
 use meshes_plugin as _;
 
 fn gpu() -> (wgpu::Device, wgpu::Queue) {
@@ -19,7 +22,7 @@ fn gpu_mesh_upload_preserves_uv0_uv1_normals_and_stride() {
     use std::sync::Arc;
     let (device, queue) = gpu();
     let context = EngineGpuContext::new(Arc::new(device), Arc::new(queue));
-    let mut store = SceneGpuStore::new(
+    let store = SceneGpuStore::new(
         &context,
         SceneGpuConfig {
             classes: vec![RegionClassConfig {
@@ -30,7 +33,7 @@ fn gpu_mesh_upload_preserves_uv0_uv1_normals_and_stride() {
             max_cells_metadata: 8,
         },
     );
-    StaticMeshComponent::register_gpu_columns_growable(&mut store, 8, context.device());
+    StaticMeshComponent::register_gpu_columns_growable(&store, 8, context.device());
     let store = Arc::new(store);
     let mut world = pulsar_scenedb::World::new();
     world.attach_gpu_mirror(GpuMirrorHandle::new(

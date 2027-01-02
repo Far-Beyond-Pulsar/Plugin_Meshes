@@ -118,7 +118,7 @@ fn cull_shader_validates_with_the_plant_scope_override() {
 
 #[test]
 fn vis_id_can_address_every_bin() {
-    assert!(BIN_COUNT * MAX_BIN_CAPACITY <= MAX_VISIBLE_CLUSTERS);
+    const { assert!(BIN_COUNT * MAX_BIN_CAPACITY <= MAX_VISIBLE_CLUSTERS) };
 }
 
 /// Windows on ARM has no DXC, so wgpu compiles through FXC, which rejects a

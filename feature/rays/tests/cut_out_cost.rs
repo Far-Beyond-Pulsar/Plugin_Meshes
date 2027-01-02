@@ -10,6 +10,8 @@
 //! `leaves_with_micromaps_stop_the_rays_their_alpha_does` checks them: rays
 //! answer the same with and without. `cut_out_cost` measures.
 
+#![expect(clippy::disallowed_methods)]
+
 use std::collections::HashMap;
 use std::sync::Arc;
 

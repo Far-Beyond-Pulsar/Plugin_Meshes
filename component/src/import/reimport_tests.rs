@@ -1,6 +1,8 @@
 //! Importing a source with several meshes again writes each one where its file
 //! is now.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use super::ModelImporter;
 use asset_import::db::ImportOutput;
 use asset_import::{ImportRecord, Imported, Importer, OptionValues, Previous};

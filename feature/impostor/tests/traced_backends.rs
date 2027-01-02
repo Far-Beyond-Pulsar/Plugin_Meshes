@@ -89,7 +89,7 @@ fn a_shader_the_device_rejects_is_an_answer_not_a_panic() {
                 },
             )
         });
-        let error = rejected.err().expect("a reserved word is rejected");
+        let error = rejected.expect_err("a reserved word is rejected");
         eprintln!("{backend:?}: {}", error.lines().next().unwrap_or_default());
         traced::make_all(&device, wgpu::TextureFormat::Rgba8Unorm)
             .unwrap_or_else(|error| panic!("{backend:?} after a rejection: {error}"));

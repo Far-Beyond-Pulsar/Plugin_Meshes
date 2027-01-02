@@ -1566,7 +1566,7 @@ mod tests {
         // No level is resident: whatever is selected, the rows are the join's.
         let (drawn, ran, first) = frame(&projection, &level, false);
         assert_eq!((drawn, ran), (base_mesh.to_vec(), false));
-        assert_eq!(frame(&projection, &none, false).1, false);
+        assert!(!frame(&projection, &none, false).1);
         assert_eq!(frame(&projection, &none, false).2, first);
 
         // bark: the level's second section; leaves: nothing; moss: its first.
@@ -1595,12 +1595,12 @@ mod tests {
         assert_eq!(frame(&projection, &level, true).0, drawn);
 
         // Nothing changed.
-        assert_eq!(frame(&projection, &level, true).1, false);
+        assert!(!frame(&projection, &level, true).1);
         // No level is selected, then one, then none is resident: the base mesh again.
         assert_eq!(frame(&projection, &none, true).0, base_mesh);
         assert_eq!(frame(&projection, &level, true).0, drawn);
         assert_eq!(frame(&projection, &level, false).0, base_mesh);
-        assert_eq!(frame(&projection, &none, false).1, false);
+        assert!(!frame(&projection, &none, false).1);
     }
 
     /// A camera moving every frame reruns the selection, and it reads demand

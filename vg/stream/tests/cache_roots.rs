@@ -3,6 +3,8 @@
 //! `VG_CACHE_DIR=<dir> cargo test -p helio-vg-stream --test cache_roots -- --ignored --nocapture`.
 //! Reads only the 72-byte header of every file.
 
+#![expect(clippy::disallowed_methods)]
+
 use helio_vg_format::{VgeoHeader, PAGE_BYTES};
 use std::{fs::File, io::Read, path::PathBuf};
 

@@ -583,7 +583,7 @@ fn textured_materials(
             usage: wgpu::BufferUsages::STORAGE,
         });
     // Handle 0 is the texture at slot 1: slot 0 stands for a texture whose texels are not here.
-    let entries = gpu
+    let _entries = gpu
         .device
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("texture entries"),
@@ -657,7 +657,7 @@ struct Traced {
 /// of them), its hits starting as `hits` (cleared: none) and its surfaces
 /// as `surfaces`, traced by the meshes of `scene` (none: a frame without a
 /// TLAS).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn trace(
     gpu: &Gpu,
     class: RayClass,
@@ -675,7 +675,7 @@ fn trace(
 }
 
 /// [`trace`] with drawn cuts `drawn` pixels off their meshes.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn trace_drawn(
     gpu: &Gpu,
     class: RayClass,
@@ -778,7 +778,7 @@ fn hit_programs(gpu: &Gpu) -> Arc<HitPrograms> {
 /// Records the meshes' surface passes of a stream of `class` at `detail`
 /// (nothing for an occlusion stream), its rows naming `programs` (every
 /// program compiled first: a test has no frames to wait over).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn surfaces_of(
     gpu: &Gpu,
     class: RayClass,
@@ -4138,7 +4138,7 @@ mod graph {
         let mut scene = scene_db(&gpu.device, &queue);
         let world = &mut scene.world;
         let mut projection = SceneDbRayTracing::new(gpu.device.clone(), queue.clone());
-        let mut through = |p: &mut SceneDbRayTracing, w: &mut pulsar_scenedb::World| {
+        let through = |p: &mut SceneDbRayTracing, w: &mut pulsar_scenedb::World| {
             through_projection(gpu, p, w)
         };
         assert!(
@@ -4195,12 +4195,10 @@ mod graph {
         );
         {
             let mut row = world.get_mut::<StaticObjectComponent>(object).unwrap();
-            *row = row
-                .with_transform(
-                    Mat4::from_translation(Vec3::new(-20.0, 0.0, 0.0)),
-                    [0.0, 0.0, 0.0, 200.0],
-                )
-                .into();
+            *row = row.with_transform(
+                Mat4::from_translation(Vec3::new(-20.0, 0.0, 0.0)),
+                [0.0, 0.0, 0.0, 200.0],
+            );
         }
         assert!(
             lets(through(&mut projection, world).unwrap(), 0.0),
@@ -4637,7 +4635,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     ) -> u32 {
         let levels = size.ilog2() + 1;
         let mut level: Vec<[f32; 4]> = (0..size * size)
-            .map(|i| texel(i % size, i / size).map(|c| f32::from(c)))
+            .map(|i| texel(i % size, i / size).map(f32::from))
             .collect();
         let mut mips = Vec::new();
         let mut side = size;
@@ -5318,7 +5316,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         /// just in front of the square (`centre`, facing `normal`, side
         /// `side`) onto it, the hit programs' emission at each, summed with
         /// each point's geometry.
-        #[allow(clippy::too_many_arguments)]
+        #[expect(clippy::too_many_arguments)]
         fn quadrature(
             device: &wgpu::Device,
             queue: &wgpu::Queue,
@@ -5388,7 +5386,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
 
         /// The samples at `points`, `n` a point.
-        #[allow(clippy::too_many_arguments)]
+        #[expect(clippy::too_many_arguments)]
         fn sample_at(
             device: &wgpu::Device,
             queue: &wgpu::Queue,
@@ -5423,7 +5421,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
 
         /// The answers to `queries`.
-        #[allow(clippy::too_many_arguments)]
+        #[expect(clippy::too_many_arguments)]
         fn answer(
             device: &wgpu::Device,
             queue: &wgpu::Queue,

@@ -39,6 +39,8 @@
 //! report). A derived source is bounded like any source (`helio_clade_format::source::MAX_SOURCE_BYTES`),
 //! a stamp by [`MAX_STAMP_BYTES`].
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1081,87 +1083,6 @@ mod deriving {
         ))
     }
 
-    #[cfg(test)]
-    mod match_tests {
-        use super::*;
-        use helio_clade_format::source::{
-            IDENTITY, Piece, Placement, PlantSource, Prototype, SourceMesh,
-        };
-
-        fn material(role: MaterialRole) -> SourceMaterial {
-            SourceMaterial {
-                name: String::new(),
-                role,
-                albedo: String::new(),
-                base_color: [1.0; 3],
-                alpha_cutoff: None,
-                two_sided: false,
-                opacity: None,
-            }
-        }
-
-        /// A right triangle of 0.5 m2 of bark, placed `bark` times, and one of leaf, placed once at twice
-        /// the size.
-        fn source(bark: usize) -> PlantSource {
-            let triangle = |material| SourceMesh {
-                vertices: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
-                    .map(|position| SourceVertex {
-                        position,
-                        normal: [0.0, 0.0, 1.0],
-                        uv: [0.0; 2],
-                    })
-                    .to_vec(),
-                triangles: vec![[0, 1, 2]],
-                triangle_material: vec![material],
-            };
-            let piece = |mesh, transform| Prototype {
-                pieces: vec![Piece { mesh, transform }],
-            };
-            let twice = [
-                [2.0, 0.0, 0.0, 5.0],
-                [0.0, 2.0, 0.0, 0.0],
-                [0.0, 0.0, 2.0, 0.0],
-            ];
-            PlantSource {
-                materials: vec![
-                    material(MaterialRole::Solid),
-                    material(MaterialRole::Foliage),
-                ],
-                meshes: vec![triangle(0), triangle(1)],
-                prototypes: vec![piece(0, IDENTITY), piece(1, twice)],
-                placements: (0..bark)
-                    .map(|_| Placement {
-                        prototype: 0,
-                        transform: IDENTITY,
-                    })
-                    .chain([Placement {
-                        prototype: 1,
-                        transform: IDENTITY,
-                    }])
-                    .collect(),
-            }
-        }
-
-        /// A source whose bark is more than the mesh's is named with both areas; the leaves, which agree,
-        /// are not. Areas count every placement at its size.
-        #[test]
-        fn a_source_with_more_bark_than_its_mesh_is_another_plant() {
-            let areas = source_areas(&source(3));
-            assert!(
-                (areas[0] - 1.5).abs() < 1e-6 && (areas[1] - 2.0).abs() < 1e-6,
-                "{areas:?}"
-            );
-            assert_eq!(mismatch(areas, areas), None);
-            assert_eq!(mismatch(areas, [1.45, 2.05]), None, "within the tolerance");
-            let found = mismatch(areas, [1.0, 2.0]).expect("half again as much bark");
-            assert!(
-                found.contains("bark: 1.5 m2") && !found.contains("leaves"),
-                "{found}"
-            );
-            assert!(mismatch(areas, [1.5, 1.7]).is_some_and(|m| m.contains("leaves")));
-        }
-    }
-
     fn stamp_path(derived: &Path) -> PathBuf {
         derived.with_extension(DERIVED_STAMP_EXTENSION)
     }
@@ -1510,6 +1431,87 @@ mod deriving {
         Some(asset_preparation::request(
             job.touches(&file).input_bytes(bytes),
         ))
+    }
+
+    #[cfg(test)]
+    mod match_tests {
+        use super::*;
+        use helio_clade_format::source::{
+            IDENTITY, Piece, Placement, PlantSource, Prototype, SourceMesh,
+        };
+
+        fn material(role: MaterialRole) -> SourceMaterial {
+            SourceMaterial {
+                name: String::new(),
+                role,
+                albedo: String::new(),
+                base_color: [1.0; 3],
+                alpha_cutoff: None,
+                two_sided: false,
+                opacity: None,
+            }
+        }
+
+        /// A right triangle of 0.5 m2 of bark, placed `bark` times, and one of leaf, placed once at twice
+        /// the size.
+        fn source(bark: usize) -> PlantSource {
+            let triangle = |material| SourceMesh {
+                vertices: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+                    .map(|position| SourceVertex {
+                        position,
+                        normal: [0.0, 0.0, 1.0],
+                        uv: [0.0; 2],
+                    })
+                    .to_vec(),
+                triangles: vec![[0, 1, 2]],
+                triangle_material: vec![material],
+            };
+            let piece = |mesh, transform| Prototype {
+                pieces: vec![Piece { mesh, transform }],
+            };
+            let twice = [
+                [2.0, 0.0, 0.0, 5.0],
+                [0.0, 2.0, 0.0, 0.0],
+                [0.0, 0.0, 2.0, 0.0],
+            ];
+            PlantSource {
+                materials: vec![
+                    material(MaterialRole::Solid),
+                    material(MaterialRole::Foliage),
+                ],
+                meshes: vec![triangle(0), triangle(1)],
+                prototypes: vec![piece(0, IDENTITY), piece(1, twice)],
+                placements: (0..bark)
+                    .map(|_| Placement {
+                        prototype: 0,
+                        transform: IDENTITY,
+                    })
+                    .chain([Placement {
+                        prototype: 1,
+                        transform: IDENTITY,
+                    }])
+                    .collect(),
+            }
+        }
+
+        /// A source whose bark is more than the mesh's is named with both areas; the leaves, which agree,
+        /// are not. Areas count every placement at its size.
+        #[test]
+        fn a_source_with_more_bark_than_its_mesh_is_another_plant() {
+            let areas = source_areas(&source(3));
+            assert!(
+                (areas[0] - 1.5).abs() < 1e-6 && (areas[1] - 2.0).abs() < 1e-6,
+                "{areas:?}"
+            );
+            assert_eq!(mismatch(areas, areas), None);
+            assert_eq!(mismatch(areas, [1.45, 2.05]), None, "within the tolerance");
+            let found = mismatch(areas, [1.0, 2.0]).expect("half again as much bark");
+            assert!(
+                found.contains("bark: 1.5 m2") && !found.contains("leaves"),
+                "{found}"
+            );
+            assert!(mismatch(areas, [1.5, 1.7]).is_some_and(|m| m.contains("leaves")));
+        }
     }
 }
 

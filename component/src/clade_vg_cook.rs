@@ -17,6 +17,8 @@
 //! proxy outside the floor is not made. There is no fallback to the full mesh; what fell short is
 //! in the [`HierarchyReport`] the cook returns, and the preparer reports it as findings.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use helio_clade_build::coarse::{self, MergeOptions};
 use helio_clade_build::cook::{PieceShape, Rep, drawn_positions, from_asset, principal_axis};
 use helio_clade_build::fidelity::{Material, Placement as Placed, Proto, Vertex};

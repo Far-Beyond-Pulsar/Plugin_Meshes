@@ -1,5 +1,6 @@
 //! A cooked plant as the tests that measure real ones read it: `CLADE_COOKED` names a `.clade`.
 #![allow(dead_code)] // Each test file uses its own part.
+#![expect(clippy::disallowed_methods)]
 
 use helio_clade_build::cook::{drawn_positions, from_asset, largest_scale, thinnest};
 use helio_clade_build::fidelity::{Material, Plant, Proto, Vertex};

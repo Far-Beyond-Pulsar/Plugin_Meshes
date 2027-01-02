@@ -8,6 +8,8 @@
 //! (`VarLenGpuPool::expect`). An estimate that is wrong costs a growth as
 //! before, or some room until the next one; nothing depends on it.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc;

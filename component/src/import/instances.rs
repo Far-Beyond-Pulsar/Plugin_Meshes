@@ -4,6 +4,8 @@
 //! order of its files and under their names. An `InstancedMeshComponent` a set
 //! draws the model.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::path::Path;
 
 use helio_asset_compat::MeshInstance;

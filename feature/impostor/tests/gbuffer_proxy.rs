@@ -18,6 +18,8 @@
 //! The debug program draws the same surface through the same proxies, and each view it paints only
 //! replaces the albedo. Skipped without a GPU.
 
+#![expect(clippy::disallowed_methods)]
+
 mod common;
 
 use common::{bake, device, Paint};
@@ -117,8 +119,12 @@ fn crown() -> (
 }
 
 fn camera(eye: Vec3, target: Vec3) -> GpuCameraUniforms {
-    let view = Mat4::look_at_rh(eye, target, Vec3::Y);
-    let proj = Mat4::perspective_infinite_reverse_rh(0.5, W as f32 / H as f32, 0.1);
+    let view = glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y);
+    let proj = glam::camera::rh::proj::directx::perspective_infinite_reverse(
+        0.5,
+        W as f32 / H as f32,
+        0.1,
+    );
     let vp = proj * view;
     GpuCameraUniforms {
         view: view.to_cols_array(),
@@ -963,7 +969,8 @@ fn the_near_hull_draws_what_the_box_draws() {
             camera(TARGET + NEAR[0], TARGET + Vec3::new(9.0, 3.0, -4.0)),
         ));
         let mut ortho = camera(TARGET + NEAR[0], TARGET);
-        let proj = Mat4::orthographic_rh(-14.0, 14.0, -14.0, 14.0, 2000.0, 0.1);
+        let proj =
+            glam::camera::rh::proj::directx::orthographic(-14.0, 14.0, -14.0, 14.0, 2000.0, 0.1);
         let view = Mat4::from_cols_array(&ortho.view);
         ortho.proj = proj.to_cols_array();
         ortho.view_proj = (proj * view).to_cols_array();
@@ -1243,14 +1250,16 @@ fn cs_rays(@builtin(global_invocation_id) id: vec3<u32>) {
 /// The cameras the ray is checked for: an eye, its projection, and a name.
 fn ray_cameras() -> Vec<(&'static str, Vec3, Mat4)> {
     let aspect = W as f32 / H as f32;
-    let perspective = Mat4::perspective_infinite_reverse_rh(0.9, aspect, 0.1);
+    let perspective =
+        glam::camera::rh::proj::directx::perspective_infinite_reverse(0.9, aspect, 0.1);
     // Off centre, as an eye of a headset is.
     let mut off_centre = perspective;
     off_centre.z_axis.x = 0.21;
     off_centre.z_axis.y = -0.13;
     let jitter = Mat4::from_translation(Vec3::new(0.7 / W as f32, -0.9 / H as f32, 0.0));
     // Reversed depth: the far plane first.
-    let ortho = Mat4::orthographic_rh(-14.0, 14.0, -12.0, 12.0, 2000.0, 0.1);
+    let ortho =
+        glam::camera::rh::proj::directx::orthographic(-14.0, 14.0, -12.0, 12.0, 2000.0, 0.1);
     let near = Vec3::new(21.0, 19.0, 17.0);
     let far = Vec3::new(-310.0, 140.0, 260.0);
     vec![

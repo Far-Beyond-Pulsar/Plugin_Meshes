@@ -19,6 +19,8 @@
 //! What is left out can keep its shade as aggregate geometry
 //! ([`crate::ray_standins`]), which holds its slots after these.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};

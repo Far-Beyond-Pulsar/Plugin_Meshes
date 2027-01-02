@@ -1,6 +1,8 @@
 //! How far a mesh matters around its object, for a level that streams
 //! (`engine_backend::scene::ClassSpec::streams`).
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::any::Any;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

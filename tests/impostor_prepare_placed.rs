@@ -3,6 +3,7 @@
 //!
 //! Needs a GPU; skips without one. Run with `--features meshes_plugin/prepare`.
 #![cfg(feature = "prepare")]
+#![expect(clippy::disallowed_methods)]
 
 mod common;
 

@@ -15,6 +15,9 @@
 //! piece this codebase actually caches.
 
 // The plugin as a game links it: its root, with every registration.
+
+#![expect(clippy::disallowed_methods)]
+
 use meshes_plugin as _;
 
 use helio_mesh_api::PackedVertex;
@@ -78,7 +81,7 @@ fn bm3_bulk_hydrate_10k_entities_one_shared_asset() {
     .unwrap();
 
     let ctx = test_context();
-    let mut store = SceneGpuStore::new(
+    let store = SceneGpuStore::new(
         &ctx,
         SceneGpuConfig {
             classes: vec![RegionClassConfig {
@@ -89,7 +92,7 @@ fn bm3_bulk_hydrate_10k_entities_one_shared_asset() {
             max_cells_metadata: 16,
         },
     );
-    StaticMeshComponent::register_gpu_columns_growable(&mut store, 16_384, ctx.device());
+    StaticMeshComponent::register_gpu_columns_growable(&store, 16_384, ctx.device());
     let store = Arc::new(store);
     let mut world = World::new();
     world.attach_gpu_mirror(GpuMirrorHandle::new(

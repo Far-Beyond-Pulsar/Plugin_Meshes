@@ -166,7 +166,7 @@ fn case(r: &mut Random, i: usize) -> Case {
     let ahead = view
         .inverse()
         .transform_point3(Vec3::new(r.within(-0.9, 0.9), r.within(-0.6, 0.6), -1.0) * depth);
-    let at = if i % 8 == 0 {
+    let at = if i.is_multiple_of(8) {
         eye + r.vector(4.0)
     } else {
         ahead
@@ -178,9 +178,9 @@ fn case(r: &mut Random, i: usize) -> Case {
     )) * Mat4::from_scale(Vec3::new(
         r.within(0.3, 2.0),
         r.within(0.3, 2.0),
-        r.within(0.3, 2.0) * if i % 5 == 0 { -1.0 } else { 1.0 },
+        r.within(0.3, 2.0) * if i.is_multiple_of(5) { -1.0 } else { 1.0 },
     ));
-    if i % 3 == 0 {
+    if i.is_multiple_of(3) {
         m.y_axis += m.x_axis * r.within(-1.0, 1.0);
     }
     let center = r.vector(1.0);
@@ -190,7 +190,7 @@ fn case(r: &mut Random, i: usize) -> Case {
         size * r.unit(),
         if i % 4 == 1 { 0.0 } else { size * r.unit() },
     );
-    let sphere = i % 4 == 0;
+    let sphere = i.is_multiple_of(4);
     Case {
         vp,
         m,

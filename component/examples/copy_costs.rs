@@ -4,6 +4,8 @@
 //! `cargo run --release -p meshes_component --example copy_costs -- <file.mesh>...`. The cluster data
 //! is the file's, or built here from the positions where it stores none (nothing is written).
 
+#![expect(clippy::disallowed_methods)]
+
 use std::path::Path;
 use std::time::Instant;
 

@@ -7,6 +7,8 @@
 //! draws it, so the source holds each mesh once and draws what the `.mesh`
 //! does. The source's materials are the `.mesh`'s sections, in order.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::collections::HashMap;
 use std::path::Path;
 
