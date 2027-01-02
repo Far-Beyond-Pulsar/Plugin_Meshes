@@ -318,11 +318,21 @@ impl MeshHitSurfaces {
         ];
         let mut surface_inputs = buffers.to_vec();
         surface_inputs.push(&self.frame);
-        let surface_group = self.surface_group.buffers(
+        // The mesh pools among them may be larger than one binding covers.
+        let surface_entries: Vec<_> = (0..)
+            .zip(&surface_inputs)
+            .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                binding,
+                resource: helio_mesh_api::bindable(device, buffer),
+            })
+            .collect();
+        let surface_group = self.surface_group.get(
             device,
-            &programs.surface_layout,
-            "Mesh hit surfaces",
-            &surface_inputs,
+            &wgpu::BindGroupDescriptor {
+                label: Some("Mesh hit surfaces"),
+                layout: &programs.surface_layout,
+                entries: &surface_entries,
+            },
         );
         let points_group = self.points_group.buffers(
             device,

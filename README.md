@@ -1,4 +1,28 @@
-# Plugin_Meshes
+# Meshes
+
+Put 3D models into your levels. Meshes imports glTF, FBX, OBJ and USD files and draws them, including characters with a skeleton and very detailed models.
+
+## Get started
+
+1. Copy a model file, with its textures, into your project, for example into `assets/models`.
+2. When the editor offers to import it, choose your settings and import.
+3. Drag the `.mesh` file from Files into the viewport.
+
+For a shape without a file, use **Create > Cube**, **Sphere**, **Cylinder** or **Plane**. The guide [Importing models](https://github.com/Far-Beyond-Pulsar/docs/blob/main/public/docs/guides/game-dev/importing-models.md) explains the import settings.
+
+The plugin comes with Pulsar and is on by default, so there is nothing to add to your project. To turn it off for a project, add this to the project's `Pulsar.toml`:
+
+```toml
+[plugins]
+"pulsar.meshes" = false
+```
+
+## What you need
+
+- The Pulsar editor.
+- The Materials and Lights plugins, which are also on by default, to give surfaces their look and to light them.
+
+## For developers
 
 Static, skeletal and virtual-geometry meshes: their batching, culling, drawers and asset import.
 
@@ -7,7 +31,7 @@ Static, skeletal and virtual-geometry meshes: their batching, culling, drawers a
 [Helio](https://github.com/Far-Beyond-Pulsar/Helio). Pulsar-Native vendors this repository as a git submodule
 at `plugins/vendor/meshes`.
 
-## What it owns
+### What it owns
 
 The plugin brings everything about its kind: its data and methods, the contracts other plugins read, how it is
 drawn, its settings and its editor UI. The engine and Helio do not know it by name.
@@ -64,7 +88,7 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 - **Its examples and GPU tests** draw whole scenes, so they also use the plugins for lights, materials, bake, view icons, GI and sky.
   The plugin itself does not need them.
 
-## Spline meshes
+### Spline meshes
 
 `SplineMeshComponent` bends a source mesh along the spline on the same object. The editor bakes the result
 (`meshes_component::spline_mesh`) into `assets/spline_meshes/<object id>.mesh` and shows it with the object's
@@ -72,7 +96,7 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 property edit, and at a level save and at Play for a curve that changed. Splines is an optional requirement. The source
 is not subdivided, and roll is authored as a value at each end of the curve. It compiles; its tests and the editor flow have not been run.
 
-## Stand-ins of squares
+### Stand-ins of squares
 
 `meshes_component::square_bake` makes one far stand-in for one square of a level, on the CPU: the square's static
 opaque meshes merged and simplified within an error in metres and to a triangle limit, with their materials baked
@@ -80,7 +104,7 @@ into one small atlas. Its input is decoded mesh data and resolved materials, its
 stand-in is itself input for a larger square. Masked, transparent, animated and unknown materials and skinned meshes
 are left out with a reason. Nothing calls it yet, and nothing draws what it makes.
 
-## Lights of a source file
+### Lights of a source file
 
 `helio-asset-compat` gives a source's lights as `ConvertedScene::lights`, one row for each visible node
 that has one: it stands where the node does and shines where the node points, in the scene's axes and
@@ -91,14 +115,14 @@ The importer hands them on as neutral `plugin_editor_api::SourceLamp`s (`import/
 that show its meshes. An import companion, such as the lights plugin's, makes components of the lamps, and the import
 writes a class that places everything (`asset_import::model_class`). This plugin names no light component.
 
-## Animated models without a skin
+### Animated models without a skin
 
 A `.glb` whose animations move plain nodes (hinges, doors, landing gear) imports as a static
 mesh, without its animations, unless its import option **Node animations** is on. Then it
 becomes a skeletal mesh with rigid parts, its skeleton and one animation sequence a clip;
 play or scrub it with the animation component beside a `SkeletalMeshComponent`.
 
-## Skinning and the ray-traced scene
+### Skinning and the ray-traced scene
 
 - **The skin cache** (`meshes_component::skin_cache`): one compute pass
   blends each posed skinned instance's palette into its vertices once a frame
@@ -150,7 +174,7 @@ play or scrub it with the animation component beside a `SkeletalMeshComponent`.
   table. Helio's `rendering.md`, "Materials at mesh hits", has the design
   and the costs.
 
-## Movability
+### Movability
 
 What each part does with a mesh's `movability` (`helio_core::Movability`). `Static` and `Stationary` are the same
 to a mesh: neither moves nor deforms. In play, a `Static` mesh that moves is reported once
@@ -171,7 +195,7 @@ counts as movable whatever it says, because the frame moves it.
 (`movement_scaling_report`); `examples/move_benchmark.rs` times whole frames, with ray queries where the device has
 them.
 
-## Settings for trees and far meshes
+### Settings for trees and far meshes
 
 All are project settings, listed as advanced. They are new and **not yet verified by a run**: nothing has been
 measured or looked at in the editor. The rest of the meshes' settings are described where they are declared
@@ -192,7 +216,7 @@ measured or looked at in the editor. The rest of the meshes' settings are descri
 
 The `clade.*` settings are declared in `component/src/clade_settings.rs` (the shading is described in `vg/format/src/crown.rs`), the `impostors.*` ones in `feature/impostor/src/settings.rs`.
 
-## MCP tool `clade_frame_report`
+### MCP tool `clade_frame_report`
 
 Asks every running renderer to count what its Clade cull emits and returns each one's latest sample. Read-only. Registered by the editor part of this plugin (`src/clade_tools.rs`).
 
@@ -222,7 +246,7 @@ The answer is `clade` (the near tier) and `frame_tiers` (the other two).
 
 `null` means not counted, not zero.
 
-## Building and testing
+### Building and testing
 
 Like [Plugin_Physics](https://github.com/Far-Beyond-Pulsar/Plugin_Physics), this plugin's crates are members
 of Pulsar-Native's workspace: their dependencies are `workspace = true`, and
@@ -246,7 +270,7 @@ dependency-first: merge here, re-pin `plugins/vendor/meshes` in Pulsar-Native to
 this repository's `main`, then merge the Pulsar-Native PR (Pulsar-Native's
 `docs/public/docs/engine-dev/foundations/crates.md`, "Submodule pins").
 
-## Architecture
+### Architecture
 
 - [Every object kind is a plugin](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/docs/architecture/plugin-migration.md): the
   rule, what Helio is, the plugin table and the "As built" notes of each
@@ -262,6 +286,6 @@ History before 2026-11-02 (when the plugin moved into Pulsar-Native) is in
 Helio's repository; this repository's history starts with that move
 (`git subtree split` of `plugins/vendor/meshes`).
 
-## License
+### License
 
 MPL-2.0, as the rest of Pulsar (`LICENSE`).
