@@ -186,8 +186,8 @@ impl EguiPainter {
             for delta in deltas {
                 let ImageData::Color(image) = &delta.image;
                 let size = wgpu::Extent3d {
-                    width: image.size[0] as u32,
-                    height: image.size[1] as u32,
+                    width: image.resolution()[0] as u32,
+                    height: image.resolution()[1] as u32,
                     depth_or_array_layers: 1,
                 };
                 if delta.pos.is_none() {
@@ -229,7 +229,7 @@ impl EguiPainter {
                         },
                         aspect: wgpu::TextureAspect::All,
                     },
-                    bytemuck::cast_slice(&image.pixels),
+                    bytemuck::cast_slice(image.pixels()),
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(4 * size.width),
