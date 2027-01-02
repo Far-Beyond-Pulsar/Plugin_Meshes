@@ -27,6 +27,14 @@ const NORMAL_CHOICES: [&str; 2] = ["opengl", "directx"];
 /// Whether badly stretched faces get new UVs. The model conversion reads it
 /// (`helio_asset_compat::LoadConfig`).
 pub use helio_asset_compat::REPAIR_STRETCHED_UVS;
+/// What the source's vertex colours are for. The model conversion reads it.
+pub use helio_asset_compat::VERTEX_COLORS;
+const VERTEX_COLOR_CHOICES: [&str; 3] = [
+    "automatic",
+    helio_asset_compat::VertexColors::TINT,
+    helio_asset_compat::VertexColors::KEEP,
+];
+
 /// Whether a source without a skin whose animations move its nodes becomes a
 /// rigged model. The model conversion reads it.
 pub use helio_asset_compat::RIG_NODE_ANIMATIONS;
@@ -183,6 +191,17 @@ pub fn fields(ext: &str) -> Vec<ImportField> {
         one_of(
             &SPECULAR_CHOICES,
             &["Not used", "Occlusion, roughness, metalness"],
+        ),
+    );
+    add(
+        group,
+        VERTEX_COLORS,
+        "Vertex colours",
+        "Colours painted on the model's points. Automatic uses them as colour where the file means \
+         that. The mesh keeps them either way, for the Vertex Color node of a material graph.",
+        one_of(
+            &VERTEX_COLOR_CHOICES,
+            &["Automatic", "Tint the material", "Only for material graphs"],
         ),
     );
     add(

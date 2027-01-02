@@ -6,6 +6,7 @@ enable wgpu_binding_array;
 //!use frame_surface
 //!use mesh_ray_rows
 //!use mesh_vertex_decode
+//!use mesh_vertex_color
 //!use mesh_ray_surface
 //!use mesh_impostor_mean
 //!use specular_aa
@@ -188,6 +189,10 @@ fn mesh_hit_surface(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invo
     // What the material looks from: the ray's origin (the eye of a camera
     // ray, the surface a bounce left).
     texture_demand_take_turn(i, hit_frame.y);
+    let colors = ray_triangle_colors(t);
+    if any(colors != vec3<u32>(0xffffffffu)) {
+        material_vertex_color = mesh_color(colors.x) * b.x + mesh_color(colors.y) * b.y + mesh_color(colors.z) * b.z;
+    }
     var surface = radiant_eval_surface(material, material_tex, MaterialInput(
         vec4<f32>(0.0), position, normals.shading, ray_transform_vector(x, tangent.xyz),
         sign, uv, uv, ray.origin, hit_frame.y,

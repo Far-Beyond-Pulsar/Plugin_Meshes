@@ -144,6 +144,8 @@ fn merged_surface(kept: &[Kept]) -> ImportedSurfaceMaterial {
         double_sided: surfaces().any(|v| v.double_sided),
         alpha_cutoff: None,
         emissive_lights_scene: glow == 0.0 || lights,
+        // The baked mesh carries no vertex colours, so none tint it.
+        vertex_colors: false,
     }
 }
 

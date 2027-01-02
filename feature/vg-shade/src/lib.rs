@@ -261,6 +261,7 @@ pub mod shader_source {
 //!use material_dispatch
 //!use mesh_impostor_mean
 //!use mesh_crown_sky
+//!use mesh_vertex_color
 {}
 {}
 {decode}
@@ -301,6 +302,7 @@ pub mod shader_source {
                 helio_frame_api::gbuffer::MOTION_SNIPPET,
                 helio_mesh_api::IMPOSTOR_MEAN_SNIPPET,
                 helio_mesh_api::CROWN_SKY_SNIPPET,
+                helio_mesh_api::MESH_VERTEX_COLOR_SNIPPET,
             ],
             points: &shader_texts().points,
             point_snippets: &[],
@@ -1750,6 +1752,7 @@ mod tests {
                 helio_frame_api::gbuffer::MOTION_SNIPPET,
                 helio_mesh_api::IMPOSTOR_MEAN_SNIPPET,
                 helio_mesh_api::CROWN_SKY_SNIPPET,
+                helio_mesh_api::MESH_VERTEX_COLOR_SNIPPET,
             ],
         );
         assert!(composed.contains("binding_array<texture_2d<f32>, 256>"));

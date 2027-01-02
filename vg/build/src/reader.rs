@@ -332,6 +332,30 @@ impl<'a> PageView<'a> {
             .map(Some)
     }
 
+    /// The vertex colours of cluster `i`, linear; `None` for a cluster without
+    /// `GpuCluster::FLAG_COLORED`.
+    pub fn colors(&self, i: u32) -> Result<Option<Vec<[f32; 4]>>, ParseError> {
+        let c = self.cluster(i)?;
+        if c.flags & GpuCluster::FLAG_COLORED == 0 {
+            return Ok(None);
+        }
+        let attributes: u32 = read_pod(
+            self.bytes,
+            c.vertex_offset as usize + 4 * (POS_BLOCK_HEADER_WORDS - 1),
+        )?;
+        let words: Vec<u32> = read_vec(
+            self.bytes,
+            c.color_block(attributes) as usize,
+            c.vert_count() as usize,
+        )?;
+        Ok(Some(
+            words
+                .into_iter()
+                .map(helio_vg_format::unpack_color)
+                .collect(),
+        ))
+    }
+
     /// Each local vertex's part, as an offset from the cluster's first part row
     /// (`GpuCluster::FLAG_PARTS`; the CPU twin of WGSL `vgd_vertex_part`); all 0 for a cluster
     /// without the flag.

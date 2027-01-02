@@ -78,6 +78,7 @@ fn cooked(corners: &[Corner], indices: &[u32]) -> Vec<u8> {
             bitangent_sign: 1.0,
             uv0: corner.uv,
             uv1: [0.0; 2],
+            color: [1.0; 4],
         }
         .encode()
     });

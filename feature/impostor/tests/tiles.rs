@@ -103,6 +103,7 @@ fn sparse_bake(
         normals: &normals,
         uvs: &uvs,
         tangents: &tangents,
+        colors: &[],
         indices: &indices,
         materials: &materials,
     };

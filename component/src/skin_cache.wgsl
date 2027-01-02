@@ -59,7 +59,7 @@ const SKIN_FRESH: u32 = 0u;
 const SKIN_POSE: u32 = 1u;
 // `helio_mesh_api::PackedVertex` in `u32` words: position (0-2), the snorm8x4
 // normal (6) and tangent (7).
-const PACKED_VERTEX_WORDS: u32 = 8u;
+const PACKED_VERTEX_WORDS: u32 = 9u;
 const LANES: u32 = 64u;
 const SKIN_UNMORPHED: u32 = 0xffffffffu;
 // Words of an entry of `morphs` (`helio_mesh_api::SKIN_MORPHS`).

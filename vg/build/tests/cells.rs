@@ -130,6 +130,7 @@ fn a_trunk_wider_than_a_cell_stays_triangles() {
                     bitangent_sign: 1.0,
                     uv0: [k as f32 / AROUND as f32, y],
                     uv1: [0.0; 2],
+                    color: helio_vg_format::VertexAttr::WHITE,
                 }
                 .encode(),
             );

@@ -359,7 +359,7 @@ fn level_of_cells(
         })
         .collect();
     let laid: Vec<Vec<cells::Laid>> = {
-        let attr = |v: u32| VertexAttr::decode(dag.vs.record(v, attributes));
+        let attr = |v: u32| dag.vs.attributes(v, attributes);
         let source = cells::Source {
             vs: &dag.vs,
             tris: original,
@@ -471,6 +471,10 @@ pub(crate) fn build_dag_observed(
     mesh.validate()?;
     if let Some(skin) = skin {
         skin.validate(mesh.positions.len())?;
+        // A page has room for one block after its records.
+        if mesh.attribute_stride == helio_vg_format::COLORED_STRIDE as usize {
+            return Err(BuildError::BadAttributeArray);
+        }
     }
     let poses = skin.map(Poses::new);
     let (mut vs, tris) = weld(mesh, skin);
@@ -492,12 +496,10 @@ pub(crate) fn build_dag_observed(
     // simplified with (normal, uv); any other stride is opaque and only
     // positions are.
     let stride = mesh.attribute_stride;
-    let format_layout = stride == helio_vg_format::ATTR_STRIDE as usize;
-    let attr_of = |vs: &VertexStore, v: u32| -> Option<VertexAttr> {
-        format_layout
-            .then(|| VertexAttr::decode(vs.record(v, mesh.attributes)))
-            .flatten()
-    };
+    let painted = stride == helio_vg_format::COLORED_STRIDE as usize;
+    let format_layout = painted || stride == helio_vg_format::ATTR_STRIDE as usize;
+    let attr_of =
+        |vs: &VertexStore, v: u32| -> Option<VertexAttr> { vs.attributes(v, mesh.attributes) };
 
     // ── level 0 ────────────────────────────────────────────────────────────
     let mut by_mat: BTreeMap<u32, Vec<[u32; 3]>> = BTreeMap::new();

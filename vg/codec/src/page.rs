@@ -55,7 +55,9 @@ enum Stream {
     JointLow,
     JointHigh,
     Weight,
-    Count = Stream::Weight as usize + INFLUENCES - 1,
+    /// Of a painted page, stored only for one: the colours' bytes.
+    Color = Stream::Weight as usize + INFLUENCES - 1,
+    Count = Stream::Color as usize + 4,
 }
 
 const STREAMS: usize = Stream::Count as usize;
@@ -94,13 +96,24 @@ const OTHER_JOINT: u8 = INFLUENCES as u8;
 /// No further joint.
 const NO_JOINT: u8 = OTHER_JOINT + 1;
 
+/// What a page's vertices have besides their records, which decides its streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extra {
+    None,
+    /// Joints ([`GpuCluster::FLAG_SKINNED`]).
+    Skin,
+    /// Colours ([`GpuCluster::FLAG_COLORED`]).
+    Color,
+}
+
 /// The streams a page has.
-fn streams(skinned: bool) -> usize {
-    if skinned {
-        STREAMS
-    } else {
-        Stream::Joint as usize
-    }
+fn streams(extra: Extra) -> impl Iterator<Item = usize> + Clone {
+    let own = match extra {
+        Extra::None => 0..0,
+        Extra::Skin => Stream::Joint as usize..Stream::Color as usize,
+        Extra::Color => Stream::Color as usize..STREAMS,
+    };
+    (0..Stream::Joint as usize).chain(own)
 }
 
 /// A vertex as the predictions read it.
@@ -109,6 +122,8 @@ struct Vertex {
     lattice: [i32; 3],
     attributes: [u8; STRIDE],
     moved: Influences,
+    /// The bytes of its colour; zero in a page without.
+    color: [u8; 4],
 }
 
 /// What the first vertex of a cluster is predicted from.
@@ -119,6 +134,7 @@ const NO_VERTEX: Vertex = Vertex {
         joints: [0; INFLUENCES],
         weights: [0; INFLUENCES],
     },
+    color: [0; 4],
 };
 
 impl Vertex {
@@ -355,9 +371,9 @@ fn pad4(n: usize) -> usize {
     n.next_multiple_of(4)
 }
 
-/// The streams of `page` and whether it is a skinned one, or `None` when it does not have the
+/// The streams of `page` and what else its vertices have, or `None` when it does not have the
 /// layout they describe (the caller checks the rest by joining them again).
-pub fn split(page: &[u8]) -> Option<(Vec<u8>, bool)> {
+pub fn split(page: &[u8]) -> Option<(Vec<u8>, Extra)> {
     let header: PageHeader = bytemuck::pod_read_unaligned(page.get(..HEADER)?);
     let clusters = header.cluster_count as usize;
     let mut out: [Vec<u8>; STREAMS] = std::array::from_fn(|_| Vec::new());
@@ -382,10 +398,14 @@ pub fn split(page: &[u8]) -> Option<(Vec<u8>, bool)> {
     out[Stream::Bounds as usize] = planes(bounds, BOUNDS);
 
     let mut seen = Seen::default();
-    let mut skinned = false;
+    let mut extra = Extra::None;
     for record in records.chunks_exact(RECORD) {
         let cluster: GpuCluster = bytemuck::pod_read_unaligned(record);
-        skinned |= cluster.flags & GpuCluster::FLAG_SKINNED != 0;
+        if cluster.flags & GpuCluster::FLAG_SKINNED != 0 {
+            extra = Extra::Skin;
+        } else if cluster.flags & GpuCluster::FLAG_COLORED != 0 {
+            extra = Extra::Color;
+        }
         split_cluster(page, &cluster, &mut seen, &mut out)?;
     }
 
@@ -393,14 +413,13 @@ pub fn split(page: &[u8]) -> Option<(Vec<u8>, bool)> {
     for v in [header.version, header.page_id, header.cluster_count] {
         all.extend_from_slice(&v.to_le_bytes());
     }
-    let out = &out[..streams(skinned)];
-    for stream in out {
-        all.extend_from_slice(&(stream.len() as u32).to_le_bytes());
+    for stream in streams(extra) {
+        all.extend_from_slice(&(out[stream].len() as u32).to_le_bytes());
     }
-    for stream in out {
-        all.extend_from_slice(stream);
+    for stream in streams(extra) {
+        all.extend_from_slice(&out[stream]);
     }
-    Some((all, skinned))
+    Some((all, extra))
 }
 
 fn split_cluster(
@@ -521,6 +540,12 @@ fn split_vertex(v: &Vertex, from: From<'_>, seen: &mut Seen, out: &mut [Vec<u8>;
         push(Stream::Uv as usize + k * 2, left as u8);
         push(Stream::Uv as usize + k * 2 + 1, (left >> 8) as u8);
     }
+    for k in 0..4 {
+        push(
+            Stream::Color as usize + k,
+            v.color[k].wrapping_sub(near.color[k]),
+        );
+    }
     if v.moved != Influences::default() {
         split_moved(&v.moved, &near.moved, out);
     }
@@ -575,10 +600,20 @@ fn read_vertices(page: &[u8], c: &GpuCluster, count: usize) -> Option<Vec<Vertex
     } else {
         vec![Influences::default(); count]
     };
+    let colors = if c.flags & GpuCluster::FLAG_COLORED != 0 {
+        page.get(c.color_block(attributes as u32) as usize..)?
+            .as_chunks::<4>()
+            .0
+            .get(..count)?
+            .to_vec()
+    } else {
+        vec![[0; 4]; count]
+    };
     moved
         .into_iter()
+        .zip(colors)
         .enumerate()
-        .map(|(v, moved)| {
+        .map(|(v, (moved, color))| {
             let mut lattice = [0i32; 3];
             for axis in 0..3 {
                 lattice[axis] = anchor[axis].wrapping_add(take(bits[axis])?) as i32;
@@ -588,6 +623,7 @@ fn read_vertices(page: &[u8], c: &GpuCluster, count: usize) -> Option<Vec<Vertex
                 lattice,
                 attributes: page.get(record..record + STRIDE)?.try_into().ok()?,
                 moved,
+                color,
             })
         })
         .collect()
@@ -626,16 +662,17 @@ fn ended() -> String {
     "vgeo: stored page ends early".into()
 }
 
-/// The page, `page_bytes` long, whose [`split`] is `stored`, a skinned one or not.
-pub fn join(stored: &[u8], skinned: bool, page_bytes: usize) -> Result<Vec<u8>, String> {
+/// The page, `page_bytes` long, whose [`split`] is `stored`, with what else its
+/// vertices have.
+pub fn join(stored: &[u8], extra: Extra, page_bytes: usize) -> Result<Vec<u8>, String> {
     let head = |k: usize| word(stored, k * 4).ok_or_else(ended);
     let (version, page_id, cluster_count) = (head(0)?, head(1)?, head(2)?);
     let clusters = cluster_count as usize;
-    let mut at = (3 + streams(skinned)) * 4;
+    let mut at = (3 + streams(extra).count()) * 4;
     let mut read: [&[u8]; STREAMS] = [&[]; STREAMS];
-    for (k, stream) in read.iter_mut().enumerate().take(streams(skinned)) {
+    for (k, stream) in streams(extra).enumerate() {
         let len = head(3 + k)? as usize;
-        *stream = at
+        read[stream] = at
             .checked_add(len)
             .and_then(|end| stored.get(at..end))
             .ok_or_else(ended)?;
@@ -696,6 +733,11 @@ pub fn join(stored: &[u8], skinned: bool, page_bytes: usize) -> Result<Vec<u8>, 
         for v in &vertices {
             attributes.extend_from_slice(&v.attributes);
         }
+        if record.flags & GpuCluster::FLAG_COLORED != 0 {
+            for v in &vertices {
+                attributes.extend_from_slice(&v.color);
+            }
+        }
         if record.flags & GpuCluster::FLAG_SKINNED != 0 {
             moved.clear();
             moved.extend(vertices.iter().map(|v| v.moved));
@@ -744,7 +786,13 @@ fn join_triangles(
     indices: &mut Vec<u8>,
 ) -> Result<(), String> {
     let bad = || "vgeo: stored page names a vertex it does not hold".to_string();
-    let skinned = c.flags & GpuCluster::FLAG_SKINNED != 0;
+    let extra = if c.flags & GpuCluster::FLAG_SKINNED != 0 {
+        Extra::Skin
+    } else if c.flags & GpuCluster::FLAG_COLORED != 0 {
+        Extra::Color
+    } else {
+        Extra::None
+    };
     let mut edges = Edges::new();
     for _ in 0..c.tri_count() {
         let code = reader.next(Stream::Edge as usize)?;
@@ -773,7 +821,7 @@ fn join_triangles(
                     return Err(bad());
                 }
                 let from = predictor(vertices, made, edge, t, k);
-                let vertex = join_vertex(reader, from, skinned, all)?;
+                let vertex = join_vertex(reader, from, extra, all)?;
                 vertices.push(vertex);
             }
         }
@@ -796,7 +844,7 @@ fn join_triangles(
 fn join_vertex(
     reader: &mut Reader<'_>,
     from: From<'_>,
-    skinned: bool,
+    extra: Extra,
     all: &mut Vec<Vertex>,
 ) -> Result<Vertex, String> {
     if reader.next(Stream::Known as usize)? != 0 {
@@ -837,8 +885,14 @@ fn join_vertex(
         let uv = from.uv(k).wrapping_add(unzigzag(two(UV + k * 2)) as u16);
         v.attributes[8 + 2 * k..10 + 2 * k].copy_from_slice(&uv.to_le_bytes());
     }
-    if skinned {
-        v.moved = join_moved(reader, &near.moved)?;
+    match extra {
+        Extra::None => {}
+        Extra::Skin => v.moved = join_moved(reader, &near.moved)?,
+        Extra::Color => {
+            for (k, byte) in v.color.iter_mut().enumerate() {
+                *byte = near.color[k].wrapping_add(reader.next(Stream::Color as usize + k)?);
+            }
+        }
     }
     all.push(v);
     Ok(v)

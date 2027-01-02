@@ -40,6 +40,7 @@ fn a_batch_reports_the_layers_its_rays_needed() {
         normals: &vec![Vec3::Z; count],
         uvs: &vec![Vec2::ZERO; count],
         tangents: &vec![Vec4::ZERO; count],
+        colors: &[],
         indices: &indices,
         materials: &materials,
     };

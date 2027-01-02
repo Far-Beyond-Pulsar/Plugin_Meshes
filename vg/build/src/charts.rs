@@ -9,7 +9,7 @@
 use crate::deviation::{centroid, closest_on_tri};
 use crate::mesh::VertexStore;
 use crate::nearest::{Stack, TriSet};
-use helio_vg_format::{VertexAttr, ATTR_STRIDE};
+use helio_vg_format::{VertexAttr, COLORED_STRIDE};
 use std::collections::HashMap;
 
 /// Steps of a stored coordinate between 0.5 and 1.
@@ -55,7 +55,7 @@ pub(crate) fn torn(
     region: &[u32],
     tris: &[([u32; 3], u32)],
     attr: &dyn Fn(u32) -> Option<VertexAttr>,
-) -> Vec<(u32, [[u8; ATTR_STRIDE as usize]; 3])> {
+) -> Vec<(u32, [[u8; COLORED_STRIDE as usize]; 3])> {
     let mut out = Vec::new();
     if region.is_empty() {
         return out;
@@ -84,13 +84,14 @@ pub(crate) fn torn(
             let [a, b, c] = original[i as usize].map(attr);
             let (own, a, b, c) = (attr(t[k])?, a?, b?, c?);
             let mix = |f: &dyn Fn(&VertexAttr) -> f32| f(&a) * w[0] + f(&b) * w[1] + f(&c) * w[2];
-            // The tangent belongs to the chart, the normal to the surface.
+            // The tangent belongs to the chart, the normal and colour to the surface.
             let on = VertexAttr {
                 normal: own.normal,
                 tangent: std::array::from_fn(|x| mix(&|a| a.tangent[x])),
                 bitangent_sign: a.bitangent_sign,
                 uv0: std::array::from_fn(|x| mix(&|a| a.uv0[x])),
                 uv1: std::array::from_fn(|x| mix(&|a| a.uv1[x])),
+                color: own.color,
             };
             Some((own, on))
         };
@@ -106,7 +107,7 @@ pub(crate) fn torn(
             .map(|k| apart(on[k].uv0, has[k].uv0))
             .fold(0.0, f32::max);
         if off > 0.5 * size + 2.0 * UV_STEP {
-            out.push((at as u32, on.map(|a| a.encode())));
+            out.push((at as u32, on.map(|a| a.encode_colored())));
         }
     }
     out

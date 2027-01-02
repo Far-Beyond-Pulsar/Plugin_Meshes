@@ -49,7 +49,9 @@
 //!   uv-to-surface Jacobian, i.e. how far the texture slides along the surface
 //!   there. Local, so a degenerate mapping (the poles of a sphere's uv grid,
 //!   where u spans every value around one point) slides by its true, tiny
-//!   amount instead of the mesh's average length per uv unit.
+//!   amount instead of the mesh's average length per uv unit;
+//! * colour, of painted vertices: the largest difference of a channel, as a tilt
+//!   of so many radians (from white to black is a surface turned away).
 //!
 //! Shading is a sampled appearance measure (attributes have no distance
 //! bound). Corners on attribute seams (vertices shared by several attribute
@@ -141,6 +143,7 @@ pub struct Shading {
     /// Unit normal.
     pub normal: V3,
     pub uv: [[f32; 2]; 2],
+    pub color: [f32; 4],
 }
 
 impl Shading {
@@ -149,6 +152,7 @@ impl Shading {
         (len > 1e-3 && a.uv0.iter().chain(&a.uv1).all(|x| x.is_finite())).then(|| Self {
             normal: scale(a.normal, 1.0 / len),
             uv: [a.uv0, a.uv1],
+            color: a.color,
         })
     }
 
@@ -156,7 +160,11 @@ impl Shading {
     pub fn blend(c: [&Shading; 3], w: [f32; 3]) -> Option<Self> {
         let mut n = [0.0; 3];
         let mut uv = [[0.0; 2]; 2];
+        let mut color = [0.0; 4];
         for k in 0..3 {
+            for (o, c) in color.iter_mut().zip(c[k].color) {
+                *o += c * w[k];
+            }
             n = add(n, scale(c[k].normal, w[k]));
             for (ch, out) in uv.iter_mut().enumerate() {
                 for (i, o) in out.iter_mut().enumerate() {
@@ -168,6 +176,7 @@ impl Shading {
         (len > 1e-3).then(|| Self {
             normal: scale(n, 1.0 / len),
             uv,
+            color,
         })
     }
 }
@@ -1127,7 +1136,10 @@ impl ShadingSamples<'_> {
                             let got = &known.found[at];
                             at += 1;
                             let tilt = length(sub(want.normal, got.normal));
-                            let mut len = 0.5 * tilt * mean_edge;
+                            let recolored = (0..4)
+                                .map(|k| (want.color[k] - got.color[k]).abs())
+                                .fold(0.0, f32::max);
+                            let mut len = 0.5 * tilt.max(recolored) * mean_edge;
                             for (ch, j) in jacobian.iter().enumerate() {
                                 let Some([ju, jv]) = j else { continue };
                                 let slide = add(

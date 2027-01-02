@@ -39,6 +39,7 @@ fn patch(x: f32) -> Patch {
             bitangent_sign: 1.0,
             uv0: p,
             uv1: [p[1], p[0]],
+            color: helio_vg_format::VertexAttr::WHITE,
         };
         ([p[0], p[1], height], attributes.encode())
     };
