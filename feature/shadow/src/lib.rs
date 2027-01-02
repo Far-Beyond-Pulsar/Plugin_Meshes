@@ -11,6 +11,7 @@ pub mod feature;
 mod sun_pages;
 mod transmittance;
 pub use feature::ShadowDrawers;
+pub use sun_pages::{SunPageResolvePass, SunPageResolvePorts};
 pub use transmittance::TRANSMITTANCE_FORMAT;
 
 use std::sync::{Arc, Mutex};
@@ -139,6 +140,9 @@ pub struct MeshShadowPorts {
     caster_cull: Port<Value<CasterCullReport>>,
     /// The lights' directional lights, for the sun's pages.
     directional: Port<Buffer>,
+    /// The pages drawn this frame: for the drawers that add theirs, and to resolve.
+    sun_page_views: Port<Value<helio_mesh_api::SunPageViews>>,
+    drawn_sun_pages: Port<Value<sun_pages::DrawnSunPages>>,
 }
 
 impl Ports for MeshShadowPorts {
@@ -164,6 +168,8 @@ impl Ports for MeshShadowPorts {
             poses: io.scene(helio_mesh_api::SKIN_POSES),
             caster_cull: io.offer("caster_cull_report", CASTER_CULL),
             directional: io.scene(helio_light_api::DIRECTIONAL_LIGHTS_ROW),
+            sun_page_views: io.publish("mesh_sun_page_views", helio_mesh_api::MESH_SUN_PAGE_VIEWS),
+            drawn_sun_pages: io.publish("mesh_drawn_sun_pages", sun_pages::DRAWN_SUN_PAGES),
         }
     }
 }
@@ -205,6 +211,8 @@ pub struct MeshShadowDrawer {
     scratch: Scratch,
     /// The sun's pages, where the graph reads the sun from shadow maps.
     sun_pages: Option<(sun_pages::SunPageFiller, Option<caster_cull::CasterCull>)>,
+    /// Those drawn this frame.
+    drawn_pages: Option<sun_pages::DrawnSunPages>,
 }
 
 impl MeshShadowDrawer {
@@ -213,8 +221,9 @@ impl MeshShadowDrawer {
         self
     }
 
-    /// Draws the static casters into the sun's pages of `slot` too, while none of
-    /// `sets` casts: their drawer reaches the cascades alone.
+    /// Draws the static casters into the sun's pages of `slot` too, and has the pages drawn
+    /// again when the casters of `sets` change, which their drawer adds
+    /// ([`helio_mesh_api::MESH_SUN_PAGE_VIEWS`]). [`SunPageResolvePass`] goes after both.
     pub fn with_sun_pages(
         mut self,
         device: &wgpu::Device,
@@ -397,6 +406,7 @@ impl MeshShadowDrawer {
             sources_cast: false,
             scratch: Scratch::default(),
             sun_pages: None,
+            drawn_pages: None,
         }
     }
 }
@@ -451,13 +461,14 @@ impl MeshShadowDrawer {
     }
 
     /// The static casters into the pages of the sun planned this frame
-    /// ([`sun_pages`]).
+    /// ([`sun_pages`]). `textures_changed`: those the cut-outs are tested with.
     fn draw_sun_pages(
         &mut self,
         ctx: &mut PassContext,
         batch: &ObjectBatchFrameData,
         spaces: &wgpu::Buffer,
         mesh: &MeshBuffers<'_>,
+        textures_changed: bool,
     ) {
         let Some((mut filler, mut cull)) = self.sun_pages.take() else {
             return;
@@ -465,22 +476,22 @@ impl MeshShadowDrawer {
         if let Some(directional) = ctx.rows(self.ports.directional) {
             helio_core::cpu_scope!("MeshShadow: sun pages");
             let mut cmds = ctx.graphics_cmds();
-            let views = filler.plan(
+            let drawn = filler.plan(
                 ctx,
                 &mut cmds,
                 sun_pages::SunPageFrame {
                     batch,
                     directional: &directional.buffer,
                     sources: !self.proxies.sources().is_empty(),
+                    textures_changed,
                 },
             );
-            if let Some(layer) = filler.layer().filter(|_| !views.is_empty()) {
+            if let Some(pages) = &drawn {
                 ctx.begin_gpu_scope(&mut cmds, "MeshShadow: sun pages");
-                self.draw_views(
-                    ctx, &mut cmds, batch, spaces, mesh, &filler, &mut cull, &views, &layer,
-                );
+                self.draw_views(ctx, &mut cmds, batch, spaces, mesh, &mut cull, &pages.views);
                 ctx.end_gpu_scope(&mut cmds, "MeshShadow: sun pages");
             }
+            self.drawn_pages = drawn;
             filler.finish(ctx, &mut cmds);
         }
         self.sun_pages = Some((filler, cull));
@@ -494,17 +505,15 @@ impl MeshShadowDrawer {
         batch: &ObjectBatchFrameData,
         spaces: &wgpu::Buffer,
         mesh: &MeshBuffers<'_>,
-        filler: &sun_pages::SunPageFiller,
         cull: &mut Option<caster_cull::CasterCull>,
-        views: &[helio_light_api::SunPageDraw],
-        layer: &wgpu::TextureView,
+        views: &helio_mesh_api::SunPageViews,
     ) {
         if let Some(cull) = cull.as_mut() {
             cull.proxies(None);
             cull.prepare(
                 ctx,
                 caster_cull::CullInputs {
-                    shadow_matrices: filler.matrices(),
+                    shadow_matrices: &views.matrices,
                     instances: &batch.instances,
                     coordinate_spaces: spaces,
                     casters: &batch.shadow_static_indirect,
@@ -518,7 +527,7 @@ impl MeshShadowDrawer {
                     live: LIVE_STATIC,
                     cluster_rows: 0,
                 },
-                (0..views.len()).map(|face| caster_cull::CullFace {
+                (0..views.tiles.len()).map(|face| caster_cull::CullFace {
                     face,
                     gate: 0,
                     slice: (0, 1),
@@ -528,61 +537,54 @@ impl MeshShadowDrawer {
         }
         let group = self.face_group(
             ctx.device,
-            filler.matrices(),
+            &views.matrices,
             &batch.instances,
             spaces,
             &ctx.buffer(self.ports.skin),
             &ctx.buffer(self.ports.skin_rows),
         );
         let (max_draws, count) = batch.shadow_static_draws();
-        for (face, view) in views.iter().enumerate() {
-            {
-                let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("MeshShadow: sun page view"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: filler.drawn(),
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &group, &[face_idx_offset(face, true, true)]);
-                pass.set_bind_group(1, self.depth_materials.group.as_ref().unwrap(), &[]);
-                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                pass.set_vertex_buffer(1, mesh.slots.slice(..));
-                pass.set_vertex_buffer(2, mesh.numbers.slice(..));
-                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-                match cull.as_ref().and_then(|cull| cull.list(face)) {
-                    Some(list) => helio_mesh_api::multi_draw_indexed_indirect(
-                        &mut pass,
-                        list.indirect,
-                        list.first,
-                        list.capacity,
-                        Some(list.count),
-                    ),
-                    None => helio_mesh_api::multi_draw_indexed_indirect(
-                        &mut pass,
-                        &batch.shadow_static_indirect,
-                        0,
-                        max_draws,
-                        count,
-                    ),
-                }
+        let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("MeshShadow: sun page views"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &views.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(1, self.depth_materials.group.as_ref().unwrap(), &[]);
+        pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+        pass.set_vertex_buffer(1, mesh.slots.slice(..));
+        pass.set_vertex_buffer(2, mesh.numbers.slice(..));
+        pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for (face, tile) in views.tiles.iter().enumerate() {
+            let [x, y, side] = tile.map(|v| v as f32);
+            pass.set_viewport(x, y, side, side, 0.0, 1.0);
+            pass.set_bind_group(0, &group, &[face_idx_offset(face, true, true)]);
+            match cull.as_ref().and_then(|cull| cull.list(face)) {
+                Some(list) => helio_mesh_api::multi_draw_indexed_indirect(
+                    &mut pass,
+                    list.indirect,
+                    list.first,
+                    list.capacity,
+                    Some(list.count),
+                ),
+                None => helio_mesh_api::multi_draw_indexed_indirect(
+                    &mut pass,
+                    &batch.shadow_static_indirect,
+                    0,
+                    max_draws,
+                    count,
+                ),
             }
-            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("MeshShadow: sun page resolve"),
-                timestamp_writes: None,
-            });
-            filler
-                .resolve()
-                .record(ctx.device, &mut pass, view, filler.drawn(), layer);
         }
     }
 }
@@ -598,6 +600,13 @@ impl RenderPass for MeshShadowDrawer {
 
     fn offer(&self, ports: &mut PassIo<'_>) {
         ports.publish(self.ports.caster_cull, self.report.clone());
+    }
+
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        if let Some(drawn) = &self.drawn_pages {
+            ports.publish(self.ports.sun_page_views, drawn.views.clone());
+            ports.publish(self.ports.drawn_sun_pages, drawn.clone());
+        }
     }
 
     fn prepare(&mut self, _ctx: &PrepareContext) -> HelioResult<()> {
@@ -619,6 +628,7 @@ impl RenderPass for MeshShadowDrawer {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         helio_core::cpu_scope!("MeshShadow: execute");
+        self.drawn_pages = None;
         if let Some(stats) = ctx.stats() {
             let casters = self
                 .caster_cull
@@ -630,7 +640,8 @@ impl RenderPass for MeshShadowDrawer {
                     .map_or(0, |cull| cull.proxy_casters);
             stats.add_named(helio_mesh_api::stats::IMPOSTOR_SHADOW_CASTERS, casters);
         }
-        if self.depth_materials.update(ctx, &self.ports.materials) {
+        let textures_changed = self.depth_materials.update(ctx, &self.ports.materials);
+        if textures_changed {
             self.control.notify_textures_changed();
         }
         if self.depth_materials.group.is_none() {
@@ -765,7 +776,7 @@ impl RenderPass for MeshShadowDrawer {
             slots: &slots,
             numbers: &numbers,
         };
-        self.draw_sun_pages(ctx, &batch, &spaces, &mesh);
+        self.draw_sun_pages(ctx, &batch, &spaces, &mesh, textures_changed);
 
         let selected: &[_] = &atlas.selected;
         let serviced = selected.len() as u32;
