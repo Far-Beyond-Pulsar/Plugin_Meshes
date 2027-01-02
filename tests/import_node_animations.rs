@@ -346,7 +346,7 @@ fn the_rig_takes_the_sources_materials_and_keeps_its_ids_and_the_users_edits() {
     save_skmesh_asset(&first.asset, &mine).unwrap();
     importer_for("gltf")
         .unwrap()
-        .assign_default_materials(
+        .assign_default_slots(
             &first.asset,
             &[(0, "made/paint.mat".into()), (1, "made/metal.mat".into())],
         )
