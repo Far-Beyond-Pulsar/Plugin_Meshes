@@ -243,6 +243,8 @@ def Xform "Plant" {{
         assert_eq!(mesh.geometry.indices.len(), 3);
         assert_eq!(mesh.bounds.max, [1.0, 1.0, 0.0]);
 
+        // Windows does not replace a file that is open.
+        drop(file);
         // Importing again writes the same files.
         let again = import(&dir, &referenced(), &keep);
         assert_eq!(again.asset, imported.asset);
