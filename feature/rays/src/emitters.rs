@@ -270,11 +270,10 @@ impl light_samples::SamplerBinder for EmitterBinder {
         (0..EVAL_BINDINGS.len())
             .map(|offset| wgpu::BindGroupEntry {
                 binding: first_binding + offset as u32,
-                resource: self
-                    .held
-                    .get(offset)
-                    .unwrap_or(&self.stand_in)
-                    .as_entire_binding(),
+                resource: helio_mesh_api::bindable(
+                    ctx.device,
+                    self.held.get(offset).unwrap_or(&self.stand_in),
+                ),
             })
             .collect()
     }
@@ -521,7 +520,7 @@ impl Kernel {
                 resource: if *b == 0 {
                     params.as_entire_binding()
                 } else {
-                    buffer(*b).as_entire_binding()
+                    helio_mesh_api::bindable(device, buffer(*b))
                 },
             })
             .collect();

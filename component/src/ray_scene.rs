@@ -457,6 +457,7 @@ enum Skip {
     Disabled,
     Hidden,
     Glass,
+    PastBinding,
 }
 
 impl Skip {
@@ -472,6 +473,7 @@ impl Skip {
             Self::Disabled => "disabled",
             Self::Hidden => "hidden",
             Self::Glass => "only glass",
+            Self::PastBinding => "past the GPU's buffer binding limit",
         }
     }
 
@@ -485,8 +487,27 @@ impl Skip {
             Self::Disabled => stats::RAY_SKIPPED_DISABLED,
             Self::Hidden => stats::RAY_SKIPPED_HIDDEN,
             Self::Glass => stats::RAY_SKIPPED_GLASS,
+            Self::PastBinding => stats::RAY_SKIPPED_PAST_BINDING,
         }
     }
+}
+
+/// Whether the `count` elements at `offset` of a mesh pool end past what a shader can bind of
+/// it. Said once in the log: a level that large is traced without those meshes.
+fn past_binding(device: &wgpu::Device, offset: u32, count: u32, stride: u64) -> bool {
+    let end = (u64::from(offset) + u64::from(count)) * stride;
+    let limit = helio_mesh_api::storage_binding_limit(device);
+    if end <= limit {
+        return false;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            "Meshes: the level's geometry is larger than one storage binding of this GPU \
+             ({limit} bytes); the meshes past it are not ray traced"
+        );
+    });
+    true
 }
 
 /// A traced mesh.
@@ -2509,6 +2530,9 @@ impl WorldRayScene {
         if indices.count as usize != mesh.indices.len() {
             return Err(Skip::Unmirrored);
         }
+        if past_binding(&self.device, indices.offset, indices.count, 4) {
+            return Err(Skip::PastBinding);
+        }
         let Some(skin) = skins.instance(entity) else {
             return Err(Skip::Unmirrored);
         };
@@ -2618,6 +2642,13 @@ impl WorldRayScene {
             || indices.count as usize != mesh.indices.len()
         {
             return Err(Skip::Unmirrored);
+        }
+        // The tracers read the pools through a binding, which may cover less than they hold.
+        let stride = std::mem::size_of::<helio_mesh_api::PackedVertex>() as u64;
+        if past_binding(&self.device, vertices.offset, vertices.count, stride)
+            || past_binding(&self.device, indices.offset, indices.count, 4)
+        {
+            return Err(Skip::PastBinding);
         }
         let sections = self.traced_sections(
             world,
