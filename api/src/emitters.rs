@@ -34,6 +34,9 @@ use std::sync::Arc;
 pub const RAY_EMITTER_LIVE: u32 = 1;
 /// [`RayEmitter::info`]: its material is two-sided (both faces emit).
 pub const RAY_EMITTER_TWO_SIDED: u32 = 2;
+/// [`RayEmitter::info`] bit: its object may move, so a light query for what
+/// never moves (`QUERY_FIXED_LIGHTS`) takes nothing from it.
+pub const RAY_EMITTER_MOVABLE: u32 = 4;
 /// [`RayEmitter::info`]: where its coordinate space slot is (8 bits).
 pub const RAY_EMITTER_SPACE_SHIFT: u32 = 8;
 
@@ -129,8 +132,8 @@ pub struct EmitterTable {
 impl EmitterTable {
     /// Section `section` of owner `owner` emits from shape `key` (whose row
     /// is `row`, its serial the table's), placed by `transform` (a TLAS row)
-    /// in space slot `space`, both faces emitting when `two_sided`. Its slot,
-    /// kept while the section lives.
+    /// in space slot `space`, both faces emitting when `two_sided`, `movable`
+    /// when its object may move. Its slot, kept while the section lives.
     #[expect(clippy::too_many_arguments)]
     pub fn set(
         &mut self,
@@ -141,6 +144,7 @@ impl EmitterTable {
         transform: [f32; 12],
         space: u32,
         two_sided: bool,
+        movable: bool,
     ) -> u32 {
         let shape = self.shape(key, row);
         let slot = match self.by_section.get(&(owner, section)) {
@@ -163,6 +167,7 @@ impl EmitterTable {
         }
         let info = RAY_EMITTER_LIVE
             | if two_sided { RAY_EMITTER_TWO_SIDED } else { 0 }
+            | if movable { RAY_EMITTER_MOVABLE } else { 0 }
             | ((space & 0xff) << RAY_EMITTER_SPACE_SHIFT);
         let fresh = RayEmitter {
             transform: rows(transform),
@@ -425,10 +430,10 @@ mod tests {
     fn a_renumbered_program_reaches_its_shape() {
         let mut table = EmitterTable::default();
         let with = |program| RayEmitterShape { program, ..row() };
-        let slot = table.set(1, 0, key(5), with(3), ID, 0, false);
+        let slot = table.set(1, 0, key(5), with(3), ID, 0, false, false);
         let shape = table.instances[slot as usize].shape as usize;
         let serial = table.shapes[shape].serial;
-        table.set(1, 0, key(5), with(1), ID, 0, false);
+        table.set(1, 0, key(5), with(1), ID, 0, false, false);
         assert_eq!(table.instances[slot as usize].shape as usize, shape);
         assert_eq!(table.shapes[shape].program, 1);
         assert_ne!(table.shapes[shape].serial, serial);
@@ -441,8 +446,8 @@ mod tests {
     #[test]
     fn slots_are_stable_and_shapes_shared() {
         let mut table = EmitterTable::default();
-        let a = table.set(1, 0, key(5), row(), ID, 0, false);
-        let b = table.set(2, 0, key(5), row(), ID, 0, false);
+        let a = table.set(1, 0, key(5), row(), ID, 0, false, false);
+        let b = table.set(2, 0, key(5), row(), ID, 0, false, false);
         assert_ne!(a, b);
         assert_eq!(
             table.instances[a as usize].shape,
@@ -457,12 +462,12 @@ mod tests {
         assert_eq!(table.instances[a as usize].transform[0][3], 4.0);
         // Set again with the same shape: the same slot, the shape's users
         // unchanged.
-        assert_eq!(table.set(1, 0, key(5), row(), moved, 0, false), a);
+        assert_eq!(table.set(1, 0, key(5), row(), moved, 0, false, false), a);
         let shape = table.instances[a as usize].shape;
         assert_eq!(table.shape_users[shape as usize], 2);
         // Another material: another shape, another serial.
         let serial = table.shapes[shape as usize].serial;
-        table.set(2, 0, key(6), row(), ID, 0, false);
+        table.set(2, 0, key(6), row(), ID, 0, false, false);
         let other = table.instances[b as usize].shape;
         assert_ne!(other, shape);
         assert_ne!(table.shapes[other as usize].serial, serial);
@@ -470,7 +475,7 @@ mod tests {
         // Removing frees the slot for the next section.
         table.remove_owner(1);
         assert_eq!(table.live(), 1);
-        assert_eq!(table.set(3, 0, key(6), row(), ID, 0, true), a);
+        assert_eq!(table.set(3, 0, key(6), row(), ID, 0, true, false), a);
         assert_eq!(
             table.instances[a as usize].info,
             RAY_EMITTER_LIVE | RAY_EMITTER_TWO_SIDED

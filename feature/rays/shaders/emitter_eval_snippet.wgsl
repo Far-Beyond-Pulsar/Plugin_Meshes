@@ -8,7 +8,7 @@
 // The mesh's triangle by its importance at the query's own point.
 fn emitters_draw(q: LightQuery, light: u32) -> LightDraw {
     let p = placed(light_id_local(light));
-    if !p.found { return light_draw_none(); }
+    if !p.found || !light_query_takes(q, p.movable) { return light_draw_none(); }
     let c = light_bottom_choose(q, p.tree, p.x);
     if !c.found || !(c.probability > 0.0) { return light_draw_none(); }
     var d = emitter_triangle_draw(q, p, c.record);
@@ -27,7 +27,7 @@ fn emitters_part(b: LightTreeBox, space_flags: u32, draw: ptr<function, LightBox
 
 fn emitters_draw_part(q: LightQuery, light: u32, part: u32) -> LightDraw {
     let p = placed(light_id_local(light));
-    if !p.found { return light_draw_none(); }
+    if !p.found || !light_query_takes(q, p.movable) { return light_draw_none(); }
     return emitter_triangle_draw(q, p, part);
 }
 
@@ -64,7 +64,7 @@ fn emitter_triangle_draw(q: LightQuery, p: Placed, t: u32) -> LightDraw {
 fn emitters_at(q: LightQuery, light: u32, point: u32) -> LightDraw {
     let e = light_id_local(light);
     let p = placed(e);
-    if !p.found { return light_draw_none(); }
+    if !p.found || !light_query_takes(q, p.movable) { return light_draw_none(); }
     let ep = emitter_point_of(point, p.shape.triangles);
     let t = ep.t;
     if t >= p.shape.triangles { return light_draw_none(); }

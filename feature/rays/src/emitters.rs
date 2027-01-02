@@ -535,6 +535,8 @@ impl Kernel {
     }
 }
 
+/// A storage buffer of `size` bytes, and of a row at least of whatever a shader
+/// reads from it (a tree node's 64 is the largest): an empty table is bound too.
 fn buffer(
     device: &wgpu::Device,
     label: &str,
@@ -543,7 +545,7 @@ fn buffer(
 ) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        size: size.max(16),
+        size: size.max(64),
         usage,
         mapped_at_creation: false,
     })

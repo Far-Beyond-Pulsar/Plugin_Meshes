@@ -24,6 +24,7 @@ struct Placed {
     x: LightBottomTransform,
     shape: RayEmitterShape,
     two_sided: bool,
+    movable: bool,
 }
 
 fn placed(e: u32) -> Placed {
@@ -41,6 +42,7 @@ fn placed(e: u32) -> Placed {
     out.x = LightBottomTransform(emitter.transform.rows);
     out.shape = shapes[emitter.shape];
     out.two_sided = (emitter.info & RAY_EMITTER_TWO_SIDED) != 0u;
+    out.movable = (emitter.info & RAY_EMITTER_MOVABLE) != 0u;
     return out;
 }
 

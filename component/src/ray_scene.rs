@@ -2274,6 +2274,7 @@ impl WorldRayScene {
                 transform,
                 traced.space,
                 two_sided,
+                traced.movable,
             );
             emitting.push(index as u32);
         }

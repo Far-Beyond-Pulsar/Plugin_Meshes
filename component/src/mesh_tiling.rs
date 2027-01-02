@@ -130,6 +130,16 @@ pub(crate) fn register(key: u128, tiles: TileBounds) {
         .insert(key, Arc::new(tiles));
 }
 
+/// The geometry `to` is `from`'s with other vertices: it has the same tiles.
+pub(crate) fn share(from: u128, to: u128) {
+    if let Some(tiles) = bounds(from) {
+        TILES
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(to, tiles);
+    }
+}
+
 /// The geometry key of the content `content_id` tiled with `settings`: what the tiles' order
 /// and flags follow from, so the pools never mix it with the content as the file has it.
 pub fn tiled_key(content_id: u128, settings: &TileSettings) -> u128 {

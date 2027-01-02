@@ -787,8 +787,16 @@ impl SceneDbRayTracing {
                     &mut positions,
                 ) {
                     let owner = entity_bits(object_entity);
-                    self.emitters
-                        .set(owner, 0, key, shape, tlas_transform(object), 0, two_sided);
+                    self.emitters.set(
+                        owner,
+                        0,
+                        key,
+                        shape,
+                        tlas_transform(object),
+                        0,
+                        two_sided,
+                        object.flags & helio_mesh_api::INSTANCE_FLAG_MOVABLE != 0,
+                    );
                     emitting.insert(owner);
                 }
                 continue;
@@ -1071,6 +1079,7 @@ impl SceneDbRayTracing {
                         tlas_transform(object),
                         0,
                         two_sided,
+                        object.flags & helio_mesh_api::INSTANCE_FLAG_MOVABLE != 0,
                     ) + 1;
                     emits = RAY_INSTANCE_EMITS;
                     emitting.insert(owner);
