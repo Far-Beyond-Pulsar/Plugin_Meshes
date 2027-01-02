@@ -459,3 +459,23 @@ fn mixed_static_parts_with_duplicate_names_keep_distinct_outputs_on_reimport() {
     let second = import(root, &document.to_string(), &first.outputs);
     assert_eq!(second.outputs, first.outputs);
 }
+
+/// A write that fails part-way takes away what the import had written. The
+/// animation's name is longer than a file name may be.
+#[test]
+fn a_failed_rig_import_leaves_no_new_files() {
+    let mut document: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+    document["animations"][0]["name"] = serde_json::json!("m".repeat(300));
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(try_import(root, &document.to_string(), &[]).is_err());
+    let left: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let extension = path.extension().and_then(|ext| ext.to_str());
+            matches!(extension, Some("mesh" | "skeleton" | "skmesh" | "animseq"))
+        })
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
