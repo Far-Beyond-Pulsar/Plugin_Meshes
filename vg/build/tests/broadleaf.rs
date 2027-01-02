@@ -55,6 +55,7 @@ impl Crown {
                 bitangent_sign: 1.0,
                 uv0,
                 uv1: [0.0; 2],
+                color: VertexAttr::WHITE,
             }
             .encode(),
         );

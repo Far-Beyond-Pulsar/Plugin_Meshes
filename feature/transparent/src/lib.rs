@@ -255,6 +255,7 @@ pub fn program_snippets(
     let mut snippets = vec![
         helio_mesh_api::DRAW_ROWS_SNIPPET,
         helio_mesh_api::SKINNING_SNIPPET,
+        helio_mesh_api::MESH_VERTEX_COLOR_SNIPPET,
         helio_portal_api::PORTAL_CHAIN_SNIPPET,
         if portals {
             helio_portal_api::PORTAL_SHOWS_SNIPPET

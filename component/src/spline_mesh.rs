@@ -98,6 +98,7 @@ pub fn bend(
                 carry(Vec3::from_array(vertex.unpacked_tangent()), stretch),
                 vertex.bitangent_sign(),
             );
+            bent.color = vertex.color;
             let uv = vertex.lightmap_uv();
             bent.set_lightmap_uv([
                 (uv[0] + (copy % cells) as f32) / cells as f32,

@@ -570,6 +570,7 @@ fn extract_geometry(
     }
     let mut lods = Vec::with_capacity(mesh_lods.len());
     let mut unweighted = 0usize;
+    let mut painted = false;
     for (_, rig_meshes) in mesh_lods {
         let mut vertices: Vec<RigVertex> = Vec::new();
         let mut sections: Vec<RigSection> = Vec::new();
@@ -608,6 +609,7 @@ fn extract_geometry(
                         [uv.x, uv.y]
                     }
                 });
+                painted |= v.colors[0].is_some();
                 let (vertex_joints, weights) = match rigid {
                     Some((joint, _)) => ([joint, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]),
                     None => v
@@ -666,6 +668,9 @@ fn extract_geometry(
             sections,
             morphs: moved,
         });
+    }
+    if painted {
+        log::warn!("a rigged mesh does not keep its vertex colors");
     }
     if unweighted > 0 {
         log::warn!("{unweighted} skinned vertices had no usable weights and were bound to joint 0");

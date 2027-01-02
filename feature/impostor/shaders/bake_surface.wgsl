@@ -39,6 +39,7 @@ struct BakePoint {
     duv_dy: vec2<f32>,
     t: f32,
     triangle: u32,
+    color: vec4<f32>,
 }
 
 // `helio_pass_impostor::BakeResult`.
@@ -98,6 +99,7 @@ fn impostor_bake_surface(@builtin(workgroup_id) group: vec3<u32>, @builtin(local
     }
     let material = material_at(point.material);
     let material_tex = material_texture_data(material, point.material);
+    material_vertex_color = point.color;
     let surface = radiant_eval_surface(material, material_tex, MaterialInput(
         vec4<f32>(0.0), point.position, point.normal, tangent, point.tangent.w, point.uv, point.uv,
         point.position - point.direction * BAKE_EYE_DISTANCE, 0u,

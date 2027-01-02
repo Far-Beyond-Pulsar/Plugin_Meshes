@@ -9,7 +9,7 @@
 
 use bytemuck::{Pod, Zeroable};
 
-/// A mesh pool vertex ([`crate::MESH_VERTICES`]), 32 bytes. The meshes own
+/// A mesh pool vertex ([`crate::MESH_VERTICES`]), 36 bytes. The meshes own
 /// both ends of it: their components write it and their passes read it.
 ///
 /// Draws bind it through [`PackedVertex::LAYOUT`] (or one of the attributes
@@ -17,7 +17,7 @@ use bytemuck::{Pod, Zeroable};
 /// `mesh_ray_surface` snippet. Saved `.mesh` files keep their own layout
 /// (`meshes_component::mesh_cache`), so this one can change without them.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct PackedVertex {
     pub position: [f32; 3],
     /// UV0: materials. It may tile far from zero, so it stays `f32`.
@@ -30,6 +30,19 @@ pub struct PackedVertex {
     /// snorm8x4: xyz, and in w the bitangent's sign, +1 or -1
     /// ([`Self::bitangent_sign`]).
     pub tangent: u32,
+    /// The colour painted on the vertex, [`Self::WHITE`] where none is
+    /// ([`Self::linear_color`]).
+    pub color: u32,
+}
+
+/// Zero, and white: a vertex nobody painted leaves its material's colour as it is.
+impl Default for PackedVertex {
+    fn default() -> Self {
+        Self {
+            color: Self::WHITE,
+            ..Zeroable::zeroed()
+        }
+    }
 }
 
 unsafe impl pulsar_scenedb::Pod for PackedVertex {}
@@ -40,6 +53,9 @@ const TANGENT_W_NEGATIVE: u32 = 0x8000_0000;
 impl PackedVertex {
     /// Bytes from one vertex to the next.
     pub const STRIDE: u64 = std::mem::size_of::<Self>() as u64;
+
+    /// [`Self::color`] of a vertex that has none.
+    pub const WHITE: u32 = u32::MAX;
 
     pub fn from_components(
         position: [f32; 3],
@@ -54,6 +70,7 @@ impl PackedVertex {
             tex_coords1: [0, 0],
             normal: pack_snorm4x8([normal[0], normal[1], normal[2], 0.0]),
             tangent: pack_snorm4x8([tangent[0], tangent[1], tangent[2], 0.0]),
+            color: Self::WHITE,
         };
         vertex.set_bitangent_sign(bitangent_sign);
         vertex
@@ -82,6 +99,16 @@ impl PackedVertex {
     pub fn set_bitangent_sign(&mut self, sign: f32) {
         let w = if sign < 0.0 { -1.0 } else { 1.0 };
         self.tangent = (self.tangent & 0x00ff_ffff) | pack_snorm4x8([0.0, 0.0, 0.0, w]);
+    }
+
+    /// The vertex colour: linear red, green and blue, and alpha.
+    pub fn linear_color(&self) -> [f32; 4] {
+        helio_vg_format::unpack_color(self.color)
+    }
+
+    /// Takes a linear colour, each channel kept within `0..=1`.
+    pub fn set_linear_color(&mut self, color: [f32; 4]) {
+        self.color = helio_vg_format::pack_color(color);
     }
 
     pub fn lightmap_uv(&self) -> [f32; 2] {
@@ -129,13 +156,20 @@ impl PackedVertex {
         std::mem::offset_of!(Self, tangent),
         4,
     );
+    /// Shader location 6: the packed `u32` (`mesh_vertex_color` decodes it).
+    pub const COLOR: wgpu::VertexAttribute = attribute(
+        wgpu::VertexFormat::Uint32,
+        std::mem::offset_of!(Self, color),
+        6,
+    );
     /// Every attribute, for a draw that reads the whole vertex.
-    pub const ATTRIBUTES: [wgpu::VertexAttribute; 5] = [
+    pub const ATTRIBUTES: [wgpu::VertexAttribute; 6] = [
         Self::POSITION,
         Self::UV0,
         Self::UV1,
         Self::NORMAL,
         Self::TANGENT,
+        Self::COLOR,
     ];
 }
 
@@ -194,8 +228,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_vertex_is_32_bytes_and_keeps_the_sign_beside_the_tangent() {
-        assert_eq!(PackedVertex::STRIDE, 32);
+    fn a_vertex_is_36_bytes_and_keeps_the_sign_beside_the_tangent() {
+        assert_eq!(PackedVertex::STRIDE, 36);
         for sign in [1.0, -1.0] {
             let v = PackedVertex::from_components(
                 [1.0, 2.0, 3.0],
@@ -208,6 +242,21 @@ mod tests {
             // The tangent's xyz is as it was packed.
             assert_eq!(v.tangent & 0x00ff_ffff, 0x0000_007f);
             assert_eq!(v.tex_coords0, [7.25, -3.5]);
+        }
+    }
+
+    #[test]
+    fn a_colour_keeps_its_byte_and_nothing_painted_is_white() {
+        assert_eq!(PackedVertex::default().linear_color(), [1.0; 4]);
+        for byte in 0..=255u8 {
+            let word = u32::from_le_bytes([byte, 255 - byte, 0, byte]);
+            let vertex = PackedVertex {
+                color: word,
+                ..Default::default()
+            };
+            let mut again = PackedVertex::default();
+            again.set_linear_color(vertex.linear_color());
+            assert_eq!(again.color, word);
         }
     }
 

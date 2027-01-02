@@ -29,8 +29,11 @@ static VIRTUAL_GEOMETRY: Builder = builder(env!("CARGO_PKG_NAME"));
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Mesh {
     pub positions: Vec<[f32; 3]>,
-    /// `helio_vg_format::ATTR_STRIDE` bytes a vertex.
+    /// `attribute_stride` bytes a vertex.
     pub attributes: Vec<u8>,
+    /// `helio_vg_format::ATTR_STRIDE`, or `COLORED_STRIDE` of a painted mesh
+    /// without a skin.
+    pub attribute_stride: u32,
     pub indices: Vec<u32>,
     /// The material section of each triangle; empty: all section 0.
     pub tri_material: Vec<u32>,
@@ -54,7 +57,7 @@ fn run_builder(job: &JobContext<'_>, _: &Resources, input: &[u8]) -> Result<Vec<
     let input = helio_vg_build::MeshInput {
         positions: &mesh.positions,
         attributes: &mesh.attributes,
-        attribute_stride: helio_vg_format::ATTR_STRIDE as usize,
+        attribute_stride: mesh.attribute_stride as usize,
         indices: &mesh.indices,
         tri_material: &mesh.tri_material,
     };
@@ -123,6 +126,7 @@ mod tests {
             .collect();
         Mesh {
             attributes: vec![0; positions.len() * helio_vg_format::ATTR_STRIDE as usize],
+            attribute_stride: helio_vg_format::ATTR_STRIDE,
             positions,
             indices,
             tri_material: Vec::new(),
@@ -132,15 +136,34 @@ mod tests {
         }
     }
 
+    /// [`grid`] with a colour after each vertex's record.
+    fn painted_grid(side: u32) -> Mesh {
+        let mut mesh = grid(side);
+        mesh.attribute_stride = helio_vg_format::COLORED_STRIDE;
+        mesh.attributes =
+            vec![0x80; mesh.positions.len() * helio_vg_format::COLORED_STRIDE as usize];
+        mesh
+    }
+
     /// The job makes the bytes the cluster builder makes of the mesh directly.
     #[test]
     fn a_build_job_makes_what_the_cluster_builder_makes() {
-        let mesh = grid(64);
+        for mesh in [grid(64), painted_grid(64)] {
+            assert_job_matches(&mesh);
+        }
+        let empty = Mesh {
+            indices: Vec::new(),
+            ..grid(1)
+        };
+        assert!(build("empty".to_owned(), &empty, &|| false).is_err());
+    }
+
+    fn assert_job_matches(mesh: &Mesh) {
         let direct = helio_vg_build::build_vgeo(
             &helio_vg_build::MeshInput {
                 positions: &mesh.positions,
                 attributes: &mesh.attributes,
-                attribute_stride: helio_vg_format::ATTR_STRIDE as usize,
+                attribute_stride: mesh.attribute_stride as usize,
                 indices: &mesh.indices,
                 tri_material: &[],
             },
@@ -150,12 +173,7 @@ mod tests {
             },
         )
         .expect("build");
-        let job = build("grid".to_owned(), &mesh, &|| false).expect("job");
+        let job = build("grid".to_owned(), mesh, &|| false).expect("job");
         assert!(job == direct, "the outputs differ");
-        let empty = Mesh {
-            indices: Vec::new(),
-            ..grid(1)
-        };
-        assert!(build("empty".to_owned(), &empty, &|| false).is_err());
     }
 }

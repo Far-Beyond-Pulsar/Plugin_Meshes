@@ -501,6 +501,7 @@ fn a_skinned_page_is_stored_as_streams() {
             bitangent_sign: 1.0,
             uv0: uv,
             uv1: uv,
+            color: helio_vg_format::VertexAttr::WHITE,
         }
         .encode()
     };

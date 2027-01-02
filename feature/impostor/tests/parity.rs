@@ -39,6 +39,7 @@ fn clumps(device: &wgpu::Device, queue: &wgpu::Queue) -> Impostor {
     let tangents = vec![Vec4::ZERO; positions.len()];
     let mesh = Mesh {
         tangents: &tangents,
+        colors: &[],
         positions: &positions,
         normals: &normals,
         uvs: &uvs,

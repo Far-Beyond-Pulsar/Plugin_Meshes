@@ -47,6 +47,11 @@ pub const POS_BLOCK_HEADER_WORDS: usize = 5;
 /// Bytes per vertex of the attribute stream: normal snorm8x4, tangent
 /// snorm8x4 (w = bitangent sign), uv0 f16x2, uv1 f16x2.
 pub const ATTR_STRIDE: u32 = 16;
+/// Bytes per vertex of the records a painted mesh is cooked from: an
+/// [`ATTR_STRIDE`] one, then the vertex's colour ([`pack_color`]). Its pages hold
+/// the two apart ([`GpuCluster::FLAG_COLORED`]), so that nothing but what shades
+/// reads the colours.
+pub const COLORED_STRIDE: u32 = ATTR_STRIDE + 4;
 
 /// One decoded [`ATTR_STRIDE`] attribute record: the CPU mirror of `vgd_attr`
 /// in `vg_decode_attr.wgsl`.
@@ -57,9 +62,14 @@ pub struct VertexAttr {
     pub bitangent_sign: f32,
     pub uv0: [f32; 2],
     pub uv1: [f32; 2],
+    /// The vertex colour, linear, its alpha last; not in the record.
+    pub color: [f32; 4],
 }
 
 impl VertexAttr {
+    /// The colour of a vertex nobody painted.
+    pub const WHITE: [f32; 4] = [1.0; 4];
+
     /// Decode a record (at least [`ATTR_STRIDE`] bytes, little endian);
     /// `None` when `record` is shorter.
     pub fn decode(record: &[u8]) -> Option<Self> {
@@ -74,7 +84,22 @@ impl VertexAttr {
             bitangent_sign: if (record[7] as i8) >= 0 { 1.0 } else { -1.0 },
             uv0: [half(8), half(10)],
             uv1: [half(12), half(14)],
+            color: Self::WHITE,
         })
+    }
+
+    /// Decode a [`COLORED_STRIDE`] record.
+    pub fn decode_colored(record: &[u8]) -> Option<Self> {
+        let color = record.get(ATTR_STRIDE as usize..COLORED_STRIDE as usize)?;
+        Some(Self {
+            color: unpack_color(u32::from_le_bytes(color.try_into().ok()?)),
+            ..Self::decode(record)?
+        })
+    }
+
+    /// The [`COLORED_STRIDE`] record: [`Self::encode`]'s, then the colour.
+    pub fn encode_colored(&self) -> [u8; COLORED_STRIDE as usize] {
+        colored_record(self.encode(), self.color)
     }
 
     /// Encode a record in the [`ATTR_STRIDE`] layout [`Self::decode`] reads.
@@ -125,6 +150,44 @@ impl VertexAttr {
         }
         out
     }
+}
+
+/// `record` with the colour `color`, linear, after it.
+pub fn colored_record(
+    record: [u8; ATTR_STRIDE as usize],
+    color: [f32; 4],
+) -> [u8; COLORED_STRIDE as usize] {
+    let mut out = [0; COLORED_STRIDE as usize];
+    out[..ATTR_STRIDE as usize].copy_from_slice(&record);
+    out[ATTR_STRIDE as usize..].copy_from_slice(&pack_color(color).to_le_bytes());
+    out
+}
+
+/// A linear colour as a byte a channel, red lowest: red, green and blue sRGB
+/// encoded, so that dark tones keep steps too small to see, and alpha as it is.
+pub fn pack_color(color: [f32; 4]) -> u32 {
+    let [r, g, b, a] = color.map(|c| c.clamp(0.0, 1.0));
+    let encode = |c: f32| {
+        if c <= 0.003_130_8 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    u32::from_le_bytes([encode(r), encode(g), encode(b), a].map(|c| (c * 255.0).round() as u8))
+}
+
+/// The linear colour of a [`pack_color`] word.
+pub fn unpack_color(packed: u32) -> [f32; 4] {
+    let [r, g, b, a] = packed.to_le_bytes().map(|c| f32::from(c) / 255.0);
+    let decode = |c: f32| {
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    [decode(r), decode(g), decode(b), a]
 }
 
 /// The [`ATTR_STRIDE`] record of a vertex whose normal and tangent are
@@ -423,6 +486,10 @@ impl GpuCluster {
     /// square of [`Self::cell_size`] around the vertex, drawn on as many of its pixels as its
     /// cover says ([`cell_cover`]). Never with [`Self::FLAG_PARTS`] or [`Self::FLAG_SKINNED`].
     pub const FLAG_CELLS: u32 = 16;
+    /// Colours are painted on the cluster's vertices: after its attribute records a
+    /// [`pack_color`] word each ([`Self::color_block`]). Set on every cluster of a
+    /// painted asset and on no other; never with [`Self::FLAG_SKINNED`].
+    pub const FLAG_COLORED: u32 = 32;
     /// `flags >> PART_SHIFT`: in an asset cooked from parts with their own
     /// level chains (`helio_vg_build::build_part_chains`), the first part row
     /// of the cluster's parts; a vertex's own row is that plus its part byte
@@ -461,6 +528,12 @@ impl GpuCluster {
     /// How far uv0 goes over a unit of the surface its cells stand for.
     pub fn cell_uv_density(&self) -> f32 {
         (((self.flags >> 8) & 0xff) as f32 / Self::CELL_DENSITY_STEPS - 32.0).exp2()
+    }
+
+    /// Where the colours of a [`Self::FLAG_COLORED`] cluster start, from its attribute
+    /// offset.
+    pub fn color_block(&self, attribute_offset: u32) -> u32 {
+        attribute_offset + self.vert_count() * ATTR_STRIDE
     }
 
     pub fn part_index(&self) -> u32 {
@@ -1167,6 +1240,7 @@ mod tests {
                     bitangent_sign: -1.0,
                     uv0: [0.5, 0.25],
                     uv1: [0.0; 2],
+                    color: VertexAttr::WHITE,
                 };
                 let corners = cell_leaf(at, &attr, cover, size, density);
                 let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -1267,6 +1341,25 @@ mod tests {
         assert!(VertexAttr::decode(&r[..15]).is_none());
     }
 
+    /// A colour keeps every byte, ends where the range does, and a dark tone keeps
+    /// its colour: 1% of white is within a tenth of itself.
+    #[test]
+    fn a_colour_word_is_the_linear_colour() {
+        for byte in 0..=255u8 {
+            let word = u32::from_le_bytes([byte, 255 - byte, 0, byte]);
+            assert_eq!(pack_color(unpack_color(word)), word);
+        }
+        assert_eq!(pack_color([2.0, -1.0, 1.0, 9.0]), 0xffff_00ff);
+        let dark = unpack_color(pack_color([0.01, 0.01, 0.01, 1.0]));
+        assert!((dark[0] - 0.01).abs() < 0.001, "{dark:?}");
+        let attr = VertexAttr::decode(&[0; ATTR_STRIDE as usize]).unwrap();
+        assert_eq!(attr.color, VertexAttr::WHITE);
+        let painted = colored_record(attr.encode(), [1.0, 0.0, 0.0, 1.0]);
+        let back = VertexAttr::decode_colored(&painted).unwrap();
+        assert_eq!(back.color, [1.0, 0.0, 0.0, 1.0]);
+        assert!(VertexAttr::decode_colored(&painted[..19]).is_none());
+    }
+
     #[test]
     fn vertex_attr_encode_round_trips_and_orthonormalises() {
         let a = VertexAttr {
@@ -1275,6 +1368,7 @@ mod tests {
             bitangent_sign: -1.0,
             uv0: [0.25, -3.5],
             uv1: [1024.0, 6.0e-5],
+            color: VertexAttr::WHITE,
         };
         let b = VertexAttr::decode(&a.encode()).unwrap();
         assert_eq!(b.normal, [0.0, 1.0, 0.0]);
@@ -1595,6 +1689,10 @@ mod tests {
         assert!(WGSL.contains(&format!(
             "const VG_CLUSTER_FLAG_SKINNED: u32 = {}u;",
             GpuCluster::FLAG_SKINNED
+        )));
+        assert!(WGSL.contains(&format!(
+            "const VG_CLUSTER_FLAG_COLORED: u32 = {}u;",
+            GpuCluster::FLAG_COLORED
         )));
         assert!(WGSL.contains(&format!(
             "const VG_CLUSTER_FLAG_CELLS: u32 = {}u;",

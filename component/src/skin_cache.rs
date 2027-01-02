@@ -2207,7 +2207,7 @@ mod tests {
             size("SkinVertex"),
             std::mem::size_of::<helio_mesh_api::SkinVertex>()
         );
-        assert_eq!(helio_mesh_api::PackedVertex::STRIDE, 32);
+        assert_eq!(helio_mesh_api::PackedVertex::STRIDE, 36);
     }
     /// A mesh hears of its size when that changed, and now and then while it
     /// has not, and shows the level of detail for it.

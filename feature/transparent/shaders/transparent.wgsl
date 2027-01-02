@@ -27,6 +27,7 @@
 //!use frame_surface
 //!use mesh_draw_rows
 //!use mesh_skinning
+//!use mesh_vertex_color
 //!use portal_chain
 //!use portal_shows
 //!use frame_ray_stream
@@ -139,6 +140,7 @@ struct Vertex {
     @location(3) normal:         u32,
     @location(4) tangent:        u32,
     @location(5) tex_coords1:    vec2<f32>,
+    @location(6) color:          u32,  // `mesh_color`
 }
 
 struct VertexOutput {
@@ -152,9 +154,11 @@ struct VertexOutput {
     // The instance's mean scale: a material's thickness is in the mesh's units.
     @location(6) @interpolate(flat) world_scale: f32,
     @location(7) tex_coords1:    vec2<f32>,
+    // The mesh's vertex colour, linear (`material_vertex_color`).
+    @location(8) vertex_color:   vec4<f32>,
     // The view it is drawn in (`helio_view`): 0 the frame's own, else the
     // portal chain's.
-    @location(8) @interpolate(flat) view: u32,
+    @location(9) @interpolate(flat) view: u32,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -195,6 +199,7 @@ fn vs_main(
     out.tex_coords1    = vertex.tex_coords1;
     out.bitangent_sign = instance_bitangent_sign(inst, vertex.tangent);
     out.material_id    = inst.material_id;
+    out.vertex_color   = mesh_color(vertex.color);
     out.world_scale    = (length(inst.transform[0].xyz) + length(inst.transform[1].xyz)
         + length(inst.transform[2].xyz)) / 3.0 * length(space[0].xyz);
     out.view           = helio_view;
@@ -490,6 +495,7 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
     let volume = material_glass(material).thickness > 0.0
         && (material.flags & MATERIAL_FLAG_DOUBLE_SIDED) == 0u;
     if facing < 0.0 && volume { discard; }
+    material_vertex_color = input.vertex_color;
     let material_input = MaterialInput(
         input.clip_position, input.world_position, input.world_normal,
         input.world_tangent, input.bitangent_sign, input.tex_coords, input.tex_coords1,
@@ -668,6 +674,7 @@ fn fs_feedback(input: VertexOutput) {
     }
     let material = material_at(input.material_id);
     let material_tex = material_texture_data(material, input.material_id);
+    material_vertex_color = input.vertex_color;
     let material_input = MaterialInput(
         input.clip_position, input.world_position, input.world_normal,
         input.world_tangent, input.bitangent_sign, input.tex_coords, input.tex_coords1,

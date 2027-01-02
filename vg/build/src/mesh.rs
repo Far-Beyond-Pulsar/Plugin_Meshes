@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use helio_vg_format::skin::Influences;
+use helio_vg_format::{skin::Influences, VertexAttr, ATTR_STRIDE, COLORED_STRIDE};
 use rayon::prelude::*;
 
 use crate::math::{edge_key, pos_key, V3};
@@ -23,7 +23,9 @@ pub struct MeshInput<'a> {
     pub positions: &'a [[f32; 3]],
     /// Opaque per-vertex attribute bytes (normals, uvs, tangents ... packed
     /// however the caller likes): `positions.len() * attribute_stride` bytes.
-    /// Copied verbatim into the page attribute stream.
+    /// Copied verbatim into the page attribute stream. The builder knows two
+    /// layouts ([`ATTR_STRIDE`], and [`COLORED_STRIDE`] of a painted mesh without a
+    /// skin): it measures them and simplifies with them.
     pub attributes: &'a [u8],
     pub attribute_stride: usize,
     pub indices: &'a [u32],
@@ -207,10 +209,26 @@ impl VertexStore {
         }
     }
 
-    /// Store a builder-written attribute record (`stride` bytes); returns its
-    /// index for [`Self::attr`].
+    /// Whether the records hold a colour ([`COLORED_STRIDE`]).
+    pub fn painted(&self) -> bool {
+        self.stride == COLORED_STRIDE as usize
+    }
+
+    /// The attributes of vertex `v`, where the records use the format's layout.
+    pub fn attributes(&self, v: u32, source: &[u8]) -> Option<VertexAttr> {
+        if self.painted() {
+            VertexAttr::decode_colored(self.record(v, source))
+        } else if self.stride == ATTR_STRIDE as usize {
+            VertexAttr::decode(self.record(v, source))
+        } else {
+            None
+        }
+    }
+
+    /// Store a builder-written attribute record, as much of `bytes` as the
+    /// asset's records hold (`stride`); returns its index for [`Self::attr`].
     pub fn add_record(&mut self, bytes: &[u8]) -> u32 {
-        debug_assert_eq!(bytes.len(), self.stride);
+        let bytes = &bytes[..self.stride];
         let id = self.source_records + (self.built.len() / self.stride.max(1)) as u32;
         self.built.extend_from_slice(bytes);
         id

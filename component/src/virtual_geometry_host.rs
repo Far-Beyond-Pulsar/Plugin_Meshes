@@ -1228,7 +1228,8 @@ fn cut_geometry(
         .positions
         .iter()
         .zip(&proxy.records)
-        .map(|(position, record)| {
+        .enumerate()
+        .map(|(at, (position, record))| {
             let attr = helio_vg_format::VertexAttr::decode(record).unwrap_or(
                 helio_vg_format::VertexAttr {
                     normal: [0.0, 0.0, 1.0],
@@ -1236,6 +1237,7 @@ fn cut_geometry(
                     bitangent_sign: 1.0,
                     uv0: [0.0; 2],
                     uv1: [0.0; 2],
+                    color: helio_vg_format::VertexAttr::WHITE,
                 },
             );
             let mut vertex = PackedVertex::from_components(
@@ -1246,6 +1248,9 @@ fn cut_geometry(
                 attr.bitangent_sign,
             );
             vertex.set_lightmap_uv(attr.uv1);
+            if let Some(&color) = proxy.colors.get(at) {
+                vertex.color = color;
+            }
             vertex
         })
         .collect();
@@ -1288,7 +1293,7 @@ fn derived<'a>(
         source: path,
         settings,
         // Both follow the cluster format; the low byte counts changes of their own.
-        version: FORMAT_VERSION << 8 | 2,
+        version: FORMAT_VERSION << 8 | 3,
     }
 }
 
@@ -1650,19 +1655,30 @@ fn display_name(mesh: &MeshAssetPath, content: u128) -> String {
 /// The `.vgeo` attribute records of `vertices` (`helio_vg_format::attr_record`).
 /// Only the preparation builds them (`Build::run`); a game never does.
 #[cfg(any(test, feature = "prepare"))]
-fn attribute_bytes(vertices: &[PackedVertex]) -> Vec<u8> {
-    vertices
-        .iter()
-        .flat_map(|v| {
-            helio_vg_format::attr_record(
-                v.normal,
-                v.tangent,
-                v.bitangent_sign(),
-                v.tex_coords0,
-                v.lightmap_uv(),
-            )
-        })
-        .collect()
+fn attribute_bytes(vertices: &[PackedVertex], painted: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vertices.len() * attribute_stride(painted));
+    for v in vertices {
+        out.extend_from_slice(&helio_vg_format::attr_record(
+            v.normal,
+            v.tangent,
+            v.bitangent_sign(),
+            v.tex_coords0,
+            v.lightmap_uv(),
+        ));
+        if painted {
+            out.extend_from_slice(&v.color.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Bytes a vertex of [`attribute_bytes`].
+fn attribute_stride(painted: bool) -> usize {
+    (if painted {
+        helio_vg_format::COLORED_STRIDE
+    } else {
+        helio_vg_format::ATTR_STRIDE
+    }) as usize
 }
 
 /// What a mesh is known by in reports: its asset, or its content where it has none.
@@ -2033,6 +2049,8 @@ impl Build {
         }
         task.set_phase("Building the cluster hierarchy");
         let started = std::time::Instant::now();
+        // A pose moves no colour: a skeletal mesh has none.
+        let painted = skin.is_none() && vertices.iter().any(|v| v.color != PackedVertex::WHITE);
         // One material section per `mesh_sections` entry: the scene join emits one
         // `static_objects` row per section in this order.
         let mut tri_material = Vec::new();
@@ -2048,7 +2066,8 @@ impl Build {
         }
         let mesh = virtual_geometry_build::Mesh {
             positions: vertices.iter().map(|v| v.position).collect(),
-            attributes: attribute_bytes(vertices),
+            attributes: attribute_bytes(vertices, painted),
+            attribute_stride: attribute_stride(painted) as u32,
             indices: indices[..indices.len() / 3 * 3].to_vec(),
             tri_material,
             skin: skin.as_ref().map(|joints| virtual_geometry_build::Joints {
@@ -2389,6 +2408,7 @@ mod tests {
             bitangent_sign: -1.0,
             uv0: [0.25, 0.5],
             uv1: [0.75, 1.0],
+            color: helio_vg_format::VertexAttr::WHITE,
         }
         .encode();
         let proxy = helio_vg_stream::ProxyBuild {
@@ -2397,6 +2417,7 @@ mod tests {
             positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
             uvs: vec![[0.25, 0.5]; 3],
             records: vec![record; 3],
+            colors: vec![0xff00_00ff; 3],
             indices: vec![0, 1, 2, 0, 2, 1],
             sections: vec![
                 helio_vg_stream::ProxySection {
@@ -2434,6 +2455,7 @@ mod tests {
             assert!((got - want).abs() <= 1.0 / 65535.0, "{got} {want}");
         }
         assert_eq!(vertex.bitangent_sign(), -1.0);
+        assert_eq!(vertex.linear_color(), [1.0, 0.0, 0.0, 1.0]);
         assert_eq!((vertex.normal >> 8) & 0xff, 127, "normal +y");
     }
 
@@ -2552,7 +2574,7 @@ mod tests {
         let bytes = helio_vg_build::build_vgeo(
             &helio_vg_build::MeshInput {
                 positions: &positions,
-                attributes: &attribute_bytes(&[PackedVertex::default(); 3]),
+                attributes: &attribute_bytes(&[PackedVertex::default(); 3], false),
                 attribute_stride: helio_vg_format::ATTR_STRIDE as usize,
                 indices: &[0, 1, 2],
                 tri_material: &[],
@@ -2631,7 +2653,7 @@ mod tests {
             let bytes = helio_vg_build::build_vgeo_observed(
                 &helio_vg_build::MeshInput {
                     positions: &positions,
-                    attributes: &attribute_bytes(&[PackedVertex::default(); 3]),
+                    attributes: &attribute_bytes(&[PackedVertex::default(); 3], false),
                     attribute_stride: helio_vg_format::ATTR_STRIDE as usize,
                     indices: &[0, 1, 2],
                     tri_material: &[],

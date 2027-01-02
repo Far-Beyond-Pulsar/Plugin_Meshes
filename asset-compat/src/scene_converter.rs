@@ -532,6 +532,7 @@ fn instanced_parts(
                 instance: 0,
                 source_name: name.clone(),
                 node_transform: scale,
+                tinted: false,
             });
         }
         let part = parts.len();
@@ -584,6 +585,8 @@ pub struct ConvertedMeshSection {
     pub indices: Vec<u32>,
     /// Index into [`ConvertedScene::materials`], or `None` if the section has no material.
     pub material_index: Option<usize>,
+    /// Its vertices' colours multiply its base colour ([`crate::VertexColors`]).
+    pub tinted: bool,
 }
 
 /// A multi-material merged mesh (produced when [`crate::LoadConfig::merge_meshes`] is true).
@@ -618,6 +621,8 @@ pub struct ConvertedMesh {
     /// Identity when the source format has no scene graph (or the mesh is
     /// not attached to any node).
     pub node_transform: glam::Mat4,
+    /// Its vertices' colours multiply its base colour ([`crate::VertexColors`]).
+    pub tinted: bool,
 }
 
 pub fn convert_scene(
@@ -815,6 +820,7 @@ pub fn convert_scene(
                     instance,
                     source_name: source_name.clone(),
                     node_transform,
+                    tinted: false,
                 });
             }
         }
@@ -958,6 +964,7 @@ fn merge_sectioned(name: String, subs: &[&ConvertedMesh]) -> ConvertedSectionedM
                 v.bitangent_sign() * handedness_sign,
             );
             mv.tex_coords1 = v.tex_coords1;
+            mv.color = v.color;
             group_verts[bucket].push(mv);
         }
         // A mirroring transform reverses the triangles' winding; reverse
@@ -982,6 +989,7 @@ fn merge_sectioned(name: String, subs: &[&ConvertedMesh]) -> ConvertedSectionedM
         sections.push(ConvertedMeshSection {
             indices: abs_indices,
             material_index: mat_idx,
+            tinted: false,
         });
     }
     ConvertedSectionedMesh {
@@ -1040,6 +1048,7 @@ mod tests {
             instance: 0,
             source_name: "tri".into(),
             node_transform,
+            tinted: false,
         };
         let plain = mesh(glam::Mat4::IDENTITY);
         assert!(winding_agrees_with_normal(&merge_sectioned(

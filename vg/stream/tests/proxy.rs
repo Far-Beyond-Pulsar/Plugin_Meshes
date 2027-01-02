@@ -439,14 +439,16 @@ fn a_fallback_cut_carries_its_vertices_attribute_records() {
             bitangent_sign: 1.0,
             uv0: [n[0] * 0.5 + 0.5, n[1] * 0.5 + 0.5],
             uv1: [0.0, 0.0],
+            // Painted by direction.
+            color: [n[0] * 0.5 + 0.5, n[1] * 0.5 + 0.5, 0.0, 1.0],
         }
-        .encode();
+        .encode_colored();
         attributes.extend_from_slice(&record);
     }
     let input = helio_vg_build::MeshInput {
         positions: &mesh.positions,
         attributes: &attributes,
-        attribute_stride: ATTR_STRIDE as usize,
+        attribute_stride: helio_vg_format::COLORED_STRIDE as usize,
         indices: &mesh.indices,
         tri_material: &[],
     };
@@ -456,6 +458,15 @@ fn a_fallback_cut_carries_its_vertices_attribute_records() {
     assert!(proxy.triangle_count() * 2 < mesh.tri_count());
     assert_eq!(proxy.records.len(), proxy.positions.len());
     assert_eq!(proxy.uvs.len(), proxy.positions.len());
+    assert_eq!(proxy.colors.len(), proxy.positions.len());
+    for (uv, &color) in proxy.uvs.iter().zip(&proxy.colors) {
+        let [r, g, b, a] = helio_vg_format::unpack_color(color);
+        assert!(
+            (r - uv[0]).abs() < 0.03 && (g - uv[1]).abs() < 0.03,
+            "{r} {g} {uv:?}"
+        );
+        assert_eq!([b, a], [0.0, 1.0]);
+    }
     let mut worst = 1.0f32;
     for ((p, record), uv) in proxy.positions.iter().zip(&proxy.records).zip(&proxy.uvs) {
         let attr = helio_vg_format::VertexAttr::decode(record).expect("a whole record");

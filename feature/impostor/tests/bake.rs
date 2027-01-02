@@ -60,6 +60,7 @@ impl Solid {
             normals: &self.normals,
             uvs: &self.uvs,
             tangents: &self.tangents,
+            colors: &[],
             indices: &self.indices,
             materials: &self.materials,
         }

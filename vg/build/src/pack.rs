@@ -144,6 +144,16 @@ impl Lattice {
     }
 }
 
+/// Bytes of a vertex's attribute record in a page, of a mesh cooked from records of
+/// `stride`.
+fn stored_stride(stride: usize) -> usize {
+    if stride == COLORED_STRIDE as usize {
+        ATTR_STRIDE as usize
+    } else {
+        stride
+    }
+}
+
 fn encode_cluster(
     dag: &Dag,
     ci: usize,
@@ -218,8 +228,13 @@ fn encode_cluster(
     }
 
     let mut attr = Vec::with_capacity(verts.len() * stride + 3);
+    // A painted mesh's colours lie apart from the records (`GpuCluster::FLAG_COLORED`).
+    let record = stored_stride(stride);
     for &v in &verts {
-        attr.extend_from_slice(dag.vs.record(v, attrs));
+        attr.extend_from_slice(&dag.vs.record(v, attrs)[..record]);
+    }
+    for &v in &verts {
+        attr.extend_from_slice(&dag.vs.record(v, attrs)[record..]);
     }
     while attr.len() % 4 != 0 {
         attr.push(0);
@@ -589,6 +604,9 @@ pub fn write_vgeo(
                 if skinned {
                     flags |= GpuCluster::FLAG_SKINNED;
                 }
+                if dag.vs.painted() {
+                    flags |= GpuCluster::FLAG_COLORED;
+                }
                 flags |= match c.cells {
                     Some(cells) => GpuCluster::cell_flags(cells.size, cells.uv_density),
                     None => c.part << GpuCluster::PART_SHIFT,
@@ -676,7 +694,7 @@ pub fn write_vgeo(
     let meta = VgeoMeta {
         origin: lat.origin,
         step: lat.step,
-        attribute_stride: stride as u32,
+        attribute_stride: stored_stride(stride) as u32,
         lattice_bits: LATTICE_BITS,
         level_count,
         page_deps_offset: page_deps_offset as u32,
