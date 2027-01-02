@@ -186,12 +186,15 @@ fn workgroup_memory_fits_the_default_limit() {
         assert!(bytes <= 16384, "{label}: {bytes} bytes of workgroup memory");
         // The kernels that hold a cluster carry the part placements.
         let holds_a_cluster = label.starts_with("vg_sw_raster") || label.starts_with("vg_sw_bin");
-        let names: Vec<_> = module
+        let mut names = module
             .global_variables
             .iter()
-            .filter_map(|(_, v)| v.name.as_deref())
-            .collect();
-        assert_eq!(names.contains(&"sh_part_place"), holds_a_cluster, "{label}");
+            .filter_map(|(_, v)| v.name.as_deref());
+        assert_eq!(
+            names.any(|name| name == "sh_part_place"),
+            holds_a_cluster,
+            "{label}"
+        );
     }
 }
 
@@ -203,18 +206,17 @@ fn workgroup_memory_fits_the_default_limit() {
 fn the_64_bit_software_kernels_aggregate_their_tile_counters() {
     for (label, src) in shaders::all_sources() {
         let module = validate(label, &src, Capabilities::all()).unwrap_or_else(|e| panic!("{e}"));
-        let names: Vec<_> = module
+        let mut names = module
             .global_variables
             .iter()
-            .filter_map(|(_, v)| v.name.as_deref())
-            .collect();
+            .filter_map(|(_, v)| v.name.as_deref());
         let fns: Vec<_> = module
             .functions
             .iter()
             .filter_map(|(_, f)| f.name.as_deref())
             .collect();
         let is_64 = label.starts_with("vg_sw_raster");
-        assert_eq!(names.contains(&"sh_tc"), is_64, "{label}");
+        assert_eq!(names.any(|name| name == "sh_tc"), is_64, "{label}");
         assert_eq!(fns.contains(&"vg_tc_flush"), is_64, "{label}");
         // The walk is defined for every module that includes the common file; the 64-bit kernels
         // are the ones that call it.

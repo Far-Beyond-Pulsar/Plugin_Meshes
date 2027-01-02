@@ -1526,21 +1526,17 @@ mod tests {
                 [0.0, 0.0, 1.0, z],
             ]
         };
-        let far: Vec<Placement> = (0..4000)
-            .map(|_| Placement {
-                proto: 0,
-                m: at(-200.0),
-            })
-            .collect();
-        let near: Vec<Placement> = (0..100)
-            .map(|_| Placement {
-                proto: 0,
-                m: at(-1.0),
-            })
-            .collect();
+        let far = (0..4000).map(|_| Placement {
+            proto: 0,
+            m: at(-200.0),
+        });
+        let near = (0..100).map(|_| Placement {
+            proto: 0,
+            m: at(-1.0),
+        });
         let plant = Plant {
             protos: vec![leaf()],
-            placements: far.into_iter().chain(near).collect(),
+            placements: far.chain(near).collect(),
             materials: vec![],
         };
         // The rule itself (no per-plant values): this plant stacks every leaf in one place.

@@ -3026,6 +3026,10 @@ impl WorldRayScene {
                     // A deforming mesh traced from its previous build: it
                     // leaves the TLAS (the failed build removed its BLAS).
                     if refit {
+                        #[expect(
+                            clippy::needless_collect,
+                            reason = "the loop changes what the filter reads"
+                        )]
                         let traced: Vec<usize> = self
                             .slots
                             .iter()
