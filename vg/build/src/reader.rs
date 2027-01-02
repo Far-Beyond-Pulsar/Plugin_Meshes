@@ -262,6 +262,10 @@ impl<'a> PageView<'a> {
         let packed = w(3)?;
         let bits = [packed & 0xff, (packed >> 8) & 0xff, (packed >> 16) & 0xff];
         let attr_off = w(4)? as usize;
+        // A coordinate is read into a u32.
+        if bits.iter().any(|b| *b > 32) {
+            return Err(ParseError::BadCluster);
+        }
         let per_vert = (bits[0] + bits[1] + bits[2]) as usize;
         let total_words = (per_vert * nv).div_ceil(32);
         let stream: Vec<u32> = read_vec(self.bytes, po + POS_BLOCK_HEADER_WORDS * 4, total_words)?;
@@ -286,7 +290,8 @@ impl<'a> PageView<'a> {
             let mut q = [0u32; 3];
             let mut p = [0.0f32; 3];
             for a in 0..3 {
-                q[a] = anchor[a] + get(bitpos, bits[a]);
+                // The anchor is the file's: a damaged one must not overflow.
+                q[a] = anchor[a].wrapping_add(get(bitpos, bits[a]));
                 bitpos += bits[a] as usize;
                 p[a] = self.meta.origin[a] + q[a] as f32 * self.meta.step;
             }

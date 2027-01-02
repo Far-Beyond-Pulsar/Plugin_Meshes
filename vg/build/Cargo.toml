@@ -13,6 +13,7 @@ rayon = { workspace = true }
 meshopt = { workspace = true }
 
 [dev-dependencies]
+pulsar_fuzz = { workspace = true }
 serde_json = { workspace = true }
 image = { workspace = true }
 zstd = { version = "0.13", default-features = false }
