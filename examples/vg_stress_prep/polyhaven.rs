@@ -720,10 +720,9 @@ pub fn recipes(config: &catalog::Config) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        io::{BufRead, BufReader, Write},
-        net::TcpListener,
-    };
+    use download::test_server::TestServer;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, ResponseTemplate};
 
     fn fixture(name: &str) -> Value {
         let text = std::fs::read_to_string(
@@ -932,58 +931,21 @@ mod tests {
 
     // ── end to end against a local fixture server ───────────────────────────
 
-    fn spawn_server(
-        listener: TcpListener,
+    /// Serve `routes` (path -> body); anything else is a 404. With
+    /// `require_user_agent`, so is a request that does not identify itself.
+    fn serve_routes(
+        server: &TestServer,
         routes: HashMap<String, Vec<u8>>,
         require_user_agent: bool,
     ) {
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut s) = stream else { break };
-                let mut reader = BufReader::new(s.try_clone().unwrap());
-                let mut request_line = String::new();
-                let _ = reader.read_line(&mut request_line);
-                let mut user_agent = String::new();
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("user-agent:") {
-                        user_agent = v.trim().to_string();
-                    }
-                }
-                let path = request_line
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or("/")
-                    .to_string();
-                // The Poly Haven API terms ask clients to identify themselves.
-                if require_user_agent && !user_agent.contains("pulsarengine") {
-                    let _ = s.write_all(
-                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                    continue;
-                }
-                match routes.get(&path) {
-                    Some(body) => {
-                        let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
-                        let _ = s.write_all(body);
-                    }
-                    None => {
-                        let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                    }
-                }
+        for (route, body) in routes {
+            let mut mock = Mock::given(method("GET")).and(path(route));
+            // The Poly Haven API terms ask clients to identify themselves.
+            if require_user_agent {
+                mock = mock.and(header("User-Agent", download::USER_AGENT));
             }
-        });
-    }
-
-    /// Serve `routes` (path -> body); anything else is a 404.
-    fn serve_routes(routes: HashMap<String, Vec<u8>>) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        spawn_server(listener, routes, false);
-        base
+            server.mount(mock.respond_with(ResponseTemplate::new(200).set_body_bytes(body)));
+        }
     }
 
     /// Point every file entry of a real captured file list at a local body of
@@ -1021,14 +983,14 @@ mod tests {
         files_fixture: &str,
         info_fixture: &str,
         tamper: &dyn Fn(&mut Value),
-    ) -> String {
+    ) -> TestServer {
         api_for_many(&[(id, files_fixture, info_fixture)], tamper)
     }
 
     /// Several ids, each answered with the given captured responses.
-    fn api_for_many(entries: &[(&str, &str, &str)], tamper: &dyn Fn(&mut Value)) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+    fn api_for_many(entries: &[(&str, &str, &str)], tamper: &dyn Fn(&mut Value)) -> TestServer {
+        let server = TestServer::start();
+        let base = server.url("");
         let mut routes = HashMap::new();
         for (id, files_fixture, info_fixture) in entries {
             let mut files = fixture(files_fixture);
@@ -1040,8 +1002,8 @@ mod tests {
                 serde_json::to_vec(&fixture(info_fixture)).unwrap(),
             );
         }
-        spawn_server(listener, routes, true);
-        base
+        serve_routes(&server, routes, true);
+        server
     }
 
     fn island_unit() -> Unit {
@@ -1050,14 +1012,14 @@ mod tests {
 
     #[test]
     fn provisions_a_gltf_package_with_directory_structure_manifest_and_credits() {
-        let base = api_for(
+        let server = api_for(
             "island_tree_01",
             "files_island_tree_01.json",
             "info_island_tree_01.json",
             &|_| {},
         );
         let assets = tmp("tree");
-        let api = Api::new(base, Duration::from_millis(1));
+        let api = Api::new(server.url(""), Duration::from_millis(1));
         let unit = island_unit();
         assert!(!unit_complete(&assets, &unit, false));
         let manifest = provision_unit(
@@ -1110,14 +1072,14 @@ mod tests {
 
     #[test]
     fn provisions_a_marble_set_and_resolves_maps_by_role() {
-        let base = api_for(
+        let server = api_for(
             "marble_01",
             "files_marble_01.json",
             "info_marble_01.json",
             &|_| {},
         );
         let assets = tmp("marble");
-        let api = Api::new(base, Duration::from_millis(1));
+        let api = Api::new(server.url(""), Duration::from_millis(1));
         let unit = Unit::from(
             catalog::MARBLES
                 .iter()
@@ -1160,7 +1122,7 @@ mod tests {
 
     #[test]
     fn a_hash_mismatch_fails_the_unit_and_writes_no_manifest() {
-        let base = api_for(
+        let server = api_for(
             "island_tree_01",
             "files_island_tree_01.json",
             "info_island_tree_01.json",
@@ -1170,7 +1132,7 @@ mod tests {
             },
         );
         let assets = tmp("mismatch");
-        let api = Api::new(base, Duration::from_millis(1));
+        let api = Api::new(server.url(""), Duration::from_millis(1));
         let unit = island_unit();
         let err = provision_unit(
             &api,
@@ -1192,12 +1154,13 @@ mod tests {
 
     #[test]
     fn unknown_assets_are_an_error_and_clients_must_identify_themselves() {
-        let base = api_for(
+        let server = api_for(
             "island_tree_01",
             "files_island_tree_01.json",
             "info_island_tree_01.json",
             &|_| {},
         );
+        let base = server.url("");
         let api = Api::new(base.clone(), Duration::from_millis(1));
         assert!(api
             .get_json("files/not_an_asset")
@@ -1218,9 +1181,11 @@ mod tests {
     #[test]
     fn md5_checked_download_rejects_a_wrong_hash() {
         let body: Vec<u8> = (0..5000u32).map(|i| (i % 253) as u8).collect();
-        let base = serve_routes(HashMap::from([("/f.bin".to_string(), body.clone())]));
+        let server = TestServer::start();
+        let routes = HashMap::from([("/f.bin".to_string(), body.clone())]);
+        serve_routes(&server, routes, false);
         let dir = tmp("md5");
-        let url = format!("{base}/f.bin");
+        let url = server.url("/f.bin");
         let err = download::fetch_checked(
             &[&url],
             &dir.join("f.bin"),
@@ -1265,7 +1230,8 @@ mod tests {
         for m in catalog::MARBLES {
             entries.push((m.id, "files_marble_01.json", "info_marble_01.json"));
         }
-        let api = Api::new(api_for_many(&entries, &|_| {}), Duration::from_millis(1));
+        let server = api_for_many(&entries, &|_| {});
+        let api = Api::new(server.url(""), Duration::from_millis(1));
         let lock = Lock::acquire(assets.join("source").join(".provision.lock"), &|_| {}).unwrap();
         let todo = missing_units(&assets, &config);
         let errors = provision_polyhaven(&assets, &config, &api, &todo, &|_| {}, &lock);

@@ -248,6 +248,9 @@ path = "cloud_engine_curve.rs"
 
 [dev-dependencies]
 helio-frame-api = { workspace = true }
+# The vg_stress downloader's tests.
+tokio = { workspace = true }
+wiremock = { workspace = true }
 
 [lints]
 workspace = true

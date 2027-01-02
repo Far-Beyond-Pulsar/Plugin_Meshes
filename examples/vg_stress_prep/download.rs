@@ -291,78 +291,53 @@ pub fn fetch_checked(
     Err(format!("could not download {label}: {last_error}"))
 }
 
+/// A local web server for the tests here and in `polyhaven`.
+#[cfg(test)]
+pub(super) mod test_server {
+    use wiremock::{Mock, MockServer};
+
+    /// Its runtime answers while the test thread downloads.
+    pub struct TestServer {
+        runtime: tokio::runtime::Runtime,
+        server: MockServer,
+    }
+
+    impl TestServer {
+        pub fn start() -> Self {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let server = runtime.block_on(MockServer::start());
+            Self { runtime, server }
+        }
+
+        pub fn mount(&self, mock: Mock) {
+            self.runtime.block_on(mock.mount(&self.server));
+        }
+
+        pub fn url(&self, at: &str) -> String {
+            format!("{}{at}", self.server.uri())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::{
-        io::{BufRead, BufReader},
-        net::TcpListener,
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        },
-    };
+    use super::{test_server::TestServer, *};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, ResponseTemplate};
 
-    /// Serves `body` for any path. `cut_first`: the first request sends only
-    /// half the body then closes. `fail_first`: first request gets a 503.
-    fn serve(
-        body: Vec<u8>,
-        cut_first: bool,
-        fail_first: bool,
-    ) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/file.bin", listener.local_addr().unwrap());
-        let hits = Arc::new(AtomicUsize::new(0));
-        let ranges = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (h, r) = (hits.clone(), ranges.clone());
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut s) = stream else { break };
-                let n = h.fetch_add(1, Ordering::SeqCst);
-                let mut reader = BufReader::new(s.try_clone().unwrap());
-                let mut range = None;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
-                        range = v.trim().trim_end_matches('-').parse::<usize>().ok();
-                    }
-                }
-                r.lock().unwrap().push(format!("{range:?}"));
-                if fail_first && n == 0 {
-                    let _ = s.write_all(
-                        b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                    continue;
-                }
-                let start = range.unwrap_or(0).min(body.len());
-                let part = &body[start..];
-                let head = if range.is_some() {
-                    format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
-                        part.len(),
-                        start,
-                        body.len() - 1,
-                        body.len()
-                    )
-                } else {
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        part.len()
-                    )
-                };
-                let _ = s.write_all(head.as_bytes());
-                if cut_first && n == 0 {
-                    let _ = s.write_all(&part[..part.len() / 2]);
-                    let _ = s.flush();
-                    continue; // drop: truncated body
-                }
-                let _ = s.write_all(part);
-            }
-        });
-        (url, hits, ranges)
+    /// A `GET` of `at` answered with `answer`, asked for `times` times.
+    fn answer(server: &TestServer, at: &str, answer: ResponseTemplate, times: u64) {
+        server.mount(
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(answer)
+                .up_to_n_times(times)
+                .expect(times),
+        );
+    }
+
+    fn ok(body: &[u8]) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_bytes(body)
     }
 
     fn hash(b: &[u8]) -> String {
@@ -386,7 +361,9 @@ mod tests {
     #[test]
     fn downloads_and_verifies() {
         let b = body();
-        let (url, _, _) = serve(b.clone(), false, false);
+        let server = TestServer::start();
+        answer(&server, "/file.bin", ok(&b), 1);
+        let url = server.url("/file.bin");
         let d = tmp("ok");
         let dest = d.join("f.bin");
         fetch(
@@ -414,11 +391,20 @@ mod tests {
     #[test]
     fn resumes_a_dropped_connection_and_retries_server_errors() {
         let b = body();
-        let (url, hits, ranges) = serve(b.clone(), true, false);
+        let server = TestServer::start();
+        let half = b.len() / 2;
+        // The first answer ends half way; the next is asked for the rest.
+        answer(&server, "/file.bin", ok(&b[..half]), 1);
+        server.mount(
+            Mock::given(path("/file.bin"))
+                .and(header("Range", format!("bytes={half}-").as_str()))
+                .respond_with(ResponseTemplate::new(206).set_body_bytes(&b[half..]))
+                .expect(1),
+        );
         let d = tmp("resume");
         let dest = d.join("f.bin");
         fetch(
-            &[&url],
+            &[&server.url("/file.bin")],
             &dest,
             b.len() as u64,
             &hash(&b),
@@ -427,15 +413,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b);
-        assert!(hits.load(Ordering::SeqCst) >= 2);
-        let r = ranges.lock().unwrap();
-        assert_eq!(r[0], "None");
-        assert!(r[1].starts_with("Some("), "second request resumes: {r:?}");
 
-        let (url, hits, _) = serve(b.clone(), false, true);
+        answer(&server, "/busy.bin", ResponseTemplate::new(503), 1);
+        answer(&server, "/busy.bin", ok(&b), 1);
         let dest = d.join("g.bin");
         fetch(
-            &[&url],
+            &[&server.url("/busy.bin")],
             &dest,
             b.len() as u64,
             &hash(&b),
@@ -443,13 +426,16 @@ mod tests {
             &|_| {},
         )
         .unwrap();
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "503 then success");
+        assert_eq!(std::fs::read(&dest).unwrap(), b);
     }
 
     #[test]
     fn hash_mismatch_is_rejected_and_part_file_removed() {
         let b = body();
-        let (url, _, _) = serve(b.clone(), false, false);
+        let server = TestServer::start();
+        // Fetched twice before it is given up.
+        answer(&server, "/file.bin", ok(&b), 2);
+        let url = server.url("/file.bin");
         let d = tmp("bad");
         let dest = d.join("f.bin");
         let err = fetch(
@@ -468,25 +454,10 @@ mod tests {
     #[test]
     fn falls_through_to_the_next_mirror_on_404() {
         let b = body();
-        let (good, _, _) = serve(b.clone(), false, false);
-        // A server that answers every request with 404.
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let bad = format!("http://{}/x", l.local_addr().unwrap());
-        std::thread::spawn(move || {
-            for s in l.incoming() {
-                let Ok(mut s) = s else { break };
-                let mut r = BufReader::new(s.try_clone().unwrap());
-                loop {
-                    let mut line = String::new();
-                    if r.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
-                        break;
-                    }
-                }
-                let _ = s.write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-            }
-        });
+        let server = TestServer::start();
+        answer(&server, "/x", ResponseTemplate::new(404), 1);
+        answer(&server, "/file.bin", ok(&b), 1);
+        let (bad, good) = (server.url("/x"), server.url("/file.bin"));
         let d = tmp("mirror");
         let dest = d.join("f.bin");
         fetch(
