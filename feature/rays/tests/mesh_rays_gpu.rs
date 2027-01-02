@@ -65,6 +65,8 @@ fn gpu() -> Option<&'static Gpu> {
                 ..limits
             },
             // These tests exercise wgpu's experimental ray queries on purpose.
+            // SAFETY: wgpu asks the caller to accept that an experimental feature may have
+            // undefined behaviour in it; this test accepts that for ray queries.
             experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
             ..Default::default()
         }))
@@ -2797,6 +2799,8 @@ fn hit_surface_cost() {
             max_buffer_size: limits.max_buffer_size.min(u32::MAX as u64),
             ..limits
         },
+        // SAFETY: wgpu asks the caller to accept that an experimental feature may have undefined
+        // behaviour in it; this test accepts that for ray queries.
         experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
         ..Default::default()
     }))

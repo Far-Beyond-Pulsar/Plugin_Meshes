@@ -50,6 +50,8 @@ fn gpu() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
         required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY | extras,
         required_limits: adapter.limits(),
         // Ray queries are what is tested.
+        // SAFETY: wgpu asks the caller to accept that an experimental feature may have undefined
+        // behaviour in it; this test accepts that for ray queries.
         experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
         ..Default::default()
     }))

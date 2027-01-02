@@ -877,6 +877,8 @@ fn skin_cache_cost() {
         required_features: needed,
         required_limits: helio::required_wgpu_limits(adapter.limits()),
         // The deforming BLASes need wgpu's experimental ray tracing.
+        // SAFETY: wgpu asks the caller to accept that an experimental feature may have undefined
+        // behaviour in it; this test accepts that for ray queries.
         experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
         ..Default::default()
     }))

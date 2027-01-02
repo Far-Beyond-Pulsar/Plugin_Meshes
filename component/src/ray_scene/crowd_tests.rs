@@ -24,6 +24,8 @@ fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
         required_features: rays,
         required_limits: helio::required_wgpu_limits(adapter.limits()),
         // Acceleration structures are behind wgpu's experimental switch.
+        // SAFETY: wgpu asks the caller to accept that an experimental feature may have undefined
+        // behaviour in it; this test accepts that for ray queries.
         experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
         ..Default::default()
     }))

@@ -420,6 +420,8 @@ fn harness_monolithic_glb() {
             .collect()
     };
     let original = Soup::new(tri_of(&idx));
+    // SAFETY: `V3` is `[f32; 3]`, 12 bytes with no padding, and the bytes are borrowed no longer
+    // than the vector.
     let bytes: &[u8] = unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, p.len() * 12) };
     let adapter = meshopt::VertexDataAdapter::new(bytes, 12, 0).unwrap();
     for target in [20000usize, 6000, 2500, 1200, 600] {
@@ -446,6 +448,8 @@ fn harness_monolithic_glb() {
 #[ignore = "measurement harness"]
 fn harness_floor_glb() {
     let (p, idx) = load_glb(&std::env::var("VG_GLB").unwrap());
+    // SAFETY: `V3` is `[f32; 3]`, 12 bytes with no padding, and the bytes are borrowed no longer
+    // than the vector.
     let bytes: &[u8] = unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, p.len() * 12) };
     let adapter = meshopt::VertexDataAdapter::new(bytes, 12, 0).unwrap();
     for opts in [
@@ -506,6 +510,8 @@ fn harness_top_stall() {
         .flatten()
         .map(|g| ids.binary_search(g).unwrap() as u32)
         .collect();
+    // SAFETY: `V3` is `[f32; 3]`, 12 bytes with no padding, and the bytes are borrowed no longer
+    // than the vector.
     let bytes: &[u8] = unsafe {
         std::slice::from_raw_parts(positions.as_ptr() as *const u8, positions.len() * 12)
     };
