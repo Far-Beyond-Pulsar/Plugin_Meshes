@@ -32,6 +32,8 @@ pub struct PackedVertex {
     pub tangent: u32,
 }
 
+// SAFETY: `#[repr(C)]` and bytemuck `Pod`, whose derive checks there is no padding and every bit
+// pattern is valid.
 unsafe impl pulsar_scenedb::Pod for PackedVertex {}
 
 /// The bit of [`PackedVertex::tangent`] that is its w component's sign.
@@ -175,6 +177,8 @@ pub struct SkinVertex {
     pub joints: [u32; 4],
     pub weights: [f32; 4],
 }
+// SAFETY: `#[repr(C)]` and bytemuck `Pod`, whose derive checks there is no padding and every bit
+// pattern is valid.
 unsafe impl pulsar_scenedb::page::Pod for SkinVertex {}
 
 #[derive(Debug, Clone)]

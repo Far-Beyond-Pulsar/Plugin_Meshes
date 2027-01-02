@@ -151,6 +151,8 @@ fn gpu() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
             | adapter.features() & helio_mats::BINDLESS_MATERIAL_FEATURES,
         required_limits: adapter.limits(),
         // wgpu's ray queries are experimental, and what this test is about.
+        // SAFETY: wgpu asks the caller to accept that an experimental feature may have undefined
+        // behaviour in it; this test accepts that for ray queries.
         experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
         ..Default::default()
     }))

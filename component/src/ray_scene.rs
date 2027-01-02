@@ -4337,6 +4337,8 @@ pub(crate) fn ray_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
             .request_device(&wgpu::DeviceDescriptor {
                 required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
                 required_limits: adapter.limits(),
+                // SAFETY: wgpu asks the caller to accept that an experimental feature may have
+                // undefined behaviour in it; this scene accepts that for ray queries.
                 experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
                 ..Default::default()
             })

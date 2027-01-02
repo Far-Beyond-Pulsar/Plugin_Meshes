@@ -269,6 +269,8 @@ fn gpu(more: wgpu::Features) -> Option<Gpu> {
             ..limits
         },
         // The test exercises wgpu's experimental ray queries on purpose.
+        // SAFETY: wgpu asks the caller to accept that an experimental feature may have undefined
+        // behaviour in it; this test accepts that for ray queries.
         experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
         ..Default::default()
     }))

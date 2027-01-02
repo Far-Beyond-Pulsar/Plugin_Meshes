@@ -24,6 +24,7 @@ const MAX_CACHE_BYTES: usize = 512 * 1024 * 1024;
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Triangle([u32; 3]);
 
+// SAFETY: transparent over `[u32; 3]`, and bytemuck `Pod`: any bit pattern is valid.
 unsafe impl pulsar_scenedb::Pod for Triangle {}
 
 #[repr(C)]
@@ -35,6 +36,8 @@ struct Node {
     triangle_range: [u32; 2],
 }
 
+// SAFETY: `#[repr(C)]` and bytemuck `Pod`, whose derive checks there is no padding and every bit
+// pattern is valid.
 unsafe impl pulsar_scenedb::Pod for Node {}
 
 /// The index as built, or as stored in the derived-data cache and mapped.
