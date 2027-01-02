@@ -264,7 +264,7 @@ impl MeshGroundPass {
             .zip(buffers)
             .map(|(binding, buffer)| wgpu::BindGroupEntry {
                 binding,
-                resource: buffer.as_entire_binding(),
+                resource: helio_mesh_api::bindable(device, buffer),
             })
             .collect();
         entries.push(wgpu::BindGroupEntry {

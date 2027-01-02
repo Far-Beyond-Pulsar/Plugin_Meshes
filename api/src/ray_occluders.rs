@@ -304,7 +304,7 @@ impl RayOccluders {
                 .zip(buffers)
                 .map(|(binding, buffer)| wgpu::BindGroupEntry {
                     binding,
-                    resource: buffer.as_entire_binding(),
+                    resource: crate::bindable(ctx.device, buffer),
                 }),
         );
         match self.alpha {
