@@ -5,6 +5,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use engine_fs::project_path::{Access, in_project};
 use meshes_component::mesh_cache::{self, MeshAssetSettings};
 use pulsar_mcp::{Annotations, McpToolRegistration, ToolResult};
 use serde_json::{Value, json};
@@ -12,10 +13,14 @@ use serde_json::{Value, json};
 const READ_SCHEMA: &str = r#"{
   "type": "object",
   "properties": {
-    "path": { "type": "string", "description": "A .mesh file, relative to the open project." }
+    "path": { "type": "string", "description": "A .mesh file, relative to the open project." },
+    "geometry": { "type": "boolean", "description": "Also answer the size of the mesh: vertices, triangles, bounds in metres, sections and whether it has UVs." }
   },
   "required": ["path"]
 }"#;
+
+/// The most sections `mesh_asset` lists.
+const MAX_SECTIONS: usize = 200;
 
 const SET_SCHEMA: &str = r#"{
   "type": "object",
@@ -53,12 +58,14 @@ fn inside(project: &Path, given: &str) -> Result<PathBuf, String> {
 }
 
 /// The `.mesh` a call names.
-fn mesh_in(project: &Path, arguments: &Value) -> Result<PathBuf, String> {
+fn mesh_in(project: &Path, arguments: &Value, access: Access) -> Result<PathBuf, String> {
     let given = arguments
         .get("path")
         .and_then(Value::as_str)
         .ok_or("`path` is required: a .mesh file relative to the project")?;
-    let path = inside(project, given)?;
+    let path = in_project(project, Path::new(given), access)
+        .map_err(|refused| refused.to_string())?
+        .path;
     if !engine_fs::virtual_fs::is_file(&path) {
         return Err(format!("{given} does not exist"));
     }
@@ -102,13 +109,49 @@ fn describe(path: &Path) -> Result<Value, String> {
     }))
 }
 
+/// The size of the mesh at `path`. The file is mapped where it can be, so only what is read of the geometry (the
+/// UVs, and the bounds of an old file) is loaded. The UVs are those the file stores, before the fallback a load
+/// adds to a mesh without any.
+fn geometry(path: &Path) -> Result<Value, String> {
+    let (asset, _) = mesh_cache::open_asset(path)
+        .ok_or_else(|| format!("{} is not a readable .mesh", path.display()))?;
+    let sections: Vec<Value> = asset
+        .sections
+        .iter()
+        .take(MAX_SECTIONS)
+        .map(|s| json!({ "material_slot": s.material_slot, "triangles": s.index_count / 3 }))
+        .collect();
+    let bounds = (!asset.bounds.is_empty).then(|| {
+        let (min, max) = (asset.bounds.min, asset.bounds.max);
+        let size: [f32; 3] = std::array::from_fn(|k| max[k] - min[k]);
+        json!({ "min": min, "max": max, "size": size })
+    });
+    Ok(json!({
+        "vertices": asset.vertices.len(),
+        "triangles": asset.indices.len() / 3,
+        "bounds_m": bounds,
+        "sections": sections,
+        "section_count": asset.sections.len(),
+        "has_uvs": asset.vertices.iter().any(|v| v.tex_coords0 != [0.0, 0.0]),
+    }))
+}
+
 fn read(project: &Path, arguments: &Value) -> Result<Value, String> {
-    describe(&mesh_in(project, arguments)?)
+    let path = mesh_in(project, arguments, Access::Read)?;
+    let mut answer = describe(&path)?;
+    let wanted = match arguments.get("geometry") {
+        None => false,
+        Some(value) => value.as_bool().ok_or("`geometry` must be true or false")?,
+    };
+    if wanted {
+        answer["geometry"] = geometry(&path)?;
+    }
+    Ok(answer)
 }
 
 /// Checks every argument before it writes anything.
 fn set(project: &Path, arguments: &Value) -> Result<Value, String> {
-    let path = mesh_in(project, arguments)?;
+    let path = mesh_in(project, arguments, Access::Write)?;
     let (_, slots, mut settings) = mesh_cache::read_metadata(&path)
         .ok_or_else(|| format!("{} is not a .mesh with material slots", path.display()))?;
     let mut materials: Vec<String> = slots.into_iter().map(|slot| slot.material_asset).collect();
@@ -196,8 +239,8 @@ pub(crate) fn add(p: &mut pulsar_plugins::PluginBuilder) {
     p.add(McpToolRegistration {
         origin: p.origin(),
         name: "mesh_asset",
-        title: "Mesh: materials and detail settings",
-        description: "What a `.mesh` asset says about itself: each material slot with its name and default material, whether it uses virtual geometry and impostors, and its fallback error. Read-only.",
+        title: "Mesh: materials, detail settings and size",
+        description: "What a `.mesh` asset says about itself: each material slot with its name and default material, whether it uses virtual geometry and impostors, and its fallback error. With `geometry: true` also its vertex and triangle counts, bounds in metres, each section's material slot and triangle count (at most 200 listed, with the total) and whether it has UVs (an import gives a model without any a box projection, which counts). Read-only.",
         input_schema: READ_SCHEMA,
         annotations: Annotations::READ_ONLY,
         call: |arguments| call(arguments, read),
@@ -268,6 +311,40 @@ mod tests {
             changed
         );
         assert_eq!(mesh_cache::content_id_for_path(&mesh), id);
+    }
+
+    #[test]
+    fn the_size_of_a_mesh_is_read_when_asked_for() {
+        let (dir, _) = project();
+        let plain = read(dir.path(), &json!({ "path": "rock.mesh" })).unwrap();
+        assert!(plain.get("geometry").is_none());
+        let sized = read(
+            dir.path(),
+            &json!({ "path": "rock.mesh", "geometry": true }),
+        )
+        .unwrap();
+        let geometry = &sized["geometry"];
+        assert_eq!(geometry["vertices"], 3);
+        assert_eq!(geometry["triangles"], 1);
+        assert_eq!(geometry["section_count"], 1);
+        assert_eq!(
+            geometry["sections"],
+            json!([{ "material_slot": 0, "triangles": 1 }])
+        );
+        assert_eq!(geometry["bounds_m"]["size"], json!([0.0, 0.0, 0.0]));
+        assert_eq!(geometry["has_uvs"], false);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_mesh_is_refused() {
+        let (dir, _) = project();
+        engine_fs::virtual_fs::write_file(&dir.path().join("bad.mesh"), b"not a mesh").unwrap();
+        assert!(read(dir.path(), &json!({ "path": "bad.mesh", "geometry": true })).is_err());
+        assert!(
+            read(dir.path(), &json!({ "path": "rock.mesh", "geometry": 1 }))
+                .unwrap_err()
+                .contains("`geometry`")
+        );
     }
 
     #[test]

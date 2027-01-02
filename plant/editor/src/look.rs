@@ -344,6 +344,19 @@ fn named(query: &str, block: &Block) -> bool {
     block.name.to_lowercase().contains(query)
 }
 
+/// The pieces of `block` a search for `query` keeps, leaves first: all of them when it names the block or is empty,
+/// else those it names.
+pub fn kept<'a>(
+    model: &'a Model,
+    query: &str,
+    block: usize,
+) -> impl Iterator<Item = usize> + use<'a> {
+    let query = query.trim().to_lowercase();
+    let all = query.is_empty() || named(&query, &model.blocks[block]);
+    (model.blocks[block].pieces.iter().copied())
+        .filter(move |&p| all || piece_matches(&query, model, p))
+}
+
 /// A row of the parts list. A tile row holds a range of the leaves or the twigs of [`PartRows::pieces`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PartRow {
@@ -365,21 +378,17 @@ pub struct PartRows {
 
 impl PartRows {
     pub fn of(model: &Model, look: &Look, columns: usize) -> Self {
-        let query = look.query.trim().to_lowercase();
         let mut out = Self::default();
         for block in listed(model, &look.query, look.sort, look.distance) {
             out.rows.push(PartRow::Block(block));
             if !look.open.contains(&block) {
                 continue;
             }
-            // A search that names the block keeps all its pieces; one that names pieces keeps those.
-            let all = query.is_empty() || named(&query, &model.blocks[block]);
             for leaf in [true, false] {
                 let first = out.pieces.len();
-                out.pieces
-                    .extend(model.blocks[block].pieces.iter().copied().filter(|&p| {
-                        model.pieces[p].leaf == leaf && (all || piece_matches(&query, model, p))
-                    }));
+                out.pieces.extend(
+                    kept(model, &look.query, block).filter(|&p| model.pieces[p].leaf == leaf),
+                );
                 let count = out.pieces.len() - first;
                 if count > 0 {
                     out.rows.push(PartRow::Heading { leaf, block, count });
