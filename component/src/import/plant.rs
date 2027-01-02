@@ -49,9 +49,13 @@ pub fn import(
     let plant = plant_source(instanced, &sections)?;
     let bytes = plant.encode().map_err(|e| e.to_string())?;
     let path = asset.with_extension(EXTENSION);
+    let mut new_files = super::rig::NewFiles::default();
+    new_files.add(asset);
+    new_files.add(&path);
     let asset = mesh_cache::write_static_mesh(baked, asset)?;
     engine_fs::virtual_fs::write_file_atomically(&path, &bytes)
         .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    new_files.keep();
     Ok(Imported {
         asset,
         outputs: vec![ImportOutput {
@@ -236,6 +240,32 @@ def Xform "Plant" {
     }
 }
 "#;
+
+    /// A plant whose source cannot be written leaves no mesh behind.
+    #[test]
+    fn a_failed_plant_import_leaves_no_new_mesh() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("plant.usda");
+        std::fs::write(&source, PLANT_FILE).unwrap();
+        // A folder where the plant source goes cannot be written over.
+        std::fs::create_dir(root.join("plant.plantsrc")).unwrap();
+        let mut options = OptionValues::new();
+        options.insert(PLANT.into(), Box::new(true));
+        let previous = Previous {
+            project_root: root,
+            outputs: &[],
+        };
+        let imported = crate::import::ModelImporter.import(
+            &source,
+            &root.join("plant.mesh"),
+            &options,
+            &previous,
+        );
+        assert!(imported.is_err());
+        assert!(!root.join("plant.mesh").exists());
+        assert!(root.join("plant.plantsrc").is_dir());
+    }
 
     /// The expanded triangles of the plant source are the whole mesh's.
     #[test]

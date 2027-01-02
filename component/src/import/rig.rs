@@ -67,6 +67,39 @@ struct Placed {
     exists: bool,
 }
 
+/// The files an import is adding. Unless it is [kept](Self::keep), they are
+/// removed again, so a write that fails leaves none of them. A file that was
+/// there before stays.
+#[derive(Default)]
+pub(super) struct NewFiles(Vec<PathBuf>);
+
+impl NewFiles {
+    /// Say that `path` is about to be written.
+    pub(super) fn add(&mut self, path: &Path) {
+        if !virtual_fs::exists(path).unwrap_or(false) {
+            self.0.push(path.to_path_buf());
+        }
+    }
+
+    /// The import succeeded.
+    pub(super) fn keep(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for NewFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            if !virtual_fs::exists(path).unwrap_or(false) {
+                continue;
+            }
+            if let Err(error) = virtual_fs::delete_path(path) {
+                tracing::warn!("could not remove {}: {error}", path.display());
+            }
+        }
+    }
+}
+
 /// Write a linked asset set per source skin plus the unskinned node instances,
 /// or the one set of a skinless source with node animations.
 pub fn import_rigs(
@@ -85,9 +118,10 @@ pub fn import_rigs(
     let mut outputs = Vec::new();
     let mut primary = None;
     let mut parts = Vec::new();
+    let mut new_files = NewFiles::default();
     for (index, rig) in scene.rigs.iter().enumerate() {
         let Some(source_skin) = rig.source_skin else {
-            let imported = import_node_rig(rig, asset_hint, previous)?;
+            let imported = import_node_rig(rig, asset_hint, previous, &mut new_files)?;
             primary.get_or_insert(imported.asset);
             outputs.extend(imported.outputs);
             parts.extend(imported.parts);
@@ -123,12 +157,13 @@ pub fn import_rigs(
                 project_root: previous.project_root,
                 outputs: &scoped,
             },
+            &mut new_files,
         )?;
         primary.get_or_insert(imported.asset);
         outputs.extend(imported.outputs);
     }
     if scene.rigs.iter().all(|rig| rig.source_skin.is_some()) {
-        parts = import_static_parts(scene, asset_hint, previous, &mut outputs)?;
+        parts = import_static_parts(scene, asset_hint, previous, &mut outputs, &mut new_files)?;
     }
     // Keep removed skins/animations available, just as single-rig imports keep
     // removed clips. Match ids too, since an output may have moved since import.
@@ -151,8 +186,10 @@ pub fn import_rigs(
     } else {
         surfaces
     };
+    let asset = primary.ok_or_else(|| "source has no imported rigs".to_string())?;
+    new_files.keep();
     Ok(Imported {
-        asset: primary.ok_or_else(|| "source has no imported rigs".to_string())?,
+        asset,
         outputs,
         surfaces,
         parts,
@@ -166,6 +203,7 @@ fn import_node_rig(
     rig: &ImportedRig,
     asset_hint: &Path,
     previous: &Previous,
+    new_files: &mut NewFiles,
 ) -> Result<Imported, String> {
     let is_set = |output: &ImportOutput| {
         output.source_skin.is_none() && output.source_name.as_deref() == Some(NODE_RIG)
@@ -188,6 +226,7 @@ fn import_node_rig(
             project_root: previous.project_root,
             outputs: &scoped,
         },
+        new_files,
     )?;
     imported.parts.push(ImportedPart {
         asset: imported.asset.clone(),
@@ -280,6 +319,7 @@ fn import_static_parts(
     asset_hint: &Path,
     previous: &Previous,
     outputs: &mut Vec<ImportOutput>,
+    new_files: &mut NewFiles,
 ) -> Result<Vec<ImportedPart>, String> {
     let mut parts = Vec::new();
     let mut taken = outputs
@@ -308,6 +348,7 @@ fn import_static_parts(
             "mesh",
             &mut taken,
         );
+        new_files.add(&at.path);
         let asset = mesh_cache::write_mesh_part(scene, part, &at.path)?;
         // The part's slots are its materials in order of first use, as
         // `write_mesh_part` lays them out.
@@ -336,6 +377,7 @@ fn import_rig(
     rig: &ImportedRig,
     asset_hint: &Path,
     previous: &Previous,
+    new_files: &mut NewFiles,
 ) -> Result<Imported, String> {
     let dir = asset_hint.parent().unwrap_or_else(|| Path::new("."));
     let stem = asset_hint
@@ -410,6 +452,8 @@ fn import_rig(
 
     // The skeleton goes first so a failure part-way leaves nothing pointing at
     // a file that was not written.
+    new_files.add(&skeleton_at.path);
+    new_files.add(&mesh_at.path);
     save_skeleton_asset(&skeleton_at.path, &skeleton)
         .map_err(|e| format!("write {}: {e:#}", skeleton_at.path.display()))?;
     save_skmesh_asset(&mesh_at.path, &mesh)
@@ -473,6 +517,7 @@ fn import_rig(
             .as_ref()
             .and_then(|old| old.preview_mesh.clone());
         sequence.preview_mesh = Some(old_preview.unwrap_or_else(|| mesh.id.clone()));
+        new_files.add(&at.path);
         save_animseq_asset(&at.path, &sequence)
             .map_err(|e| format!("write {}: {e:#}", at.path.display()))?;
         remember_asset_id(root, "animseq", &sequence.id.to_string(), &at.path);

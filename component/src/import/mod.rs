@@ -145,7 +145,7 @@ impl Importer for ModelImporter {
         imported.lamps = lamps;
         Ok(imported)
     }
-    fn assign_default_materials(
+    fn assign_default_slots(
         &self,
         asset: &Path,
         assignments: &[(u32, String)],
