@@ -3,6 +3,10 @@ name = "meshes-examples"
 version = "0.1.0"
 edition = "2021"
 
+[package.metadata.cargo-shear]
+# Not built: no target names them.
+ignored-paths = ["monumental_arch.rs", "technology_gallery.rs"]
+
 [features]
 # Heavy, download-capable dependencies and the build-script provisioning of the
 # vg_stress scan meshes. Off by default: other examples never download anything.
