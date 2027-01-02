@@ -316,10 +316,7 @@ fn layout(device: &wgpu::Device, label: &str, binds: &[Bind]) -> wgpu::BindGroup
                     .flatten(),
             }
         })
-        .collect();
-    // Writable bindings are not visible to fragment stages.
-    let entries: Vec<_> = entries
-        .into_iter()
+        // Writable bindings are not visible to fragment stages.
         .map(|mut entry| {
             if matches!(
                 entry.ty,

@@ -140,17 +140,13 @@ pub fn build_levels(proto: &Proto) -> Vec<Level> {
             let (out, err) = if n == 0 || n >= prev {
                 // This material cannot shrink further: keep the previous level's triangles.
                 let prev_level = levels.last().unwrap();
-                let keep: Vec<[u32; 3]> = prev_level
+                let keep = prev_level
                     .tris
                     .iter()
                     .zip(&prev_level.tri_material)
                     .filter(|(_, &tm)| tm == *m)
-                    .map(|(t, _)| *t)
-                    .collect();
-                (
-                    keep.into_iter().flatten().collect::<Vec<u32>>(),
-                    prev_level.error,
-                )
+                    .flat_map(|(t, _)| *t);
+                (keep.collect::<Vec<u32>>(), prev_level.error)
             } else {
                 shrank = true;
                 (out, err)
