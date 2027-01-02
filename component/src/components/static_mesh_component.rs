@@ -1070,7 +1070,7 @@ impl gpui::Render for MeshAssetEditor {
                     .child(self.label.clone()),
             )
             .child(ui_common::asset_picker::AssetPicker::control(
-                picker.clone(),
+                picker,
                 format!("mesh-asset-picker-{}-{}", self.id_prefix, self.prop_name),
                 gpui::Corner::BottomRight,
                 Button::new(format!(

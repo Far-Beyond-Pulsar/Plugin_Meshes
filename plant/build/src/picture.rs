@@ -740,7 +740,7 @@ mod tests {
             && (a.coverage.area - 1.0).abs() < 1e-9
             && a.coverage.floor < 1.0));
         assert_eq!(from_size(&same, ok).unwrap().pixel, r.finest().unwrap());
-        for form in [cloud(60, 0.04, 0.01), cloud(60, 0.05, 0.0), full.clone()] {
+        for form in [cloud(60, 0.04, 0.01), cloud(60, 0.05, 0.0), full] {
             let (curve, (nearest, largest)) = (r.curve(&form), r.nearest(&form, ok));
             assert_eq!(
                 nearest.map(|a| a.pixel),

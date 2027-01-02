@@ -541,7 +541,7 @@ impl ApplicationHandler for App {
 
         // REPL thread to drive commands from stdin
         {
-            let bridge = command_bridge.clone();
+            let bridge = command_bridge;
             std::thread::spawn(move || {
                 let stdin = io::stdin();
                 for line in stdin.lock().lines() {

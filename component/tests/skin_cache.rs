@@ -164,7 +164,7 @@ fn the_skin_cache_poses_settles_and_skips_unchanged_poses() {
     let right = Mat4::from_translation(Vec3::X * 2.0);
     let instance = world.spawn();
     world.insert(instance, skinned_mesh([up, right]));
-    let mut cache = SkinCache::new(device.clone());
+    let mut cache = SkinCache::new(device);
 
     // Its first pose: blended, no motion.
     frame.update(&world, &mut cache);
@@ -271,7 +271,7 @@ fn instances_sharing_a_mesh_are_posed_changed_and_removed_apart() {
     let (a, b) = (world.spawn(), world.spawn());
     world.insert(a, first);
     world.insert(b, second);
-    let mut cache = SkinCache::new(device.clone());
+    let mut cache = SkinCache::new(device);
     frame.update(&world, &mut cache);
 
     let at = |cache: &SkinCache, instance| -> Vec<[f32; 3]> {
@@ -345,7 +345,7 @@ fn every_skinned_vertex_of_the_pool_has_its_number() {
         queue: queue.clone(),
     };
     let mut world = mirrored_world(&device, &queue);
-    let mut cache = SkinCache::new(device.clone());
+    let mut cache = SkinCache::new(device);
     let mut large = skinned_mesh([Mat4::IDENTITY; 2]);
     let held = cache.pool_vertices().size() as usize / 4;
     large.vertices = vec![large.vertices[0]; held].into();
@@ -393,7 +393,7 @@ fn the_skin_cache_skins_what_the_frame_sees() {
         rays: helio_pass_mesh_rays::RayTracingSettings::default(),
     };
     let away = view(glam::DVec3::ZERO, -Vec3::Z);
-    let mut cache = SkinCache::new(device.clone());
+    let mut cache = SkinCache::new(device);
     frame.update_in(&world, Some(&away), &mut cache);
     assert_eq!(cache.frame_counts(), (0, 0), "not skinned");
     assert!(cache.instance(instance).is_none(), "and holds no range");
@@ -635,7 +635,7 @@ fn a_shared_pose_is_skinned_once_for_all_that_show_it() {
             instance
         })
         .collect();
-    let mut cache = SkinCache::new(device.clone());
+    let mut cache = SkinCache::new(device);
     // Each its own first.
     frame.update(&world, &mut cache);
     assert_eq!((cache.len(), cache.frame_counts()), (5, (5, 15)));
@@ -742,7 +742,7 @@ fn a_mesh_knows_how_large_it_is_drawn() {
         instance
     };
     let (near, far, behind) = (at(-10.0), at(-100.0), at(10.0));
-    let mut cache = SkinCache::new(device.clone());
+    let mut cache = SkinCache::new(device);
     frame.update_in(&world, Some(&down_z()), &mut cache);
     let span = |instance| {
         world
@@ -1103,7 +1103,7 @@ fn morph_targets_move_the_vertices_before_the_skin_does() {
     world.insert(still, mesh.clone());
     face(&mut mesh, Vec3::ZERO, &[("smile", 0.5), ("speed", 9.0)]);
     world.insert(a, mesh);
-    let mut cache = SkinCache::new(device.clone());
+    let mut cache = SkinCache::new(device);
     frame.update(&world, &mut cache);
 
     let is = |cache: &SkinCache, instance, now: [Vec3; 3], before: [Vec3; 3]| {

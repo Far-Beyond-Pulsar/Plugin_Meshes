@@ -376,14 +376,14 @@ fn gpu_handles_empty_and_all_equal_keys() {
     scenario_empty(&device, &queue, &instances, &mut objects);
 
     // Every key equal: the leaf-index tie-break.
-    let objects: Vec<_> = (0..500).map(|_| object([1.0, 2.0, 3.0], 1.0)).collect();
+    let mut objects: Vec<_> = (0..500).map(|_| object([1.0, 2.0, 3.0], 1.0)).collect();
     let instances: Vec<_> = (0..500).map(instance).collect();
     scenario(
         &device,
         &queue,
         "equal keys",
         &instances,
-        &mut objects.clone(),
+        &mut objects,
         BvhConfig::default(),
     );
 }

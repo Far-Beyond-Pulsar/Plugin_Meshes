@@ -1066,7 +1066,7 @@ impl ApplicationHandler for App {
         let command_bridge = Arc::new(bridge);
 
         {
-            let bridge = command_bridge.clone();
+            let bridge = command_bridge;
             std::thread::spawn(move || {
                 let stdin = io::stdin();
                 for line in stdin.lock().lines() {

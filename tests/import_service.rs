@@ -274,7 +274,7 @@ fn a_moved_project_keeps_its_imports() {
         let text = String::from_utf8_lossy(&bytes);
         assert!(!text.contains(&old_root), "{} names it", file.display());
     }
-    let id = submit_reimport(new.clone(), "models/cube.fbx").expect("linked");
+    let id = submit_reimport(new, "models/cube.fbx").expect("linked");
     assert_eq!(wait(id), (TaskStatus::Succeeded, None));
 }
 

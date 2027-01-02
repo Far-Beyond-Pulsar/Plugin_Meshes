@@ -200,7 +200,7 @@ impl VgAssetStore {
             (u64::from(cfg.budget_mb) * 1024 * 1024 / u64::from(PAGE_BYTES)).max(1) as u32;
         let slot_ceiling = device_slots.max(1);
         let slot_limit = budget_slots.min(slot_ceiling);
-        let core = StoreCore::new(cfg.clone(), slot_limit);
+        let core = StoreCore::new(cfg, slot_limit);
 
         let pool = GrowBuf::new(
             device,

@@ -70,7 +70,7 @@ fn a_changed_material_uploads_its_row_and_no_geometry() {
         .resolve_buffer_handle(helio_mesh_api::MESH_VERTICES.key())
         .expect("the mesh vertices' pool")
         .buffer;
-    let mut marked = mesh.vertices.clone();
+    let mut marked = mesh.vertices;
     for vertex in &mut marked {
         vertex.tex_coords0 = [0.25, 0.75];
     }

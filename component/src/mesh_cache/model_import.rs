@@ -1250,7 +1250,7 @@ mod tests {
         let mut malformed = bytes.clone();
         malformed[HEADER_V4] = 2; // unknown empty flag
         assert!(decode_asset(&malformed).is_none());
-        let mut contradictory_nonempty = bytes.clone();
+        let mut contradictory_nonempty = bytes;
         contradictory_nonempty[HEADER_V4] = 1;
         assert!(decode_asset(&contradictory_nonempty).is_none());
         assert!(embedded_vgeo(&contradictory_nonempty).is_none());
@@ -1432,7 +1432,7 @@ mod tests {
         assert_eq!(decoded_v5.geometry.vertices, asset.geometry.vertices);
         assert_eq!(embedded_vgeo(&v5), Some(b"legacy-vgeo".as_slice()));
 
-        let mut v4 = v5.clone();
+        let mut v4 = v5;
         v4.drain(HEADER_V4..HEADER_V5);
         v4[4..8].copy_from_slice(&VERSION_WITH_VGEO.to_le_bytes());
         let (decoded_v4, _) = decode_asset(&v4).unwrap();

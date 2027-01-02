@@ -237,7 +237,7 @@ pub fn build(leaves: usize, interleave: bool) -> SynthDag {
         .map(|&c| span(clusters[c as usize].sphere).1)
         .fold(f32::MIN, f32::max);
     groups.push(Group {
-        inputs: roots.clone(),
+        inputs: roots,
         sphere: sphere_of(root_lo, root_hi),
         error: INF,
         outputs: vec![],

@@ -440,7 +440,7 @@ fn frustum_cull_matches_the_cpu_reference_over_random_views_and_places() {
         readback_shadow_static_draw_count: 0,
         shadow_movable_indirect: unused.clone(),
         readback_shadow_movable_draw_count: 0,
-        shadow_transmissive_indirect: unused.clone(),
+        shadow_transmissive_indirect: unused,
         readback_shadow_transmissive_draw_count: 0,
         shadow_static_generation: 0,
         draw_counts: None,

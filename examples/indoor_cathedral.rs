@@ -213,7 +213,7 @@ impl ApplicationHandler for App {
         );
         let mut scene_db = new_scene_db_with_gpu_mirror(&device, &queue);
         let graph_scene_db = scene_db_handle(&scene_db);
-        let mut renderer = RendererBuilder::new(config, graph_scene_db.clone())
+        let mut renderer = RendererBuilder::new(config, graph_scene_db)
             .with_editor_mode(true)
             .with_graph(helio_mesh_host::presets::preset(
                 helio_presets::Preset::Deferred,
@@ -585,7 +585,7 @@ impl ApplicationHandler for App {
 
         // REPL thread to drive commands from stdin
         {
-            let bridge = command_bridge.clone();
+            let bridge = command_bridge;
             std::thread::spawn(move || {
                 let stdin = io::stdin();
                 for line in stdin.lock().lines() {

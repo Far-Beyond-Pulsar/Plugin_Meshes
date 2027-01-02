@@ -390,7 +390,7 @@ fn retained_legacy_clips_cannot_be_claimed_by_another_skin() {
     single["nodes"][1].as_object_mut().unwrap().remove("skin");
     let first = import(root, &single.to_string(), &[]);
     let sequence = load_animseq_asset(&root.join(&output(&first, "animseq", 0).path)).unwrap();
-    let mut lost = AnimSeqAsset::new(sequence.skeleton.clone(), sequence.clip.clone());
+    let mut lost = AnimSeqAsset::new(sequence.skeleton.clone(), sequence.clip);
     lost.clip.name = "Lost".into();
     save_animseq_asset(&root.join("lost.animseq"), &lost).unwrap();
     let mut legacy = first.outputs;

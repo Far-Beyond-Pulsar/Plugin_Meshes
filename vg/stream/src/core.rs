@@ -716,7 +716,7 @@ mod tests {
     fn root_pages_gate_readiness_and_are_pinned() {
         let mut c = StoreCore::new(cfg(8), 8);
         let src = Arc::new(FakeSource::new(1, 6, 2));
-        let r = c.register(src.clone()).unwrap();
+        let r = c.register(src).unwrap();
         assert!(r.is_new && !c.is_ready(r.slot));
         // Roots are slower than the per-frame cap: ready only when both land.
         c.cfg.root_uploads_per_frame = 1;

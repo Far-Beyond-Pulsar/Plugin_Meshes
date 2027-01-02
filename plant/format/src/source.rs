@@ -704,7 +704,7 @@ mod tests {
             PlantSource::decode(&[0u8; 64]),
             Err(SourceError::NotASource)
         );
-        let mut v2 = a.clone();
+        let mut v2 = a;
         v2[4] = 3;
         assert_eq!(PlantSource::decode(&v2), Err(SourceError::Version(3)));
     }

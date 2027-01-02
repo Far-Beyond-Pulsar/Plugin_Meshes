@@ -816,7 +816,7 @@ fn previous_output_path(
         }
         // Kinds without an id are the file at the recorded path, if any.
         None if !engine_fs::virtual_fs::is_file(&recorded) => None,
-        _ => Some(recorded.clone()),
+        _ => Some(recorded),
     }
 }
 

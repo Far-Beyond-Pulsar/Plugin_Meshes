@@ -444,7 +444,7 @@ mod tests {
         let (a, b) = (Entity(1), Entity(2));
         let key = ("tree.mesh".to_owned(), String::new());
         host.track(a, Some((key.clone(), 7)));
-        host.track(b, Some((key.clone(), 7)));
+        host.track(b, Some((key, 7)));
         assert_eq!(host.meshes.len(), 1);
         assert!(std::mem::take(&mut host.wants_changed));
         host.track(a, None);

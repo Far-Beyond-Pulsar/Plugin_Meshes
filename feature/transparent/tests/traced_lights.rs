@@ -514,7 +514,7 @@ fn a_lamp_behind_a_wall_gives_glass_neither_light_nor_highlight() {
         assert_eq!(point, [Vec3::ZERO; 2]);
     }
     // Its own setting: a lamp that casts no traced shadow lights through.
-    let mut through = behind.clone();
+    let mut through = behind;
     through
         .iter_mut()
         .for_each(|lamp| lamp.set_ray_traced_shadows(false));

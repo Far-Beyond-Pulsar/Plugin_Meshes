@@ -1967,7 +1967,7 @@ mod tests {
         let mut host = ImpostorHost::new();
         let atlas = Arc::new(Atlas::new("tree".into(), 7));
         atlases().insert(7, Arc::downgrade(&atlas));
-        let mut wanted = Wanted::new(atlas.clone());
+        let mut wanted = Wanted::new(atlas);
         wanted.settled = true;
         host.wanted.insert(7, wanted);
         let budget = ImpostorBakeSettings {

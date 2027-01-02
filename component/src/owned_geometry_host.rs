@@ -1041,7 +1041,7 @@ mod tests {
         );
         assert!(!wants_plant(true, &[plain.clone()]));
         assert!(
-            wants_plant(true, &[plain.clone(), composed.clone()]),
+            wants_plant(true, &[plain, composed.clone()]),
             "one owner drawing it as a plant is enough"
         );
         assert!(

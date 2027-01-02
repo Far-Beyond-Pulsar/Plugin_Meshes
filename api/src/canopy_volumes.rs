@@ -99,7 +99,7 @@ mod tests {
         }
         let component = CanopyVolumes(Arc::new(One));
         let mut out = Vec::new();
-        component.clone().0.volumes_near([0.0; 3], 1.0, &mut out);
+        component.0.volumes_near([0.0; 3], 1.0, &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(format!("{component:?}"), "CanopyVolumes(revision 7)");
     }

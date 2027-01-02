@@ -217,7 +217,7 @@ pub fn build_default_renderer(
     config: RendererConfig,
 ) -> Renderer {
     let graph_scene_db = scene_db_handle(scene_db);
-    RendererBuilder::new(config.clone(), graph_scene_db.clone())
+    RendererBuilder::new(config.clone(), graph_scene_db)
         .with_external_device()
         .with_pass_build_context(Box::new(helio_mesh_host::presets::deferred))
         .build(

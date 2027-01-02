@@ -740,7 +740,7 @@ mod tests {
     fn a_fork_is_several_curves_and_a_lump_is_none() {
         // A Y of three thin walls sharing an edge ring: a trunk whose top ring is split in two.
         let trunk = pipe(&[[0.0; 3], [0.0, 1.0, 0.0], [0.0, 2.0, 0.0]], 8, |_| 0.05);
-        let mut p = trunk.clone();
+        let mut p = trunk;
         let ring = 16u32;
         for (dx, from) in [(-0.6f32, 0u32), (0.6, 4)] {
             // Five corners of the top ring, carried away and closed around.

@@ -363,7 +363,7 @@ mod tests {
         let probe = std::sync::Arc::clone(&landed);
         gate.watch(move || probe.load(std::sync::atomic::Ordering::Acquire));
         gate.watch(|| true);
-        let clone = gate.clone();
+        let clone = gate;
         assert!(!clone.pipelines_ready(), "one compile still running");
         landed.store(true, std::sync::atomic::Ordering::Release);
         assert!(clone.pipelines_ready());
